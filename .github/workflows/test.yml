@@ -53,6 +53,9 @@ jobs:
     - name: Check Rust Formatting
       run: cargo fmt --all -- --check
 
+    - name: Voice turn latency aggregator tests
+      run: npm run test:voice-turn
+
     - name: ESLint
       working-directory: liva-ui
       run: npx eslint . --max-warnings 0 --no-warn-ignored

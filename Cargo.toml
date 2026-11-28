@@ -52,7 +52,13 @@ cpal = "0.15"
 sonora = "0.1"
 
 # Machine Learning & Multimodal
-ort = { version = "2.0.0-rc.9", features = ["ndarray"] }
+# ort's defaults minus `copy-dylibs`. ort-sys rc.11 finds the target dir with
+# OUT_DIR.ancestors().nth(3), which Cargo >= 1.100's `build/<pkg>/<hash>/out`
+# layout breaks: it then copies DirectML.dll into a non-existent
+# `target/<profile>/build/examples` and the build script panics (os error 3).
+# The NSIS bundle never shipped that DLL (the app uses System32\DirectML.dll),
+# so nothing at runtime depended on the copy. Fixed upstream from rc.14.
+ort = { version = "2.0.0-rc.9", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native"] }
 ndarray = "0.15.6"
 ndarray-npy = "0.8"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }

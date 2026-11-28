@@ -51,6 +51,20 @@ export function validateAndResolvePath(
     throw new Error("Access denied: Path contains control characters");
   }
 
+  // 2b. Reject Windows drive-letter, UNC and device paths on every OS.
+  // On Windows, path.resolve already treats them as absolute, so step 5 rejects
+  // any that land outside the vault. On POSIX they are not absolute: `c:\x`,
+  // `d:/x` or `\\host\share\x` would be accepted as odd relative file names
+  // inside the vault. POSIX-absolute input (leading `/`, including `//host/...`)
+  // is left to the normal containment check below.
+  if (
+    process.platform !== 'win32' &&
+    !decodedPath.startsWith('/') &&
+    path.win32.isAbsolute(decodedPath)
+  ) {
+    throw new Error("Access denied: Windows absolute, UNC or device path");
+  }
+
   // 3. Obtain canonical vault root path
   let canonicalVaultRoot: string;
   try {

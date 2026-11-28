@@ -617,7 +617,7 @@ fn test_f18_bidirectional_markdown_sync_workflow() {
     fs::write(&user_md_path, modified).expect("write modified");
 
     // 4. Reverse Sync: Markdown -> DB
-    let ingest_rep = sync_mgr.ingest_user_edits(&mut conn).expect("ingest edits");
+    let ingest_rep = sync_mgr.ingest_user_edits(&conn).expect("ingest edits");
     assert_eq!(ingest_rep.facts_updated, 1);
 
     // 5. Verify DB state: new fact created with origin = user_edited and confidence = 1.0

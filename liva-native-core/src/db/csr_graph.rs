@@ -196,8 +196,9 @@ impl CsrGraph {
         let mut current_offset = 0;
         row_ptr.push(0);
 
-        for u in 0..n {
-            let edges = &self.adjacency[u];
+        // `[..n]` panics exactly where `self.adjacency[u]` for u in 0..n did,
+        // if adjacency were ever shorter than idx_to_node.
+        for edges in &self.adjacency[..n] {
             let count = edges.len();
 
             if count == 0 {

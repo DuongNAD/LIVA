@@ -1131,7 +1131,7 @@ mod tests {
     fn test_four_action_reconciliation_workflow() {
         let mut conn = setup_memory_db();
         let eid = ingest_evidence(
-            &mut conn,
+            &conn,
             "Tôi sống ở Hà Nội",
             "turn",
             None,

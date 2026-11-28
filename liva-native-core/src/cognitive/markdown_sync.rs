@@ -1029,7 +1029,7 @@ mod tests {
 
     #[test]
     fn test_markdown_ingest_user_edit_and_fresh_lines() {
-        let (mut conn, dir) = setup_test_env();
+        let (conn, dir) = setup_test_env();
         let now = 1700000000000i64;
 
         let fact1 = BitemporalFact {
@@ -1072,7 +1072,7 @@ mod tests {
 
         let mut report = SyncReport::default();
         manager
-            .ingest_markdown_file(&mut conn, &user_md_path, &mut report)
+            .ingest_markdown_file(&conn, &user_md_path, &mut report)
             .expect("ingest");
 
         assert_eq!(
@@ -1116,7 +1116,7 @@ mod tests {
 
     #[test]
     fn test_markdown_ingest_zombie_fact_invalidation() {
-        let (mut conn, dir) = setup_test_env();
+        let (conn, dir) = setup_test_env();
         let now = 1700000000000i64;
 
         // Insert two facts into USER.md
@@ -1182,7 +1182,7 @@ mod tests {
         fs::write(&user_md_path, remaining_content).expect("write modified USER.md");
 
         // Ingest user edits
-        let report = manager.ingest_user_edits(&mut conn).expect("ingest");
+        let report = manager.ingest_user_edits(&conn).expect("ingest");
         assert_eq!(
             report.facts_expired, 1,
             "Deleted line must trigger soft-invalidation"
@@ -1226,7 +1226,7 @@ mod tests {
 
     #[test]
     fn test_markdown_entity_partition_and_ingestion() {
-        let (mut conn, dir) = setup_test_env();
+        let (conn, dir) = setup_test_env();
         let now = 1700000000000i64;
 
         let fact_person = BitemporalFact {
@@ -1267,9 +1267,7 @@ mod tests {
 - **city**: Da Nang\n";
         fs::write(&bob_md_path, edited_bob).expect("write edited bob.md");
 
-        let report = manager
-            .ingest_user_edits(&mut conn)
-            .expect("ingest user edits");
+        let report = manager.ingest_user_edits(&conn).expect("ingest user edits");
         assert_eq!(report.facts_updated, 1);
         assert_eq!(report.facts_ingested, 1);
 

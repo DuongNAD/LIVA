@@ -2,6 +2,7 @@
 title: "Tài liệu Kỹ thuật Crate: liva-native-core"
 updated: 2026-11-01
 commit: eadb605b
+stale-ok: 8780714a
 status: living
 covers:
   - liva-native-core/Cargo.toml

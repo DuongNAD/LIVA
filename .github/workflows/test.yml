@@ -98,6 +98,25 @@ jobs:
     - name: Checkout Code
       uses: actions/checkout@v4
 
+    # `cargo check --workspace` includes liva-desktop (Tauri) and xcap, whose
+    # Linux build scripts find system libraries via pkg-config: GTK/WebKitGTK
+    # (tauri), ALSA (cpal), PipeWire/libspa + gbm/drm/wayland/dbus (xcap screen
+    # capture). Without them the job dies at `gdk-sys` ("gdk-3.0 was not found"),
+    # then at `libspa-sys` ("libpipewire-0.3 was not found"). Exact package set
+    # that made `cargo check --workspace` and the experimental check pass on
+    # rust:1.100-bookworm in Docker (2026-11-28); this job had never got past
+    # cargo-deny before. (Clippy then compiles but reports pre-existing Linux-only
+    # findings — tracked separately, not hidden here.)
+    - name: Install Linux system libraries (Tauri, xcap, ALSA, bindgen)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          cmake clang libclang-dev pkg-config libssl-dev \
+          libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev \
+          librsvg2-dev libasound2-dev \
+          libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev \
+          libdbus-1-dev libwayland-dev
+
     - name: Setup Rust Toolchain
       uses: dtolnay/rust-toolchain@stable
       with:

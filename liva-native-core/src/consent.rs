@@ -2,7 +2,7 @@
 //!
 //! ## Vì sao module này ra đời TRƯỚC phần thu thập
 //!
-//! Nghiệm thu U20 (`docs/03-danh-gia/05-nang-cap-toan-dien.md`) đặt một thứ tự
+//! Nghiệm thu U20 (`docs/99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md`) đặt một thứ tự
 //! **bắt buộc**: *"Cổng đồng ý và công tắc tắt phải tồn tại và hoạt động trước
 //! khi viết dòng code thu thập đầu tiên."* Đây là module đó. **Chưa có một dòng
 //! thu thập nào** trong repo, và cổng này tồn tại để khi có, nó không thể chạy

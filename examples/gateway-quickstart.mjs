@@ -4,7 +4,7 @@
 // =======================================================
 //
 // Đây là ví dụ đối chiếu cho §12 của
-// `docs/01-ban-ve/02-giao-thuc-ipc-va-websocket.md`. Mục tiêu: một người chưa
+// `docs/99-luu-tru/ban-ve-va-khao-sat-2026-07/02-giao-thuc-ipc-va-websocket.md`. Mục tiêu: một người chưa
 // đọc repo sao chép file này, chạy, và thấy nó nói chuyện được với gateway —
 // rồi mới đọc đặc tả đầy đủ.
 //

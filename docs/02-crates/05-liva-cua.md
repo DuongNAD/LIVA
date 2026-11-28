@@ -1,66 +1,107 @@
 ---
-title: "Tài liệu Kỹ thuật Crate: liva-cua"
-updated: 2026-11-01
-commit: eadb605b
+title: "Crate liva-cua: tự động hoá máy tính (CUA)"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
   - crates/liva-cua/Cargo.toml
   - crates/liva-cua/src/lib.rs
+  - crates/liva-cua/src/kill_switch.rs
+  - crates/liva-cua/src/security.rs
+  - crates/liva-cua/src/audit.rs
+  - crates/liva-cua/src/perception/engine.rs
+  - crates/liva-cua/src/adb/mod.rs
+  - liva-native-core/src/commands/cua.rs
 ---
 
-# Tài liệu Kỹ thuật Crate: liva-cua
+# Crate liva-cua: tự động hoá máy tính (CUA)
 
-## 1. Tổng quan về Động cơ Tự động hóa Desktop CUA
+`crates/liva-cua` là động cơ Computer-Use Agent của LIVA: liệt kê cửa sổ, đọc cây điều khiển, gửi thao tác chuột/bàn phím tổng hợp, chặn thao tác nguy hiểm, dừng khẩn cấp và ghi sổ kiểm toán. Crate nhắm Windows (gọi Win32 qua `windows-sys`); trên nền khác phần lớn đường gọi Win32 bị `#[cfg(windows)]` loại ra. Tài liệu này mô tả hiện trạng tại commit `2772cf35`, dành cho người sửa crate hoặc nối nó vào lõi.
 
-`crates/liva-cua` là động cơ **Computer-Use Agent (CUA)** bản địa chạy trên nền tảng Windows, cung cấp năng lực điều khiển chuột, bàn phím và tương tác với các ứng dụng máy tính một cách tự động, chính xác và có kiểm soát an toàn nghiêm ngặt.
+## 1. Vị trí trong workspace
 
-### Đặc điểm thiết kế:
-- **Native Win32 Integration**: Sử dụng trực tiếp các giao diện cấp thấp của Windows thông qua crate `windows-sys` (SendInput, GetCursorPos, WindowFromPoint, DWM composition), mang lại độ trễ thao tác dưới $5\text{ ms}$.
-- **Nhận biết DPI Đa màn hình (Per-Monitor DPI-Aware)**: Tự động chuyển đổi tọa độ điểm ảnh vật lý và tọa độ ảo trên các màn hình có tỷ lệ thu phóng (DPI Scaling 100%, 125%, 150%, 200%) khác nhau.
-- **Rào chắn An toàn Đa tầng (Multi-Layer Safety Guards)**: Tích hợp công tắc ngắt khẩn cấp phần cứng (`KillSwitchController`) và sổ cái kiểm toán bất biến ghi nhận mọi thao tác vào cơ sở dữ liệu SQLite.
+- Crate edition 2021, phụ thuộc `windows-sys` với các feature `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_HiDpi`, `Win32_Graphics_Dwm`, `Win32_Security`… và `liva-storage` để ghi sổ kiểm toán qua `DbActorHandle` (`crates/liva-cua/Cargo.toml:4`, `crates/liva-cua/Cargo.toml:10-28`).
+- Lõi tạo đúng một `CuaEngine` lúc khởi động, với driver Win32 và handle ghi của DB, rồi giao nó cho MCP server (`liva-native-core/src/boot.rs#build_app_state`, `crates/liva-cua/src/lib.rs#CuaEngine::new`, `liva-native-core/src/mcp/server.rs#NativeMcpServer::set_cua`). **[OK]**
+- Cấu hình lúc boot đọc từ biến môi trường: `LIVA_CUA_PERMISSION_MODE` (mặc định `bounded`), `LIVA_CUA_KILL_SWITCH` (mặc định bật), `LIVA_CUA_AUDIT_LOGGING` (mặc định bật), `LIVA_CUA_TIMEOUT_MS` (mặc định 5000) (`liva-native-core/src/boot.rs:382-408`).
+- Lệnh IPC `cua:*` đi qua `liva-native-core/src/commands/cua.rs#handle`: `list_windows`, `execute_action`, `emergency_stop`, `set_mode`, `get_status`, `query_audit_logs`, `inspect_ui_tree`, `execute_som_action`, `run_profile`, `list_devices`.
 
----
+## 2. Cấu trúc `CuaEngine`
 
-## 2. Kiến trúc và Các Phân hệ Cốt lõi
-
-Cấu trúc đối tượng `CuaEngine` kết hợp 4 phân hệ chính:
+`CuaEngine` giữ bốn thành phần: `SecurityGovernor`, `KillSwitchController`, `CuaAuditRecorder` và một driver cài `CuaDriverTrait` (`Win32CuaDriver`, `AdbCuaDriver` hoặc `MockCuaDriver`) (`crates/liva-cua/src/lib.rs#CuaEngine::new_with_deps`). Bộ định tuyến `System1ActionRouter` không nằm trong `CuaEngine` mà bọc một `Arc<CuaEngine>` từ bên ngoài (`crates/liva-cua/src/router.rs#System1ActionRouter::new`).
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                          CuaEngine                          │
-├──────────────────────────────┬──────────────────────────────┤
-│ SecurityGovernor             │ KillSwitchController         │
-│ - Kiểm tra UIPI              │ - Luồng OS riêng biệt        │
-│ - Ngăn ngừa thao tác cấm     │ - Phím ngắt tức thì VK_ESCAPE│
-├──────────────────────────────┼──────────────────────────────┤
-│ CuaRouter                    │ CuaAuditRecorder             │
-│ - Định tuyến DirectWin32     │ - Đồng bộ qua DbActor        │
-│ - Dự phòng OCR / VLM         │ - Ghi nhận sổ cái kiểm toán  │
-└──────────────────────────────┴──────────────────────────────┘
+CuaEngine
+├── SecurityGovernor      quyền, denylist/allowlist, UIPI, phím nóng nguy hiểm   (security.rs)
+├── KillSwitchController  Esc / giằng chuột / IPC → dừng và nhả phím             (kill_switch.rs)
+├── CuaAuditRecorder      ring buffer + SQLite cua_audit_ledger + JSONL           (audit.rs)
+└── driver                Win32CuaDriver | AdbCuaDriver | MockCuaDriver
 ```
 
-### 2.1. Công tắc Ngắt Khẩn cấp (`kill_switch.rs`)
-- Để đảm bảo người dùng luôn nắm quyền kiểm soát tuyệt đối và không bị ứng dụng chiếm quyền điều khiển trái ý muốn, một luồng OS độc lập liên tục thăm dò trạng thái phím **`VK_ESCAPE`** (hoặc tổ hợp phím nóng an toàn).
-- Ngay khi phát hiện người dùng nhấn phím thoát, `KillSwitchController` ngay lập tức:
-  1. Hủy bỏ tác vụ CUA đang chạy.
-  2. Phát tín hiệu nhả toàn bộ các phím chuột và bàn phím ảo đang bị giữ (`SendInput` với cờ `KEYEVENTF_KEYUP` và `MOUSEEVENTF_LEFTUP`).
-  3. Đưa hệ thống về trạng thái an toàn.
+Một thao tác đi qua `crates/liva-cua/src/lib.rs#CuaEngine::execute_action` theo thứ tự: kiểm tra đã dừng khẩn cấp chưa → kiểm tra chế độ quyền (`Standard` chỉ đọc) → kiểm tra trạng thái cửa sổ đích → `SecurityGovernor` đánh giá denylist, UIPI, allowlist, phím nóng, toạ độ → bật bộ dò giằng chuột → gửi cho driver kèm token huỷ. Mỗi nhánh từ chối đều ghi một `CuaAuditEvent`.
 
-### 2.2. Kiểm soát Đặc quyền và Trạng thái Cửa sổ (`guards.rs`)
-- **Cách ly Đặc quyền Giao diện (UIPI - User Interface Privilege Isolation)**: Ngăn chặn tác tử AI gửi tín hiệu chuột/phím vào các cửa sổ có đặc quyền cao hơn (ví dụ: các cửa sổ Administrator hoặc màn hình bảo mật UAC của Windows) để tránh leo thang đặc quyền.
-- **Bảo vệ Cửa sổ Hệ thống**: Chặn hoàn toàn việc tự động tương tác vào các tiến trình nhạy cảm như `taskmgr.exe`, các cài đặt bảo mật Windows Defender hoặc trình quản trị chứng chỉ số.
+## 3. Các phân hệ
 
-### 2.3. Định tuyến Tác vụ Ba Cấp (`router.rs`)
-Khi nhận một mục tiêu giao diện người dùng (ví dụ: "Nhấn nút Lưu trong Notepad"):
-1. **Tier 1 (DirectWin32)**: Sử dụng Win32 UI Automation để tìm trực tiếp phần tử điều khiển (Control Handle - `HWND`). Thực hiện thao tác nhanh chóng và chính xác $100\%$.
-2. **Tier 2 (OcrFallback)**: Nếu phần tử không hỗ trợ Win32 UI Automation, hệ thống chụp ảnh màn hình vùng quan tâm và dùng OCR để xác định tọa độ nhãn chữ.
-3. **Tier 3 (VlmFallback)**: Sử dụng mô hình thị giác Qwen3-VL-2B để định vị tọa độ hộp bao (Bounding Box) trên các giao diện phức tạp hoặc canvas đồ họa.
+### 3.1. Toạ độ và DPI
 
-### 2.4. Sổ cái Kiểm toán Thao tác (`audit.rs`)
-Mọi hành động nhấp chuột, gõ văn bản, kéo thả đều được đóng gói thành bản ghi `CuaActionRecord` và đẩy vào `DbActorHandle` của `crates/liva-storage` để ghi nhận vào bảng `action_audit_ledger`, phục vụ việc truy vết và đánh giá an toàn sau phiên làm việc.
+Crate bật Per-Monitor V2 DPI awareness (rơi về V1 hoặc System-aware nếu không có) và quy đổi toạ độ bằng phép nhân chia số nguyên quanh `STANDARD_DPI = 96` (`crates/liva-cua/src/geometry/dpi.rs:21-38`, `crates/liva-cua/src/geometry/dpi.rs#DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`). Biên cửa sổ lấy từ `DwmGetWindowAttribute` (extended frame bounds) và `WindowFromPoint` được dùng để xác nhận điểm đích thuộc đúng cửa sổ (`crates/liva-cua/src/router.rs#TargetResolver::translate_coordinates`). **[OK]** trên Windows.
 
----
+### 3.2. Công tắc ngắt khẩn cấp (`kill_switch.rs`)
 
-## 3. Quy chuẩn Kiểm thử
+Ba nguồn kích hoạt (`crates/liva-cua/src/kill_switch.rs#HaltReason`):
 
-Crate sở hữu bộ kiểm thử tự động toàn diện được gom trong `tests/harness.rs` (gồm 17 bộ kiểm thử độc lập) mô phỏng các trường hợp: biến đổi tọa độ DPI, kích hoạt công tắc ngắt khẩn cấp, ngăn chặn thao tác UIPI và xác minh tính toàn vẹn của sổ cái kiểm toán.
+- phím Esc: một luồng OS riêng thăm dò `GetAsyncKeyState(VK_ESCAPE)` mỗi 5 ms (`crates/liva-cua/src/kill_switch.rs#KillSwitchController::start_poller`, `crates/liva-cua/src/kill_switch.rs#KillSwitchConfig::default`);
+- người dùng giằng chuột thật lệch quá 50 px trong khi đang có thao tác tổng hợp (cùng luồng thăm dò, ngưỡng trong `KillSwitchConfig::default`);
+- lệnh IPC `cua:emergency_stop` → `crates/liva-cua/src/lib.rs#CuaEngine::trigger_emergency_halt` → `crates/liva-cua/src/kill_switch.rs#KillSwitchController::trigger_halt`.
+
+Khi dừng, token huỷ được bật để cắt vòng gõ phím/kéo thả đang chạy, rồi `crates/liva-cua/src/kill_switch.rs#release_all_synthetic_inputs` gửi `SendInput` nhả chuột trái/phải/giữa và các phím bổ trợ, kèm `PostMessageW` `WM_*BUTTONUP` vào cửa sổ đích. Luồng thăm dò khởi động ngay trong `KillSwitchController::new` khi `LIVA_CUA_KILL_SWITCH` bật. **[OK]** trên Windows. Chú thích trong mã ghi độ trễ dừng "< 15ms"; con số này chưa được đo lại trong tài liệu này.
+
+### 3.3. Kiểm soát quyền và cửa sổ được bảo vệ
+
+- **Chế độ quyền** `PermissionMode`: `Standard` (chỉ đọc, từ chối mọi thao tác thay đổi), `Bounded` (mặc định: allowlist tiến trình, denylist, chặn phím nóng, giới hạn toạ độ), `Unrestricted` (`crates/liva-cua/src/types.rs#PermissionMode`, `crates/liva-cua/src/security.rs#SecurityGovernor::evaluate_permission_mode`).
+- **Denylist cửa sổ** áp dụng ở mọi chế độ: tiến trình lõi hệ điều hành (`csrss.exe`, `lsass.exe`, `dwm.exe`…, kể cả `liva-native-core.exe`), hộp thoại nâng quyền (`consent.exe`, `credentialdialoghost.exe`, `sechealthui.exe`), công cụ quản trị (`taskmgr.exe`, `regedit.exe`, `mmc.exe`), trình quản lý mật khẩu, và lớp cửa sổ taskbar/desktop (`crates/liva-cua/src/security.rs#KERNEL_PROCESS_DENYLIST`, `crates/liva-cua/src/security.rs#SECURITY_ELEVATION_DENYLIST`, `crates/liva-cua/src/security.rs#ADMIN_TOOLS_DENYLIST`, `crates/liva-cua/src/security.rs#PASSWORD_VAULT_DENYLIST`, `crates/liva-cua/src/security.rs#PROTECTED_SHELL_CLASSES`, `crates/liva-cua/src/security.rs#SecurityGovernor::evaluate_protected_denylist`).
+- **UIPI**: đọc integrity level của tiến trình LIVA và của tiến trình đích từ token; thao tác vào cửa sổ có mức cao hơn bị từ chối vì Windows sẽ âm thầm bỏ `SendInput`/`PostMessage` (`crates/liva-cua/src/input/uipi.rs#check_uipi_restriction`, `crates/liva-cua/src/input/uipi.rs#IntegrityLevel::from_rid`).
+- **Guard trạng thái** trong `guards.rs`: cửa sổ thu nhỏ (`IsIconic` hoặc toạ độ -32000), HWND không thuộc PID được uỷ quyền, phần tử nằm ngoài vùng nhìn cần cuộn (`crates/liva-cua/src/guards.rs#MinimizedWindowGuard::validate`, `crates/liva-cua/src/guards.rs#ExactPidWindowTargetGuard::validate`, `crates/liva-cua/src/guards.rs#OffscreenScrollRecovery::compute_scroll_delta`).
+
+### 3.4. Nhận thức giao diện (`perception/`)
+
+Hai đường lấy cây điều khiển:
+
+- Windows: duyệt control con bằng `EnumChildWindows` (`crates/liva-cua/src/perception/win32.rs:1-10`). Crate **không** dùng UI Automation (`IUIAutomation`); dòng chú thích nhắc tới UIA ở `crates/liva-cua/src/window.rs:7` không có mã tương ứng.
+- Android: phân tích XML của `uiautomator dump` (`crates/liva-cua/src/adb/parser.rs#parse_uiautomator_xml`).
+
+Cây được đánh số Set-of-Mark để mô hình chọn phần tử theo chỉ số (`crates/liva-cua/src/perception/indexer.rs#SoMIndexer::index_tree`). Khi cây không có phần tử tương tác nào, `crates/liva-cua/src/perception/engine.rs#PerceptionEngine::perceive` chụp vùng cửa sổ qua `ScreenCapturerTrait` làm phương án dự phòng. Crate không có OCR và không gọi mô hình thị giác.
+
+### 3.5. Hồ sơ thực thi Flash/Pro
+
+`ExecutionProfile` có hai mức: `Flash` (quan sát rồi hành động theo chỉ số SoM) và `Pro` (kiểm chứng trước/sau thao tác bằng so sánh cây UI và vùng ảnh, dò bất thường như hộp thoại bất ngờ, và tự hồi phục) (`crates/liva-cua/src/execution/profile.rs#ExecutionProfile`, `crates/liva-cua/src/execution/orchestrator.rs#CuaExecutionOrchestrator::execute_plan`). Gọi qua `cua:run_profile` và công cụ MCP `cua_run_profile`; lõi luôn truyền `visual_verifier = None` (`liva-native-core/src/commands/cua.rs:455-460`). **[MỘT PHẦN]**: chưa có bộ kiểm chứng hình ảnh nào được nối vào lõi.
+
+### 3.6. Sổ kiểm toán (`audit.rs`)
+
+Mỗi thao tác (kể cả bị chặn) thành một `CuaAuditEvent` (`crates/liva-cua/src/audit.rs#CuaAuditEvent`). `CuaAuditRecorder` đẩy sự kiện vào ring buffer 256 ô trong RAM, rồi một worker gom lô ghi xuống bảng SQLite `cua_audit_ledger` qua `DbActorHandle` và ghi thêm file JSONL xoay theo ngày (`crates/liva-cua/src/audit.rs#CuaAuditRecorder::new`, `crates/liva-cua/src/audit.rs#CuaAuditStore::init_tables`, `crates/liva-cua/src/audit.rs#run_audit_persistence_worker`, `crates/liva-cua/src/audit.rs#StreamingJsonlLogger::write_batch`). Bảng chỉ có `INSERT OR IGNORE`, không có lệnh `UPDATE`/`DELETE` (`crates/liva-cua/src/audit.rs#CuaAuditStore::insert_batch`). Truy vấn qua `cua:query_audit_logs` (`liva-native-core/src/commands/cua.rs#query_audit_logs`). **[OK]** phía lõi; **[THIẾU]** phía giao diện (xem mục 5).
+
+### 3.7. Driver Android qua ADB
+
+`AdbCuaDriver` cài `CuaDriverTrait` trên `adb shell` (chạm, vuốt, nhập chữ, phím) và có bộ test riêng (`crates/liva-cua/src/adb/driver.rs#AdbCuaDriver::new`, `crates/liva-cua/src/lib.rs#CuaEngine::new_with_adb`). **[MỘT PHẦN]**: lõi chỉ dùng phần liệt kê thiết bị (`adb devices -l` trong `liva-native-core/src/commands/cua.rs#list_devices`, phân tích bằng `crates/liva-cua/src/adb/mod.rs#parse_adb_devices`); không có call-site nào trong `liva-native-core/src` tạo `CuaEngine` với driver ADB.
+
+## 4. Kiểm thử
+
+- Cargo.toml tắt `autotests` và khai báo 5 target test: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` (`crates/liva-cua/Cargo.toml:38-56`).
+- `tests/harness.rs` gom 25 module test (toạ độ/DPI, guard trạng thái, dừng khẩn cấp, chính sách bảo mật, UIPI, sổ kiểm toán, router, perception, profile, ADB…); file ghi cách chạy `cargo test -j 2 -p liva-cua -- --test-threads 2`.
+- Module `live_win32` gọi API hệ thống thật (số đo màn hình ảo, DPI, integrity level), nên chỉ có ý nghĩa khi chạy trên Windows; phần lớn các module còn lại dùng `MockCuaDriver`.
+
+## 5. Hạn chế đã biết
+
+- **Test của crate không chạy trong CI.** Job `native-core-and-tauri` chỉ chạy `cargo test -p liva-native-core` và `cargo test -p liva-desktop` (`.github/workflows/test.yml:180-188`).
+- **Clippy `-D warnings` hỏng trên máy không phải Windows.** Đo ngày 28/11/2026 trên macOS với `cargo clippy --all-targets -- -D warnings` trong `liva-native-core/`: 20 lỗi, đều đến từ import/biến trong `crates/liva-cua` chỉ được dùng ở nhánh `#[cfg(windows)]`. Job `rust-check` chạy đúng lệnh này trên ubuntu (`.github/workflows/test.yml:128-130`) nên nhiều khả năng gặp cùng lỗi; chưa xác minh trên CI.
+- **Giao diện chưa hiển thị sổ kiểm toán CUA.** **[THIẾU]** Cửa sổ dashboard được cấp quyền `cua:query_audit_logs` (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) nhưng `liva-ui/src` không có chỗ nào gọi lệnh `cua:*`.
+- **Allowlist mặc định lẫn tên tiến trình dùng cho test** (`test.exe`, `app.exe`, `bank.exe`, `storm.exe`…) và lõi dùng nguyên mặc định này qua `..Default::default()` (`crates/liva-cua/src/types.rs#CuaConfig::default`).
+- **Ngoài Windows** nhiều phương thức của `Win32CuaDriver` là no-op trả `Ok(())` (`crates/liva-cua/src/lib.rs:943-945`), nên kết quả "thành công" trên macOS/Linux không chứng minh thao tác đã xảy ra.
+- `System1ActionRouter` (định tuyến kèm `PreCheckPipeline` và leo thang lỗi) chỉ được dùng trong crate và test của nó; lõi gọi thẳng `CuaEngine`.
+
+## Liên quan
+
+- [01-liva-native-core.md](01-liva-native-core.md) — lõi tạo và định tuyến lệnh `cua:*`
+- [07-liva-desktop-src-tauri.md](07-liva-desktop-src-tauri.md) — quyền IPC theo từng cửa sổ Tauri
+- [02-liva-storage.md](02-liva-storage.md) — `DbActorHandle` dùng để ghi sổ kiểm toán
+- [../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) — biến `LIVA_CUA_*`
+- [../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md](../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) — các job CI

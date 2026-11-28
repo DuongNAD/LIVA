@@ -1,71 +1,258 @@
 ---
-title: "Cấu hình Hệ thống và Danh mục Biến Môi trường"
-updated: 2026-11-01
-commit: eadb605b
+title: "Cấu hình và biến môi trường"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
   - .env.example
   - liva-native-core/src/paths.rs
+  - liva-native-core/src/boot.rs
+  - liva-native-core/src/lib.rs
+  - liva-native-core/src/webrtc/vad.rs
+  - liva-native-core/src/webrtc/session.rs
+  - liva-native-core/src/wake.rs
 ---
 
-# Cấu hình Hệ thống và Danh mục Biến Môi trường
+# Cấu hình và biến môi trường
 
-## 1. Nguyên tắc Nạp Cấu hình trong LIVA
+Tài liệu này liệt kê mọi biến môi trường mà mã Rust được build (lõi `liva-native-core`, các crate trong `crates/`, vỏ `liva-desktop/src-tauri`) thực sự đọc tại commit `2772cf35`, kèm giá trị mặc định và chỗ đọc trong mã. Danh mục được dựng bằng cách quét mọi lệnh `std::env::var` và các hàm bọc của nó; khi tài liệu và mã khác nhau thì mã đúng. Phần cuối nói về các biến có trong `.env.example` hoặc trong mã nhưng không có tác dụng lúc chạy.
 
-- **Không nạp tệp `.env` động lúc chạy (Runtime No-DotEnv)**: Nhằm đảm bảo an toàn tuyệt đối và tránh rò rỉ khóa bí mật, tiến trình nhị phân Rust không tự ý quét hay nạp tệp `.env` vào môi trường runtime.
-- **Biến môi trường hệ thống**: Các biến môi trường được truyền trực tiếp từ tiến trình cha hoặc thiết lập qua PowerShell (`$env:LIVA_* = "..."`).
-- **Tệp cấu hình tĩnh (`liva-config.json`)**: Các tùy chọn của người dùng (như thư mục chứa model AI, cấu hình giao diện) được lưu trong `%APPDATA%/LIVA/data/liva-config.json`.
+## 1. Nguyên tắc nạp cấu hình
 
----
+- Tiến trình Rust **không** đọc file `.env`: không có crate `dotenv` trong workspace, và `scripts/start_all.ps1` cũng không nạp nó. Biến phải có sẵn trong môi trường của tiến trình (đặt trong PowerShell bằng `$env:LIVA_X = "..."`, hoặc do tiến trình cha truyền vào). `.env.example` chỉ là bản mẫu để đọc.
+- Biến bật/tắt thường đi qua `liva-native-core/src/lib.rs#env_flag`: nhận `1/true/yes/on` và `0/false/no/off` (không phân biệt hoa thường), chuỗi rỗng dùng mặc định, giá trị khác ghi cảnh báo rồi dùng mặc định. Một số biến cũ tự so chuỗi; cột "Mặc định" bên dưới ghi rõ khi cách đọc khác.
+- Thiết lập của người dùng (thư mục model, model router/expert/mmproj, giọng TTS…) nằm trong `liva-config.json`, không nằm trong biến môi trường. Lõi đọc file này qua `liva-native-core/src/paths.rs#config_file_path`.
 
-## 2. Danh mục Biến Môi trường Thường dùng
+## 2. Nơi lưu cấu hình và dữ liệu
 
-### 2.1. Bảo mật và Mã hóa (Security & Cryptography)
+`liva-native-core/src/paths.rs#data_dir` chọn thư mục dữ liệu theo thứ tự:
 
-| Tên biến | Kiểu giá trị | Mặc định | Ý nghĩa & Hướng dẫn |
+1. Thư mục chứa `data/liva-config.json` khi tìm thấy ở thư mục hiện tại, `..` hoặc `../..` — trường hợp chạy trong cây nguồn (`liva-native-core/src/paths.rs#CONFIG_REL_PATH`).
+2. `<gốc người dùng>\data`, với gốc người dùng lấy từ `liva-native-core/src/paths.rs#user_home_dir`: `LIVA_HOME` nếu đặt; không thì `%LOCALAPPDATA%\com.liva.cognitive-os` (`liva-native-core/src/paths.rs#APP_DATA_DIR_NAME`); nếu chỉ thư mục cũ `%LOCALAPPDATA%\LIVA` còn dữ liệu thật thì dùng nó (`liva-native-core/src/paths.rs#LEGACY_DATA_DIR_NAME`).
+3. `data` tương đối, khi không xác định được hai chỗ trên.
+
+Các đường dẫn suy ra từ đó:
+
+| Thứ | Mặc định | Nguồn |
+|---|---|---|
+| File cấu hình | `<data_dir>/liva-config.json` | `liva-native-core/src/paths.rs#config_file_path` |
+| Database SQLite | `<data_dir>/agents/liva_core/structured_memory.sqlite` (ghi đè bằng `LIVA_DB_PATH`) | `liva-native-core/src/boot.rs#build_app_state` |
+| Thư mục model LLM | `ai.localModelsDir` trong config; trống thì `<cha của data_dir>/models/llm` | `liva-native-core/src/paths.rs#configured_models_dir`, `liva-native-core/src/paths.rs#models_dir_fallback` |
+| Vault Obsidian | `teamwork_projects/obsidian_llm_wiki/vault` nếu tồn tại, không thì `<cha của data_dir>/vault` (ghi đè bằng `LIVA_VAULT_PATH`) | `liva-native-core/src/paths.rs#default_vault_path` |
+| Khoá thiết bị | `.device_key` cạnh file DB, niêm phong DPAPI | `liva-native-core/src/keystore.rs#DEVICE_KEY_FILE` |
+
+`data/liva-config.json` trong repo đặt `ai.localModelsDir = "E:\\AI_Models"` (`data/liva-config.json:7`); trên máy không có ổ đó, sửa trường này hoặc dùng `--llm-dir` khi tải model.
+
+## 3. Danh mục biến môi trường
+
+Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đường dẫn trong cột "Nguồn" tính từ gốc repo.
+
+### 3.1. Đường dẫn và lưu trữ
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_ENCRYPTION_KEY` | Hex 32-byte | Tự sinh (DPAPI) | Khóa mã hóa chính cho dữ liệu cá nhân trong SQLite. Nếu để trống, LIVA tự sinh khóa ngẫu nhiên và bảo vệ bằng Windows DPAPI (`.device_key`). Đặt biến này khi cần khôi phục dữ liệu trên máy tính mới. |
-| `LIVA_STRONGHOLD_PASSWORD`| Chuỗi ký tự | Tự sinh (DPAPI) | Mật khẩu giải mã kho khóa Tauri Stronghold chứa API keys bên ngoài. |
-| `LIVA_STRONGHOLD_SALT` | Chuỗi ký tự | Nhãn mặc định | Chuỗi muối kết hợp với Argon2id để dẫn xuất khóa giải mã Stronghold. |
+| `LIVA_HOME` | (không đặt) | Gốc dữ liệu người dùng, ưu tiên hơn `%LOCALAPPDATA%` | `liva-native-core/src/paths.rs#user_home_dir` |
+| `LOCALAPPDATA` | do Windows đặt | Dùng để dựng `%LOCALAPPDATA%\com.liva.cognitive-os` | `liva-native-core/src/paths.rs#user_home_dir` |
+| `LIVA_DB_PATH` | `<data_dir>/agents/liva_core/structured_memory.sqlite` | Đường dẫn file SQLite | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_DB_IN_MEMORY` | `false` | `true` → DB chỉ trên RAM, không sinh khoá thiết bị (dùng cho test/CI) | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_DB_READER_POOL_SIZE` | `4` | Số kết nối đọc; ngoài khoảng 1–64 thì dùng 4. Ưu tiên hơn `LIVA_DB_READERS` | `liva-native-core/src/db.rs#get_reader_pool_size` |
+| `LIVA_DB_READERS` | `4` | Tên cũ của biến trên | `liva-native-core/src/db.rs#get_reader_pool_size` |
+| `LIVA_WAL_CHECKPOINT_INTERVAL_SECS` | `900` | Chu kỳ checkpoint WAL nền | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `LIVA_VAULT_PATH` | `default_vault_path()` | Vault Obsidian cho MCP server | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_SKILLS_DIR` | `skills` | Thư mục skill | `liva-native-core/src/commands/skill_store.rs#skills_root` |
 
-### 2.2. Cơ sở Dữ liệu SQLite WAL (`liva-storage`)
+### 3.2. Bảo mật
 
-| Tên biến | Kiểu giá trị | Mặc định | Ý nghĩa & Hướng dẫn |
+| Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_DB_PATH` | Đường dẫn tệp | `%APPDATA%/LIVA/data/liva.db` | Vị trí lưu tệp SQLite chính. Trong môi trường dev, có thể trỏ tới `data/liva.db`. |
-| `LIVA_DB_IN_MEMORY` | `true` / `false` | `false` | Khi đặt là `true`, cơ sở dữ liệu sẽ chạy hoàn toàn trên RAM (thường dùng cho test CI). |
-| `LIVA_DB_READERS` | Số nguyên | `4` | Số lượng kết nối đọc đồng thời trong nhóm kết nối SQLite WAL pool. |
-| `LIVA_MEMORY_RETENTION_DAYS` | Số nguyên (ngày) | `0` (Tắt) | Số ngày lưu giữ lịch sử hội thoại trước khi dọn dẹp nền theo đường cong Ebbinghaus. |
+| `LIVA_ENCRYPTION_KEY` | không đặt → khoá thiết bị | Passphrase mã hoá facts và dữ liệu cá nhân. Không đặt (hoặc bằng khoá công khai `"0"×32`) thì lõi sinh khoá thiết bị, niêm phong DPAPI vào `.device_key`. Ở chế độ in-memory thì dùng thẳng giá trị env hoặc khoá mặc định | `liva-native-core/src/lib.rs#resolve_and_rekey`, `liva-native-core/src/crypto.rs#DEFAULT_ENCRYPTION_KEY` |
+| `LIVA_ENCRYPTION_KEY_OLD` | (không đặt) | Khoá cũ khi xoay khoá: dữ liệu giải bằng khoá này rồi mã lại bằng khoá hiện hành | `liva-native-core/src/lib.rs#resolve_and_rekey` |
+| `LIVA_STRONGHOLD_PASSWORD` | không đặt → bí mật máy (DPAPI) | Mật khẩu vault của vỏ desktop | `liva-desktop/src-tauri/src/lib.rs#get_vault_key` |
+| `LIVA_STRONGHOLD_SALT` | nhãn `VAULT_SALT_LABEL` | Salt Argon2id, chỉ dùng khi đặt `LIVA_STRONGHOLD_PASSWORD` | `liva-desktop/src-tauri/src/lib.rs#get_vault_key`, `liva-desktop/src-tauri/src/lib.rs#VAULT_SALT_LABEL` |
 
-### 2.3. Động cơ Ngôn ngữ và Phần cứng GPU/CPU (`liva-llm`)
+### 3.3. Mạng, runtime và log
 
-| Tên biến | Kiểu giá trị | Mặc định | Ý nghĩa & Hướng dẫn |
+| Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_LLM_N_GPU_LAYERS` | Số nguyên | Tự tính toán | Số lớp mạng neural được đưa lên VRAM GPU. Trên GPU 6GB, khuyến nghị đặt từ `24` đến `32` lớp để vừa vặn trong ngân sách $\le 5.1\text{ GB}$ VRAM. |
-| `LIVA_LLM_N_CTX` | Số nguyên | `4096` | Kích thước cửa sổ ngữ cảnh (Context Window). Có thể nâng lên `8192` nếu GPU có dung lượng VRAM lớn hơn. |
-| `LIVA_LLM_THREADS` | Số nguyên | Nửa số luồng logic, kẹp trong `[4, 8]` | Số luồng tính toán CPU dành cho suy luận LLM khi không offload hết lên GPU. Trên CPU lai (P-core + E-core) đừng đặt quá số P-core: đo 10/10/2026 trên i5-14600KF, 8 luồng nhanh nhất, 12–14 luồng chậm hơn cả 4. |
-| `LIVA_TOKIO_WORKER_THREADS`| Số nguyên | Số logical core | Số luồng phục vụ runtime async Tokio của lõi native core. |
+| `LIVA_OPENAI_PORT` | (không đặt) → tắt | **[MỘT PHẦN]** Bật bề mặt HTTP tương thích OpenAI; không xác thực | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_SERVER_HOST` | `127.0.0.1` | Địa chỉ bind của bề mặt trên | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
+| `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
+| `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info` | `liva-native-core/src/lib.rs#tracing_env_filter` |
+| `LIVA_WS_ALLOWED_ORIGINS` | `""` | **[THIẾU]** Danh sách origin của gateway WebSocket cũ. Hàm đọc nó, `origin_allowed`, chỉ còn được test gọi | `liva-native-core/src/lib.rs#origin_allowed` |
 
-### 2.4. Đường ống Âm thanh và Nhận dạng Giọng nói (Voice & Audio)
+### 3.4. LLM và định tuyến
 
-| Tên biến | Kiểu giá trị | Mặc định | Ý nghĩa & Hướng dẫn |
+| Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_WAKE_MODE` | `none`, `vi`, `en`| `vi` | Chế độ nhận diện từ khóa kích hoạt: `vi` ("LIVA ơi"), `en` ("Hey LIVA") hoặc `none` (chỉ bấm mic). |
-| `LIVA_VAD_THRESHOLD` | Float `0.0 - 1.0` | `0.5` | Ngưỡng xác suất phát hiện tiếng nói của Silero VAD. |
-| `LIVA_SMART_TURN_GATE` | Số nguyên (ms) | `225` | Trần độ trễ quyết định ngắt lượt của cổng `Smart Turn v3.2`. |
+| `LIVA_LLM_N_CTX` | `4096` | Cửa sổ ngữ cảnh khi nạp router | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_LLM_N_GPU_LAYERS` | tự tính | Số lớp đưa lên GPU. Không đặt: đọc VRAM trống (NVIDIA), trừ 2 GiB dự phòng, so với kích thước router + mmproj; không đọc được VRAM thì `0` (CPU) | `liva-native-core/src/boot.rs#gpu_layers_mac_dinh`, `liva-native-core/src/boot.rs#DU_PHONG_VRAM` |
+| `LIVA_LLM_THREADS` | nửa số luồng logic, kẹp `[4, 8]` | Luồng CPU cho llama.cpp. Đo 10/10/2026 trên i5-14600KF: 8 luồng cho prefill và lượt đầu nhanh nhất; 12–14 luồng làm các lượt chat chậm hơn cả 4 | `liva-native-core/src/llm/engine.rs#llm_thread_count`, `liva-native-core/src/llm/engine.rs#default_llm_threads` |
+| `LIVA_LLM_WARMUP` | bật | `0` → bỏ bước nạp sẵn persona vào KV cache sau khi nạp model | `liva-native-core/src/lib.rs#warm_up_router_prefix` |
+| `LIVA_MAX_HISTORY_MESSAGES` | `20` | Số tin nhắn lịch sử giữ lại (không tính `system`) | `liva-native-core/src/agent/state.rs#max_history_messages` |
+| `LIVA_EXPERT_MODEL_PATH` | `ai.expertModel` trong config | Đường dẫn GGUF expert; không có thì không có expert | `liva-native-core/src/paths.rs#configured_expert_model_path` |
+| `LIVA_DISABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi bật | `1`/`true` → tắt tự đổi router ↔ expert theo độ khó | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
+| `LIVA_EXPERT_COOLDOWN_SECS` | `120` | Thời gian giữ expert trước khi trả về router | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
+| `LIVA_MODEL_IDLE_TIMEOUT_SECS` | `300` | Rảnh quá lâu thì giải phóng engine STT/TTS | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `LIVA_IDLE_CHECK_INTERVAL_SECS` | `60` | Chu kỳ kiểm tra rảnh | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `LIVA_GAME_N_GPU_LAYERS` | `0` | Số lớp GPU khi đang chơi game (nạp lại model khi vào/ra game) | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `LIVA_ROUTING_THRESHOLD` | `0.02` | Biên quyết định của tầng embedding trong phân loại độ khó; chỉ có tác dụng khi đã nạp model embedding | `liva-native-core/src/agent/graph/complexity.rs#phan_loai_do_kho_with_embedder`, `liva-native-core/src/agent/graph/complexity.rs#DEFAULT_ROUTING_THRESHOLD` |
+| `LIVA_ROUTING_ABS_THRESHOLD` | `0.95` | Ngưỡng tuyệt đối của cùng tầng | `liva-native-core/src/agent/graph/complexity.rs#COMPLEX_ABSOLUTE_THRESHOLD` |
+| `LIVA_ENABLE_CLOUD_ESCALATION` | `false` | **[THIẾU]** Chỉ đổi nhãn `RoutingTier` sang `CloudFrontier` với vài từ khoá; hàm đọc nó (`route_llm_with_embedder`, qua `route_llm`) chỉ được test gọi | `liva-native-core/src/agent/graph/complexity.rs#route_llm_with_embedder` |
+| `LIVA_TOOL_CALLING` | `false` | **[MỘT PHẦN]** Bật gọi công cụ MCP trong hội thoại | `liva-native-core/src/llm/tool_calling.rs#enabled` |
+| `LIVA_TOOL_CALLING_SERVERS` | `""` | Danh sách server MCP ngoài (CSV) đưa vào catalog | `liva-native-core/src/llm/tool_calling.rs#external_servers` |
+| `LIVA_MCP_AUTOEXEC` | `""` | CSV `server/tool` hoặc `server/*` được chạy không cần xác nhận | `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool_from_path` |
+| `LIVA_MCP_CONFIG` | `mcp_config.json` | File cấu hình client MCP | `liva-native-core/src/mcp/client.rs#default_config_path` |
+| `LIVA_MCP_TIMEOUT_MS` | `30000` | Timeout một lời gọi MCP | `liva-native-core/src/mcp/client.rs#DEFAULT_TIMEOUT_MS` |
 
----
+### 3.5. Bộ nhớ và RAG
 
-## 3. Cấu hình Mẫu trên PowerShell (Windows)
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `LIVA_EMBEDDING_MODEL_DIR` | `models/embedding`, rồi `../` và `../../` | Thư mục `model.onnx` + `tokenizer.json`; thiếu thì RAG không chạy, phần còn lại vẫn chạy | `liva-native-core/src/llm/embedder.rs#resolve_model_dir` |
+| `LIVA_EMBEDDING_THREADS` | `1` | Luồng ONNX của embedder | `liva-native-core/src/llm/embedder.rs#EmbeddingEngine::load` |
+| `LIVA_RAG_TOP_K` | `3` | Số ký ức chèn vào prompt; ngoài 1–20 thì dùng 3 | `liva-native-core/src/agent/graph/memory_scope.rs#rag_top_k` |
+| `LIVA_MEMORY_RETENTION_DAYS` | (không đặt) → tắt | **[MỘT PHẦN]** Xoá hội thoại cũ hơn N ngày (tối đa 36 500); trống hoặc `0` là tắt. Cắt theo tuổi cố định | `liva-native-core/src/memory_retention.rs#RetentionPolicy::from_env`, `liva-native-core/src/memory_retention.rs#MAX_RETENTION_DAYS` |
+| `LIVA_MEMORY_RETENTION_INTERVAL_SECS` | `3600` (tối thiểu 60) | Chu kỳ quét | `liva-native-core/src/memory_retention.rs#DEFAULT_INTERVAL_SECS` |
+| `LIVA_MEMORY_RETENTION_BATCH_SIZE` | `10` (tối đa 25) | Số hội thoại xoá mỗi lô | `liva-native-core/src/memory_retention.rs#DEFAULT_BATCH_SIZE` |
+| `LIVA_ENABLE_ACTIVE_RECALL` | `false` | **[MỘT PHẦN]** Bật nhắc lại chủ động | `liva-native-core/src/active_recall.rs#ActiveRecallConfig::from_env` |
+| `LIVA_ACTIVE_RECALL_MIN_INTERVAL_SECS` | `0` | Khoảng cách tối thiểu giữa hai lần nhắc | `liva-native-core/src/active_recall.rs#ActiveRecallConfig::from_env` |
 
-Để khởi chạy phiên làm việc phát triển với các biến tùy chỉnh:
+### 3.6. Nhận dạng giọng nói (STT)
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `LIVA_STT_MODEL_DIR` | `models/nemotron-asr` | Thư mục Nemotron (streaming, wake-word, fallback) | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_STT_VI_ENGINE` | (không đặt) → `parakeet` | `parakeet` dùng Parakeet cho tiếng Việt cả câu; giá trị khác (vd. `nemotron`) dùng Nemotron | `liva-native-core/src/stt/mod.rs#prefers_parakeet_vi` |
+| `LIVA_STT_LANGUAGE` | `vi` | Ngôn ngữ nhận dạng mặc định | `liva-native-core/src/stt/mod.rs#SttManager::new`, `liva-native-core/src/stt/lang.rs#DEFAULT_LANGUAGE` |
+| `LIVA_PARAKEET_MODEL_PATH` | `models/parakeet_vi.onnx` | Model Parakeet | `liva-native-core/src/stt/mod.rs#resolve_parakeet_paths` |
+| `LIVA_PARAKEET_VOCAB_PATH` | `parakeet_vi_vocab.json` cạnh model | Vocab Parakeet | `liva-native-core/src/stt/mod.rs#resolve_parakeet_paths` |
+| `LIVA_PARAKEET_THREADS` | `4` | Luồng intra-op của Parakeet | `liva-native-core/src/stt/parakeet.rs#ParakeetVi::load` |
+
+### 3.7. Tổng hợp giọng nói (TTS)
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `LIVA_TTS_MODEL_PATH` | `models/kokoro-v1.0.onnx` | Model Kokoro (tiếng Anh); không có trong manifest tải model | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_TTS_VOICE_PATH` | `node_modules/kokoro-js/voices/af_heart.bin` | Voice embedding Kokoro; thiếu thì chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_TTS_PIPER_DIR` | `models/piper` | Thư mục giọng Piper | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
+| `LIVA_TTS_LANGUAGE` | `vi` | Ngôn ngữ TTS mặc định | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
+| `LIVA_TTS_VIENEU` | `vieneuEnabled` trong config, không có thì `false` | **[MỘT PHẦN]** Bật VieNeu (ưu tiên trước Piper cho tiếng Việt) | `liva-native-core/src/tts/mod.rs#vieneu_settings` |
+| `LIVA_VIENEU_VOICE` | `vieneuVoice` trong config, không có thì giọng mặc định của model | Tên giọng VieNeu | `liva-native-core/src/tts/mod.rs#vieneu_settings` |
+| `LIVA_VIENEU_MODEL_DIR` | `models/vieneu` | Thư mục model VieNeu | `liva-native-core/src/tts/mod.rs#vieneu_model_dir` |
+| `LIVA_VIENEU_THREADS` | `4` | Luồng ONNX của VieNeu | `liva-native-core/src/tts/vieneu/mod.rs#VieNeuVoice::load` |
+| `LIVA_VIENEU_SEED` | (không đặt) | Seed cố định để tái lập kết quả | `liva-native-core/src/tts/vieneu/mod.rs#VieNeuVoice::load` |
+| `LIVA_ESPEAK_PATH` | tìm trong `PATH`, rồi thư mục cài mặc định trên Windows | Đường dẫn `espeak-ng` cho G2P | `liva-native-core/src/tts/espeak.rs:191`, `liva-native-core/src/preflight.rs#thu_thap` |
+| `LIVA_ESPEAK_TIMEOUT_SECS` | `10` | Timeout gọi `espeak-ng` một lần | `liva-native-core/src/tts/espeak.rs#espeak_ipa_oneshot` |
+| `LIVA_ESPEAK_DAEMON_TIMEOUT_MS` | `1500` | Timeout của tiến trình `espeak-ng` chạy thường trực | `liva-native-core/src/tts/espeak.rs#EspeakDaemon::phonemize` |
+| `LIVA_LIPSYNC` | tắt | Chỉ giá trị `phoneme` mới bật khẩu hình theo âm vị | `liva-native-core/src/tts/viseme.rs#lipsync_enabled_from`, `liva-native-core/src/webrtc/pipeline.rs#lipsync_phoneme_enabled` |
+
+### 3.8. Xử lý âm thanh: VAD, khử ồn, lượt nói, AEC
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `LIVA_VAD_ENABLED` | `true` | Bật Silero VAD | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
+| `LIVA_VAD_MODEL_PATH` | `models/silero_vad_v6.onnx`, rồi `silero_vad.onnx` trong `LIVA_STT_MODEL_DIR` | Model VAD | `liva-native-core/src/webrtc/vad.rs#resolve_model_path` |
+| `LIVA_VAD_THRESHOLD` | `0.5` | Ngưỡng xác suất có tiếng nói | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`, `liva-native-core/src/webrtc/vad.rs#VadConfig::default` |
+| `LIVA_VAD_FRAME_SIZE` | `512` (chỉ nhận 160, 256, 512) | Số mẫu mỗi khung | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_SAMPLE_RATE` | `16000` | Tần số lấy mẫu | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_START_FRAMES` | `3` | Số khung có tiếng để mở lượt | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_END_FRAMES` | `14` | Số khung im lặng để đóng lượt (~448 ms với khung 32 ms) | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_PROBE_FRAMES` | `6` | Khung im lặng trước khi thăm dò kết thúc lượt | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_SPECULATIVE_FRAMES` | `4` | Khung im lặng trước khi prefill sớm | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_SILENCE_PROBE_ENABLED` | `true` | Bật thăm dò im lặng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_SPECULATIVE_PREFILL_ENABLED` | `true` | Bật prefill sớm | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_ENERGY_THRESHOLD` | `0.001` | Ngưỡng năng lượng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_HIGH_CONFIDENCE_THRESHOLD` | `0.85` | Ngưỡng tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_FAST_START` | `true` | Mở lượt nhanh khi tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_ZCR_MIN` / `LIVA_VAD_ZCR_MAX` | `0.01` / `0.50` | Khoảng tỉ lệ qua điểm không | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_DENOISE_ENABLED` | `true` | Khử ồn GTCRN trước VAD/STT; thiếu file model thì chạy không khử ồn | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
+| `LIVA_DENOISE_MODEL_PATH` | `models/gtcrn_simple.onnx` | Model GTCRN | `liva-native-core/src/webrtc/denoise.rs#resolve_model_path` |
+| `LIVA_TURN_GATE_ENABLED` | giá trị của `LIVA_TURN_SHADOW_ENABLED` | Bật bộ phân loại Smart Turn: ở bước thăm dò im lặng, xác suất kết thúc lượt > 0.92 thì cắt lượt sớm không chờ VAD (`liva-native-core/src/webrtc/voice_coordinator.rs:328-385`) | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
+| `LIVA_TURN_SHADOW_ENABLED` | `true` | Tên cũ của biến trên; chỉ có tác dụng khi có file model | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
+| `LIVA_TURN_MODEL_PATH` | `models/smart_turn_v3.2_cpu.onnx` | Model Smart Turn | `liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path` |
+| `LIVA_TURN_SPECULATIVE_MS` | `140` | **[THIẾU]** Chỉ được đọc trong `ActiveTurnGate::new`, hàm này không có call-site ngoài file của nó | `liva-native-core/src/webrtc/turn_taking.rs#ActiveTurnGate::new` |
+| `LIVA_AEC_ENABLED` | `true` trên Windows, `false` nơi khác | Khử tiếng vọng của chính LIVA khi người dùng nói chen | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
+
+Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong mã, không chỉnh bằng biến môi trường (`liva-native-core/src/webrtc/turn_taking.rs#ActiveTurnGate::SLA_DEADLINE_MS`).
+
+### 3.9. Wake-word
+
+**[MỘT PHẦN]** Wake-word tắt mặc định: `LIVA_WAKE_MODE` không đặt (hoặc giá trị lạ) là `Off`, người dùng bấm mic để nói.
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai | `liva-native-core/src/wake.rs#WakeGate::from_env` |
+| `LIVA_WAKE_PHRASES` | `hey liva` | Câu gọi (CSV) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES` |
+| `LIVA_WAKE_WINDOW_SECS` | `45` | Thời gian giữ trạng thái thức sau câu gọi | `liva-native-core/src/wake.rs#WakeGate::from_env` |
+| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD` |
+| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
+| `LIVA_WAKE_MELSPEC_PATH` | `wakeword_melspec.onnx` trong `models/` | Model mel-spectrogram dùng chung | `liva-native-core/src/wake_model.rs#MelspectrogramModel::new` |
+| `LIVA_WAKE_EMBEDDING_PATH` | `wakeword_embedding.onnx` trong `models/` | Model embedding dùng chung | `liva-native-core/src/wake_model.rs#EmbeddingModel::new` |
+
+### 3.10. Hệ thống, vision và CUA
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `LIVA_GAME_MODE` | `auto` | `on`/`force`/`forced` ép bật, `off`/`disable`/`disabled` tắt, còn lại tự dò game | `liva-native-core/src/governor.rs#GovernorMode::from_env` |
+| `LIVA_GAME_PRIORITY` | bật | Chỉ `off` mới tắt việc hạ priority tiến trình khi chơi game | `liva-native-core/src/governor.rs#Governor::from_env` |
+| `LIVA_BUSY_CPU_PERCENT` | `80` | Tải CPU của tiến trình khác coi là "máy bận"; `0` tắt nhánh này | `liva-native-core/src/governor.rs#busy_cpu_threshold` |
+| `LIVA_BUSY_GPU_PERCENT` | `80` | Tương tự cho GPU (NVIDIA) | `liva-native-core/src/governor.rs#busy_gpu_threshold` |
+| `LIVA_VISION_REGION` | `auto` | `full`, `cursor` hoặc `auto` — vùng chụp cho `vision:ask` | `liva-native-core/src/vision/capture.rs#process_vision_frame` |
+| `LIVA_VISION_CROP` | `512` | Cạnh ô cắt quanh con trỏ (px) | `liva-native-core/src/vision/capture.rs#process_vision_frame` |
+| `LIVA_GEOLOCATION_ENABLED` | `system.geolocationEnabled` trong config, không có thì `false` | Cho phép tra vị trí | `liva-native-core/src/integrations/geolocation.rs#geolocation_enabled` |
+| `LIVA_CUA_PERMISSION_MODE` | `bounded` | `standard` (chỉ đọc), `bounded`, `unrestricted` | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_CUA_KILL_SWITCH` | `true` | Luồng thăm dò phím Esc để dừng khẩn cấp | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_CUA_AUDIT_LOGGING` | `true` | Ghi sổ kiểm toán CUA | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_CUA_TIMEOUT_MS` | `5000` | Timeout một thao tác CUA | `liva-native-core/src/boot.rs#build_app_state` |
+
+### 3.11. Tích hợp
+
+| Biến | Mặc định | Ý nghĩa | Nguồn |
+|---|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | (không đặt) → bot không chạy | **[MỘT PHẦN]** Token bot Telegram | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `TELEGRAM_ALLOWED_IDS` | `""` | CSV ID được phép nhắn bot | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `LIVA_TELEGRAM_DOWNLOAD_TIMEOUT_SECS` | `30` | Timeout tải file voice từ Telegram | `liva-native-core/src/telegram.rs:415` |
+| `LIVA_TELEGRAM_FFMPEG_TIMEOUT_SECS` | `30` | Timeout chuyển mã bằng `ffmpeg` | `liva-native-core/src/telegram.rs:462` |
+| `LIVA_MESSENGER_CDP_PORT` | `9222` | **[MỘT PHẦN]** Cổng CDP của trình duyệt Messenger; chỉ có khi build với feature `messenger` | `liva-native-core/src/integrations/messenger.rs#cong` |
+| `LIVA_MESSENGER_TIMEOUT_MS` | `15000` | Timeout thao tác Messenger (feature `messenger`) | `liva-native-core/src/integrations/messenger.rs#han_cho` |
+
+## 4. Biến không có tác dụng lúc chạy
+
+**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `wer_bench` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:125-135`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
+
+`LIVA_LLM_MODEL_DIR` (`router_stress.rs`), `LIVA_QWENVL_DIR`, `LIVA_QWENVL_LM`, `LIVA_QWENVL_MMPROJ`, `LIVA_QWENVL_NCTX`, `LIVA_QWENVL_NGL`, `LIVA_QWENVL_SKIP_VISION` (`qwen3vl_probe.rs`), `LIVA_GEMMA4_LM`, `LIVA_GEMMA4_MMPROJ`, `LIVA_GEMMA4_NCTX`, `LIVA_GEMMA4_NGL`, `LIVA_GEMMA4_SKIP_VISION` (`gemma4_probe.rs`), `LIVA_ROUTER_LM`, `LIVA_EXPERT_LM`, `LIVA_MMPROJ`, `LIVA_PROBE_NCTX`, `LIVA_PROBE_NGL`, `LIVA_PROBE_SKIP_VISION` (`router_gate_probe.rs`), `LIVA_CMP_A`, `LIVA_CMP_B`, `LIVA_CMP_NCTX`, `LIVA_CMP_NGL` (`model_compare.rs`), `LIVA_EVAL_API_BASE`, `LIVA_EVAL_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `DEEPSEEK_API_KEY` (`liva_eval.rs`). Các file trên nằm trong `liva-native-core/src/bin/`.
+
+**Có trong `.env.example` nhưng không mã Rust nào đọc:**
+
+- `LIVA_SERVER_PORT` — cổng gateway WebSocket đã xoá ở `f041c08`.
+- `LIVA_LLM_MODEL_DIR` — thư mục LLM lấy từ `ai.localModelsDir` trong `liva-config.json` (mục 2).
+- `AI_*`, `REMOTE_CONTROL_ENABLED`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ADMIN_ID`, `ZALO_*`, `EMAIL_*`: lõi Rust không đọc; một số được giao diện hoặc script Node dùng.
+
+**Chỉ script đọc:** `LIVA_DEV_CUDA` (`scripts/start_all.ps1`, `0` tắt / `1` ép bật feature `cuda` khi chạy dev).
+
+## 5. Ví dụ phiên PowerShell
+
 ```powershell
-# Thiết lập biến môi trường cục bộ trong phiên PowerShell hiện tại
 $env:LIVA_DB_PATH = "$PWD\data\liva_dev.db"
 $env:LIVA_LLM_N_GPU_LAYERS = "28"
-$env:LIVA_WAKE_MODE = "vi"
+$env:LIVA_WAKE_MODE = "asr_prefix"
 $env:RUST_LOG = "info,liva_native_core=debug,liva_storage=debug"
 
-# Khởi động ứng dụng kiểm tra
 cargo run -p liva-tools -- doctor
 ```
+
+`RUST_LOG` thay thế hẳn bộ lọc mặc định, nên muốn giữ log `info` cho phần còn lại thì phải ghi `info,` ở đầu.
+
+## 6. Hạn chế đã biết
+
+- `.env.example` không được nạp tự động; nó dễ lệch với mã. Danh mục ở mục 3 được dựng từ mã và là nguồn đối chiếu.
+- `LIVA_WS_ALLOWED_ORIGINS`, `LIVA_TURN_SPECULATIVE_MS` và `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa chúng.
+- `LIVA_TOKIO_*` không áp dụng cho vỏ desktop.
+
+## Liên quan
+
+- [02-mo-hinh-ai-va-tai-nguyen.md](02-mo-hinh-ai-va-tai-nguyen.md) — model nào được tải, đặt ở đâu, kiểm SHA-256 thế nào
+- [03-huong-dan-phat-trien-va-debug.md](03-huong-dan-phat-trien-va-debug.md) — chạy dev và đọc log
+- [../02-crates/05-liva-cua.md](../02-crates/05-liva-cua.md) — ý nghĩa các biến `LIVA_CUA_*`
+- [../02-crates/07-liva-desktop-src-tauri.md](../02-crates/07-liva-desktop-src-tauri.md) — vault và biến `LIVA_STRONGHOLD_*`

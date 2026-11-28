@@ -1,86 +1,102 @@
 ---
-title: "Tổng quan Kiến trúc và Tầm nhìn Hệ thống LIVA"
-updated: 2026-11-01
-commit: eadb605b
+title: "Tổng quan kiến trúc LIVA"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
   - Cargo.toml
-  - liva-native-core/src/lib.rs
-  - liva-desktop/src-tauri/src/lib.rs
+  - liva-native-core/Cargo.toml
+  - liva-native-core/src/boot.rs
+  - liva-native-core/src/main.rs
+  - liva-native-core/src/openai_api.rs
+  - liva-native-core/src/governor.rs
+  - liva-native-core/src/commands/messaging.rs
+  - crates/liva-cua/src/kill_switch.rs
 ---
 
-# Tổng quan Kiến trúc và Tầm nhìn Hệ thống LIVA
+# Tổng quan kiến trúc LIVA
 
-## 1. Tầm nhìn và Triết lý Thiết kế
+Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Nội dung đối chiếu với code tại `2772cf35`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, nhưng vẫn có một API HTTP tuỳ chọn và một dịch vụ Python riêng (`liva-voice`) tự mở cổng khi được chạy tay.
 
-LIVA (Local Intelligent Virtual Assistant) là hệ thống trợ lý AI cá nhân hoạt động theo triết lý **Local-First**, ưu tiên tối đa tính bảo mật dữ liệu, tốc độ phản hồi thời gian thực và sự ổn định trên phần cứng máy trạm phổ thông.
+## 1. LIVA là gì
 
-### Các nguyên lý cốt lõi:
-- **Local-First & Quyền riêng tư tuyệt đối**: Toàn bộ dữ liệu hội thoại, đồ thị tri thức, thông tin ngữ cảnh và vector nhúng được lưu trữ và xử lý trực tiếp trên máy của người dùng. Không có luồng dữ liệu tự ý rò rỉ lên máy chủ đám mây bên ngoài.
-- **Native Performance (Rust & C-FFI)**: Toàn bộ lõi điều phối, lưu trữ và suy luận AI được hợp nhất trong mã nguồn Rust bản địa, biên dịch tĩnh với C-FFI tối ưu hoá phần cứng AVX2/FMA, loại bỏ hoàn toàn các tầng trung gian Node.js và Python runtime.
-- **Zero Loopback TCP**: Giao tiếp giữa giao diện người dùng (WebView2 / Tauri) và lõi xử lý Rust diễn ra 100% qua bộ đệm nội hàm tiến trình (in-process IPC Channels), không chiếm dụng bất kỳ cổng mạng loopback nào trên hệ điều hành.
-- **Hardware Budget Guardrails**: Giới hạn trần tài nguyên nghiêm ngặt: bộ nhớ RAM $\le 4.0\text{ GB}$ và bộ nhớ VRAM $\le 5.1\text{ GB}$, đảm bảo hệ thống vận hành êm ái khi chạy nền cùng các tác vụ văn phòng và đồ hoạ nặng.
+LIVA là trợ lý AI chạy cục bộ trên máy người dùng (mục tiêu chính là Windows 10/11 x64). Lõi Rust `liva-native-core` làm LLM (llama.cpp), STT, TTS, thị giác màn hình, bộ nhớ dài hạn và tự động hoá desktop; vỏ Tauri v2 `liva-desktop` nhúng lõi **trong cùng tiến trình**; giao diện là ứng dụng Vue 3 + Three.js (`liva-ui`, avatar VRM qua `@pixiv/three-vrm`).
 
----
+Dữ liệu (SQLite, vector, đồ thị tri thức) nằm trên máy. Các đường đưa dữ liệu ra ngoài đều phải bật tay: bot Telegram chỉ chạy khi có `TELEGRAM_BOT_TOKEN` (`liva-native-core/src/boot.rs#spawn_background_services`), gửi tin nhắn đi phải qua bước xác nhận (mục 5).
 
-## 2. Cấu trúc Multi-Crate Workspace
+## 2. Workspace: bảy thành viên
 
-Hệ thống mã nguồn của LIVA được tổ chức thành Rust Workspace gồm đúng 7 crate thành viên chuyên biệt:
+Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng bảy thành viên:
 
-```
-LIVA/
-├── Cargo.toml                          # Workspace root manifest
-├── liva-desktop/src-tauri/             # Crate: liva-desktop (Vỏ ứng dụng Tauri v2)
-├── liva-native-core/                   # Crate: liva-native-core (Lõi điều phối Facade)
-├── crates/
-│   ├── liva-core-types/                # Crate: liva-core-types (Domain models & IPC schemas)
-│   ├── liva-storage/                   # Crate: liva-storage (SQLite WAL, Radix Trie, sqlite-vec)
-│   ├── liva-llm/                       # Crate: liva-llm (Actor-based LLM engine)
-│   ├── liva-tools/                     # Crate: liva-tools (CLI suite chẩn đoán và benchmark)
-│   └── liva-cua/                       # Crate: liva-cua (Computer-Use Agent Win32 automation)
-└── liva-ui/                            # Giao diện người dùng Vue 3 + Three.js
-```
-
-### Phân công trách nhiệm của 7 Crate:
-
-| Crate | Đường dẫn | Trách nhiệm chính |
+| Crate | Đường dẫn | Vai trò thực tế |
 |---|---|---|
-| `liva-desktop` | `liva-desktop/src-tauri` | Khởi tạo cửa sổ Desktop (Tauri v2), khay hệ thống (System Tray), đăng ký hook chuột cấp thấp (`WH_MOUSE_LL`) và ánh xạ lệnh IPC sang native core. |
-| `liva-native-core` | `liva-native-core` | Điều phối toàn cục (`AppState`), StateGraph vòng đời tương tác, đường ống âm thanh WebRTC thoại hai chiều, phân tích thị giác Qwen3-VL, tích hợp Telegram và máy chủ MCP. |
-| `liva-core-types` | `crates/liva-core-types` | Định nghĩa kiểu miền dữ liệu thuần túy (Domain Types), phân cấp lỗi chuẩn `thiserror`, quyền hạn bảo mật và lược đồ IPC tương thích Specta. |
-| `liva-storage` | `crates/liva-storage` | Cơ chế lưu trữ SQLite WAL đa kết nối, actor ghi đơn luồng `DbActor` vi lô (micro-batching), cây tiền tố Radix Trie truy hồi tức thì, và bảng ảo vector biên dịch tĩnh C `sqlite-vec`. |
-| `liva-llm` | `crates/liva-llm` | Động cơ suy luận ngôn ngữ dạng Actor với hàng đợi ưu tiên 3 cấp (High/Normal/Low), định tuyến mô hình, phân bổ ngân sách token và cơ chế ngắt lệnh sớm qua Tokio blocking task. |
-| `liva-tools` | `crates/liva-tools` | Bộ công cụ dòng lệnh (CLI) chẩn đoán hệ thống, kiểm tra tính toàn vẹn cơ sở dữ liệu (`db_probe`), đo kiểm độ trễ thoại (`voice_bench`), LLM (`llm_bench`) và giám định tổng thể (`doctor`). |
-| `liva-cua` | `crates/liva-cua` | Tự động hóa giao diện desktop native Win32 (Computer-Use Agent), điều khiển chuột/bàn phím ảo qua Win32 API, chuyển đổi tọa độ DPI-aware và chốt ngắt khẩn cấp phần cứng (`VK_ESCAPE`). |
+| `liva-native-core` | `liva-native-core/` | Lõi: `AppState`, định tuyến lệnh, LLM, STT/TTS, thị giác, bộ nhớ, MCP, Telegram; vừa là thư viện cho vỏ Tauri vừa là binary độc lập |
+| `liva-desktop` | `liva-desktop/src-tauri/` | Vỏ Tauri v2: hai cửa sổ `widget` và `dashboard` khai báo sẵn, cửa sổ `setup` tạo lúc chạy khi thiếu model bắt buộc; kho bí mật Stronghold; ánh xạ lệnh IPC sang lõi (xem [IPC Tauri](./04-giao-thuc-ipc-tauri-v2.md)) |
+| `liva-core-types` | `crates/liva-core-types/` | Kiểu dùng chung: `CommandPrincipal`, `AdaptiveTurnDecision`, kiểu công cụ; lược đồ công cụ dùng `schemars` (`crates/liva-core-types/Cargo.toml:11`) |
+| `liva-storage` | `crates/liva-storage/` | PRAGMA SQLite dùng chung, đăng ký sqlite-vec biên dịch tĩnh, cây tiền tố ký tự `FactTrie` (xem [bộ nhớ](./03-kien-truc-bo-nho-da-tang.md)) |
+| `liva-llm` | `crates/liva-llm/` | Actor hàng đợi ưu tiên ba cấp cho LLM — hiện không có lệnh runtime nào gửi qua nó (xem [mô hình actor](./02-nguyen-ly-cognitive-actor.md)) |
+| `liva-tools` | `crates/liva-tools/` | CLI chẩn đoán: `probe` (db, onnx, stt, tts, router, vision…), `bench` (ttft, wer, rag, voice…), `doctor`, `eval` |
+| `liva-cua` | `crates/liva-cua/` | Tự động hoá desktop (Win32, driver ADB cho Android), toạ độ theo DPI, công tắc ngắt bằng phím Esc |
 
----
+Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri phục vụ bản build trong `liva-ui/dist`.
 
-## 3. Ranh giới Tài nguyên và Định mức Phần cứng
+`liva-voice/` là một dịch vụ Python FastAPI **riêng**, không thuộc lõi: chạy tay bằng `python liva_api.py`, mặc định nghe `0.0.0.0:8765` (`liva-voice/liva_api.py:381`). Lõi Rust không gọi tới dịch vụ này.
 
-Nhằm ngăn ngừa hiện tượng cạn kiệt bộ nhớ (OOM) hoặc gián đoạn giao diện desktop, LIVA thiết lập các rào chắn phần cứng được giám sát chủ động:
+## 3. Ba bề mặt chạy của lõi
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                 BỘ ĐỆM TÀI NGUYÊN HỆ THỐNG                  │
-├──────────────────────────────┬──────────────────────────────┤
-│ Mức RAM hoạt động            │ Trần tối đa: 4.0 GB          │
-│ Tiêu thụ thực tế đo đạc      │ ~ 2.27 GB (Đỉnh tải: 3.0 GB) │
-├──────────────────────────────┼──────────────────────────────┤
-│ Mức VRAM GPU vật lý          │ Trần phân bổ: 5.1 GB / 6 GB  │
-│ Dành riêng Windows DWM / OS  │ 1.0 GB                       │
-│ Tiêu thụ AI thực tế          │ ~ 4.46 GB                    │
-└──────────────────────────────┴──────────────────────────────┘
-```
+Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_state` và cùng danh sách dịch vụ nền `liva-native-core/src/boot.rs#spawn_background_services`.
 
-1. **Bộ điều phối tài nguyên (`Governor`)**: Theo dõi mức độ sử dụng CPU và GPU hệ thống (thông qua NVML). Nếu tác vụ ngoài (như ứng dụng đồ họa 3D hoặc trò chơi toàn màn hình) đẩy tải CPU/GPU vượt ngưỡng 80%, LIVA chủ động hạ mức ưu tiên tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` và giảm bớt số layer offload GPU.
-2. **Bộ điều phối thị giác (`VisualGovernor`)**: Mô hình VLM phân tích màn hình (chiếm ~750 MB VRAM) được đặt ở chế độ ngủ đông khi người dùng chỉ tương tác bằng giọng nói. Khi có yêu cầu chụp màn hình (`vision:ask`), VLM được kích hoạt tạm thời và tự động xả bộ đệm sau 15 giây không hoạt động.
+| Bề mặt | Cách giao tiếp | Trạng thái |
+|---|---|---|
+| Vỏ Tauri `liva-desktop` | Gọi hàm trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as`, có kiểm quyền theo cửa sổ | **[OK]** |
+| Binary độc lập `liva-native-core` | Mỗi dòng stdin là một JSON `{id, command, payload}` (`liva-native-core/src/main.rs#IpcRequest`), trả một dòng `{id, status, data?, error?}` trên stdout (`liva-native-core/src/main.rs#IpcResponse`); thoát khi stdin đóng (EOF) | **[OK]** |
+| API HTTP tương thích OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/audio/speech`; chỉ mở khi đặt `LIVA_OPENAI_PORT`, host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`); không có xác thực | **[MỘT PHẦN]** — tắt mặc định |
 
----
+Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn đường nào dùng nó.
 
-## 4. Mô hình Bảo mật và Vòng đời Tác vụ
+## 4. Cargo feature
 
-Mọi hành động có khả năng tác động đến hệ thống tệp, gửi tin nhắn ra bên ngoài hoặc điều khiển chuột bàn phím đều tuân thủ chính sách:
-- **Xác nhận hai pha (Two-Phase Confirmation / HITL)**: Hành động nhạy cảm được đưa vào trạng thái chờ duyệt (Pending Action) trên giao diện Tauri, người dùng phải chủ động nhấn xác nhận trước khi bộ điều phối chuyển lệnh cho động cơ thực thi.
-- **Sổ cái kiểm toán bất biến (Action Audit Ledger)**: Mỗi thao tác can thiệp hệ điều hành hoặc truy cập dữ liệu đều được ghi lại vào bảng `action_audit_ledger` trong SQLite WAL thông qua `DbActor`, có gắn mốc thời gian và mã định danh phiên.
-- **Cô lập Tiến trình Windows Job Object (Win32 Job Object Containment)**: Mọi tiến trình con hoặc sidecar thực thi ngoài (`WindowsProcessGuard` trong `sidecar.rs`) được khởi tạo với cờ `CREATE_SUSPENDED`, gán vào Win32 Job Object với cờ an toàn `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ nghiêm ngặt `JobMemoryLimit = 512MB` trước khi resume luồng chính. Đảm bảo triệt để việc triệt tiêu tiến trình con khi cha thoát và ngăn chặn tràn RAM máy chủ.
-- **Chống Tiêm nhiễm Phân cách Prompt (Prompt Delimiter Sanitizer)**: Bộ biên dịch prompt (`liva-native-core/src/llm/prompt/mod.rs`) tự động lọc và khử các token điều khiển nhạy cảm của ChatML/Gemma (`<|im_start|>`, `<|im_end|>`, `<start_of_turn>`, `<end_of_turn>`) từ dữ liệu người dùng trước khi nạp vào ngữ cảnh suy luận, vô hiệu hóa hoàn toàn nguy cơ jailbreak hoặc tấn công prompt injection.
+| Feature | Tác dụng |
+|---|---|
+| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-119`) |
+| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:120`) |
+| `cuda`, `vulkan`, `openblas` | Chọn backend tăng tốc cho llama.cpp; mặc định là CPU (`liva-native-core/Cargo.toml:121-123`) |
+
+## 5. Ranh giới an toàn như đang có
+
+| Cơ chế | Hiện trạng | Trạng thái |
+|---|---|---|
+| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`; binary độc lập gọi thẳng `handle_command`, không qua bước này | **[OK]** |
+| Xác nhận hai pha | Chỉ cho gửi tin nhắn: `message:draft` tạo bản nháp, `message:confirm` mới gửi (`liva-native-core/src/commands/messaging.rs#OWNED`) | **[OK]** cho nhắn tin |
+| Chế độ quyền CUA | `standard` (chỉ đọc), `bounded` (mặc định: allowlist tiến trình, chặn cửa sổ được bảo vệ và phím tắt nguy hiểm), `unrestricted`; chọn bằng `LIVA_CUA_PERMISSION_MODE` (`crates/liva-cua/src/types.rs#PermissionMode`). Hành động CUA chạy ngay, không có bước chờ duyệt | **[OK]** |
+| Công tắc ngắt CUA | Luồng riêng hỏi phím Esc mỗi 5 ms và dừng hành động đang chạy (`crates/liva-cua/src/kill_switch.rs#KillSwitchController::start_poller`); tắt bằng `LIVA_CUA_KILL_SWITCH=0` | **[OK]** |
+| Nhật ký CUA | Ghi bảng `cua_audit_ledger` (`crates/liva-cua/src/audit.rs#CuaAuditStore::init_tables`) qua DbActor, nối ở `liva-native-core/src/boot.rs#build_app_state`; tắt bằng `LIVA_CUA_AUDIT_LOGGING=0` | **[OK]** |
+| Sổ cái `action_audit_ledger` | Bảng có sẵn, nhưng hàm ghi duy nhất nằm trong `ScopedToolRegistry` và không có call-site nào ngoài test | **[THIẾU]** |
+| Thoát chuỗi phân cách prompt | `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` đổi ký tự `<` đầu của 14 chuỗi phân cách (ChatML, Gemma, thẻ dữ liệu nội bộ) thành `&lt;` trước khi ghép vào prompt; giảm rủi ro chèn phân cách vai trò, không chặn được mọi dạng prompt injection | **[OK]** |
+| Job Object cho tiến trình con | `WindowsProcessGuard` (KILL_ON_JOB_CLOSE, trần `liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MB) có code nhưng không được gọi ở đường chạy nào | **[THIẾU]** |
+
+## 6. Tài nguyên phần cứng
+
+Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; tài liệu này không đặt trần tài nguyên. Những gì code thực sự làm:
+
+- **Số lớp GPU lúc khởi động.** Không đặt `LIVA_LLM_N_GPU_LAYERS` thì lõi đọc VRAM trống qua NVML: đủ chỗ cho model + projector cộng dự phòng 2 GiB (`liva-native-core/src/boot.rs#DU_PHONG_VRAM`) thì đẩy toàn bộ lớp lên GPU (99), không thì chạy CPU (0) (`liva-native-core/src/boot.rs#gpu_layers_mac_dinh`). **[OK]**
+- **Governor.** Mỗi 5 giây kiểm tra cửa sổ toàn màn hình hoặc tải CPU/GPU đạt ngưỡng (mặc định 80%, `liva-native-core/src/governor.rs#DEFAULT_BUSY_CPU_PERCENT`); khi bận thì hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` (`liva-native-core/src/governor.rs#Governor::game_mode_active`). **[OK]** trên Windows.
+- **Giảm lớp GPU khi chơi game.** Chỉ khi `LIVA_LLM_N_GPU_LAYERS > 0` và `LIVA_GAME_N_GPU_LAYERS` (mặc định 0) khác giá trị đó: nạp lại model với ít lớp hơn khi có cửa sổ toàn màn hình. **[MỘT PHẦN]**
+- **Giải phóng model thoại rảnh.** TTS/STT không dùng quá `LIVA_MODEL_IDLE_TIMEOUT_SECS` (mặc định 300 s) thì bị gỡ khỏi RAM, nạp lại khi cần (`liva-native-core/src/boot.rs#check_voice_idle_unload`). **[OK]**
+- **`VisualGovernor`.** Đếm phiên thị giác và báo `should_unload` sau 15 s không dùng (`liva-native-core/src/governor.rs#VisualGovernor::should_unload_vlm`), nhưng chỉ được đọc trong lệnh trạng thái; thị giác dùng chung model LLM (Qwen3-VL + projector) nên không có VLM riêng để gỡ. **[THIẾU]**
+
+## 7. Hạn chế đã biết
+
+- `liva-voice` mặc định bind `0.0.0.0:8765`, tức mở ra mạng LAN khi được chạy; cần truyền `--host 127.0.0.1` nếu chỉ dùng cục bộ.
+- API HTTP tương thích OpenAI không xác thực; đặt `LIVA_SERVER_HOST` khác `127.0.0.1` là mở cho cả mạng.
+- Thông báo lỗi DB vẫn khuyên chạy `npm ci` để lấy `vec0.dll` (`liva-native-core/src/lib.rs#db_error_hint`), trong khi sqlite-vec đã được biên dịch tĩnh vào binary.
+- Các mục **[THIẾU]** ở mục 5 và 6 (`action_audit_ledger`, Job Object, gỡ VLM) là code có sẵn nhưng chưa nối dây.
+
+## Liên quan
+
+- [Mô hình actor và vòng một lượt hội thoại](./02-nguyen-ly-cognitive-actor.md) — hai đường xử lý văn bản và giọng nói
+- [Bộ nhớ đa tầng](./03-kien-truc-bo-nho-da-tang.md) — SQLite, vector, đồ thị tri thức, mã hoá
+- [IPC Tauri và giao thức stdin/stdout](./04-giao-thuc-ipc-tauri-v2.md) — lệnh, principal, sự kiện
+- [Crate liva-native-core](../02-crates/01-liva-native-core.md) — chi tiết lõi
+- [Biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) — danh mục `LIVA_*`
+- [Mục lục tài liệu](../README.md)

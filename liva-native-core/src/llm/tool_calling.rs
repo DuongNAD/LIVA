@@ -5,7 +5,7 @@
 //! `tools/list` là thật (MCP client nói được với server ngoài); module này là
 //! phần dùng nó.
 //!
-//! Xem `docs/03-danh-gia/04-de-xuat-tich-hop-openspace.md` §3 (G1).
+//! Xem `docs/99-luu-tru/bao-cao-lich-su/04-de-xuat-tich-hop-openspace.md` §3 (G1).
 //!
 //! ## Ba ràng buộc định hình toàn bộ thiết kế
 //!

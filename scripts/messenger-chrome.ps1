@@ -17,7 +17,7 @@
 #
 # Không có dòng nào trong repo này nhập mật khẩu Facebook, và sẽ không có. Ngoài
 # lý do an toàn (WebSocket 8002 chưa có xác thực — mục C1 trong
-# docs/03-danh-gia/02-no-ky-thuat-va-rui-ro.md), nó còn đúng hơn về kỹ thuật:
+# docs/99-luu-tru/bao-cao-lich-su/02-no-ky-thuat-va-rui-ro.md), nó còn đúng hơn về kỹ thuật:
 # đăng nhập tự động gần như chắc chắn kích hoạt checkpoint 2FA/xác minh thiết
 # bị, còn cookie sẵn thì không.
 #

@@ -41,4 +41,34 @@ khi thiếu owner hard-negative, negative môi trường dưới một giờ, re
 FPPH trên 1.
 
 Hai probe là công cụ benchmark, không phải dependency runtime và không chứng minh đạt production.
-Kết quả chuẩn và acceptance gate nằm tại `docs/05-chat-luong/wake-benchmark.md`.
+
+Kết quả benchmark cũ nằm trong kho lưu trữ, không còn được cập nhật:
+`docs/99-luu-tru/bao-cao-lich-su/wake-benchmark.md`. Gate promotion hiện hành là mã trong
+`scripts/select-wake-candidate.mjs` (recall chủ máy ≥ 0,9, FPPH ≤ 1, negative môi trường
+≥ 1 giờ, có owner hard-negative).
+
+## Artifact đang dùng
+
+- Core nạp mặc định `models/wake_liva_en_v3.onnx` với ngưỡng 0,58 khi
+  `LIVA_WAKE_MODE=trained_model` hoặc `hybrid` và `LIVA_WAKE_MODEL_PATHS` để trống
+  (`liva-native-core/src/wake.rs`, hằng `DEFAULT_PROBE_MODEL` và `DEFAULT_WAKE_THRESHOLD`).
+  `LIVA_WAKE_MODE` mặc định là `off`.
+- Trước khi nạp, core so SHA-256 của file với `data/models-manifest.json`. Manifest được
+  nhúng vào binary lúc build (`liva-native-core/src/artifact_trust.rs`, `include_str!`),
+  nên muốn đổi artifact mặc định phải: chép file vào `models/`, cập nhật hash trong
+  manifest, sửa `DEFAULT_PROBE_MODEL` nếu đổi tên, rồi build lại. File lệch hash bị từ chối.
+- Artifact tự train không có URL tải trong manifest; xem [models/README.md](../../models/README.md).
+
+## Lệnh npm liên quan
+
+```powershell
+npm run wake:train:check       # node scripts/wake-training-check.mjs
+npm run wake:train             # scripts/train-wakeword.ps1 -Action Train
+npm run test:wake-training     # test của script train
+npm run test:wake-enrollment   # test của bước chuẩn bị enrollment
+```
+
+`npm run wake:benchmark` hiện **không chạy được**: nó gọi
+`cargo run -p liva-native-core --bin wakeword_benchmark`, nhưng `liva-native-core/Cargo.toml`
+đặt `autobins = false` và không khai báo bin `wakeword_benchmark` (file nguồn
+`liva-native-core/src/bin/wakeword_benchmark.rs` vẫn còn).

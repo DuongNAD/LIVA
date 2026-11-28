@@ -1,74 +1,105 @@
 ---
-title: "Quản lý Mô hình AI và Kiểm định Tài nguyên"
-updated: 2026-11-01
-commit: eadb605b
+title: "Mô hình AI và tài nguyên"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
+  - data/models-manifest.json
+  - data/liva-config.json
   - scripts/models.mjs
+  - liva-native-core/src/artifact_trust.rs
+  - liva-native-core/src/llm/trust_cache.rs
+  - liva-native-core/src/paths.rs
+  - liva-native-core/src/setup/mod.rs
 ---
 
-# Quản lý Mô hình AI và Kiểm định Tài nguyên
+# Mô hình AI và tài nguyên
 
-## 1. Phân loại Mô hình AI trong Hệ thống LIVA
+Weights (`*.gguf`, `*.onnx`) bị gitignore nên không có trong repo hay trong bộ cài; chúng được tải riêng. Tài liệu này nói model nào là mặc định, tải bằng gì, đặt ở đâu, thiếu thì tính năng nào tắt, và lõi kiểm SHA-256 ở những chỗ nào. Nguồn sự thật là `data/models-manifest.json`; mọi kích thước dưới đây được **tính từ trường `bytes` của manifest** (1 GB = 10⁹ byte), không phải đo lại trên đĩa.
 
-LIVA sử dụng sự kết hợp giữa các mô hình ngôn ngữ lớn (GGUF thông qua `llama.cpp`) và các mô hình xử lý tín hiệu chuyên biệt gọn nhẹ (ONNX Runtime):
+## 1. Model mặc định
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     HỆ THỐNG MÔ HÌNH AI                     │
-├─────────────────────────────────────────────────────────────┤
-│ 1. MÔ HÌNH NGÔN NGỮ LỚN & THỊ GIÁC (GGUF / llama.cpp)       │
-│    - Chat / Lập luận: Qwen2.5-7B-Instruct (Q4_K_M, ~4.5 GB) │
-│    - Thị giác máy tính: Qwen3-VL-2B (Q4_K_M, ~1.5 GB)       │
-│    - Lưu trữ tại: Thư mục mô hình ngoài (ví dụ E:\AI_Models) │
-├─────────────────────────────────────────────────────────────┤
-│ 2. MÔ HÌNH XỬ LÝ TÍN HIỆU & EMBEDDING (ONNX Runtime)        │
-│    - Nhúng vector ngữ nghĩa: multilingual-e5-small (int8)   │
-│    - Phát hiện giọng nói: Silero VAD v5                     │
-│    - Khử nhiễu môi trường: GTCRN Speech Denoiser           │
-│    - Phân loại ngắt lượt: Smart Turn v3.2 Classifier       │
-│    - Nhận dạng giọng nói: Parakeet TDT / CTC Streaming     │
-│    - Tổng hợp âm thanh: VieNeu / Piper TTS tiếng Việt       │
-│    - Lưu trữ tại: Thư mục models/ trong dự án               │
-└─────────────────────────────────────────────────────────────┘
-```
+### 1.1. LLM (GGUF qua llama.cpp)
 
----
+Lõi đọc tên model từ `liva-config.json` (mục `ai`) và đặt chúng dưới `ai.localModelsDir` (`liva-native-core/src/paths.rs#configured_router_model_path`, `liva-native-core/src/paths.rs#configured_mmproj_path`, `liva-native-core/src/paths.rs#configured_expert_model_path`). Config trong repo (`data/liva-config.json:2-14`):
 
-## 2. Quy trình Tải và Cài đặt Mô hình (`setup:models`)
+| Vai trò | File | Kích thước (manifest) | Profile |
+|---|---|---|---|
+| Router (chat) | `gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` | 4,22 GB | `minimal` (`data/models-manifest.json:159`) |
+| Vision projector | `gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf` | 0,99 GB | `full` (`data/models-manifest.json:170`) |
+| Expert | `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf` | — | không có trong manifest |
+| Router/vision thay thế | `Qwen3-VL-2B-Instruct-Q4_K_M.gguf` + `mmproj-F16.gguf` | 1,11 GB + 0,82 GB | `none` — không tải mặc định (`data/models-manifest.json:138`, `data/models-manifest.json:148`) |
 
-Để thiết lập đầy đủ các mô hình ONNX cơ sở:
-```powershell
-npm run setup:models
-```
-Lệnh trên thực thi `node scripts/models.mjs fetch`:
-- Tự động kết nối tới kho lưu trữ chính thức của dự án.
-- Tải về các tệp mô hình ONNX vào đúng vị trí trong thư mục `models/`.
-- Kiểm tra tính toàn vẹn của tệp ngay sau khi tải.
+Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`liva-native-core/src/paths.rs#DEFAULT_ROUTER_MODEL`). Expert không có giá trị dự phòng: thiếu `ai.expertModel` (và `LIVA_EXPERT_MODEL_PATH`) thì không có expert. `ai.localModelsDir` trống thì thư mục LLM là `<cha của data_dir>/models/llm` (`liva-native-core/src/paths.rs#models_dir_fallback`).
 
----
+### 1.2. Model ONNX và tài nguyên khác
 
-## 3. Kiểm định Sức khỏe và Bác sĩ Mô hình (`doctor`)
+Đặt dưới `models/` và được tìm qua `resolve_resource_path` (repo, thư mục dữ liệu người dùng, thư mục chứa exe).
 
-Sau khi tải, chạy công cụ bác sĩ để xác nhận tính toàn vẹn của toàn bộ tài nguyên:
-```powershell
-# Chạy bác sĩ kiểm tra qua kịch bản Node.js
-npm run doctor
+| Nhóm manifest | Bắt buộc | File | Kích thước | Profile | Thiếu thì |
+|---|---|---|---|---|---|
+| `stt` — Nemotron (streaming, wake-word ASR, fallback) | có | `models/nemotron-asr/{encoder,decoder,joint}.onnx(.data)`, `tokenizer.json` | 0,79 GB | `minimal` | Không nghe được |
+| `stt-vi-hq` — Parakeet CTC 0.6B tiếng Việt (cả câu sau VAD) | không | `models/parakeet_vi.onnx`, `models/model.onnx_data`, `models/parakeet_vi_vocab.json` | 2,48 GB | `full` | Tiếng Việt lùi về Nemotron |
+| `tts-vi` — Piper tiếng Việt | có | `models/piper/vi_VN-vais1000-medium.onnx` | 63 MB | `minimal` | Không nói tiếng Việt |
+| `tts-en` — Piper tiếng Anh | không | `models/piper/en_US-lessac-medium.onnx` | 63 MB | `full` | |
+| `tts-premium` — VieNeu | không | 8 file trong `models/vieneu/` | 0,57 GB | `full` | Opt-in `LIVA_TTS_VIENEU`; thiếu thì dùng Piper |
+| `rag` — multilingual-e5-small (ONNX, 384 chiều) | có | `models/embedding/model.onnx`, `tokenizer.json` | 0,49 GB | `minimal` | Bộ nhớ dài hạn không ghi/tìm được, phần còn lại vẫn chạy |
+| `vad` — Silero VAD v6 | có | `models/silero_vad_v6.onnx` | 2,3 MB | `minimal` | Lùi về `silero_vad.onnx` trong thư mục Nemotron |
+| `denoise` — GTCRN | không | `models/gtcrn_simple.onnx` | 0,5 MB | `minimal` | Chạy không khử ồn |
+| `turn-shadow` — Smart Turn v3.2 | không | `models/smart_turn_v3.2_cpu.onnx` | 8,7 MB | `full` | Lượt nói chỉ kết thúc theo VAD, không cắt sớm |
+| `wake` — wake-word | không | `models/wakeword_melspec.onnx`, `models/wakeword_embedding.onnx`, `models/wake_liva_en_v3.onnx` (+ v2, v1 dự phòng) | 4,5 MB | `full` | Chỉ ảnh hưởng khi bật `LIVA_WAKE_MODE` |
 
-# Hoặc chạy kiểm định toàn diện từ mã nguồn Rust
-cargo run -p liva-tools -- doctor
-```
+Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:180`, Piper vi `data/models-manifest.json:238`, embedding `data/models-manifest.json:318`, Silero `data/models-manifest.json:334`, Parakeet `data/models-manifest.json:400`. File model embedding là bản ONNX gốc (FP32) của `intfloat/multilingual-e5-small`; phần `int8` chỉ là cột vector `vec_idx` trong SQLite. Manifest còn ghim SHA-256 cho `vec0.dll` (sqlite-vec) trong `runtimeArtifacts` (`data/models-manifest.json:3`).
 
-Kết quả trả về bảng trạng thái cho từng thành phần:
-- Kích thước tệp đĩa.
-- Tính khả dụng của GPU CUDA Execution Provider trên máy tính.
-- Độ trễ khởi động nạp phiên ONNX (Session Creation Time).
+**Kokoro không có trong manifest.** `LIVA_TTS_MODEL_PATH` mặc định trỏ `models/kokoro-v1.0.onnx` và voice embedding `node_modules/kokoro-js/voices/af_heart.bin` (`liva-native-core/src/boot.rs#build_app_state`), nhưng không có lệnh nào tải chúng. Thiếu file thì chỉ Kokoro hỏng; Piper và VieNeu vẫn chạy (`liva-native-core/src/tts/mod.rs#TtsManager::from_bin`).
 
----
+## 2. Tải model
 
-## 4. Cơ chế Xác thực Tin cậy SHA-256 (Trust Verification)
+### 2.1. Từ cây nguồn: `npm run setup:models`
 
-Nhằm ngăn chặn việc nạp các tệp trọng số bị hỏng trong quá trình tải hoặc bị giả mạo:
-1. Mỗi mô hình được gắn kèm một mã băm SHA-256 cố định trong danh mục `scripts/models.mjs` và bộ nhớ đệm `Trust Cache`.
-2. Khi khởi động hệ thống, hàm `verify_model_integrity` tính toán mã băm SHA-256 của tệp trên đĩa cứng và so sánh với mã gốc.
-3. Nếu mã băm không trùng khớp, hệ thống từ chối nạp mô hình vào VRAM, ghi log lỗi nghiêm trọng và yêu cầu người dùng tải lại tệp.
+`npm run setup:models` (script `setup:models` trong `package.json` gốc) chạy `node scripts/models.mjs fetch` (`scripts/models.mjs#fetchModels`). Script đọc chính `data/models-manifest.json` (`scripts/models.mjs#docManifest`).
+
+- Profile `minimal` (mặc định): chỉ các mục `profile: minimal`, tổng 5,56 GB, gồm cả router GGUF 4,22 GB.
+- `--profile full`: **mọi** mục trong manifest, kể cả hai file Qwen3-VL đánh dấu `none`, tổng 11,60 GB. Ba file `wake_liva_en*.onnx` không có URL (model tự huấn luyện) nên không tải tự động được.
+- Tuỳ chọn khác: `--only <nhóm,...>`, `--llm-dir <đường dẫn>` (khi `ai.localModelsDir` trỏ vào ổ không tồn tại), `--dry-run`, `--force` (`scripts/models.mjs:15-22`).
+- Nguồn tải là URL gốc trên HuggingFace và GitHub, phần lớn ghim theo commit; không có kho riêng của dự án.
+- Mỗi file tải về được băm SHA-256 trong lúc ghi và bị từ chối nếu lệch; mục có URL mà thiếu hash hợp lệ thì script dừng (fail closed) (`scripts/models.mjs:95-99`, `scripts/models.mjs:300-370`).
+- Tải có resume và thử lại; chỉ tải file thiếu hoặc sai kích thước.
+
+### 2.2. Từ bộ cài: cửa sổ setup
+
+Bản cài không có Node và `scripts/`. Vỏ desktop mở cửa sổ `setup` khi thiếu model bắt buộc của profile `minimal`; cửa sổ gọi `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/commands/setup.rs:40-80`), dùng cùng manifest và cùng quy tắc profile (`liva-native-core/src/setup/mod.rs#for_profile`, `liva-native-core/src/setup/mod.rs#status`). Binary độc lập có cờ `--setup-models` cho cùng việc (`liva-native-core/src/main.rs#main`).
+
+## 3. Kiểm tra model: `npm run doctor`
+
+`npm run doctor` (script `doctor` trong `package.json` gốc) chạy `node scripts/models.mjs doctor` (`scripts/models.mjs#doctor`). Với mỗi nhóm manifest, lệnh báo "sẵn sàng", "tắt" (nhóm tuỳ chọn thiếu file) hoặc "HỎNG" (nhóm bắt buộc thiếu file), kèm file thiếu, dung lượng cần tải và hệ quả; thoát mã 1 khi thiếu model bắt buộc. Lệnh chỉ kiểm sự tồn tại và kích thước, **không** băm SHA-256, không kiểm GPU và không nạp phiên ONNX.
+
+`cargo run -p liva-tools -- doctor` là một lệnh khác, hẹp hơn: chỉ kiểm router GGUF và ba file `parakeet_vi.onnx`, `silero_vad_v6.onnx`, `smart_turn_v3.2_cpu.onnx` (xem [liva-tools](../02-crates/06-liva-tools.md)).
+
+## 4. Kiểm SHA-256 lúc nạp
+
+Manifest được nhúng vào binary lúc biên dịch (`liva-native-core/src/artifact_trust.rs#EMBEDDED_MANIFEST`), nên bản cài mang theo danh sách hash.
+
+**[MỘT PHẦN]** Lõi chỉ kiểm hai loại artifact:
+
+- **GGUF qua `verify_model_artifact`** (`liva-native-core/src/artifact_trust.rs#verify_model_artifact`): từ chối đường dẫn có `..`, file không phải `.gguf`, file nằm ngoài thư mục model; lấy hash từ các mục `llm: true` của manifest (`liva-native-core/src/artifact_trust.rs#embedded_model_hash`) rồi so với hash của file (`liva-native-core/src/artifact_trust.rs#verify_trusted_file`). Được gọi khi tự nạp router và mmproj lúc khởi động (`liva-native-core/src/lib.rs#load_configured_router_model`) và khi gọi `llm:swap_model` (`liva-native-core/src/commands/llm.rs#swap_model`).
+- **Wake classifier mặc định** `models/wake_liva_en_v3.onnx`, so với hash của mục tương ứng trong manifest (`liva-native-core/src/artifact_trust.rs#embedded_file_hash`, `liva-native-core/src/wake.rs#WakeGate::load_trained_detector`).
+
+Lệch hash, hoặc GGUF không có hash trong manifest, thì lõi ghi log lỗi và **không nạp** file đó; ứng dụng vẫn chạy tiếp mà không có model ấy. Không có cơ chế tự tải lại.
+
+Để không băm lại file nhiều GB mỗi lần, kết quả được nhớ theo (đường dẫn, kích thước, mtime), trước tiên trong RAM rồi trong bảng SQLite `artifact_trust_cache` (`liva-native-core/src/llm/trust_cache.rs#check_or_verify_artifact`, `liva-native-core/src/db.rs#get_artifact_trust_cache`). File đổi kích thước hoặc mtime thì bị băm lại.
+
+## 5. Hạn chế đã biết
+
+- Model ONNX (Nemotron, Parakeet, Piper, VieNeu, embedding, Silero, GTCRN, Smart Turn) không được kiểm SHA-256 lúc nạp; chỉ được kiểm lúc tải bằng `setup:models` hoặc cửa sổ setup.
+- Classifier wake-word chỉ định qua `LIVA_WAKE_MODEL_PATHS` không được kiểm hash.
+- Expert không có trong manifest. Đường tự đổi router ↔ expert gọi thẳng `swap_model_blocking`, không qua `verify_model_artifact` (`liva-native-core/src/llm/engine.rs#maybe_auto_swap_blocking`), trong khi nạp expert bằng `llm:swap_model` thì bị từ chối vì không có hash.
+- GGUF do người dùng tự chọn mà không có trong manifest sẽ bị từ chối nạp làm router.
+- Profile `minimal` không có mmproj, nên `vision:ask` không dùng được cho tới khi tải profile `full`.
+
+## Liên quan
+
+- [01-cau-hinh-va-bien-moi-truong.md](01-cau-hinh-va-bien-moi-truong.md) — biến ghi đè đường dẫn model (`LIVA_*_MODEL_PATH`, `LIVA_EMBEDDING_MODEL_DIR`…)
+- [../02-crates/07-liva-desktop-src-tauri.md](../02-crates/07-liva-desktop-src-tauri.md) — cửa sổ setup của vỏ desktop
+- [../02-crates/06-liva-tools.md](../02-crates/06-liva-tools.md) — `liva-tools doctor`
+- [../02-crates/03-liva-llm.md](../02-crates/03-liva-llm.md) — engine LLM nạp GGUF

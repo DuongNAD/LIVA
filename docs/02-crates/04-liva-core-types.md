@@ -1,65 +1,104 @@
 ---
-title: "Tài liệu Kỹ thuật Crate: liva-core-types"
-updated: 2026-11-01
-commit: eadb605b
+title: "Crate liva-core-types"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
   - crates/liva-core-types/Cargo.toml
   - crates/liva-core-types/src/lib.rs
+  - liva-native-core/src/authorization/mod.rs
+  - liva-native-core/src/webrtc/turn_shadow.rs
+  - liva-native-core/src/mcp/server.rs
+  - liva-native-core/src/integrations/weather.rs
 ---
 
-# Tài liệu Kỹ thuật Crate: liva-core-types
+# Crate liva-core-types
 
-## 1. Tổng quan và Nguyên tắc Thiết kế
+`crates/liva-core-types` chứa các kiểu dữ liệu dùng chung, không kèm logic nặng: phân quyền lệnh, hợp đồng công cụ MCP, quyết định ngắt lượt thoại, và một bộ kiểu an ninh (Rule-of-Two, nhãn nhiễm bẩn) cùng kiểu cho actor phiên hội thoại. Tài liệu dành cho người cần biết kiểu nào sống ở đâu và kiểu nào thật sự được dùng ở runtime. Điểm cần biết trước: chỉ `liva-native-core` dùng crate này trong mã nguồn; phần lớn kiểu an ninh và kiểu phiên mới có người dùng trong các module chưa nối vào đường xử lý lệnh (mục 4).
 
-`crates/liva-core-types` là crate nền tảng chứa các định nghĩa kiểu dữ liệu thuần túy (Domain Models), cấu trúc hợp đồng IPC, và phân loại quyết định ngắt lượt của LIVA.
+## 1. Phụ thuộc và vị trí trong workspace
 
-### Nguyên tắc cốt lõi:
-- **Zero Heavy Dependencies**: Crate không phụ thuộc vào các thư viện tính toán máy học nặng (như `ort`, `llama-cpp-2`), thư viện cơ sở dữ liệu (`rusqlite`) hay API hệ điều hành đồ họa. Nhờ đó, thời gian biên dịch của crate chỉ tính bằng mili-giây.
-- **Single Source of Truth cho IPC**: Mọi cấu trúc dữ liệu dùng để giao tiếp giữa Rust và giao diện người dùng WebView2 đều được định nghĩa tại đây và trang trí với thuộc tính hỗ trợ sinh kiểu dữ liệu TypeScript.
-- **Tương thích Lược đồ Công cụ (Tool Schema Contracts)**: Hỗ trợ sinh lược đồ JSON Schema chuẩn thông qua `schemars` phục vụ việc gọi công cụ (Tool Calling / Function Calling) của các mô hình ngôn ngữ lớn.
+Phụ thuộc (`crates/liva-core-types/Cargo.toml`): `serde`, `serde_json`, `schemars` 0.8, `tokio`, `async-trait`; edition 2021. Không phụ thuộc `ort`, `llama-cpp-2`, `rusqlite` hay crate nội bộ nào, nên nằm ở đáy cây phụ thuộc. Thời gian biên dịch: chưa đo.
 
----
+| Crate | Khai báo phụ thuộc | Dùng trong mã nguồn |
+|---|---|---|
+| `liva-native-core` | có | có — `authorization/`, `mcp/protocol.rs`, `webrtc/turn_shadow.rs`, `webrtc/turn_taking.rs`, `integrations/weather.rs`, `llm/`, `agent/session_actor.rs` |
+| `liva-tools` | có (`crates/liva-tools/Cargo.toml`) | không — 0 tham chiếu `liva_core_types` trong `crates/liva-tools/src` |
+| `liva-desktop/src-tauri` | không | dùng gián tiếp `CommandPrincipal` qua re-export của `liva-native-core` |
 
-## 2. Các Kiểu Dữ liệu Điển hình
+Crate không sinh kiểu TypeScript (không có `ts-rs`, `specta` hay tương đương trong phụ thuộc), và không chứa kiểu khung IPC — các kiểu đó nằm trong `liva-native-core` (ví dụ `IpcRequest`/`IpcResponse` trong `liva-native-core/src/main.rs`).
 
-### 2.1. Quyết định Ngắt lượt Thích ứng (`AdaptiveTurnDecision`)
-Được sử dụng bởi máy trạng thái thoại full-duplex (`turn_taking.rs`) và tầng giao tiếp IPC:
+## 2. Kiểu đang dùng trên đường chạy mặc định
+
+### 2.1 Phân quyền lệnh — **[OK]** cho vỏ Tauri
+
+`CommandPrincipal` có sáu giá trị: `Telegram`, `TauriSetup`, `TauriWidget`, `TauriDashboard`, `Test`, `LocalCli`. `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` xếp mức 1 (Telegram) tới 5 (`Test`, `LocalCli`); `crates/liva-core-types/src/lib.rs#CommandPrincipal::satisfies` so sánh mức. `liva-native-core/src/authorization/mod.rs#authorize_command` dùng kiểu này để so lệnh với danh sách cho phép của từng principal (`LocalCli`/`Test` được mọi lệnh). Binary stdin không qua bước kiểm quyền — xem [liva-native-core](./01-liva-native-core.md) mục 1.
+
+### 2.2 Hợp đồng công cụ MCP — **[OK]**
+
+- `crates/liva-core-types/src/lib.rs#Tool`: `name`, `description`, `input_schema` kiểu `schemars::schema::RootSchema`, serde `camelCase`.
+- `crates/liva-core-types/src/lib.rs#ToolContent`: `Text { text }`, `Image { data, mime_type }`, `Unsupported` (gắn thẻ `type`).
+- `CallToolResult { content, is_error }` với hai hàm dựng `success` và `error` (`crates/liva-core-types/src/lib.rs#CallToolResult::success`).
+
+`liva-native-core/src/mcp/protocol.rs` re-export ba kiểu này; `liva-native-core/src/mcp/server.rs#NativeMcpServer::list_tools` dựng danh sách công cụ với `input_schema: schema_for!(…)`.
+
+### 2.3 Tham số kỹ năng thời tiết — **[OK]**
+
 ```rust
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AdaptiveTurnDecision {
-    /// Xác suất dứt câu p > 0.92. Ngắt lượt ngay sau 200ms khoảng lặng chuẩn.
-    ImmediateCutoff { probability: f32 },
-    /// Xác suất 0.50 <= p <= 0.92. Người dùng đang ngập ngừng; nới rộng cửa sổ chờ tới 450ms.
-    HesitationWait { probability: f32 },
-    /// Xác suất p < 0.50. Câu nói chưa kết thúc; tiếp tục thu âm.
-    Incomplete { probability: f32 },
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct TurnVerdict {
-    pub probability: f32,
-    pub complete: bool,
-}
-```
-
-### 2.2. Lược đồ Tham số Kỹ năng (`WeatherArgs`)
-Minh họa chuẩn cấu trúc tham số đầu vào cho kỹ năng thời tiết với tài liệu hóa lược đồ JSON tự động:
-```rust
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WeatherArgs {
-    #[schemars(description = "Tên thành phố hoặc vị trí cần xem thời tiết")]
-    pub location: String,
-    #[schemars(description = "Số ngày dự báo tương lai (mặc định là 1)")]
-    pub days: Option<u32>,
+    /// Tên địa điểm nếu người dùng nói rõ. Bỏ trống để dùng profile hoặc vị trí IP đã opt-in.
+    #[serde(default)]
+    pub location: Option<String>,
 }
 ```
 
----
+Lược đồ JSON lấy từ chú thích doc của trường. `liva-native-core/src/integrations/weather.rs#get_weather` parse tham số vào kiểu này; trường lạ bị từ chối do `deny_unknown_fields`.
 
-## 3. Vai trò Hợp đồng trong Toàn bộ Workspace
+### 2.4 Quyết định ngắt lượt thoại — **[OK]**
 
-Nhờ vị trí độc lập ở đáy cây phụ thuộc:
-- `liva-native-core` sử dụng `liva-core-types` để định nghĩa trạng thái phiên hội thoại và phân loại tín hiệu thoại.
-- `liva-desktop/src-tauri` sử dụng để tuần tự hóa các sự kiện phát ra cho giao diện frontend.
-- `liva-tools` sử dụng để định dạng kết quả đo kiểm tra chuẩn hóa trên màn hình dòng lệnh.
+`TurnVerdict { probability: f32, complete: bool }` và `AdaptiveTurnDecision`, cả hai `#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]`. `crates/liva-core-types/src/lib.rs#AdaptiveTurnDecision::from_probability` chia ngưỡng:
+
+| Xác suất dứt câu `p` | Biến thể | Ý nghĩa theo chú thích code |
+|---|---|---|
+| `p > 0.92` | `ImmediateCutoff` | Ngắt ngay sau khoảng lặng ~200 ms |
+| `0.50 ≤ p ≤ 0.92` | `HesitationWait` | Nới cửa sổ chờ tới ~450 ms |
+| `p < 0.50` | `Incomplete` | Tiếp tục thu âm |
+
+Các mốc ~200 ms và ~450 ms chỉ nằm trong chú thích; giá trị thật do cấu hình VAD quyết định. `liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::evaluate_turn` sinh quyết định từ model Smart Turn; `liva-native-core/src/webrtc/voice_coordinator.rs` rẽ nhánh theo ba biến thể.
+
+## 3. Kiểu cho actor phiên hội thoại — **[THIẾU]**
+
+`SessionQueueMode` (`Steer`, `Followup` mặc định, `Collect`, `Interrupt`; `crates/liva-core-types/src/lib.rs#SessionQueueMode`), `SessionTurnRequest` (`crates/liva-core-types/src/lib.rs#SessionTurnRequest::new` chọn `SessionMode::Actor` cho chủ máy, `Reader` cho người khác), `SessionTurnOutput`, `SessionError`. Người dùng duy nhất là `liva-native-core/src/agent/session_actor.rs`, vốn chỉ được gọi trong test.
+
+## 4. Kiểu an ninh — **[THIẾU]** ở mức nối dây
+
+Các kiểu sau có code và test, được re-export qua `liva-native-core/src/authorization/mod.rs`, nhưng không tìm thấy call-site nào từ đường xử lý lệnh mặc định (`handle_command`) tới các module dùng chúng (`SessionModeGovernor`, `ExecutorPolicy`, `ScopedToolRegistry`, `CompactPromptAssembler`) — grep ngày 28/11/2026.
+
+| Nhóm | Kiểu | Ghi chú |
+|---|---|---|
+| Rule-of-Two | `SessionMode` (`Reader`, `Actor` mặc định, `Browser`), `RuleOfTwoVertices` | `crates/liva-core-types/src/lib.rs#RuleOfTwoVertices::is_valid` cho phép tối đa 2 trong 3 đỉnh: đầu vào không tin cậy, dữ liệu nhạy cảm, hành động ra ngoài |
+| Danh tính lượt | `Principal` (`Owner` mặc định, `OwnerDevice`, `KnownContact`, `UntrustedExternal`, `ContentSource`, `Skill`), `AuthorityTier`, `ContactTrustLevel` | `crates/liva-core-types/src/lib.rs#Principal::authority_tier`; `From<CommandPrincipal>` ánh xạ `Telegram` thành `UntrustedExternal`, các principal còn lại thành `Owner` |
+| Nhãn nhiễm bẩn | `IntegrityLevel` (`Trusted` mặc định → `Quarantined`), `DataOrigin`, `TaintFlags`, `Labeled<T>`, `DeclassificationReceipt` | `crates/liva-core-types/src/lib.rs#Labeled::combine` lấy mức toàn vẹn cao hơn và gộp cờ; `crates/liva-core-types/src/lib.rs#Labeled::declassify` cần biên nhận hợp lệ |
+| Công cụ có phạm vi | `ScopedTool` (trait), `ToolExecPolicy` (`Auto`, `ProposeOnly`, `Forbidden`), `ToolScope`, `ToolExecutionContext` | `crates/liva-core-types/src/lib.rs#ScopedTool`; `ToolExecutionContext::new` đặt `token_budget_remaining = 4096` |
+| Lỗi | `SecurityError` (16 biến thể) | |
+
+Crate cũng re-export `async_trait` để các crate dùng `ScopedTool` không phải khai báo thêm.
+
+## 5. Thay đổi từ `eadb605b` tới HEAD
+
+Commit `3057d35c` chỉ đổi cách viết: thay `impl Default` thủ công bằng `#[derive(Default)]` + `#[default]` cho `SessionQueueMode` (`Followup`), `SessionMode` (`Actor`), `Principal` (`Owner`), `IntegrityLevel` (`Trusted`), giá trị mặc định giữ nguyên; và thêm mục `# Safety` cho `crates/liva-core-types/src/lib.rs#Labeled::unwrap_unchecked`. Không đổi hành vi.
+
+## 6. Hạn chế đã biết
+
+- Bộ kiểu an ninh (mục 4) và kiểu phiên (mục 3) chưa có đường chạy nào dùng; tồn tại song song với kiểm quyền thật bằng `CommandPrincipal`.
+- `crates/liva-core-types/src/lib.rs#DeclassificationReceipt::is_valid_for` bỏ qua tham số `origin` và chỉ kiểm hạn dùng, nên một biên nhận còn hạn giải mật được dữ liệu từ bất kỳ nguồn nào.
+- `liva-tools` khai báo phụ thuộc nhưng không dùng.
+
+## Liên quan
+
+- [liva-native-core](./01-liva-native-core.md) — kiểm quyền lệnh, đường ống thoại, MCP
+- [liva-tools](./06-liva-tools.md) — crate khai báo nhưng chưa dùng `liva-core-types`
+- [Giao thức IPC](../01-kien-truc/04-giao-thuc-ipc-tauri-v2.md) — principal của từng cửa sổ Tauri
+- [Nguyên lý cognitive actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) — mô hình actor phiên

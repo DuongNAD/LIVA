@@ -1,6 +1,6 @@
 //! Kho skill cục bộ, thuần Rust (rung G2).
 //!
-//! Xem `docs/03-danh-gia/04-de-xuat-tich-hop-openspace.md` §3 (G2) và §2 (lấy gì,
+//! Xem `docs/99-luu-tru/bao-cao-lich-su/04-de-xuat-tich-hop-openspace.md` §3 (G2) và §2 (lấy gì,
 //! từ chối gì của OpenSpace).
 //!
 //! ## Vì sao rung này tồn tại

@@ -1,101 +1,124 @@
 ---
-title: "Tài liệu Kỹ thuật Crate: liva-native-core"
-updated: 2026-11-01
-commit: eadb605b
+title: "Crate liva-native-core"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
   - liva-native-core/Cargo.toml
   - liva-native-core/src/lib.rs
   - liva-native-core/src/boot.rs
+  - liva-native-core/src/main.rs
+  - liva-native-core/src/paths.rs
+  - liva-native-core/src/llm/service.rs
+  - liva-native-core/src/webrtc/session.rs
+  - liva-native-core/src/llm/sidecar.rs
 ---
 
-# Tài liệu Kỹ thuật Crate: liva-native-core
+# Crate liva-native-core
 
-## 1. Tổng quan và Vai trò Kiến trúc
+Tài liệu này mô tả crate lõi của LIVA như nó đang chạy ở HEAD: trạng thái dùng chung `AppState`, trình tự khởi động, định tuyến lệnh, cách dùng LLM, đường ống thoại và các lớp bảo vệ. Dành cho người sửa code trong `liva-native-core/`. Điểm khác biệt lớn nhất giữa thiết kế và hiện trạng: hàng đợi ưu tiên của `liva-llm` có trong `AppState` nhưng **không lệnh runtime nào dùng tới** — mọi lượt sinh văn bản khoá thẳng engine llama.cpp dùng chung (mục 5).
 
-`liva-native-core` là crate trung tâm đóng vai trò **Orchestration Facade** của toàn bộ hệ thống LIVA. Crate này quản lý trạng thái chia sẻ toàn cục (`AppState`), khởi tạo chu trình khởi động an toàn (`boot.rs`), định tuyến các lệnh nghiệp vụ (`handle_command_as`), và tích hợp các phân hệ trí tuệ nhân tạo (thoại full-duplex, thị giác máy tính, điều phối tác tử và máy chủ MCP).
+## 1. Vai trò và điểm vào
 
-Mọi kết nối từ ứng dụng máy tính (`liva-desktop`) hoặc các công cụ dòng lệnh (`liva-tools`) đều tương tác trực tiếp với crate này thông qua API thư viện hoặc hàm thực thi nhị phân.
+Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-core/src/boot.rs#build_app_state`, rồi khởi chạy dịch vụ nền bằng `liva-native-core/src/boot.rs#spawn_background_services`:
 
----
+| Lối vào | Cách gọi lệnh | Kiểm quyền |
+|---|---|---|
+| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`) | Gọi thẳng `handle_command` (`liva-native-core/src/main.rs:205`), không qua `authorize_command` |
+| Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
+| API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 
-## 2. Cấu trúc Trạng thái Toàn cục (`AppState`)
+Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào khác. **[MỘT PHẦN]** cho API OpenAI: tắt mặc định.
 
-Trạng thái toàn cục được quản lý tập trung và chia sẻ an toàn giữa các luồng:
+## 2. Trạng thái dùng chung `AppState`
 
-```rust
-pub struct AppState {
-    pub db: DatabasePool,
-    pub crypto: EncryptionEngine,
-    pub stt: tokio::sync::Mutex<SttManager>,
-    pub tts: tokio::sync::Mutex<Option<TtsManager>>,
-    pub tts_player: TtsAudioPlayer,
-    pub llm: llm::LlmService,
-    pub vad: tokio::sync::Mutex<Option<webrtc::vad::VadEngine>>,
-    pub denoiser: tokio::sync::Mutex<Option<webrtc::denoise::GtcrnDenoiser>>,
-    pub turn_shadow: tokio::sync::Mutex<Option<webrtc::turn_shadow::SmartTurnClassifier>>,
-    pub aec: tokio::sync::Mutex<Option<webrtc::aec::SelfEchoCanceller>>,
-    pub mcp_server: Arc<mcp::server::NativeMcpServer>,
-    pub vision: tokio::sync::Mutex<VisionManager>,
-    pub embedder: Option<Arc<llm::embedder::EmbeddingEngine>>,
-    pub active_recall: Arc<active_recall::ActiveRecallManager>,
-    pub cua: Arc<liva_cua::CuaEngine>,
-}
-```
+Định nghĩa ở `liva-native-core/src/lib.rs:78-103`; mọi trường được dựng trong `build_app_state`.
 
-### Các thành phần chính trong `AppState`:
-- **`db` (`DatabasePool`)**: Quản lý nhóm kết nối SQLite WAL (1 writer thông qua `DbActorHandle` và 4 readers), đồng thời duy trì ảnh chụp đồ thị tri thức trong RAM `csr_graph: Arc<ArcSwap<CsrGraph>>`.
-- **`crypto` (`EncryptionEngine`)**: Động cơ mã hóa đối xứng AES-256-GCM v2, bảo vệ dữ liệu nhạy cảm trước khi ghi xuống đĩa cứng.
-- **`llm` (`llm::LlmService`)**: Deref về `liva_llm::LlmActorHandle` (hàng đợi ưu tiên cho lệnh sinh văn bản), kèm **engine llama.cpp dùng chung** (`Arc<tokio::sync::Mutex<LlamaRouterManager>>`) mà actor sinh token trên đó. Mọi việc cần chính model — nạp/tráo model, sinh có ngân sách prompt (`chat:completion`, `task_plan_chat`, nút thoại), hỏi kèm ảnh (`vision:ask`), chọn tool — đi qua engine này. Từ `f041c08` tới 10/10/2026 actor giữ riêng một engine không bao giờ được nạp model nên mọi câu trả lời là `"Simulated response to: <prompt>"`.
-- **`stt` / `tts` / `tts_player`**: Động cơ nhận dạng giọng nói tiếng Việt/Anh và phát âm thanh tổng hợp đa luồng.
-- **`vad` / `denoiser` / `turn_shadow` / `aec`**: Chuỗi xử lý tín hiệu âm thanh kỹ thuật số (DSP) phục vụ thoại hai chiều full-duplex.
-- **`vision` (`VisionManager`)**: Quản lý mô hình Qwen3-VL-2B và tác vụ chụp màn hình, được giám sát bởi `VisualGovernor`.
-- **`active_recall`**: Cây tiền tố Radix Trie đánh chặn hội thoại để truy hồi tri thức tức thời.
-- **`cua` (`Arc<liva_cua::CuaEngine>`)**: Động cơ tự động hóa giao diện desktop Win32.
+| Trường | Kiểu | Ghi chú |
+|---|---|---|
+| `db` | `DatabasePool` | Pool ghi tối đa 2 kết nối, pool đọc mặc định 4 (`LIVA_DB_READER_POOL_SIZE` hoặc `LIVA_DB_READERS`, 1–64; `liva-native-core/src/db.rs#get_reader_pool_size`). Lệnh ghi đi qua `writer_actor` (xem [liva-storage](./02-liva-storage.md)). Giữ ảnh đồ thị `csr_graph: Arc<ArcSwap<CsrGraph>>` |
+| `crypto` | `EncryptionEngine` | AES-256-GCM, định dạng `v2:` với khoá dẫn xuất HKDF-SHA256 và salt riêng từng bản ghi (`liva-native-core/src/crypto.rs#V2_PREFIX`) |
+| `stt`, `tts`, `tts_player` | `SttManager`, `Option<TtsManager>`, `TtsAudioPlayer` | Nhận dạng và tổng hợp giọng nói (mục 6) |
+| `llm` | `llm::LlmService` | Actor `liva_llm` + engine llama.cpp dùng chung (mục 5) |
+| `vad`, `denoiser`, `turn_shadow`, `aec` | `Option<…>` sau `tokio::sync::Mutex` | Thành phần DSP thoại; `None` khi tắt hoặc thiếu model |
+| `mcp_server` | `Arc<NativeMcpServer>` | Máy chủ MCP nội bộ, trỏ vào vault (`LIVA_VAULT_PATH`) |
+| `vision` | `VisionManager` | Chụp màn hình, quản lý vùng theo dõi, so khác biệt khung hình. Không giữ model — `vision:ask` chạy trên engine LLM dùng chung |
+| `embedder` | `Option<Arc<EmbeddingEngine>>` | `None` khi thiếu model embedding; RAG khi đó bỏ qua, không lỗi |
+| `active_recall` | `Arc<ActiveRecallManager>` | **[MỘT PHẦN]** — tắt mặc định, bật bằng `LIVA_ENABLE_ACTIVE_RECALL` (`liva-native-core/src/active_recall.rs#ActiveRecallConfig::from_env`) |
+| `cua` | `Arc<liva_cua::CuaEngine>` | Tự động hoá desktop Win32 và thiết bị Android qua ADB; chế độ quyền mặc định `Bounded` (`LIVA_CUA_PERMISSION_MODE`) |
 
----
+## 3. Trình tự khởi động (`build_app_state`)
 
-## 3. Quy trình Khởi động Hệ thống (`boot.rs`)
+Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 
-Quá trình khởi động `build_app_state()` diễn ra tuần tự theo các bước kiểm soát nghiêm ngặt:
-1. **Kiểm tra đường dẫn và tệp cấu hình (`paths.rs`)**: Xác định thư mục dữ liệu ứng dụng (`%APPDATA%/LIVA` hoặc đường dẫn phát triển cục bộ).
-2. **Khởi tạo Kho khóa (Stronghold Vault)**: Nạp hoặc tạo mới khóa mã hóa chủ (Master Key) thông qua Argon2id.
-3. **Mở kết nối Cơ sở dữ liệu và Áp dụng Migration**: Kích hoạt `DatabasePool`, áp dụng 20 bảng cơ sở dữ liệu và nạp đồ thị tri thức L3 vào `CsrGraph`.
-4. **Nạp Cây tiền tố Radix Trie**: Đọc các khóa sự kiện và tri thức chủ động vào bộ nhớ đệm L0 `FactTrie`.
-5. **Khởi động Actor LlmActor**: Tạo kênh MPSC và luồng nền cho suy luận ngôn ngữ, dùng chung engine với `LlmService`. Model router được nạp nền sau đó (`spawn_background_services` → `load_configured_router_model`) rồi **làm nóng**: prefill persona vào KV cache để câu hỏi đầu tiên không phải chịu prefill nguội (CPU: ~50 s lúc khởi động thay cho ~100 s ở câu đầu). Tắt bằng `LIVA_LLM_WARMUP=0`.
-6. **Kiểm tra tính sẵn sàng của mô hình AI**: Khởi tạo động cơ nhúng vector ONNX, mô hình VAD Silero và nhận diện giọng nói STT.
+1. **Đường dẫn DB.** `LIVA_DB_PATH`, mặc định `<data_dir>/agents/liva_core/structured_memory.sqlite`. `data_dir` là `data/` của repo nếu tìm thấy `data/liva-config.json` từ thư mục chạy (hoặc `..`, `../..`), ngược lại là `<home>/data` với `<home>` = `LIVA_HOME` hoặc `%LOCALAPPDATA%\com.liva.cognitive-os` (`liva-native-core/src/paths.rs#data_dir`, `liva-native-core/src/paths.rs#user_home_dir`). Có DB lạc chỗ khác thì chỉ ghi cảnh báo, không tự di trú.
+2. **Mở `DatabasePool`** (hoặc bản trong RAM khi `LIVA_DB_IN_MEMORY` bật). Bước này chạy `init_schemas`, migration và nạp đồ thị L3 vào `CsrGraph` (`liva-native-core/src/db.rs#DatabasePool::new`). `db.rs` khai báo 33 tên bảng thường qua `CREATE TABLE`, cộng bảng ảo FTS5 `facts_fts`, `vectors_fts` và bảng vec0 `vec_idx` (đếm bằng grep ngày 28/11/2026).
+3. **Khoá mã hoá** (`liva-native-core/src/lib.rs#resolve_and_rekey`): dùng `LIVA_ENCRYPTION_KEY` nếu có và khác khoá mặc định; ngược lại dùng khoá thiết bị niêm phong DPAPI trong file `.device_key` cạnh DB (`liva-native-core/src/keystore.rs#load_or_create_device_key`), sinh mới nếu chưa có. Sau đó rekey dữ liệu đang mã bằng khoá mặc định hoặc `LIVA_ENCRYPTION_KEY_OLD`. Vault Stronghold không nằm ở đây mà ở vỏ Tauri ([liva-desktop](./07-liva-desktop-src-tauri.md)).
+4. **Thiết bị phát âm thanh** `rodio`; không có thiết bị thì chỉ mất tiếng, phần còn lại vẫn chạy.
+5. **STT và TTS**: `LIVA_STT_MODEL_DIR` (mặc định `models/nemotron-asr`), `LIVA_TTS_MODEL_PATH` (mặc định `models/kokoro-v1.0.onnx`). TTS khởi tạo lỗi thì `tts = None` và lệnh TTS báo lỗi.
+6. **LLM**: tạo `LlamaRouterManager` với `LIVA_LLM_N_CTX` (mặc định 4096) và `LIVA_LLM_N_GPU_LAYERS`; tạo kênh 128 phần tử cho `LlmActor` và cắm một backend streaming khoá chính engine đó (`liva-native-core/src/boot.rs:309-349`). Chưa nạp model ở bước này.
+7. **MCP, vision, embedder, thành phần thoại** (`liva-native-core/src/webrtc/session.rs#VoiceRuntimeComponents::from_env`), rồi **CUA**.
+8. Dựng `AppState`. `ActiveRecallManager::new()` tạo trie rỗng; trie chỉ được nạp lười từ SQLite khi có lượt chat và tính năng đang bật (`liva-native-core/src/active_recall.rs#ActiveRecallManager::refresh_from_db`).
 
----
+Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
 
-## 4. Định tuyến Lệnh Nghiệp vụ (`handle_command_as`)
+## 4. Định tuyến lệnh
 
-Hàm `handle_command_as` tiếp nhận lệnh từ tầng IPC hoặc CLI, xác thực quyền hạn và chuyển tiếp tới các module chuyên trách:
-- `vision:*`: Chụp màn hình, trích xuất văn bản OCR, phân tích vùng quan tâm ROI (`commands::vision`).
-- `voice:*`: Đăng ký kênh âm thanh, truyền khối microphone, thăm dò từ khóa kích hoạt wake-word (`commands::voice`).
-- `cua:*`: Thực thi thao tác click chuột, nhấn phím ảo, di chuyển cửa sổ ứng dụng desktop (`commands::cua`).
-- `chat:completion`: Chu trình hội thoại tích hợp trí nhớ, kiểm tra Active Recall và streaming token (`commands::llm`).
-- `memory:*` / `db:*`: Thao tác tra cứu, bổ sung tri thức và quản lý sự kiện cá nhân.
+`liva-native-core/src/lib.rs#handle_command_as` gọi `liva-native-core/src/authorization/mod.rs#authorize_command` rồi chuyển sang `liva-native-core/src/lib.rs#handle_command`, nơi tách theo miền:
 
----
+| Miền | Nhận diện | Module | Ví dụ lệnh |
+|---|---|---|---|
+| Thị giác | tiền tố `vision:` | `liva-native-core/src/commands/vision.rs#handle` | `capture`, `add_region`, `remove_region`, `get_changed_regions`, `set_config`, `ask`, `governor_status` |
+| Thoại | tiền tố `voice:` | `liva-native-core/src/commands/voice.rs#handle` | `stt_start`, `stt_chunk`, `stt_flush`, `stt_stop`, `set_language`, `list_vieneu_voices`, `set_vieneu_voice`, `tts_speak`, `tts_stop` |
+| Đồng ý | tiền tố `consent:` | `commands::consent` | — |
+| CUA | tiền tố `cua:` | `liva-native-core/src/commands/cua.rs#handle` | `list_windows`, `execute_action`, `emergency_stop`, `inspect_ui_tree`, `list_devices`… |
+| Cấu hình, task, setup, tích hợp, nhắn tin, skill, MCP | danh sách `owns()` của từng module | `commands::{config, task, setup, integrations, messaging, skill_store, mcp}` | tên phẳng như `ping`, `get_config` |
+| LLM | `owns()` | `commands::llm` | `chat:completion`, `task_plan_chat`, `llm:swap_model`, `llm:cancel` |
+| Bộ nhớ | `owns()` (`liva-native-core/src/commands/memory.rs#OWNED`) | `commands::memory` | `memory:set_fact`, `memory:search_hybrid`, `get_memory_data` |
 
-## 5. Đường ống Âm thanh Thoại Hai chiều (WebRTC Audio Pipeline)
+Không có miền `db:*`. Lệnh không khớp miền nào trả `Unknown command`. Trước khi gọi LLM, `chat:completion` thử `ActiveRecallManager::try_intercept_turn` (`liva-native-core/src/lib.rs#handle_chat_completion_scoped`); khi tính năng tắt, bước này trả `None` ngay.
 
-Đường ống thoại vận hành ở tần số 16kHz đơn kênh (mono) với độ trễ cực thấp:
-1. **Khử vọng âm (Sonora AEC3)**: Loại bỏ âm thanh do chính trợ lý phát ra loa khỏi tín hiệu thu từ microphone.
-2. **Khử nhiễu nền (GTCRN Denoiser)**: Lọc tiếng ồn môi trường xung quanh, tăng cường độ rõ của giọng nói tiếng Việt.
-3. **Phát hiện tiếng nói (Silero VAD)**: Nhận diện sự xuất hiện của giọng nói trong cửa sổ 200ms.
-4. **Cổng ngắt lượt thích ứng (Smart Turn v3.2)**: Phân loại trạng thái ngập ngừng hay dứt câu để quyết định thời điểm trợ lý phản hồi ($T_{\text{gate}} \le 225\text{ ms}$).
-5. **Nhận dạng giọng nói (Parakeet STT)**: Chuyển đổi âm thanh thành văn bản thời gian thực.
-6. **Tổng hợp âm thanh (VieNeu / Piper TTS)**: Sinh sóng âm và xuất kèm luồng viseme đồng bộ khẩu hình 3D avatar.
+## 5. LLM: engine dùng chung và actor
 
----
+`liva-native-core/src/llm/service.rs#LlmService::require_router` trả engine llama.cpp (`Arc<tokio::sync::Mutex<LlamaRouterManager>>`). Mọi việc cần model đi qua engine này: nạp/tráo model, `chat:completion`, `task_plan_chat`, `vision:ask`, chọn tool. Trước khi nạp, file GGUF được kiểm SHA-256 với manifest nhúng trong binary (`liva-native-core/src/artifact_trust.rs#verify_model_artifact`).
 
-## 6. Bảo mật Tiến trình và Tối ưu Hóa Kênh Truyền (Security & Actor Hardening)
+`LlmService` cũng `Deref` sang `liva_llm::LlmActorHandle`, nhưng ở HEAD không có call-site `generate_text*` nào trong `liva-native-core/src` hay `liva-desktop/src-tauri/src`; chỉ `crates/liva-tools` dùng. Hàng đợi ưu tiên và cơ chế ngắt theo ưu tiên vì vậy là **[THIẾU]** trên đường mặc định (chi tiết ở [liva-llm](./03-liva-llm.md)). Lịch sử: từ `f041c08` tới 10/10/2026 actor giữ một engine không bao giờ được nạp model nên mọi câu trả lời là `"Simulated response to: <prompt>"`.
 
-1. **Cách ly Tiến trình Phụ bằng Win32 Job Object (`sidecar.rs`)**:
-   - Mọi tiến trình phụ (sidecar runner, tiến trình con) được bọc trong `WindowsProcessGuard`.
-   - Tiến trình được spawn với cờ `CREATE_SUSPENDED`, gán ngay lập tức vào Win32 Job Object cấu hình `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ tối đa `JobMemoryLimit = 512MB` trước khi resume luồng chính. Đảm bảo loại bỏ hoàn toàn race window và ngăn ngừa rò rỉ tiến trình zombie.
-2. **Khử Phân cách Điều khiển Prompt (`llm/prompt/mod.rs`)**:
-   - Trình biên dịch prompt lọc bỏ các delimiter đặc biệt (`<|im_start|>`, `<|im_end|>`, `<start_of_turn>`, `<end_of_turn>`) trước khi nội dung do người dùng cung cấp được ráp vào mẫu prompt ChatML hoặc Gemma.
-3. **Đóng gói Thông điệp Session Actor (`agent/session_actor.rs`)**:
-   - Biến thể `SessionMessage::ExecuteTurn(Box<SessionTurnRequest>)` được đóng gói trong `Box` nhằm giảm kích thước footprint của enum xuống $\le 32$ bytes, tối ưu hóa lưu lượng truyền tải trên kênh `tokio::sync::mpsc::channel(32)`.
+## 6. Đường ống thoại
+
+Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file model; thiếu model thì ghi `WARN` và trường tương ứng là `None` (`liva-native-core/src/webrtc/session.rs#VoiceRuntimeComponents::load`).
+
+| Bước | Thành phần | Model / cấu hình | Trạng thái |
+|---|---|---|---|
+| Khử vọng | `SelfEchoCanceller` (crate `sonora`, AEC3) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
+| Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED` | **[OK]** |
+| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`) | **[OK]** |
+| Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`) | **[OK]** |
+| Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH` | **[OK]** |
+| Tổng hợp | Piper, dự phòng Kokoro; VieNeu bật bằng `LIVA_TTS_VIENEU` hoặc cấu hình (`liva-native-core/src/tts/mod.rs#vieneu_settings`); kèm luồng viseme cho avatar | `LIVA_TTS_MODEL_PATH`, `LIVA_VIENEU_MODEL_DIR` | Piper/Kokoro **[OK]**, VieNeu **[MỘT PHẦN]** |
+
+## 7. Bảo vệ và cách ly
+
+- **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Đường stdin không đi qua bước này (mục 1).
+- **Trung hoà dấu phân cách prompt** — **[OK]**: `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` đổi ký tự `<` mở đầu của 14 chuỗi cấm (`liva-native-core/src/llm/prompt/persona.rs#FORBIDDEN_SEQUENCES`: dấu lượt ChatML, Gemma và các thẻ đóng dữ liệu) thành `&lt;`, giữ nguyên chữ để vẫn đọc được. Được gọi khi ráp tin nhắn không tin cậy vào prompt trong `liva-native-core/src/llm/prompt/mod.rs`.
+- **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
+- **Actor phiên hội thoại** — **[THIẾU]**: `liva-native-core/src/agent/session_actor.rs#SessionMessage` có biến thể `ExecuteTurn { request: Box<SessionTurnRequest>, stream_tx, responder }`, hộp thư `DEFAULT_MAILBOX_CAPACITY` = 64 (`liva-native-core/src/agent/session_actor.rs#DEFAULT_MAILBOX_CAPACITY`). `SessionActor`/`SessionManager` chỉ được dùng trong test.
+- **Module thử nghiệm** — **[MỘT PHẦN]**: Cargo feature `experimental` (`liva-native-core/Cargo.toml:119`) mới đưa `evolution/`, `passive/` (hook bàn phím/chuột) và `agent/dispatcher.rs` vào build (`liva-native-core/src/lib.rs:13-14`, `liva-native-core/src/lib.rs:24-25`). Build mặc định không có chúng.
+
+## 8. Hạn chế đã biết
+
+- Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, đặt cờ toàn cục `liva-native-core/src/llm/engine.rs#request_cancel`.
+- Binary stdin bỏ qua `authorize_command`: mọi lệnh nhận qua stdin được thực thi với toàn quyền.
+- Sidecar Job Object và `SessionActor` là code mồ côi (mục 7).
+- Mốc `T_gate ≤ 225 ms` chưa có số đo. Commit `2772cf35` thêm bộ đo bốn mốc mỗi lượt thoại (`liva-native-core/src/webrtc/pipeline.rs#TurnMilestone::fire`), nhưng chưa có kết quả đo được ghi lại.
+
+## Liên quan
+
+- [liva-storage](./02-liva-storage.md) — SQLite, sqlite-vec, `FactTrie`, DbActor
+- [liva-llm](./03-liva-llm.md) — actor và hàng đợi ưu tiên
+- [liva-core-types](./04-liva-core-types.md) — kiểu dùng chung, `CommandPrincipal`
+- [liva-cua](./05-liva-cua.md) — tự động hoá desktop
+- [liva-desktop/src-tauri](./07-liva-desktop-src-tauri.md) — vỏ Tauri, Stronghold
+- [Giao thức IPC](../01-kien-truc/04-giao-thuc-ipc-tauri-v2.md) — hình dạng lệnh và phản hồi
+- [Kiến trúc bộ nhớ đa tầng](../01-kien-truc/03-kien-truc-bo-nho-da-tang.md) — bảng, mã hoá, RAG
+- [Cấu hình và biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) — danh mục `LIVA_*`

@@ -1,70 +1,113 @@
 ---
-title: "Tài liệu Kỹ thuật Crate: liva-tools"
-updated: 2026-11-01
-commit: eadb605b
+title: "Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
   - crates/liva-tools/Cargo.toml
   - crates/liva-tools/src/main.rs
+  - liva-native-core/Cargo.toml
 ---
 
-# Tài liệu Kỹ thuật Crate: liva-tools
+# Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá
 
-## 1. Tổng quan và Mục đích Hợp nhất
+`crates/liva-tools` build ra một binary `liva-tools` gom các lệnh thăm dò, đo hiệu năng, kiểm tra môi trường và đánh giá của lõi vào một CLI dùng `clap`. Tài liệu này liệt kê đúng các lệnh có trong `crates/liva-tools/src/main.rs` tại commit `2772cf35` và nói rõ mỗi lệnh thực sự kiểm cái gì. Lưu ý: `liva-tools` không thay thế hết các binary cũ trong `liva-native-core/src/bin/` (xem mục 4).
 
-Trước đây, LIVA tồn tại 26 tệp nhị phân con rải rác (`src/bin/*.rs`) để phục vụ việc thăm dò từng tính năng đơn lẻ (như `db_probe`, `voice_bench`, `llm_bench`, `wake_benchmark`). Việc phân mảnh này làm tăng thời gian biên dịch mã nguồn và khó khăn trong việc bảo trì công cụ kiểm thử.
+## 1. Cách chạy
 
-Crate `crates/liva-tools` ra đời nhằm **hợp nhất toàn bộ tiện ích chẩn đoán, đo lường hiệu năng và kiểm tra sức khỏe hệ thống** vào một tệp thực thi duy nhất (`liva-tools`) được phân cấp lệnh rõ ràng bằng thư viện `clap`.
-
----
-
-## 2. Các Nhóm Lệnh Chính
-
-Cấu trúc lệnh của `liva-tools` được chia thành 4 nhóm nghiệp vụ chính:
-
-```
-liva-tools [COMMAND]
-├── doctor        # Bác sĩ hệ thống: kiểm định môi trường, phần cứng, models
-├── probe         # Thăm dò chẩn đoán từng thành phần con
-│   ├── db        # Kiểm tra SQLite WAL, tính toàn vẹn 20 bảng và FFI
-│   ├── onnx      # Kiểm tra tensor contract của các mô hình ONNX
-│   ├── wakeword  # Thử nghiệm kích hoạt từ khóa đánh thức
-│   ├── gtcrn     # Đo độ suy giảm tạp âm của bộ lọc âm thanh
-│   ├── stt       # Nhận dạng chuỗi âm thanh streaming
-│   ├── tts       # Tổng hợp âm thanh mẫu và trích xuất viseme
-│   ├── router    # Phân loại định tuyến câu lệnh RouteLLM
-│   └── os        # Kiểm tra thông tin hệ điều hành, âm lượng loa/mic
-├── bench         # Bộ benchmark định lượng độ trễ và thông lượng
-└── eval          # Đánh giá độ chính xác gọi công cụ và ghi nhớ tri thức
-```
-
----
-
-## 3. Hướng dẫn Sử dụng Chi tiết
-
-### 3.1. Chạy Bác sĩ Hệ thống (`doctor`)
-Kiểm tra tổng thể xem máy tính đã đáp ứng đủ điều kiện phần cứng và có đầy đủ các tệp mô hình hay chưa:
 ```powershell
-cargo run -p liva-tools -- doctor
+cargo run -p liva-tools -- <lệnh> [tham số]
+cargo run -p liva-tools -- --help
 ```
-Lệnh này xác minh:
-- Trạng thái trình điều khiển NVIDIA CUDA và dung lượng VRAM khả dụng.
-- Sự hiện diện và tính hợp lệ SHA-256 của các mô hình trong thư mục `models/`.
-- Quyền truy cập cơ sở dữ liệu và thư mục tạm.
 
-### 3.2. Thăm dò Cơ sở Dữ liệu (`probe db`)
-Kiểm tra tính toàn vẹn của tệp cơ sở dữ liệu SQLite, kích thước nhật ký WAL và bảng ảo `sqlite-vec`:
-```powershell
-cargo run -p liva-tools -- probe db
-```
-Kết quả hiển thị thông số: số lượng bản ghi trong từng bảng, kích thước tệp đĩa, và trạng thái nạp bảng ảo vector `vec_idx`.
+Crate là thành viên workspace và phụ thuộc trực tiếp `liva-native-core`, `liva-storage`, `liva-llm`, `ort`, `clap 4.5` (`crates/liva-tools/Cargo.toml:8-21`). Log theo `RUST_LOG`, mặc định `info` (`crates/liva-tools/src/main.rs#main`).
 
-### 3.3. Đo kiểm Hiệu năng Tổng thể (`bench`)
-Đo đạc độ trễ và thông lượng thực tế trên phần cứng hiện tại:
-```powershell
-cargo run -p liva-tools -- bench
+## 2. Cây lệnh
+
+Bốn nhóm lệnh cấp một (`crates/liva-tools/src/main.rs#Commands`):
+
 ```
-Bao gồm:
-- **Độ trễ phản hồi âm thanh**: Đo đạc độ trễ chuyển đổi âm thanh của chuỗi AEC $\to$ GTCRN $\to$ Silero VAD $\to$ Smart Turn.
-- **Độ trễ suy luận LLM**: Đo thời gian sinh token đầu tiên (TTFT - Time To First Token) và tốc độ sinh (tokens/giây).
-- **Thông lượng ghi SQLite**: Đo số thao tác ghi hoàn tất mỗi giây thông qua `DbActor`.
+liva-tools
+├── probe                 thăm dò từng thành phần            (ProbeTarget)
+│   ├── db                PRAGMA journal_mode + SELECT 1 + 1
+│   ├── onnx --model      in tensor vào/ra của một file ONNX
+│   ├── wakeword          chấm điểm wake-word trên WAV hoặc âm câm
+│   ├── gtcrn             khử ồn GTCRN, so RMS trước/sau
+│   ├── stt               Parakeet tiếng Việt trên một đoạn WAV
+│   ├── tts               khởi tạo thiết bị phát TTS
+│   ├── router            phân loại độ khó câu lệnh (heuristic)
+│   ├── os                status | memory | uptime
+│   └── vision            chụp khung giả lập + tự so sánh vùng
+├── bench [đích]          đo độ trễ/thông lượng                (BenchTarget)
+│   └── ttft | wer | rag | fact_trie | voice | wakeword | router
+├── doctor                kiểm tra trước khi chạy (5 mục)       (DoctorArgs)
+└── eval [đích]           đánh giá                              (EvalTarget)
+    └── tool_calling | recall | retrieval | stress | vietnamese
+```
+
+## 3. Chi tiết từng nhóm
+
+### 3.1. `probe`
+
+Định nghĩa ở `crates/liva-tools/src/main.rs#ProbeTarget`, xử lý ở `crates/liva-tools/src/main.rs#run_probe`.
+
+| Lệnh | Thực sự làm gì |
+|---|---|
+| `probe db [--path]` | Mở pool SQLite (không có `--path` thì dùng pool **in-memory**), in `journal_mode`, chạy `SELECT 1 + 1`. Không đếm bảng, không đo WAL, không kiểm `sqlite-vec`. |
+| `probe onnx --model <file>` | Nạp file bằng `ort` và in tên + kiểu của từng input/output. |
+| `probe wakeword [--model] [--clip]` | Mặc định tìm `models/hey_liva_v3.onnx`; thiếu file thì in "simulation mode" và thoát. |
+| `probe gtcrn [--clip] [--out]` | Chạy `GtcrnDenoiser` trên WAV hoặc sóng sin tổng hợp, in RMS vào/ra và thời gian. |
+| `probe stt [--model] [--vocab] [--clip]` | Nạp `models/parakeet_vi.onnx` + `parakeet_vi_vocab.json` và gọi `transcribe` trên cả đoạn âm thanh (không streaming). Thiếu model thì chỉ khởi tạo `SttManager` giả. |
+| `probe tts [--text] [--out]` | Chỉ khởi tạo `TtsAudioPlayer`; **không** tổng hợp giọng và không ghi file. |
+| `probe router [--prompt]` | Gọi `phan_loai_do_kho` không kèm embedder, nên chỉ chạy tầng cắt ngắn và tầng heuristic (`liva-native-core/src/agent/graph/complexity.rs#phan_loai_do_kho_with_embedder`). |
+| `probe os [--action]` | `status` (uptime, RAM tổng/trống), `memory` (working set, commit), `uptime` (`crates/liva-tools/src/main.rs#OsProbeAction`). Không đọc âm lượng. |
+| `probe vision [-w] [--height]` | Chụp từ `MockScreenCapturer` rồi so một vùng với chính nó; không chụp màn hình thật. |
+
+### 3.2. `bench`
+
+`bench` không kèm đích chạy lần lượt `ttft`, `rag`, `fact_trie`, `voice`, `wakeword`, `router` (`crates/liva-tools/src/main.rs#run_bench`); `wer` chỉ chạy khi gọi riêng. Xử lý ở `crates/liva-tools/src/main.rs#execute_bench_target`.
+
+| Đích | Ghi chú |
+|---|---|
+| `ttft [--live] [--iterations] [--out-jsonl]` | Không có `--live`, hoặc không tìm thấy router GGUF đã cấu hình, thì chạy chế độ dry-run qua hàng đợi actor, **không** đo model thật. Có `--live` thì đọc `LIVA_LLM_N_CTX` (mặc định 4096) và `LIVA_LLM_N_GPU_LAYERS` (mặc định 0 trong lệnh này). |
+| `wer [--corpus-dir]` | Word Error Rate trên thư mục dữ liệu nhận dạng giọng nói. |
+| `rag` | Độ trễ truy xuất trên đồ thị CSR tổng hợp 500 nút dựng trong bộ nhớ, không phải DB thật. |
+| `fact_trie` | Độ trễ tra tiền tố của `liva_storage::FactTrie`. |
+| `voice [--rounds]` | Dựng AEC3, khử ồn, VAD và turn gate từ `models/nemotron-asr` + biến môi trường, đẩy âm thanh tổng hợp qua. |
+| `wakeword`, `router` | Thông lượng/độ trễ của wake detector và cổng phân loại độ khó (heuristic, không embedder). |
+
+Không có benchmark ghi SQLite qua `DbActor`.
+
+### 3.3. `doctor`
+
+`crates/liva-tools/src/main.rs#run_doctor` chạy đúng năm mục:
+
+1. RAM trống ≥ `--min-ram-gb` (mặc định 4.0); đây là mục duy nhất làm lệnh thoát lỗi.
+2. Tạo pool SQLite in-memory và chạy `SELECT 1`.
+3. Mã hoá rồi giải mã một chuỗi bằng `EncryptionEngine` (AES-256-GCM) với khoá thử cố định.
+4. Router GGUF theo `data/liva-config.json` có tồn tại không, cộng ba file phụ `parakeet_vi.onnx`, `silero_vad_v6.onnx`, `smart_turn_v3.2_cpu.onnx` trong `models/` hoặc thư mục model dự phòng. Chỉ kiểm sự tồn tại, không băm SHA-256.
+5. Tìm `llama-server` trong thư mục hiện tại và `PATH`.
+
+Không kiểm CUDA/VRAM. Cờ `--check-models` được khai báo nhưng không được đọc ở đâu (`crates/liva-tools/src/main.rs#DoctorArgs`). Để kiểm model theo manifest, dùng `npm run doctor` (xem [tài liệu mô hình AI](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)).
+
+### 3.4. `eval`
+
+`eval` không kèm đích chạy `recall`, `retrieval`, `stress`, `tool_calling`, `vietnamese` (`crates/liva-tools/src/main.rs#run_eval`). Các đích nhận tham số riêng: `tool_calling --dataset`, `recall --suite` (alias `liva`), `retrieval --queries`, `stress --rounds`, `vietnamese --out-markdown` (alias `vi`) (`crates/liva-tools/src/main.rs#EvalTarget`).
+
+## 4. Quan hệ với `liva-native-core/src/bin/`
+
+Thư mục `liva-native-core/src/bin/` vẫn còn 26 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_benchmark.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo ba `[[bin]]` — `liva-native-core`, `ttft_bench`, `wer_bench` (`liva-native-core/Cargo.toml:125-135`) — 24 file còn lại **không được build**. **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
+
+## 5. Hạn chế đã biết
+
+- `npm run wake:benchmark` gọi `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`) nhưng bin này không được khai báo, nên lệnh không chạy được.
+- `probe wakeword` mặc định tìm `models/hey_liva_v3.onnx`, file không có trong `data/models-manifest.json` (manifest dùng `models/wake_liva_en_v3.onnx`), nên mặc định lệnh rơi vào "simulation mode".
+- `probe tts` và `probe vision` chỉ kiểm khởi tạo/đường mã, không kiểm đầu ra thật.
+- `bench ttft` mặc định là dry-run; kết quả không phản ánh tốc độ model nếu thiếu `--live`.
+- Crate không có test riêng trong CI; các test parse CLI và `test_doctor_execution` nằm trong `crates/liva-tools/src/main.rs` và chỉ chạy khi gọi `cargo test -p liva-tools`.
+
+## Liên quan
+
+- [01-liva-native-core.md](01-liva-native-core.md) — các module lõi mà CLI gọi vào
+- [../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) — `npm run doctor` và manifest model
+- [../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md](../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) — các bộ test và job CI

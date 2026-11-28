@@ -1,83 +1,147 @@
 ---
-title: "Hướng dẫn Môi trường Phát triển và Debug"
-updated: 2026-11-01
-commit: eadb605b
+title: "Hướng dẫn môi trường phát triển và debug"
+updated: 2026-11-28
+commit: 2772cf35
 status: living
 covers:
-  - .cargo/config.toml
   - package.json
+  - scripts/models.mjs
+  - data/models-manifest.json
+  - scripts/start_all.ps1
+  - liva-desktop/src-tauri/tauri.conf.json
+  - liva-native-core/Cargo.toml
+  - liva-native-core/src/preflight.rs
+  - crates/liva-tools/src/main.rs
 ---
 
-# Hướng dẫn Môi trường Phát triển và Debug
+# Hướng dẫn môi trường phát triển và debug
 
-## 1. Yêu cầu Tiên quyết (Prerequisites)
+Tài liệu này dành cho người dựng môi trường phát triển LIVA: công cụ cần cài, thứ tự lệnh khởi tạo, cách chạy toàn bộ ứng dụng ở chế độ dev, cách kiểm tra máy và cách đọc log. Đường chạy dev đầy đủ (`npm run dev`) hiện chỉ có trên Windows vì nó gọi PowerShell; lõi Rust và giao diện vẫn build được riêng trên hệ điều hành khác.
 
-Để xây dựng và phát triển LIVA trên máy trạm Windows, cần cài đặt các công cụ sau:
+## 1. Công cụ cần cài
 
-- **Hệ điều hành**: Windows 10/11 64-bit (Build 19045 trở lên).
-- **Bộ công cụ Rust**: Phiên bản Rust `1.85+` (cài đặt qua `rustup-init.exe`), bổ sung thành phần `rustfmt` và `clippy`.
-- **Node.js**: Phiên bản Node.js `v20 LTS` trở lên kèm `npm 10+`.
-- **Visual Studio 2022 C++ Build Tools**:
-  - Gói tải "Desktop development with C++".
-  - Bộ biên dịch MSVC v143 (x64/x86).
-  - Windows 10/11 SDK.
-  - LLVM / Clang (cho linker `lld-link` được cấu hình trong `.cargo/config.toml`).
-- **Phần cứng GPU (Tùy chọn)**: Card đồ họa NVIDIA tối thiểu 6GB VRAM, cài đặt Driver NVIDIA bản 550+ và CUDA Toolkit 12.x.
+| Công cụ | Yêu cầu | Nguồn trong repo |
+|---|---|---|
+| Rust | Kênh `stable`, tối thiểu 1.88. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ví dụ `liva-native-core/src/paths.rs#data_dir`), cú pháp này ổn định từ Rust 1.88. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:27-30` |
+| Node.js | Từ 20 trở lên theo trường `engines.node` của `package.json` gốc; CI dùng 22 | `.github/workflows/test.yml:21-24` |
+| LLVM/Clang | Cần `libclang` để sinh binding khi biên dịch llama.cpp; đặt `LIBCLANG_PATH` trỏ vào thư mục `bin` của LLVM. CI cài bằng `choco install llvm` | `.github/workflows/test.yml:141`, `.github/workflows/test.yml:161-162` |
+| CMake | Llama.cpp được biên dịch từ mã C++ qua crate `cmake` | (khai báo trong `Cargo.lock`, gói `cmake`) |
+| Bộ biên dịch C++ | Trên Windows: MSVC (Visual Studio Build Tools, workload "Desktop development with C++") cho target `x86_64-pc-windows-msvc` | — |
+| `espeak-ng` | Trên `PATH` hoặc trỏ bằng `LIVA_ESPEAK_PATH`; TTS Piper/VieNeu dùng nó để chuyển chữ thành âm vị | `liva-native-core/src/tts/espeak.rs#resolve_espeak` |
+| `ffmpeg` | Trên `PATH`; chỉ cần cho tin nhắn thoại Telegram | `liva-native-core/src/telegram.rs#process_voice_message` |
+| CUDA Toolkit 12.x (tuỳ chọn) | Chỉ cho bản `--features cuda`; bản CPU không cần | `scripts/stage-cuda-redist.mjs#DLL` |
 
----
+Không có cấu hình linker riêng: `.cargo/config.toml` chỉ có một khối `[build]` rỗng kèm chú thích. Yêu cầu tối thiểu về phiên bản Windows, dung lượng VRAM hay phiên bản driver NVIDIA chưa được đo và không có trong code.
 
-## 2. Quy trình Cài đặt và Khởi động Môi trường
+## 2. Khởi tạo lần đầu
 
-Thực hiện các bước thiết lập theo thứ tự:
+Chạy ở gốc repo, theo thứ tự:
 
 ```powershell
-# 1. Cài đặt các gói phụ thuộc JavaScript/TypeScript
+# 1. Cài phụ thuộc JavaScript cho mọi workspace npm
 npm install
 
-# 2. Tải về các mô hình ONNX cơ sở (VAD, GTCRN, Embedder)
+# 2. Tải bộ model tối thiểu (profile "minimal")
 npm run setup:models
 
-# 3. Kiểm tra tính sẵn sàng của môi trường và phần cứng
+# 3. Kiểm tra file model trên đĩa
 npm run doctor
 
-# 4. Biên dịch giao diện người dùng
+# 4. Build giao diện liva-ui
 npm run build:ui
 ```
 
----
+`npm run setup` (script `setup` trong `package.json` gốc) gộp bước 1 và 4.
 
-## 3. Nguyên tắc Biên dịch Tuần tự và Giới hạn Tài nguyên
+**Bước 2 tải nhiều hơn VAD/GTCRN/embedding.** `setup:models` gọi `scripts/models.mjs#fetchModels` với profile `minimal` (`scripts/models.mjs#locTheoProfile`). Danh sách file nằm ở `data/models-manifest.json`, mục có `"profile": "minimal"` (`data/models-manifest.json:157`): LLM chat gemma-4-E4B (GGUF), STT Nemotron, TTS Piper tiếng Việt, embedding cho bộ nhớ dài hạn, Silero VAD và GTCRN. Cộng trường `bytes` của các mục đó được khoảng 5,2 GiB (đếm từ manifest ngày 28/11/2026, không phải đo thời gian tải). Tuỳ chọn hay dùng:
 
-Để bảo vệ sự ổn định của máy tính phát triển và ngăn ngừa hiện tượng cạn RAM hoặc phình tệp PDB debug:
-1. **Biên dịch tuần tự (Sequential Execution Only)**: Tuyệt đối không chạy đồng thời nhiều lệnh `cargo check`, `cargo build` hoặc `cargo test` cùng lúc trong các terminal khác nhau.
-2. **Khống chế tài nguyên bằng cờ `-j 2`**: Luôn thêm cờ `-j 2` khi thực hiện các lệnh cargo để giới hạn tối đa 2 luồng biên dịch:
-   ```powershell
-   cargo check --workspace -j 2
-   cargo test --workspace -j 2 -- --test-threads 2
-   ```
-3. **Cấu hình Linker nhanh trong `.cargo/config.toml`**: Dự án đã cấu hình cờ `-C link-arg=-fuse-ld=lld` trên nền tảng MSVC để rút ngắn thời gian liên kết thư viện từ hàng phút xuống còn vài giây.
+| Lệnh | Tác dụng |
+|---|---|
+| `npm run setup:models -- --profile full` | Tải thêm các nhóm tuỳ chọn (vision, VieNeu, wake word, Parakeet…) |
+| `npm run setup:models -- --only stt,rag` | Chỉ tải các nhóm được nêu |
+| `npm run setup:models -- --llm-dir <thư mục>` | Đặt thư mục chứa GGUF; mặc định là `ai.localModelsDir` trong `data/liva-config.json`, nếu không có thì `models/llm` |
+| `npm run setup:models -- --dry-run` | Chỉ in danh sách sẽ tải |
 
----
+**Bước 3 chỉ kiểm file model.** `scripts/models.mjs#doctor` so từng file trong manifest với đĩa, in trạng thái theo nhóm năng lực và thoát 1 khi thiếu model bắt buộc. Nó không kiểm phần cứng, CUDA hay công cụ ngoài; việc đó thuộc `--preflight` ở mục 4.
 
-## 4. Kỹ thuật Debug và Ghi vết Hệ thống (Tracing & Logging)
+## 3. Chạy ở chế độ phát triển
 
-LIVA sử dụng thư viện `tracing` và `tracing-subscriber` của Rust để ghi nhật ký có cấu trúc:
+### 3.1. Toàn bộ ứng dụng — `npm run dev` (Windows)
 
-### 4.1. Bật Log Chi tiết qua Biến Môi trường
-Trước khi khởi chạy tiến trình, đặt mức chi tiết mong muốn qua PowerShell:
+`npm run dev` (script `dev` trong `package.json` gốc) chạy `scripts/start_all.ps1` qua PowerShell. Script này:
+
+1. Giải phóng cổng 5173 nếu đang bị một tiến trình dev của chính repo giữ; gặp tiến trình lạ thì dừng và báo lỗi.
+2. Khởi động liva-ui (`npm run dev` trong `liva-ui/`, Vite cổng 5173) và chờ cổng mở (`scripts/start_all.ps1:183-194`).
+3. Chạy `npx tauri dev --no-dev-server` trong `liva-desktop/`, thêm `--features cuda` khi tìm thấy `nvcc` hoặc khi `LIVA_DEV_CUDA=1`; `LIVA_DEV_CUDA=0` hoặc tham số `-NoCuda` thì tắt (`scripts/start_all.ps1:218-230`).
+
+`scripts/start_all.ps1 -CheckOnly` chỉ in báo cáo: chạy `--preflight` trên binary đã build (ưu tiên bản release) rồi chạy `npm run doctor`, không khởi động gì (`scripts/start_all.ps1:95-135`).
+
+### 3.2. Chỉ vỏ Tauri
+
+`liva-desktop/src-tauri/tauri.conf.json` khai báo `devUrl` là `http://localhost:5173` và không có `beforeDevCommand` (`liva-desktop/src-tauri/tauri.conf.json:7-9`). Vì vậy `npx tauri dev` chạy trực tiếp trong `liva-desktop/` sẽ không tự bật giao diện: phải chạy `npm run dev -w liva-ui` trước ở một terminal khác.
+
+### 3.3. Chỉ lõi Rust (không giao diện)
+
 ```powershell
-# Bật log cấp độ DEBUG cho toàn bộ các crate nội bộ LIVA
-$env:RUST_LOG = "info,liva_native_core=debug,liva_storage=debug,liva_llm=debug,liva_cua=debug"
-
-# Khởi chạy native core độc lập để xem luồng log trực tiếp
-cargo run -p liva-native-core
+cargo run -p liva-native-core --bin liva-native-core -j 2
 ```
 
-### 4.2. Debug Giao diện Tauri và IPC Channels
-- Khi chạy ứng dụng ở chế độ phát triển:
-  ```powershell
-  cd liva-desktop
-  npx tauri dev
-  ```
-- Nhấn phím `F12` hoặc nhấp chuột phải vào cửa sổ ứng dụng chọn **Inspect Element** để mở bộ công cụ DevTools của Microsoft Edge WebView2.
-- Tab **Console** sẽ hiển thị chi tiết các sự kiện streaming `ipc-stream:*`, trạng thái kết nối `TauriAdapter` và dữ liệu viseme 3D avatar.
+Phải ghi `--bin` vì gói `liva-native-core` có ba binary (`liva-native-core`, `ttft_bench`, `wer_bench`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:125-135`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`).
+
+## 4. Kiểm tra máy
+
+| Lệnh | Kiểm cái gì | Mã thoát |
+|---|---|---|
+| `npm run doctor` | File model trên đĩa so với manifest (`scripts/models.mjs#doctor`) | 1 khi thiếu model bắt buộc |
+| `cargo run -p liva-native-core --bin liva-native-core -- --preflight` | Môi trường chạy: profile build, CUDA/GPU, `espeak-ng`, `ffmpeg`, `vec0` của sqlite-vec, khoá mã hoá có phải khoá mặc định hay không (`liva-native-core/src/preflight.rs#chay`) | Luôn 0 — chỉ báo cáo |
+| `cargo run -p liva-tools -- doctor` | RAM trống (ngưỡng mặc định `--min-ram-gb 4.0`), mở một DB **trong bộ nhớ**, mã hoá thử bằng một khoá thử, tìm file GGUF router (`crates/liva-tools/src/main.rs#run_doctor`, `crates/liva-tools/src/main.rs#DoctorArgs`). Không đụng DB hay khoá thật của người dùng | Khác 0 chỉ khi RAM trống dưới ngưỡng |
+
+**[OK]** `--preflight` có trong mọi bản build của lõi và được xử lý ngay đầu `main`, trước khi dựng runtime Tokio hay mở DB (`liva-native-core/src/main.rs:35-40`).
+
+## 5. Quy tắc biên dịch
+
+Quy tắc dự án trong `AGENTS.md` (mục "RAM Guardrails"):
+
+1. Chạy `cargo check` / `cargo build` / `cargo test` tuần tự, không chạy song song nhiều lệnh ở nhiều terminal.
+2. Luôn thêm `-j 2`, và `-- --test-threads 2` khi chạy test. CI cũng dùng đúng các cờ này (`.github/workflows/test.yml:126`, `.github/workflows/test.yml:182`).
+
+```powershell
+cargo check --workspace -j 2
+cargo test -p liva-native-core -j 2 -- --test-threads 2
+```
+
+Lần build đầu rất lâu vì llama.cpp được biên dịch từ mã nguồn C++.
+
+## 6. Log và debug
+
+### 6.1. Log của lõi Rust
+
+Lõi và vỏ Tauri dùng `tracing` + `tracing-subscriber`. Bộ lọc đọc từ `RUST_LOG`; để trống hoặc sai cú pháp thì dùng `info` (`liva-native-core/src/lib.rs#tracing_env_filter`). Lõi standalone ghi log ra stderr để không lẫn với IPC trên stdout.
+
+```powershell
+$env:RUST_LOG = "info,liva_native_core=debug,liva_storage=debug,liva_llm=debug,liva_cua=debug"
+cargo run -p liva-native-core --bin liva-native-core 2> core.log
+```
+
+### 6.2. DevTools của giao diện
+
+Ở bản debug (`tauri dev`), mở DevTools của WebView bằng chuột phải → Inspect. Tab Console hiện log của `liva-ui/src/utils/logger.ts#logger`, mỗi dòng có tiền tố `[LIVA][<MỨC>]`:
+
+- Từng chunk của sự kiện `ipc-stream:<reqId>` được ghi ở mức debug (`liva-ui/src/composables/useGateway.ts:481`), nên chỉ thấy khi bật mức Verbose trong Console.
+- `TauriAdapter` chỉ ghi log khi một lệnh lỗi hoặc không khả dụng (`liva-ui/src/platform/TauriAdapter.ts:17`).
+- Không có log cho dữ liệu viseme của avatar.
+
+## 7. Hạn chế đã biết
+
+- **[THIẾU]** `npm run test:e2e` gọi `scripts/e2e-test-suite.mjs`, script này vẫn quay số tới gateway WebSocket đã bị xoá ở `f041c08` (`scripts/e2e-test-suite.mjs:94`). Kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`, chạy `scripts/e2e-gateway-ci.mjs` qua stdin.
+- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có ba `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:125-135`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
+- **[MỘT PHẦN]** `npm run dev` và `scripts/start_all.ps1` chỉ chạy được trên Windows (PowerShell, `npm.cmd`, `Get-NetTCPConnection`). Trên hệ điều hành khác phải chạy liva-ui và `tauri dev` bằng tay như mục 3.2.
+
+## Liên quan
+
+- [01-cau-hinh-va-bien-moi-truong.md](./01-cau-hinh-va-bien-moi-truong.md) — biến môi trường `LIVA_*` mà lõi đọc
+- [02-mo-hinh-ai-va-tai-nguyen.md](./02-mo-hinh-ai-va-tai-nguyen.md) — chi tiết model và manifest
+- [04-kiem-thu-va-ci.md](./04-kiem-thu-va-ci.md) — lệnh kiểm thử và các job CI
+- [05-sao-luu-va-xu-ly-su-co.md](./05-sao-luu-va-xu-ly-su-co.md) — sao lưu dữ liệu và xử lý sự cố
+- [../02-crates/06-liva-tools.md](../02-crates/06-liva-tools.md) — CLI `liva-tools` (probe, bench, doctor, eval)
+- [../README.md](../README.md) — quy ước tài liệu

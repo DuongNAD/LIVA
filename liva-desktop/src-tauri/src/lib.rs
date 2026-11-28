@@ -689,6 +689,24 @@ async fn native_ipc_call_stream(
     .await
 }
 
+/// Dựng [`liva_native_core::boot::Boot`] cho vỏ Tauri.
+///
+/// `build_app_state()` gọi `tokio::spawn` (actor LLM, `boot.rs`), mà `run()`
+/// chạy trên luồng chính của một `fn main()` thường — NGOÀI mọi runtime Tokio.
+/// Gọi thẳng thì app panic ngay lúc khởi động:
+///
+///   boot.rs:348: there is no reactor running, must be called from the
+///   context of a Tokio 1.x runtime
+///
+/// Lõi không gặp vì nó nằm trong `#[tokio::main]`. Cùng cách với closure
+/// `.setup()` bên dưới: vào ngữ cảnh runtime của Tauri trong lúc dựng. Guard
+/// chỉ cần sống tới lúc `tokio::spawn` trả về; task đã spawn chạy trên worker
+/// của runtime đó. Test: `tests/boot_ngoai_runtime.rs`.
+pub fn build_boot() -> Result<liva_native_core::boot::Boot, liva_native_core::boot::BootError> {
+    let _rt_guard = tauri::async_runtime::handle().inner().enter();
+    liva_native_core::boot::build_app_state()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Without a subscriber every tracing::info!/error! from liva-native-core
@@ -706,8 +724,7 @@ pub fn run() {
     // Trước đây khối này là ~155 dòng chép gần nguyên từ
     // liva-native-core/src/main.rs, và hai bản sao đã trôi lệch — xem bảng ở
     // đầu `liva-native-core/src/boot.rs`.
-    let boot = liva_native_core::boot::build_app_state()
-        .unwrap_or_else(|e| die_tauri_boot(&e.context, e.detail));
+    let boot = build_boot().unwrap_or_else(|e| die_tauri_boot(&e.context, e.detail));
     let liva_native_core::boot::Boot {
         state,
         escrow_hex,

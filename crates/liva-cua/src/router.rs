@@ -1028,6 +1028,8 @@ impl TargetResolver {
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = hwnd;
         // Arithmetic fallback based on caption and standard frame insets
         crate::security::compute_client_rect(window_bounds)
     }

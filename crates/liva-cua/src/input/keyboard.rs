@@ -1,10 +1,10 @@
 //! Keyboard actuation controller.
 
-use crate::input::{
-    force_foreground_attached, validate_window_and_uipi, would_be_silently_dropped,
-    ActuationResult, InputEventKind,
-};
+#[cfg(windows)]
+use crate::input::{force_foreground_attached, would_be_silently_dropped, InputEventKind};
+use crate::input::{validate_window_and_uipi, ActuationResult};
 use crate::types::{CuaDeliveryMode, CuaError};
+#[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]

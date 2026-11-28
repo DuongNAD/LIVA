@@ -1,7 +1,10 @@
 //! Mouse actuation controller.
 
-use crate::input::{force_foreground_attached, validate_window_and_uipi, ActuationResult};
+#[cfg(windows)]
+use crate::input::force_foreground_attached;
+use crate::input::{validate_window_and_uipi, ActuationResult};
 use crate::types::{CuaDeliveryMode, CuaError, MouseButton};
+#[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -90,6 +93,7 @@ impl MouseController {
         let start = std::time::Instant::now();
         validate_window_and_uipi(target_hwnd)?;
 
+        #[cfg(windows)]
         let num_steps = steps.max(1);
 
         #[cfg(windows)]

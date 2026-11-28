@@ -7,6 +7,7 @@
 
 use crate::types::CuaError;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 #[cfg(windows)]
@@ -67,6 +68,7 @@ impl IntegrityLevel {
 }
 
 /// Cached integrity level of the current running LIVA agent process.
+#[cfg(windows)]
 static AGENT_INTEGRITY: OnceLock<IntegrityLevel> = OnceLock::new();
 
 /// Retrieves the IntegrityLevel of the current process.
@@ -248,6 +250,7 @@ pub fn check_uipi_restriction(target_hwnd: u64) -> Result<UipiVerdict, CuaError>
 
     #[cfg(not(windows))]
     {
+        let _ = target_hwnd;
         Ok(UipiVerdict {
             is_blocked: false,
             target_pid: 0,

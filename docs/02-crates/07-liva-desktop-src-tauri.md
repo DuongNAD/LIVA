@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-11-28
-commit: 2772cf35
+commit: 0159a086
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -14,14 +14,14 @@ covers:
 
 # Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2
 
-`liva-desktop/src-tauri` là vỏ desktop của LIVA, dựng trên Tauri v2. Vỏ nhúng `liva-native-core` **trong cùng tiến trình**: không mở cổng mạng nào để nói chuyện với lõi, mọi lệnh đi qua IPC của Tauri rồi gọi thẳng `handle_command_as`. Tài liệu mô tả cửa sổ, quyền theo từng cửa sổ, các lệnh Tauri và cơ chế click xuyên qua của widget tại commit `2772cf35`.
+`liva-desktop/src-tauri` là vỏ desktop của LIVA, dựng trên Tauri v2. Vỏ nhúng `liva-native-core` **trong cùng tiến trình**: không mở cổng mạng nào để nói chuyện với lõi, mọi lệnh đi qua IPC của Tauri rồi gọi thẳng `handle_command_as`. Tài liệu mô tả cửa sổ, quyền theo từng cửa sổ, các lệnh Tauri và cơ chế click xuyên qua của widget tại commit `0159a086`.
 
 ## 1. Khởi động
 
 `liva-desktop/src-tauri/src/lib.rs#run` làm theo thứ tự:
 
-1. Dựng `AppState` bằng đường dùng chung với binary độc lập (`liva-native-core/src/boot.rs#build_app_state`).
-2. Đăng ký state (`InteractiveZones`, `EcoModeState`, khoá vault, `VoiceCoordinatorState`) và ba plugin `process`, `opener`, `dialog`. Plugin Stronghold của Tauri đã gỡ; vault dùng trực tiếp thư viện `tauri_plugin_stronghold::stronghold::Stronghold` (`liva-desktop/src-tauri/src/lib.rs:752-760`).
+1. Dựng `AppState` bằng đường dùng chung với binary độc lập (`liva-native-core/src/boot.rs#build_app_state`), gọi qua `liva-desktop/src-tauri/src/lib.rs#build_boot`. `build_boot` vào ngữ cảnh runtime của Tauri trước, vì `build_app_state` gọi `tokio::spawn` mà `run` chạy trên luồng chính của một `fn main()` thường. Gọi thẳng thì app panic lúc khởi động ("there is no reactor running"), như từ `f041c08` tới `0159a086`. Test hồi quy: `liva-desktop/src-tauri/tests/boot_ngoai_runtime.rs`.
+2. Đăng ký state (`InteractiveZones`, `EcoModeState`, khoá vault, `VoiceCoordinatorState`) và ba plugin `process`, `opener`, `dialog`. Plugin Stronghold của Tauri đã gỡ; vault dùng trực tiếp thư viện `tauri_plugin_stronghold::stronghold::Stronghold` (`liva-desktop/src-tauri/src/lib.rs:769-777`).
 3. Chọn bề mặt đầu tiên **trước** khi khởi động dịch vụ nền: thiếu model bắt buộc thì ẩn dashboard và mở cửa sổ `setup`, đủ thì mở dashboard (`liva-desktop/src-tauri/src/lib.rs#thieu_model_bat_buoc`, `liva-desktop/src-tauri/src/lib.rs#chon_be_mat_khoi_dong`).
 4. Chạy `spawn_background_services` trong ngữ cảnh runtime của Tauri (`liva-native-core/src/boot.rs#spawn_background_services`). Nếu đặt `LIVA_OPENAI_PORT`, bề mặt HTTP tương thích OpenAI cũng mở trong vỏ desktop vì danh sách dịch vụ là dùng chung.
 5. Khởi động luồng hit-test con trỏ cho widget (mục 4).
@@ -55,13 +55,13 @@ CSP (`liva-desktop/src-tauri/tauri.conf.json:51`): `default-src 'self'`; `connec
 Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng dụng bên dưới, trừ chỗ có avatar và nút. **[OK]**
 
 - Giao diện gửi danh sách hình chữ nhật tương tác qua `update_interactive_zones` (`liva-ui/src/composables/useWidgetWindow.ts`, `liva-desktop/src-tauri/src/lib.rs#update_interactive_zones`).
-- Một luồng nền thăm dò `cursor_position()` của cửa sổ widget, quy đổi theo `scale_factor`, hit-test bằng `liva-desktop/src-tauri/src/lib.rs#check_cursor_in_zones`, rồi gọi `set_ignore_cursor_events(!is_inside)` khi trạng thái đổi (`liva-desktop/src-tauri/src/lib.rs:835-920`). Không dùng hook `WH_MOUSE_LL`.
+- Một luồng nền thăm dò `cursor_position()` của cửa sổ widget, quy đổi theo `scale_factor`, hit-test bằng `liva-desktop/src-tauri/src/lib.rs#check_cursor_in_zones`, rồi gọi `set_ignore_cursor_events(!is_inside)` khi trạng thái đổi (`liva-desktop/src-tauri/src/lib.rs:852-937`). Không dùng hook `WH_MOUSE_LL`.
 - Chu kỳ thăm dò thích nghi theo khoảng cách tới vùng gần nhất: 30 ms (trong vùng hoặc cách dưới 50 px), 100 ms (dưới 200 px), 500 ms (xa hơn); ở Eco Mode lần lượt 100/300/1000 ms. Danh sách vùng rỗng thì cả cửa sổ cho click xuyên qua.
 - `toggle_ghost_mode` bật/tắt thủ công cùng cờ đó (`liva-desktop/src-tauri/src/lib.rs#toggle_ghost_mode`), được gọi từ `liva-ui/src/platform/TauriAdapter.ts`.
 
 ## 5. Lệnh Tauri
 
-14 lệnh đăng ký trong `invoke_handler` (`liva-desktop/src-tauri/src/lib.rs:934-949`):
+14 lệnh đăng ký trong `invoke_handler` (`liva-desktop/src-tauri/src/lib.rs:951-966`):
 
 | Nhóm | Lệnh | Hành vi | Trạng thái |
 |---|---|---|---|

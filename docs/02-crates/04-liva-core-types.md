@@ -2,6 +2,7 @@
 title: "Tài liệu Kỹ thuật Crate: liva-core-types"
 updated: 2026-11-01
 commit: eadb605b
+stale-ok: 3057d35c
 status: living
 covers:
   - crates/liva-core-types/Cargo.toml

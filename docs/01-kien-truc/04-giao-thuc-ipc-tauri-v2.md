@@ -2,6 +2,7 @@
 title: "Giao thức Giao tiếp Nội trình Tauri v2 IPC"
 updated: 2026-11-01
 commit: eadb605b
+stale-ok: 3057d35c
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs

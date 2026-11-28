@@ -2,6 +2,7 @@
 title: "Kiến trúc Bộ nhớ Đa tầng và Truy xuất Hỗn hợp (Hybrid RAG)"
 updated: 2026-11-01
 commit: eadb605b
+stale-ok: b2199abc
 status: living
 covers:
   - crates/liva-storage/src/lib.rs

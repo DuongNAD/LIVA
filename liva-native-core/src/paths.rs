@@ -180,6 +180,52 @@ pub fn models_dir_fallback() -> std::path::PathBuf {
     resource_write_root().join("models").join("llm")
 }
 
+/// Voice embedding Kokoro mặc định, tương đối so với gốc tài nguyên; cùng thư
+/// mục `models/` với `LIVA_TTS_MODEL_PATH` (`models/kokoro-v1.0.onnx`).
+pub const DEFAULT_TTS_VOICE_REL: &str = "models/af_heart.bin";
+
+/// Chọn đường dẫn voice embedding: biến môi trường (nếu không rỗng) ghi đè,
+/// không thì `models/af_heart.bin` dưới gốc tài nguyên, không phụ thuộc cwd.
+pub fn tts_voice_path_from(override_value: Option<&str>) -> std::path::PathBuf {
+    let rel = override_value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TTS_VOICE_REL);
+    let resolved = resolve_resource_path(rel);
+    if resolved.is_absolute() || resolved.exists() {
+        return resolved;
+    }
+    // Chưa có file: neo vào gốc dữ liệu thay vì để đường dẫn tương đối theo cwd.
+    resource_write_root().join(rel)
+}
+
+/// Đường dẫn voice embedding Kokoro đang hiệu lực (đọc `LIVA_TTS_VOICE_PATH`).
+pub fn tts_voice_path() -> std::path::PathBuf {
+    tts_voice_path_from(std::env::var("LIVA_TTS_VOICE_PATH").ok().as_deref())
+}
+
+#[cfg(test)]
+mod tts_voice_path_tests {
+    use super::*;
+
+    #[test]
+    fn mac_dinh_nam_duoi_models_va_khong_co_node_modules() {
+        let p = tts_voice_path_from(None);
+        let s = p.to_string_lossy().replace('\\', "/");
+        assert!(!s.contains("node_modules"), "{s}");
+        assert!(p.ends_with("models/af_heart.bin"), "{s}");
+    }
+
+    #[test]
+    fn bien_moi_truong_ghi_de_duoc() {
+        let abs = std::env::temp_dir().join("giong_tuy_chinh.bin");
+        let p = tts_voice_path_from(abs.to_str());
+        assert_eq!(p, abs);
+        // Chuỗi rỗng coi như không đặt.
+        assert_eq!(tts_voice_path_from(Some("  ")), tts_voice_path_from(None));
+    }
+}
+
 fn merge_json(base: &mut serde_json::Value, patch: &serde_json::Value) {
     match (base, patch) {
         (serde_json::Value::Object(base_map), serde_json::Value::Object(patch_map)) => {

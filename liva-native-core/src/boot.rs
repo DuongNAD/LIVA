@@ -286,10 +286,14 @@ pub fn build_app_state() -> Result<Boot, BootError> {
     };
     let stt_model_dir = env_path("LIVA_STT_MODEL_DIR", "models/nemotron-asr");
     let tts_model_path = env_path("LIVA_TTS_MODEL_PATH", "models/kokoro-v1.0.onnx");
-    let tts_voice_path = env_path(
-        "LIVA_TTS_VOICE_PATH",
-        "node_modules/kokoro-js/voices/af_heart.bin",
-    );
+    let tts_voice_path_buf = crate::paths::tts_voice_path();
+    if !tts_voice_path_buf.exists() {
+        tracing::warn!(
+            "Thiếu voice embedding Kokoro: đặt file giọng tại {} (hoặc đặt LIVA_TTS_VOICE_PATH). Kokoro sẽ không dùng được.",
+            tts_voice_path_buf.display()
+        );
+    }
+    let tts_voice_path = tts_voice_path_buf.to_string_lossy().into_owned();
 
     let stt_manager = stt::SttManager::new(&stt_model_dir);
     let shared_sink = sink.map(Arc::new);

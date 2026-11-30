@@ -1,6 +1,68 @@
 use liva_native_core::agent::graph::{DoKho, phan_loai_do_kho};
 use liva_native_core::llm::{ExpertSwapGovernor, LlamaRouterManager, ModelRole, SwapDecision};
+use std::sync::Mutex;
 use std::time::Duration;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Đặt hai biến môi trường, chạy `f`, rồi khôi phục giá trị cũ (tuần tự nhờ ENV_LOCK).
+fn with_env<R>(enable: Option<&str>, disable: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = [
+        "LIVA_ENABLE_EXPERT_AUTOSWAP",
+        "LIVA_DISABLE_EXPERT_AUTOSWAP",
+    ];
+    let old: Vec<Option<std::ffi::OsString>> = keys.iter().map(std::env::var_os).collect();
+    for (k, v) in keys.iter().zip([enable, disable]) {
+        // SAFETY: mọi test sửa biến môi trường này đều giữ ENV_LOCK.
+        unsafe {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    let r = f();
+    for (k, o) in keys.iter().zip(old) {
+        unsafe {
+            match o {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    r
+}
+
+#[test]
+fn test_default_governor_auto_swap_is_off_without_env() {
+    let on = with_env(None, None, || {
+        ExpertSwapGovernor::default().auto_swap_enabled
+    });
+    assert!(!on, "Mặc định phải TẮT khi chưa đo được (U14)");
+}
+
+#[test]
+fn test_default_governor_auto_swap_on_with_enable_env() {
+    for v in ["1", "true", "TRUE"] {
+        let on = with_env(Some(v), None, || {
+            ExpertSwapGovernor::default().auto_swap_enabled
+        });
+        assert!(on, "LIVA_ENABLE_EXPERT_AUTOSWAP={v} phải bật");
+    }
+    let on = with_env(Some("0"), None, || {
+        ExpertSwapGovernor::default().auto_swap_enabled
+    });
+    assert!(!on);
+}
+
+#[test]
+fn test_default_governor_disable_env_wins_over_enable() {
+    let on = with_env(Some("1"), Some("1"), || {
+        ExpertSwapGovernor::default().auto_swap_enabled
+    });
+    assert!(!on, "DISABLE phải thắng ENABLE");
+}
 
 #[test]
 fn test_governor_initial_state_is_router() {
@@ -139,6 +201,8 @@ fn test_complexity_heuristic_categorization_accuracy() {
 #[tokio::test]
 async fn test_llama_router_manager_maybe_auto_swap_execution() {
     let mut mgr = LlamaRouterManager::new(2048, 0).expect("create manager");
+    // Mặc định đã TẮT (U14a): test này kiểm tra nhánh đã bật nên bật tường minh.
+    mgr.set_auto_swap_enabled(true);
 
     let expert_path_opt = liva_native_core::configured_expert_model_path();
     let co_expert = expert_path_opt.as_ref().is_some_and(|p| p.exists());

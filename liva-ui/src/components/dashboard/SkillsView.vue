@@ -11,6 +11,7 @@
 import { computed, ref, onActivated, onDeactivated } from "vue";
 import { useGateway } from "../../composables/useGateway";
 import { useI18n } from "../../composables/useI18n";
+import { useSkillStore } from "./skills/useSkillStore";
 
 export type SkillPolicy = "auto" | "ask" | "block";
 export type SkillActionKind = "read" | "write";
@@ -254,7 +255,10 @@ const onAllSkillsCheckComplete = () => {
   checkingSkills.value.clear();
 };
 
+const store = useSkillStore();
+
 onActivated(() => {
+  void store.load();
   gateway.sendMsg("get_skills_list");
   gateway.onSkillCheckResult(onSkillCheckResult);
   gateway.onAllSkillsCheckComplete(onAllSkillsCheckComplete);
@@ -434,6 +438,23 @@ const toolDisplayName = (name: string): string => {
         />
       </div>
     </div>
+
+    <!-- Kho kỹ năng (skills:list) -->
+    <section class="skill-store" data-test="skill-store">
+      <h3>{{ t('sk_store_title') }}</h3>
+      <p v-if="store.loading.value" data-test="store-loading">{{ t('sk_store_loading') }}</p>
+      <div v-else-if="store.error.value" class="skill-store-error" data-test="store-error">
+        <span>{{ t('sk_store_error').replace('{error}', store.error.value) }}</span>
+        <button class="btn" @click="store.load()">{{ t('sk_store_retry') }}</button>
+      </div>
+      <p v-else-if="store.storeSkills.value.length === 0" data-test="store-empty">{{ t('sk_store_empty') }}</p>
+      <ul v-else class="skill-store-list">
+        <li v-for="s in store.storeSkills.value" :key="s.skillId" data-test="store-item">
+          <strong>{{ s.name }}</strong>
+          <span class="page-desc">{{ s.description }}</span>
+        </li>
+      </ul>
+    </section>
 
     <!-- Per-Integration Accordion Groups -->
     <div class="skills-container">
@@ -719,6 +740,9 @@ const toolDisplayName = (name: string): string => {
 
 /* Per-Integration Accordion */
 .skills-container { padding-bottom: var(--space-xl); }
+.skill-store { margin-bottom: var(--space-lg); }
+.skill-store-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.skill-store-error { color: var(--status-error, #e5484d); display: flex; gap: 8px; align-items: center; }
 
 .integration-accordion {
   margin-bottom: var(--space-md);

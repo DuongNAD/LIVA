@@ -1,0 +1,46 @@
+{
+  "ghiChu": "QUYẾT ĐỊNH VỀ VC++ RUNTIME: vcruntime140.dll, msvcp140.dll cố ý KHÔNG có trong danh sách, vì máy sạch không có sẵn và bộ cài không đóng kèm. Repo không bật crt-static (không có rustflags trong .cargo hay workflow), nên nếu binary MSVC thật import chúng thì bước CI đỏ — đó là điều R6-1 muốn bắt. Cách xử lý khi gặp: bật crt-static (+crt-static cho target x86_64-pc-windows-msvc) hoặc cho bộ cài đóng kèm VC++ redist rồi mới thêm tên vào đây (cần người điều phối quyết). Danh sách hệ thống dựng từ tên phổ biến, CHƯA đối chiếu với binary Windows thật (không có trên máy phát triển này); lần chạy CI đầu có thể báo thêm DLL hệ thống cần bổ sung. Danh sách DLL được phép xuất hiện trong bảng import của binary release (R6-1). So khớp không phân biệt hoa thường. Thêm tên mới chỉ sau khi quyết định rõ DLL đó có sẵn trên máy sạch hay được bộ cài đóng kèm. webview2loader.dll cố ý KHÔNG có trong danh sách: nó không nằm trong System32 và bundle.resources không đóng kèm; nếu binary import nó như DLL rời thì phải bị báo là lạ. Giới hạn: hai nhóm CUDA (driver-nvidia, dong-kem-bo-cai) được cho phép cho mọi bản build, kể cả bản không có --features cuda, và CI chỉ quét DLL nằm cạnh binary trong target/release nên phụ thuộc của DLL trong cuda-redist (chép vào bộ cài ở bước khác, ví dụ msvcp140.dll) không được quét.",
+  "nhom": [
+    {
+      "ten": "windows-he-thong",
+      "nguon": "DLL có sẵn trong System32 của Windows 10/11 (Win32 API). Tên phổ biến mà binary Rust/MSVC hay import. Không gồm webview2loader.dll (không có sẵn trong System32).",
+      "dll": [
+        "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll",
+        "advapi32.dll", "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll",
+        "combase.dll", "comctl32.dll", "comdlg32.dll", "ws2_32.dll", "mswsock.dll",
+        "wsock32.dll", "bcrypt.dll", "crypt32.dll", "secur32.dll", "sspicli.dll",
+        "ncrypt.dll", "userenv.dll", "iphlpapi.dll", "winmm.dll", "version.dll",
+        "setupapi.dll", "cfgmgr32.dll", "dwmapi.dll", "uxtheme.dll", "imm32.dll",
+        "propsys.dll", "rpcrt4.dll", "msvcrt.dll", "ucrtbase.dll", "psapi.dll",
+        "dbghelp.dll", "wtsapi32.dll", "shcore.dll", "netapi32.dll", "winhttp.dll",
+        "mf.dll", "mfplat.dll", "mfreadwrite.dll", "avrt.dll", "mmdevapi.dll",
+        "d3d11.dll", "dxgi.dll", "d3d12.dll", "dwrite.dll", "d2d1.dll",
+        "windowscodecs.dll", "dcomp.dll", "synchronization.dll",
+        "powrprof.dll", "cabinet.dll", "wintrust.dll", "wevtapi.dll", "gdiplus.dll",
+        "opengl32.dll", "dnsapi.dll", "normaliz.dll", "winspool.drv",
+        "bcryptprimitives.dll", "kernel.appcore.dll", "msimg32.dll", "oleacc.dll",
+        "uiautomationcore.dll"
+      ]
+    },
+    {
+      "ten": "driver-nvidia",
+      "nguon": "Đi kèm driver NVIDIA, không thuộc CUDA Toolkit (xem chú thích đầu scripts/stage-cuda-redist.mjs).",
+      "dll": ["nvcuda.dll", "nvml.dll"]
+    },
+    {
+      "ten": "dong-kem-bo-cai",
+      "nguon": "bundle.resources trong liva-desktop/src-tauri/tauri.conf.json: thư mục cuda-redist được chép ra gốc bộ cài; ba tên lấy từ hằng DLL trong scripts/stage-cuda-redist.mjs (bản --features cuda).",
+      "dll": ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
+    }
+  ],
+  "tienTo": [
+    {
+      "tienTo": "api-ms-win-",
+      "nguon": "API set của Windows (schema ảo, được loader ánh xạ sang DLL hệ thống); có sẵn từ Windows 10."
+    },
+    {
+      "tienTo": "ext-ms-win-",
+      "nguon": "API set mở rộng của Windows, cùng cơ chế với api-ms-win-."
+    }
+  ]
+}

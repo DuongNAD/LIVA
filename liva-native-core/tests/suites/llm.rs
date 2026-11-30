@@ -22,6 +22,8 @@ pub mod dynamic_prompt_regression_tests;
 pub mod empirical_m2_challenger_tests;
 #[path = "../kv_cache_file_tests.rs"]
 pub mod kv_cache_file_tests;
+#[path = "../kv_snapshot_tests.rs"]
+pub mod kv_snapshot_tests;
 #[cfg(feature = "experimental")]
 #[path = "../llm_code_agent_tests.rs"]
 pub mod llm_code_agent_tests;

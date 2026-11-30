@@ -493,6 +493,121 @@ fn swap_with_fallback<E>(
     }
 }
 
+/// N27: Thao tác chụp/khôi phục KV của chuỗi chính; trait để test guard không cần model.
+pub trait KvSeqOps {
+    /// Kiểu bản chụp (với llama.cpp là bộ đệm bytes của `state_seq_get`).
+    type Snap;
+    /// Chụp KV chuỗi 0; trả bản chụp và số byte.
+    fn kv_snapshot(&mut self) -> Result<(Self::Snap, usize), String>;
+    /// Nạp lại bản chụp vào chuỗi 0 (đã xoá KV trước).
+    fn kv_restore(&mut self, snap: &Self::Snap) -> Result<(), String>;
+    /// Xoá toàn bộ KV.
+    fn kv_clear(&mut self);
+}
+
+impl KvSeqOps for LlamaContext<'static> {
+    type Snap = llama_cpp_2::context::session::SeqState;
+    fn kv_snapshot(&mut self) -> Result<(Self::Snap, usize), String> {
+        let snap = self
+            .state_seq_get(
+                0,
+                llama_cpp_2::context::session::LlamaStateSeqFlags::empty(),
+            )
+            .map_err(|e| format!("state_seq_get: {e:?}"))?;
+        let n = snap.byte_len();
+        Ok((snap, n))
+    }
+    fn kv_restore(&mut self, snap: &Self::Snap) -> Result<(), String> {
+        self.clear_kv_cache();
+        self.state_seq_set(snap, 0)
+            .map_err(|e| format!("state_seq_set: {e:?}"))
+    }
+    fn kv_clear(&mut self) {
+        self.clear_kv_cache();
+    }
+}
+
+/// N27: Bản chụp KV chuỗi chính cùng `last_tokens` và `warm_up_token_count` tại lúc chụp.
+pub struct KvSaved<S> {
+    pub snap: S,
+    pub tokens: Vec<LlamaToken>,
+    pub warm_up_token_count: usize,
+    pub bytes: usize,
+}
+
+/// `LIVA_KV_SNAPSHOT=0` (hoặc `false`/`off`) tắt chụp KV; mặc định bật.
+pub fn kv_snapshot_enabled_from(env_value: Option<&str>) -> bool {
+    !matches!(
+        env_value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+pub fn kv_snapshot_enabled() -> bool {
+    kv_snapshot_enabled_from(std::env::var("LIVA_KV_SNAPSHOT").ok().as_deref())
+}
+
+/// Quyết định có chụp không: bật, không vocab-only, và KV chính đang có token để giữ.
+pub fn should_snapshot(enabled: bool, vocab_only: bool, last_tokens_len: usize) -> bool {
+    enabled && !vocab_only && last_tokens_len > 0
+}
+
+/// Chụp KV; lỗi chụp chỉ `warn` và trả `None` (lời gọi phụ vẫn chạy như cũ).
+pub fn take_kv_snapshot<C: KvSeqOps>(
+    ctx: &mut C,
+    last_tokens: &[LlamaToken],
+    warm_up_token_count: usize,
+) -> Option<KvSaved<C::Snap>> {
+    let t0 = std::time::Instant::now();
+    match ctx.kv_snapshot() {
+        Ok((snap, bytes)) => {
+            tracing::info!(
+                "KV snapshot: chụp {bytes} byte ({} token) trong {:.2} ms",
+                last_tokens.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(KvSaved {
+                snap,
+                tokens: last_tokens.to_vec(),
+                warm_up_token_count,
+                bytes,
+            })
+        }
+        Err(e) => {
+            tracing::warn!("KV snapshot: không chụp được ({e}); bỏ qua chụp");
+            None
+        }
+    }
+}
+
+/// Đưa KV về bản chụp. Lỗi → xoá KV, `last_tokens` rỗng, `warm_up_token_count` = 0
+/// (lượt sau prefill lại): `last_tokens` không bao giờ khác nội dung KV thật.
+pub fn restore_kv_snapshot<C: KvSeqOps>(
+    ctx: &mut C,
+    saved: KvSaved<C::Snap>,
+    last_tokens: &mut Vec<LlamaToken>,
+    warm_up_token_count: &mut usize,
+) {
+    let t0 = std::time::Instant::now();
+    match ctx.kv_restore(&saved.snap) {
+        Ok(()) => {
+            tracing::info!(
+                "KV snapshot: khôi phục {} byte trong {:.2} ms",
+                saved.bytes,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            *last_tokens = saved.tokens;
+            *warm_up_token_count = saved.warm_up_token_count;
+        }
+        Err(e) => {
+            tracing::warn!("KV snapshot: khôi phục lỗi ({e}); xoá KV, lượt sau prefill lại");
+            ctx.kv_clear();
+            last_tokens.clear();
+            *warm_up_token_count = 0;
+        }
+    }
+}
+
 pub struct LlamaRouterManager {
     pub engine: Option<LlamaEngine>,
     pub n_ctx: usize,
@@ -1381,6 +1496,53 @@ impl LlamaRouterManager {
         )
         .map_err(|error| error.to_string())?;
         self.generate_completion_dual_channel(&compiled.prompt, temperature, top_p, token_callback)
+    }
+
+    /// N27: Chạy lời gọi phụ `f` (làm đổi KV chuỗi chính) rồi đưa KV, `last_tokens`
+    /// và `warm_up_token_count` về như trước khi gọi, kể cả khi `f` trả lỗi hay panic.
+    /// Không chụp khi `LIVA_KV_SNAPSHOT=0`, model vocab-only hoặc KV chính đang rỗng.
+    /// Model/`n_ctx` đổi giữa chừng (không xảy ra khi giữ khoá) → bỏ bản chụp, xoá KV.
+    pub fn with_kv_snapshot<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = if should_snapshot(
+            kv_snapshot_enabled(),
+            self.vocab_only,
+            self.last_tokens.len(),
+        ) {
+            let warm = self.warm_up_token_count;
+            let tokens = self.last_tokens.clone();
+            self.engine
+                .as_mut()
+                .and_then(|e| take_kv_snapshot(&mut e.context, &tokens, warm))
+        } else {
+            None
+        };
+        let Some(saved) = saved else {
+            return f(self);
+        };
+        let model_path = self.current_model_path.clone();
+        let n_ctx = self.n_ctx;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        let same_model = self.current_model_path == model_path && self.n_ctx == n_ctx;
+        match self.engine.as_mut() {
+            Some(engine) if same_model => restore_kv_snapshot(
+                &mut engine.context,
+                saved,
+                &mut self.last_tokens,
+                &mut self.warm_up_token_count,
+            ),
+            other => {
+                tracing::warn!("KV snapshot: model đã đổi hoặc không còn engine; bỏ bản chụp");
+                if let Some(engine) = other {
+                    engine.context.clear_kv_cache();
+                }
+                self.last_tokens.clear();
+                self.warm_up_token_count = 0;
+            }
+        }
+        match result {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
     }
 
     /// Prefill sẵn phần mở đầu chung của mọi lượt — `system_prompt` cộng phần

@@ -1115,7 +1115,11 @@ pub async fn select_tool(
             let mut llm = router.blocking_lock();
             // Grammar + greedy (nhiệt độ 0): đây là quyết định phân loại, không phải
             // sáng tác. Grammar hỏng thì engine tự rơi về đường không grammar.
-            llm.generate_completion_grammar(&prompt, &grammar, |_| true)
+            //
+            // N27: prompt chọn tool dùng chung tiền tố persona (N12) nên persona vẫn nằm
+            // trong KV, nhưng phần lịch sử chat phía sau nó bị cắt và thay bằng đuôi chọn
+            // tool; chụp KV chính trước, khôi phục sau để lượt chat kế không prefill lại.
+            llm.with_kv_snapshot(|m| m.generate_completion_grammar(&prompt, &grammar, |_| true))
         })
         .await
         .ok()?;

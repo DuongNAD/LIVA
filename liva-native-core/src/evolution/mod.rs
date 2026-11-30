@@ -133,8 +133,12 @@ impl CodeAgent for LlmCodeAgent {
 
                 tokio::task::spawn_blocking(move || {
                     let mut mgr = llm_clone.blocking_lock();
-                    mgr.generate_completion(&prompt_clone, temp, top_p, |_| true)
-                        .map(|out| out.text)
+                    // N27: prompt sửa code không có persona, ghi đè KV chuỗi chính; chụp và
+                    // khôi phục để lượt chat kế tiếp không phải prefill lại persona.
+                    mgr.with_kv_snapshot(|m| {
+                        m.generate_completion(&prompt_clone, temp, top_p, |_| true)
+                    })
+                    .map(|out| out.text)
                 })
                 .await
                 .map_err(|e| format!("JoinError: {e}"))??

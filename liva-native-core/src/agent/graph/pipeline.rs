@@ -480,32 +480,8 @@ pub fn build_pipeline_graph_with_tracker(
             // hỏng ngay khi lịch sử dài hơn n_ctx.
             state.trim_history();
 
-            let mut chat_messages = Vec::new();
-            for msg in &state.messages {
-                let role = msg
-                    .get("role")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("user")
-                    .to_string();
-                let content = msg
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                chat_messages.push(crate::llm::ChatMessage { role, content });
-            }
-
-            // Fallback persona injection: sessions seeded before persona
-            // support (e.g. legacy checkpoints) carry no system message.
-            if !chat_messages.iter().any(|m| m.role == "system") {
-                chat_messages.insert(
-                    0,
-                    crate::llm::ChatMessage {
-                        role: "system".to_string(),
-                        content: crate::llm::persona::PERSONA_LIVA.to_string(),
-                    },
-                );
-            }
+            // N25: cùng hàm dựng tin với prefill trước từ bản STT tạm.
+            let mut chat_messages = crate::llm::chat_messages_from_state(&state.messages);
 
             // RAG — ký ức đi vào tin người dùng mới nhất, SAU câu hỏi (thiết kế A):
             // lịch sử giữ câu gốc nên KV dùng lại được. Chỉ bản sao dựng prompt

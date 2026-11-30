@@ -361,12 +361,33 @@ pub fn prefill_tail(
     common_len: usize,
     decode_err: &str,
 ) -> Result<i32, String> {
+    prefill_tail_with(
+        context,
+        last_tokens,
+        tokens,
+        common_len,
+        decode_err,
+        &is_cancel_requested,
+    )
+}
+
+/// Như [`prefill_tail`] nhưng cờ huỷ do người gọi cấp (N25: prefill trước có cờ
+/// riêng, không dùng vé của lượt thật). Cờ được hỏi trước MỖI khúc `n_ubatch`
+/// nên dừng chậm nhất sau một khúc.
+pub fn prefill_tail_with(
+    context: &mut LlamaContext,
+    last_tokens: &mut Vec<LlamaToken>,
+    tokens: &[LlamaToken],
+    common_len: usize,
+    decode_err: &str,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<i32, String> {
     let ubatch = effective_ubatch(context.n_ubatch() as usize, context.n_batch() as usize);
     let chunks = prefill_chunks(common_len, tokens.len().saturating_sub(common_len), ubatch);
     last_tokens.truncate(common_len);
     let mut last_idx = -1;
     for (k, range) in chunks.iter().enumerate() {
-        if is_cancel_requested() {
+        if should_cancel() {
             tracing::info!("Prefill cancelled after {k}/{} chunks", chunks.len());
             debug_assert_eq!(
                 last_tokens.len(),
@@ -396,6 +417,59 @@ pub fn prefill_tail(
         last_idx = chunk.len() as i32 - 1;
     }
     Ok(last_idx)
+}
+
+/// N25: dấu vết các lần prefill trước của cùng một lượt nghe còn nằm trong KV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AheadMark {
+    /// Số token KV đã được dùng lại TRƯỚC lần prefill trước ĐẦU TIÊN của lượt nghe
+    /// (không nhờ prefill trước).
+    pub baseline_reused: usize,
+    /// Độ dài `last_tokens` khi lần prefill trước gần nhất kết thúc (hoặc bị huỷ).
+    pub end_len: usize,
+    /// Lúc ghi dấu vết lần gần nhất; quá cũ thì coi là của lượt khác.
+    pub at: std::time::Instant,
+}
+
+/// Dấu vết cũ hơn mức này không còn được gán cho lượt sinh kế tiếp.
+pub const AHEAD_MARK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ghép dấu vết lần prefill trước mới vào dấu vết còn hiệu lực: giữ
+/// `baseline_reused` của lần đầu (lần sau đã tính cả phần lần đầu để lại), chỉ
+/// cập nhật `end_len`. Dấu vết quá cũ thì bắt đầu lại.
+pub fn merge_ahead_mark(
+    prev: Option<AheadMark>,
+    baseline_reused: usize,
+    end_len: usize,
+    now: std::time::Instant,
+) -> AheadMark {
+    let baseline_reused = match prev {
+        Some(p) if now.saturating_duration_since(p.at) <= AHEAD_MARK_MAX_AGE => p.baseline_reused,
+        _ => baseline_reused,
+    };
+    AheadMark {
+        baseline_reused,
+        end_len,
+        at: now,
+    }
+}
+
+/// Báo cáo một lần prefill trước.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillAheadReport {
+    pub prompt_tokens: usize,
+    /// Số token thực sự decode lần này (không tính phần KV có sẵn).
+    pub prefilled_tokens: usize,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+}
+
+/// Số token lượt thật dùng lại NHỜ prefill trước: phần tiền tố chung thực tế,
+/// kẹp bởi chỗ prefill trước kết thúc, trừ phần vốn đã dùng lại được.
+pub fn ahead_reuse_gain(mark: AheadMark, real_common: usize) -> usize {
+    real_common
+        .min(mark.end_len)
+        .saturating_sub(mark.baseline_reused)
 }
 
 /// Một dòng log mỗi lượt sinh, có trường tên để `grep`.
@@ -633,6 +707,9 @@ pub struct LlamaRouterManager {
     /// API). Người gọi đặt trường này trong lúc giữ khoá, và
     /// `generate_completion` lấy ra bằng `take()` ngay đầu lượt sinh.
     pub request_max_tokens: Option<usize>,
+    /// N25: dấu vết prefill trước; lượt sinh kế tiếp lấy ra (`take`) để log số
+    /// token dùng lại nhờ nó.
+    pub ahead_mark: Option<AheadMark>,
 }
 
 unsafe impl Send for LlamaRouterManager {}
@@ -938,6 +1015,99 @@ impl LlamaRouterManager {
             can_shift_kv: false,
             warm_up_token_count: 0,
             request_max_tokens: None,
+            ahead_mark: None,
+        })
+    }
+
+    /// N25: ghi log số token lượt thật dùng lại nhờ prefill trước (nếu có dấu vết).
+    fn log_ahead_gain(mark: Option<AheadMark>, common_len: usize) {
+        // Dấu vết quá cũ là của lượt khác: bỏ, không log.
+        if let Some(mark) = mark.filter(|m| m.at.elapsed() <= AHEAD_MARK_MAX_AGE) {
+            tracing::info!(
+                ahead_reused_tokens = ahead_reuse_gain(mark, common_len),
+                ahead_end_len = mark.end_len,
+                reused_prefix_tokens = common_len,
+                "prefill_ahead: lượt thật dùng lại KV"
+            );
+        }
+    }
+
+    /// N25: prefill trước — dựng prompt như `generate_budgeted_completion` rồi CHỈ
+    /// prefill phần đuôi khác KV hiện có (không sinh token). `should_cancel` được
+    /// hỏi trước mỗi khúc `n_ubatch`; bị huỷ thì KV giữ phần đã decode xong (hợp lệ,
+    /// lượt thật dùng lại phần chung). Không giữ `GeneratingGuard`, không đổi model.
+    /// Người gọi giữ khoá engine ngắn nhất có thể (`try_lock`).
+    pub fn prefill_ahead_budgeted(
+        &mut self,
+        messages: &[super::prompt::ChatMessage],
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<PrefillAheadReport, String> {
+        use super::prompt::dynamic_prompt::{ContextTokenBudget, DynamicPromptAssembler};
+
+        if self.vocab_only {
+            return Err("Cannot prefill on a vocab-only model".to_string());
+        }
+        let engine = self.engine.as_mut().ok_or(ERR_NO_MODEL)?;
+        let budget = ContextTokenBudget::new(self.n_ctx, RESERVE_FOR_COMPLETION)
+            .map_err(|error| error.to_string())?;
+        let (slices, selection) = DynamicPromptAssembler::select_chat_messages(messages)
+            .map_err(|error| error.to_string())?;
+        let compiled = DynamicPromptAssembler::compile_exact_budgeted_prompt(
+            &slices,
+            &selection,
+            &budget,
+            super::prompt::compile_prompt,
+            |prompt| {
+                engine
+                    .model
+                    .str_to_token(prompt, AddBos::Always)
+                    .map(|tokens| tokens.len())
+                    .map_err(|_| "Token measurement failed".to_string())
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let prompt_tokens = engine
+            .model
+            .str_to_token(&compiled.prompt, AddBos::Always)
+            .map_err(|e| format!("StringToTokenError: {:?}", e))?;
+        check_prompt_fits(prompt_tokens.len(), self.n_ctx)?;
+        if should_cancel() {
+            return Err(ERR_LLM_CANCELLED.to_string());
+        }
+
+        let common_len = Self::reuse_kv_prefix(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &mut self.warm_up_token_count,
+            &prompt_tokens,
+        );
+        let started = std::time::Instant::now();
+        let result = prefill_tail_with(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &prompt_tokens,
+            common_len,
+            "Decode failed",
+            should_cancel,
+        );
+        // `last_tokens` luôn khớp phần KV đã decode xong, kể cả khi bị huỷ giữa chừng.
+        let end_len = self.last_tokens.len();
+        self.ahead_mark = Some(merge_ahead_mark(
+            self.ahead_mark.take(),
+            common_len,
+            end_len,
+            std::time::Instant::now(),
+        ));
+        let cancelled = match result {
+            Ok(_) => false,
+            Err(e) if e == ERR_LLM_CANCELLED => true,
+            Err(e) => return Err(e),
+        };
+        Ok(PrefillAheadReport {
+            prompt_tokens: prompt_tokens.len(),
+            prefilled_tokens: end_len.saturating_sub(common_len),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cancelled,
         })
     }
 
@@ -1832,6 +2002,7 @@ impl LlamaRouterManager {
             &prompt_tokens,
         );
 
+        Self::log_ahead_gain(self.ahead_mark.take(), common_len);
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
@@ -2047,6 +2218,7 @@ impl LlamaRouterManager {
             &prompt_tokens,
         );
 
+        Self::log_ahead_gain(self.ahead_mark.take(), common_len);
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 

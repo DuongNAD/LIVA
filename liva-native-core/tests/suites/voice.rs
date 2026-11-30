@@ -20,6 +20,8 @@ pub mod m2_voice_duplex_adversarial_challenge;
 pub mod parakeet_streaming_challenge;
 #[path = "../sla_voice_avatar_benchmark.rs"]
 pub mod sla_voice_avatar_benchmark;
+#[path = "../speculative_prefill_tests.rs"]
+pub mod speculative_prefill_tests;
 #[path = "../stt_adversarial_stress.rs"]
 pub mod stt_adversarial_stress;
 #[path = "../stt_latency_bench.rs"]

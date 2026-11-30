@@ -290,6 +290,8 @@ pub struct WebRTCActor {
     session_aec: SessionAec,
     voice_session: Option<VoiceSessionAudio>,
     speculative_prompt: Option<String>,
+    /// N25: cờ huỷ + bản tạm của prefill trước đang chạy.
+    ahead: super::prefill_ahead::AheadScheduler,
 
     /// Gốc thời gian của lượt đang đo: `(turn_epoch, Instant)` lúc vào
     /// `handle_vad_end`. `None` khi chưa có lượt nào kể từ mở kết nối.
@@ -313,6 +315,9 @@ pub struct WebRTCActor {
     draining_llm: Option<JoinHandle<()>>,
 }
 
+/// Prefill trước chờ khoá engine tối đa chừng này (≈ một khúc `n_ubatch` của lần
+/// prefill trước đang bị huỷ); lượt thật giữ khoá thì bỏ, không giành.
+const AHEAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// Thời gian tối đa đồ thị của lượt bị huỷ được chạy nốt trước khi bị `abort`.
 /// Chọn tay, chưa đo: đồ thị tự thoát ở lần kiểm epoch kế tiếp. Chỉ áp dụng khi
 /// người dùng đã nghe >= 1 mệnh đề; ack đến trễ sau khi huỷ bị bỏ nên kết quả
@@ -368,6 +373,7 @@ impl WebRTCActor {
             session_aec,
             voice_session: None,
             speculative_prompt: None,
+            ahead: Default::default(),
             turn_origin: None,
             ms_stt_done: TurnMilestone::none(),
             barge_in_hold: crate::webrtc::vad::barge_in_min_duration(),
@@ -526,6 +532,7 @@ impl WebRTCActor {
         let from_state = self.state;
         let t_cancel = Instant::now();
         let threshold_wait_us = t_cancel.duration_since(t_start).as_micros() as u64;
+        self.ahead.cancel();
         self.cancel_active_operations().await;
         info!(
             threshold_wait_us,
@@ -592,7 +599,86 @@ impl WebRTCActor {
             "🔮 [SpeculativePrefill] Received early prompt (140ms mark): '{}'",
             prompt
         );
+        // N25: prefill trước (không sinh). Tắt mặc định — xem `prefill_ahead`.
+        let decision = super::prefill_ahead::decide(
+            super::prefill_ahead::enabled(),
+            self.state == PipelineState::VadStart,
+            self.draining_llm.is_some(),
+            &prompt,
+            self.ahead.last_started(),
+        );
+        if decision == super::prefill_ahead::AheadDecision::Start {
+            // Bản tạm mới: huỷ lần cũ (dừng trong một khúc `n_ubatch`), làm lại.
+            let cancel = self.ahead.begin(&prompt);
+            self.spawn_prefill_ahead(prompt.clone(), cancel);
+        }
         self.speculative_prompt = Some(prompt);
+    }
+
+    /// Prefill trước trên luồng blocking. Không bao giờ chờ khoá engine
+    /// (`try_lock`) và chỉ giữ nó tới khi cờ huỷ bật + tối đa một khúc `n_ubatch`.
+    fn spawn_prefill_ahead(&self, partial: String, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        let session_id = self.session_id;
+        let state_shared = Arc::clone(&self.state_shared);
+        let active = Arc::clone(&self.active_session_id);
+        let conversation_id = if self.conversation_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            self.conversation_id.clone()
+        };
+        tokio::spawn(async move {
+            let checkpointer = crate::agent::memory::SqliteCheckpointer::new(
+                Arc::new(state_shared.db.clone()),
+                state_shared.crypto.clone(),
+            );
+            let loaded = match checkpointer.load_checkpoint(&conversation_id).await {
+                Ok(Some(st)) => Some(st.messages),
+                _ => None,
+            };
+            let messages = super::prefill_ahead::voice_turn_messages(loaded, &partial);
+            let chat_messages = crate::llm::chat_messages_from_state(&messages);
+            let _ = tokio::task::spawn_blocking(move || {
+                let should_cancel = || {
+                    cancel.load(std::sync::atomic::Ordering::SeqCst)
+                        || active.load(std::sync::atomic::Ordering::SeqCst) != session_id
+                };
+                if should_cancel() {
+                    return;
+                }
+                let Ok(router) = state_shared.llm.require_router() else {
+                    return;
+                };
+                // Lần prefill trước bị huỷ có thể còn giữ khoá tới hết khúc đang
+                // decode: chờ có giới hạn (thăm dò `try_lock`, không chặn), vẫn kiểm
+                // cờ huỷ khi chờ. Lượt thật cũng giữ khoá thì hết hạn là bỏ.
+                let deadline = std::time::Instant::now() + AHEAD_LOCK_WAIT;
+                let mut llm = loop {
+                    if let Ok(g) = router.try_lock() {
+                        break g;
+                    }
+                    if should_cancel() {
+                        return;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        info!(prefill_ahead = "skip_engine_busy", "prefill_ahead");
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                match llm.prefill_ahead_budgeted(&chat_messages, &should_cancel) {
+                    Ok(r) => info!(
+                        turn_epoch = session_id,
+                        ahead_prefilled_tokens = r.prefilled_tokens,
+                        ahead_prompt_tokens = r.prompt_tokens,
+                        ahead_ms = r.elapsed_ms,
+                        ahead_cancelled = r.cancelled,
+                        "prefill_ahead"
+                    ),
+                    Err(e) => info!(prefill_ahead = "abort", error = %e, "prefill_ahead"),
+                }
+            })
+            .await;
+        });
     }
 
     async fn handle_vad_end(&mut self, audio_data: Vec<f32>) {
@@ -660,6 +746,7 @@ impl WebRTCActor {
 
     async fn handle_interrupted(&mut self) {
         info!("🎙️ [Pipeline] Interruption requested.");
+        self.ahead.cancel();
         self.cancel_active_operations().await;
         self.reset_turn_dsp();
         self.transition_to(PipelineState::Interrupted);
@@ -667,6 +754,7 @@ impl WebRTCActor {
     }
 
     async fn handle_speak_text(&mut self, text: String) {
+        self.ahead.cancel();
         self.cancel_active_operations().await;
         self.transition_to(PipelineState::LlmGenerating);
 
@@ -695,6 +783,20 @@ impl WebRTCActor {
                 session_id
             );
             return;
+        }
+
+        // N25: bản cuối đã tới — lượt thật sắp cần khoá engine, prefill trước
+        // dừng trong một khúc `n_ubatch` (mọi nhánh, kể cả STT rỗng/lỗi).
+        let ahead_partial = self.ahead.last_started().map(str::to_string);
+        self.ahead.cancel();
+        if let (Some(p), Ok(Some(f))) = (&ahead_partial, &result) {
+            let m = super::prefill_ahead::compare_partial_final(p, f);
+            info!(
+                turn_epoch = session_id,
+                ahead_partial_is_prefix = m.partial_is_prefix,
+                ahead_shared_chars = m.shared_chars,
+                "prefill_ahead: so bản tạm với bản cuối"
+            );
         }
 
         // Mốc `stt_done` — thời gian giải mã STT tính từ gốc lượt. Chỉ tới được
@@ -770,17 +872,16 @@ impl WebRTCActor {
             let loaded = checkpointer.load_checkpoint(&thread_id).await;
             let state = match loaded {
                 Ok(Some(mut st)) => {
-                    st.messages
-                        .push(serde_json::json!({"role": "user", "content": text}));
-                    crate::agent::state::trim_messages(&mut st.messages);
+                    // Cùng hàm dựng tin với prefill trước (N25).
+                    st.messages = super::prefill_ahead::voice_turn_messages(
+                        Some(std::mem::take(&mut st.messages)),
+                        &text,
+                    );
                     st.current_node = "router".to_string();
                     st
                 }
                 _ => crate::agent::state::AgentState {
-                    messages: vec![
-                        serde_json::json!({"role": "system", "content": crate::llm::persona::PERSONA_LIVA}),
-                        serde_json::json!({"role": "user", "content": text}),
-                    ],
+                    messages: super::prefill_ahead::voice_turn_messages(None, &text),
                     current_node: "router".to_string(),
                     context: std::collections::HashMap::new(),
                 },

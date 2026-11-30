@@ -4,6 +4,7 @@ pub mod frame;
 pub mod pipeline;
 pub mod prefill_ahead;
 pub mod session;
+pub mod stop_command;
 pub mod turn_shadow;
 pub mod turn_taking;
 pub mod vad;

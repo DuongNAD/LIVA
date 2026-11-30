@@ -178,6 +178,11 @@ pub enum PipelineEvent {
         session_id: u64,
         result: Result<Option<String>, String>,
     },
+    /// R5-2: bản chép của đoạn ngắn đã kết thúc lúc `TtsSpeaking`.
+    StopCheckCompleted {
+        session_id: u64,
+        result: Result<Option<String>, String>,
+    },
     TtsSpeaking {
         session_id: u64,
     },
@@ -306,6 +311,9 @@ pub struct WebRTCActor {
     barge_in_hold: std::time::Duration,
     /// `SpeechStart` đang chờ `SpeechSustained`: mốc thời gian + chunk đã nhận.
     pending_barge_in: Option<PendingBargeIn>,
+    /// R5-2: STT cho đoạn ngắn lúc `TtsSpeaking`. `None` = dùng `AppState::stt`
+    /// (`try_lock`, không chờ); test gắn bản giả qua `with_stop_stt_for_test`.
+    stop_stt: Option<StopStt>,
 
     /// Bộ ghi mệnh đề đã gửi / đã được client xác nhận phát của lượt hiện tại
     /// (N23b). Mỗi lượt một bộ mới; đồ thị và luồng TTS giữ bản sao riêng.
@@ -314,6 +322,9 @@ pub struct WebRTCActor {
     /// "đã nghe" vào checkpoint). Lượt sau đợi nó trước khi đọc checkpoint.
     draining_llm: Option<JoinHandle<()>>,
 }
+
+/// STT đồng bộ cho đoạn ngắn (R5-2): mẫu → bản chép.
+pub type StopStt = Arc<dyn Fn(&[f32]) -> Result<Option<String>, String> + Send + Sync>;
 
 /// Prefill trước chờ khoá engine tối đa chừng này (≈ một khúc `n_ubatch` của lần
 /// prefill trước đang bị huỷ); lượt thật giữ khoá thì bỏ, không giành.
@@ -378,6 +389,7 @@ impl WebRTCActor {
             ms_stt_done: TurnMilestone::none(),
             barge_in_hold: crate::webrtc::vad::barge_in_min_duration(),
             pending_barge_in: None,
+            stop_stt: None,
             tracker: SpokenTracker::new(),
             draining_llm: None,
         };
@@ -388,6 +400,13 @@ impl WebRTCActor {
     /// Đặt ngưỡng ngắt lời (ghi đè giá trị từ biến môi trường).
     pub fn with_barge_in_hold(mut self, hold: std::time::Duration) -> Self {
         self.barge_in_hold = hold;
+        self
+    }
+
+    /// Chỉ dành cho test: thay STT của đoạn ngắn (R5-2) bằng bản giả.
+    #[doc(hidden)]
+    pub fn with_stop_stt_for_test(mut self, stt: StopStt) -> Self {
+        self.stop_stt = Some(stt);
         self
     }
 
@@ -468,6 +487,9 @@ impl WebRTCActor {
                 }
                 PipelineEvent::SttCompleted { session_id, result } => {
                     self.handle_stt_completed(session_id, result).await;
+                }
+                PipelineEvent::StopCheckCompleted { session_id, result } => {
+                    self.handle_stop_check_completed(session_id, result).await;
                 }
                 PipelineEvent::TtsSpeaking { session_id } => {
                     self.handle_tts_speaking(session_id).await;
@@ -696,6 +718,7 @@ impl WebRTCActor {
                     hold_ms = self.barge_in_hold.as_millis() as u64,
                     "🎙️ [VAD] Speech shorter than barge-in threshold; TTS continues."
                 );
+                self.spawn_stop_check(audio_data);
                 return;
             }
         }
@@ -737,6 +760,67 @@ impl WebRTCActor {
         });
 
         self.stt_handle = Some(handle);
+    }
+
+    /// R5-2: một lần STT trên đoạn ngắn đã kết thúc lúc `TtsSpeaking` để biết có
+    /// phải lệnh dừng không. Chỉ gọi từ nhánh "đoạn ngắn kết thúc"; không chạy
+    /// lúc rảnh, không chạy trên khúc đang nói. STT bận (đang có lượt thật) thì bỏ.
+    fn spawn_stop_check(&self, audio: Vec<f32>) {
+        if audio.len() > super::stop_command::STOP_CHECK_MAX_SAMPLES {
+            return;
+        }
+        let session_id = self.session_id;
+        let event_tx = self.event_tx.clone();
+        let injected = self.stop_stt.clone();
+        let state_shared = Arc::clone(&self.state_shared);
+        let active = Arc::clone(&self.active_session_id);
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                if active.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                    return Err("stop-check cancelled".to_string());
+                }
+                if let Some(f) = injected {
+                    return f(&audio);
+                }
+                let Ok(mut manager) = state_shared.stt.try_lock() else {
+                    return Err("stop-check skipped: STT busy".to_string());
+                };
+                let r = manager.feed_full_utterance(&audio, true);
+                manager.reset_stream();
+                r
+            })
+            .await
+            .map_err(|e| format!("stop-check task panicked: {}", e))
+            .and_then(|r| r);
+            let _ = event_tx
+                .send(PipelineEvent::StopCheckCompleted { session_id, result })
+                .await;
+        });
+    }
+
+    async fn handle_stop_check_completed(
+        &mut self,
+        session_id: u64,
+        result: Result<Option<String>, String>,
+    ) {
+        use super::stop_command::{StopCheck, classify, echoes_spoken};
+        if session_id != self.session_id || self.state != PipelineState::TtsSpeaking {
+            return;
+        }
+        let Ok(Some(text)) = result else {
+            return;
+        };
+        if classify(&text) != StopCheck::Command {
+            return;
+        }
+        let (clauses, _) = self.tracker.snapshot();
+        let spoken: Vec<&str> = clauses.iter().map(|c| c.text.as_str()).collect();
+        if echoes_spoken(&text, &spoken) {
+            info!("[StopCommand] Transcript matches the clause being spoken; ignoring as echo.");
+            return;
+        }
+        info!(transcript = %text, "🛑 [StopCommand] Short stop command while TTS speaking; interrupting.");
+        self.handle_interrupted().await;
     }
 
     async fn handle_interrupted(&mut self) {

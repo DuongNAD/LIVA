@@ -150,15 +150,20 @@ fn test_m3_empirical_sqlite_pragmas_on_disk_pool() {
         "Writer synchronous must be NORMAL (1)"
     );
 
-    let conn_w2 = pool.writer.get().expect("checkout writer 2");
-    let pragmas_w2 = query_connection_pragmas(&conn_w2).expect("query writer 2 pragmas");
+    // Pool writer có max_size = 2 nhưng writer actor (`liva-db-writer-actor`) giữ
+    // vĩnh viễn một kết nối (`persistent_conn` trong db_actor.rs), nên bên ngoài chỉ
+    // còn đúng 1 kết nối ghi để mượn; mượn kết nối thứ hai từ pool sẽ hết hạn sau 3s.
+    // Vì vậy kết nối thứ hai được kiểm qua chính actor (`with_writer` chạy trên kết
+    // nối actor) trong khi `conn_w1` vẫn đang được giữ => hai kết nối KHÁC nhau.
+    let pragmas_actor = pool
+        .with_writer(query_connection_pragmas)
+        .expect("query writer actor connection pragmas");
     assert_eq!(
-        pragmas_w1, pragmas_w2,
-        "All pooled writer connections must have identical pragmas"
+        pragmas_w1, pragmas_actor,
+        "Pooled writer connection and writer-actor connection must have identical pragmas"
     );
 
     drop(conn_w1);
-    drop(conn_w2);
 
     // 2. Verify Reader Pool Connections (size = get_reader_pool_size())
     let reader_size = get_reader_pool_size() as usize;

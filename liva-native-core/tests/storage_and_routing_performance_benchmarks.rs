@@ -67,6 +67,7 @@ fn generate_normalized_vector(seed: usize) -> Vec<f32> {
 // =========================================================================
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 fn bench_storage_reader_checkout_latency() {
     let (pool, _crypto, _guard) = create_bench_pool();
 
@@ -119,6 +120,7 @@ fn bench_storage_reader_checkout_latency() {
 // =========================================================================
 
 #[tokio::test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 async fn bench_storage_wal_write_throughput_and_concurrent_read_latency() {
     let (pool, _crypto, _guard) = create_bench_pool();
 
@@ -229,6 +231,7 @@ async fn bench_storage_wal_write_throughput_and_concurrent_read_latency() {
 // =========================================================================
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 fn bench_storage_vector_similarity_search_latency() {
     let (pool, crypto, _guard) = create_bench_pool();
 
@@ -325,6 +328,7 @@ fn bench_storage_vector_similarity_search_latency() {
 // =========================================================================
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 fn bench_ai_router_decision_throughput_and_latency() {
     let sample_queries = [
         "thời tiết Hà Nội hôm nay thế nào",
@@ -404,6 +408,7 @@ fn bench_ai_router_decision_throughput_and_latency() {
 // =========================================================================
 
 #[tokio::test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 async fn bench_agent_stategraph_node_transition_overhead() {
     let mut graph = StateGraph::new();
 

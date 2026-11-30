@@ -6,8 +6,9 @@
 //! - (b) chụp RAM: `state_seq_get` chuỗi 0, xoá KV, `state_seq_set` lại;
 //! - (c) file: `state_seq_save_file` rồi `state_seq_load_file` (cơ chế của N16).
 //!
-//! Sau (b) và (c) kiểm tính đúng: sinh 1 bước từ cùng một đuôi prompt cố định và
-//! so logits/token top-1 với bản tham chiếu lấy ngay sau warm-up.
+//! Sau (b) và (c) kiểm tính đúng: từ cùng một đuôi prompt cố định, sinh 3 token
+//! tham lam liên tiếp (sampler greedy, `sample(&ctx, -1)` như vòng sinh của lõi)
+//! và so với dãy tham chiếu lấy ngay sau warm-up. Cờ `--no-check` bỏ bước kiểm.
 //!
 //! ```text
 //! cargo run --release --bin kv_snapshot_probe -j 2 -- --model path/to/model.gguf --repeat 5
@@ -23,7 +24,9 @@ use liva_native_core::llm::kv_cache_file::{cache_path_in, temp_path_in};
 use liva_native_core::llm::persona::PERSONA_LIVA;
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::session::LlamaStateSeqFlags;
+use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::AddBos;
+use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -41,9 +44,11 @@ struct Args {
     n_ctx: usize,
     n_gpu_layers: Option<u32>,
     repeat: usize,
+    no_check: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut no_check = false;
     let mut model: Option<PathBuf> = None;
     let mut n_ctx = N_CTX_MAC_DINH;
     let mut n_gpu_layers = None;
@@ -56,6 +61,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 .ok_or_else(|| format!("thiếu giá trị cho {ten}"))
         };
         match a.as_str() {
+            "--no-check" => no_check = true,
             "--model" => model = Some(PathBuf::from(gia_tri("--model")?)),
             "--n-ctx" => {
                 n_ctx = gia_tri("--n-ctx")?
@@ -88,6 +94,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         n_ctx,
         n_gpu_layers,
         repeat,
+        no_check,
     })
 }
 
@@ -131,21 +138,18 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Kết quả một lần sinh 1 bước từ đuôi kiểm.
-struct Buoc {
-    top1: i32,
-    /// Toàn bộ logits của bước kế (so max |diff| trên cả vocab).
-    logits: Vec<f32>,
-}
+/// Số token tham lam liên tiếp dùng để kiểm.
+const SO_TOKEN_KIEM: usize = 3;
 
 /// Decode `duoi` ngay sau `tien_to` (đã có trong KV) bằng đúng `prefill_tail` của
-/// vòng sinh (logits chỉ ở token cuối của khúc cuối), đọc logits ở chỉ số đó, rồi
-/// cắt phần đuôi khỏi KV để KV trở lại đúng `tien_to.len()` token.
-fn sinh_mot_buoc(
+/// vòng sinh, rồi sinh `SO_TOKEN_KIEM` token tham lam như vòng sinh của lõi:
+/// `sampler.sample(&ctx, -1)`, sau mỗi token decode 1 token (logits ở vị trí đó).
+/// Cuối cùng cắt phần đuôi khỏi KV để KV trở lại đúng `tien_to.len()` token.
+fn sinh_ba_token(
     ctx: &mut LlamaContext,
     tien_to: &[LlamaToken],
     duoi: &[LlamaToken],
-) -> Result<Buoc, String> {
+) -> Result<Vec<i32>, String> {
     let n = tien_to.len();
     let tat_ca: Vec<LlamaToken> = tien_to.iter().chain(duoi).copied().collect();
     let mut ghi = Vec::new();
@@ -155,15 +159,27 @@ fn sinh_mot_buoc(
     if idx < 0 {
         return Err("đuôi kiểm rỗng, không có logits".to_string());
     }
-    moc("step.logits", "begin");
-    let logits = ctx.get_logits_ith(idx).to_vec();
-    let top1 = logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i as i32)
-        .ok_or("logits rỗng")?;
-    moc("step.logits", "end");
+    let mut sampler = LlamaSampler::greedy();
+    let n_dau = tat_ca.len() as i32;
+    let mut dai = Vec::with_capacity(SO_TOKEN_KIEM);
+    for i in 0..SO_TOKEN_KIEM {
+        moc("step.sample", "begin");
+        let token = sampler.sample(&*ctx, -1);
+        sampler.accept(token);
+        moc("step.sample", "end");
+        dai.push(token.0);
+        if i + 1 == SO_TOKEN_KIEM {
+            break;
+        }
+        moc("step.decode_one", "begin");
+        let mut batch = LlamaBatch::new(1, 1);
+        batch
+            .add(token, n_dau + i as i32, &[0], true)
+            .map_err(|e| format!("Failed to add next token: {e:?}"))?;
+        ctx.decode(&mut batch)
+            .map_err(|e| format!("Decode token kiểm lỗi: {e:?}"))?;
+        moc("step.decode_one", "end");
+    }
     moc("step.trim", "begin");
     match ctx.clear_kv_cache_seq(Some(0), Some(n as u32), None) {
         Ok(true) => {}
@@ -171,28 +187,19 @@ fn sinh_mot_buoc(
         Err(e) => return Err(format!("cắt đuôi kiểm khỏi KV lỗi: {e:?}")),
     }
     moc("step.trim", "end");
-    Ok(Buoc { top1, logits })
+    Ok(dai)
 }
 
-fn so_sanh(nhan: &str, tham_chieu: &Buoc, thu: &Buoc) -> serde_json::Value {
-    let max_abs_diff = tham_chieu
-        .logits
-        .iter()
-        .zip(&thu.logits)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    let top1_khop = tham_chieu.top1 == thu.top1;
+fn so_sanh(nhan: &str, tham_chieu: &[i32], thu: &[i32]) -> serde_json::Value {
+    let khop = tham_chieu == thu;
     println!(
-        "  kiểm {nhan}: top-1 {} (tham chiếu {} / thử {}) · max|Δlogit| = {max_abs_diff:e}",
-        if top1_khop { "KHỚP" } else { "LỆCH" },
-        tham_chieu.top1,
-        thu.top1
+        "  kiểm {nhan}: dãy {SO_TOKEN_KIEM} token {} (tham chiếu {tham_chieu:?} / thử {thu:?})",
+        if khop { "KHỚP" } else { "LỆCH" },
     );
     serde_json::json!({
-        "top1_match": top1_khop,
-        "top1_reference": tham_chieu.top1,
-        "top1_tested": thu.top1,
-        "max_abs_logit_diff": max_abs_diff,
+        "tokens_match": khop,
+        "tokens_reference": tham_chieu,
+        "tokens_tested": thu,
     })
 }
 
@@ -253,9 +260,14 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
         mau_a.push(ms_since(t));
         moc(&nhan, "end");
     }
-    moc("reference", "begin");
-    let tham_chieu = sinh_mot_buoc(&mut engine.context, &tokens, &duoi)?;
-    moc("reference", "end");
+    let tham_chieu = if args.no_check {
+        None
+    } else {
+        moc("reference", "begin");
+        let t = sinh_ba_token(&mut engine.context, &tokens, &duoi)?;
+        moc("reference", "end");
+        Some(t)
+    };
 
     // (b) chụp RAM.
     let (mut get_ms, mut set_ms, mut tong_ms) = (Vec::new(), Vec::new(), Vec::new());
@@ -285,13 +297,19 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
         set_ms.push(s);
         tong_ms.push(g + s);
     }
-    moc("check", "begin");
-    let kiem_ram = so_sanh(
-        "RAM",
-        &tham_chieu,
-        &sinh_mot_buoc(&mut engine.context, &tokens, &duoi)?,
-    );
-    moc("check", "end");
+    let kiem_ram = match &tham_chieu {
+        Some(tc) => {
+            moc("check", "begin");
+            let kq = so_sanh(
+                "RAM",
+                tc,
+                &sinh_ba_token(&mut engine.context, &tokens, &duoi)?,
+            );
+            moc("check", "end");
+            kq
+        }
+        None => serde_json::Value::Null,
+    };
 
     // (c) file (hàm N16: state_seq_save_file / state_seq_load_file), trong thư mục tạm.
     let dir = std::env::temp_dir().join(format!("liva_kv_snapshot_probe_{}", std::process::id()));
@@ -329,11 +347,14 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
             load_ms.push(ld);
             file_tong_ms.push(sv + ld);
         }
+        let Some(tc) = &tham_chieu else {
+            return Ok(serde_json::Value::Null);
+        };
         moc("check_file", "begin");
         let kq = so_sanh(
             "file",
-            &tham_chieu,
-            &sinh_mot_buoc(&mut engine.context, &tokens, &duoi)?,
+            tc,
+            &sinh_ba_token(&mut engine.context, &tokens, &duoi)?,
         );
         moc("check_file", "end");
         Ok(kq)
@@ -389,7 +410,7 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "{e}\ncách dùng: kv_snapshot_probe --model <gguf> [--n-ctx N] [--n-gpu-layers N] [--repeat N]"
+                "{e}\ncách dùng: kv_snapshot_probe --model <gguf> [--n-ctx N] [--n-gpu-layers N] [--repeat N] [--no-check]"
             );
             std::process::exit(2);
         }
@@ -418,6 +439,13 @@ mod tests {
         assert_eq!(a.n_ctx, N_CTX_MAC_DINH);
         assert_eq!(a.repeat, REPEAT_MAC_DINH);
         assert_eq!(a.n_gpu_layers, None);
+        assert!(!a.no_check);
+    }
+
+    #[test]
+    fn doc_co_no_check() {
+        let a = parse_args(&v(&["--model", "m.gguf", "--no-check"])).unwrap();
+        assert!(a.no_check);
     }
 
     #[test]

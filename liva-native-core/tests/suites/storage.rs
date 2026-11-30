@@ -14,6 +14,8 @@ pub mod crypto_boot_e2e;
 pub mod duong_dan_ban_cai;
 #[path = "../hipporag_m1_adversarial_benchmark.rs"]
 pub mod hipporag_m1_adversarial_benchmark;
+#[path = "../learning_hub_tests.rs"]
+pub mod learning_hub_tests;
 #[path = "../m1_active_recall_concurrency_challenge.rs"]
 pub mod m1_active_recall_concurrency_challenge;
 #[path = "../m1_csr_graph_adversarial_challenge.rs"]

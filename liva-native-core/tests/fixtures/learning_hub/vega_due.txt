@@ -1,0 +1,8 @@
+Vega Due Queue for 2026-11-30:
+- Total in queue: 3 (5 overdue, 7 due today, 10 new)
+- 7-day forecast: 4, 6, 2, 0, 3, 1, 5
+
+Queue items (3):
+1. [c_0001] [Review] Định nghĩa đạo hàm riêng của hàm hai biến là gì và ý nghĩa hình học của nó ra sao? (Hook: dốc theo một trục)
+2. [c_0002] [Learning] Công thức Bayes
+3. [c_0003] [New] Overfitting là gì?

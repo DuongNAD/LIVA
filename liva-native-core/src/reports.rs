@@ -20,6 +20,12 @@ use crate::AppState;
 use crate::db::reports as store;
 use std::sync::Arc;
 
+// Nguồn báo cáo N28 (Sirius/Vega). Khai báo ở đây vì `lib.rs` nằm ngoài phạm vi
+// việc N28; đường dẫn tương đối theo thư mục của file này (`src/`). Khi được
+// phép sửa `lib.rs`, đổi thành `pub mod learning_hub;` ở đó và bỏ hai dòng này.
+#[path = "learning_hub.rs"]
+pub mod learning_hub;
+
 /// Độ dài tối đa của tiêu đề, tính theo KÝ TỰ (không phải byte).
 pub const MAX_TITLE_CHARS: usize = 80;
 const DEFAULT_QUIET: (u8, u8) = (22, 7);

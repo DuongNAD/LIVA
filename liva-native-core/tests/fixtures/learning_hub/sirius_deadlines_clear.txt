@@ -1,0 +1,15 @@
+# Kiểm tra hạn chót (2026-11-30 09:00, Thứ Hai)
+
+## Quá hạn: 0 mục
+
+## Khẩn cấp, dưới 24 giờ: 0 mục
+
+## Dưới 48 giờ: 1 mục
+- [P1] Việc ngày mai (Toán/TASKS.md:50), hạn 2026-12-02 09:00, còn 48 giờ
+Dồn buổi học hôm nay vào việc này.
+
+## Dưới 72 giờ: 0 mục
+
+## Theo dõi (trên 72 giờ): 0 mục
+
+## Đã phân loại (không cảnh báo): 0 mục

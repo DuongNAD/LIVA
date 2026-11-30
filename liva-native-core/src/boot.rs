@@ -555,6 +555,15 @@ pub fn spawn_background_services(
         }));
     }
 
+    // 3b. N28: đọc Sirius/Vega (chỉ công cụ đọc) một lần, chạy nền, không chặn
+    //     khởi động. Không đặt SIRIUS_HUB/VEGA_HUB thì chỉ log `info` rồi thôi.
+    {
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            crate::reports::learning_hub::run_on_boot(state).await;
+        }));
+    }
+
     // 4. Hạ lớp GPU khi có game chạy: trả VRAM lại cho game, khôi phục khi
     //    thoát. Chỉ nạp lại khi trạng thái game ĐỔI (nạp lại rất đắt).
     {

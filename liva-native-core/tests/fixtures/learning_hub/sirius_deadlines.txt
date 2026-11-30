@@ -1,0 +1,30 @@
+# Kiểm tra hạn chót (2026-11-30 09:00, Thứ Hai)
+
+## Quá hạn: 4 mục (cảnh báo trước mọi việc khác)
+- Toán/TASKS.md: 3
+- ML/TASKS.md: 1
+
+- [P0] Nộp bài tập giải tích chương 4 (Toán/TASKS.md:12), quá hạn 2 ngày, id t_ab12
+- [P1] Làm bài (phần 2) (ML/TASKS.md:7), quá hạn 5 giờ, id t_cd34
+- [P2] Đọc lại ghi chú về chuỗi Fourier và các ứng dụng trong xử lý tín hiệu số, kèm ví dụ minh hoạ dài (Toán/TASKS.md:30), quá hạn 6 ngày, id t_ef56
+- [P2] Ôn tập từ vựng (Toán/TASKS.md:31), quá hạn 9 ngày, id t_0a78
+
+Gợi ý: chạy sirius_triage { action: "suggest" } để tách việc đã bị thay thế khỏi việc thật sự trễ.
+
+## Khẩn cấp, dưới 24 giờ: 2 mục
+- [P0] Dự án: Nộp báo cáo giữa kỳ (ML/TASKS.md:3), hạn 2026-12-01 08:00, còn 23 giờ
+- [P1] Mục tiêu hôm nay: Xong bản nháp (Toán/TASKS.md:44), hạn 2026-11-30 23:00, còn 14 giờ
+
+### Kế hoạch tập trung
+1. Nộp báo cáo giữa kỳ: làm ngay hôm nay, chặn lịch trước hạn; tạm dừng việc P2 khác
+2. Xong bản nháp: làm ngay hôm nay, chặn lịch trước hạn; tạm dừng việc P2 khác
+
+## Dưới 48 giờ: 1 mục
+- [P1] Việc ngày mai (Toán/TASKS.md:50), hạn 2026-12-02 09:00, còn 48 giờ
+Dồn buổi học hôm nay vào việc này.
+
+## Dưới 72 giờ: 0 mục
+
+## Theo dõi (trên 72 giờ): 0 mục
+
+## Đã phân loại (không cảnh báo): 0 mục

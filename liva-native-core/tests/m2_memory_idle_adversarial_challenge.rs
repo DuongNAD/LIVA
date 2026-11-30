@@ -67,7 +67,21 @@ fn resolve_vieneu_dir() -> Option<PathBuf> {
         resolve_resource_path("models/vieneu"),
     ];
     for p in &candidates {
-        if p.join("config.json").exists() && p.join("voices_v3_turbo.json").exists() {
+        let complete = [
+            "config.json",
+            "voices_v3_turbo.json",
+            "vieneu_v3_heads.npz",
+            "vieneu_prefill.onnx",
+            "vieneu_decode_step.onnx",
+            "vieneu_acoustic_cached.onnx",
+            "moss_audio_tokenizer_decode_full.onnx",
+            "tokenizer.json",
+            "sea_g2p.bin",
+            "vieneu_backbone_shared.data",
+        ]
+        .iter()
+        .all(|f| p.join(f).exists());
+        if complete {
             return Some(p.clone());
         }
     }
@@ -261,7 +275,9 @@ fn test_parakeet_stt_reset_stream_clears_streaming_inhibition() {
 #[test]
 fn test_vieneu_tts_idle_unload_retains_configs_and_reloads_on_synthesize() {
     let Some(vieneu_dir) = resolve_vieneu_dir() else {
-        eprintln!("[SKIP] VieNeu model dir not found; skipping test.");
+        eprintln!(
+            "SKIP test_vieneu_tts_idle_unload_retains_configs_and_reloads_on_synthesize: thiếu model VieNeu đầy đủ (thư mục models/vieneu, bố cục file ở src/tts/vieneu/mod.rs; model lấy từ https://github.com/pnnbao97/VieNeu-TTS)"
+        );
         return;
     };
 
@@ -361,7 +377,9 @@ fn test_vieneu_tts_idle_unload_retains_configs_and_reloads_on_synthesize() {
 #[test]
 fn test_vieneu_tts_voice_switching_while_unloaded_succeeds() {
     let Some(vieneu_dir) = resolve_vieneu_dir() else {
-        eprintln!("[SKIP] VieNeu model dir not found; skipping test.");
+        eprintln!(
+            "SKIP test_vieneu_tts_voice_switching_while_unloaded_succeeds: thiếu model VieNeu đầy đủ (thư mục models/vieneu, bố cục file ở src/tts/vieneu/mod.rs; model lấy từ https://github.com/pnnbao97/VieNeu-TTS)"
+        );
         return;
     };
 
@@ -393,7 +411,9 @@ fn test_vieneu_tts_voice_switching_while_unloaded_succeeds() {
 #[test]
 fn test_tts_manager_vieneu_idle_lifecycle_through_wrapper() {
     let Some(vieneu_dir) = resolve_vieneu_dir() else {
-        eprintln!("[SKIP] VieNeu model dir not found; skipping test.");
+        eprintln!(
+            "SKIP test_tts_manager_vieneu_idle_lifecycle_through_wrapper: thiếu model VieNeu đầy đủ (thư mục models/vieneu, bố cục file ở src/tts/vieneu/mod.rs; model lấy từ https://github.com/pnnbao97/VieNeu-TTS)"
+        );
         return;
     };
 

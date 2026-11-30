@@ -38,6 +38,8 @@ pub mod messaging_outbox_persistence;
 pub mod reports_tests;
 #[path = "../semantic_consolidation_tests.rs"]
 pub mod semantic_consolidation_tests;
+#[path = "../smart_drive_tests.rs"]
+pub mod smart_drive_tests;
 #[path = "../sqlite_backup_restore.rs"]
 pub mod sqlite_backup_restore;
 #[path = "../storage_and_routing_performance_benchmarks.rs"]

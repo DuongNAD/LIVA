@@ -1,0 +1,1 @@
+{"error":"Search database not found at 'X:/secret/path/index.db'. Run ssd_update_index first.","matches":[],"total_count":0,"offset":0,"limit":5,"returned":0,"has_more":false,"next_offset":null}

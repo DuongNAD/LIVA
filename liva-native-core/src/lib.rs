@@ -29,6 +29,7 @@ pub mod preflight;
 pub mod reports;
 pub mod setup;
 pub mod skills;
+pub mod smart_drive;
 pub mod stt;
 pub mod sysinfo;
 mod system_status;

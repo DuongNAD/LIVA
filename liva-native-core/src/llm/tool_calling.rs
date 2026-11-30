@@ -835,6 +835,12 @@ impl ExecPolicy {
     pub fn default_for_tool(server: &str, name: &str) -> Self {
         if server == NATIVE_SERVER && NATIVE_AUTOEXEC.contains(&name) {
             Self::Auto
+        } else if server == crate::smart_drive::SERVER && name == crate::smart_drive::TOOL_FIND_FILE
+        {
+            // N29: `find_file` chỉ gọi `ssd_search` (chỉ đọc, danh sách trắng ở
+            // `smart_drive::READ_ONLY_TOOLS`), nên tự chạy được. `ssd_clean` và
+            // `ssd_auto_organize` KHÔNG có ở đây: chúng phá huỷ, phải hỏi.
+            Self::Auto
         } else {
             Self::ProposeOnly
         }
@@ -1043,6 +1049,17 @@ pub async fn build_catalog_with_disabled(
         if !disabled.contains(*ten) {
             catalog.set_embed_extra(NATIVE_SERVER, ten, vi_du);
         }
+    }
+
+    // N29: `find_file` (SmartDrive, chỉ đọc) chỉ xuất hiện khi server SmartDrive có
+    // trong cấu hình MCP. Không spawn tiến trình nào ở bước dựng catalog.
+    if crate::smart_drive::configured_server().is_some()
+        && !disabled.contains(crate::smart_drive::TOOL_FIND_FILE)
+    {
+        catalog.add_server(
+            crate::smart_drive::SERVER,
+            &[crate::smart_drive::find_file_tool()],
+        );
     }
 
     for ten in external_servers() {
@@ -1290,6 +1307,11 @@ pub async fn execute_call(
     let execution = async {
         if call.server == NATIVE_SERVER {
             state.mcp_server.call_tool(req).await
+        } else if call.server == crate::smart_drive::SERVER {
+            if call.name != crate::smart_drive::TOOL_FIND_FILE {
+                return Err(format!("{} không tồn tại", call.qualified()));
+            }
+            Ok(crate::smart_drive::run_find_file(&call.arguments).await)
         } else {
             crate::mcp::client::global_registry()
                 .call_tool(&call.server, req)
@@ -2288,5 +2310,32 @@ mod tests {
         assert!(catalog.find(NATIVE_SERVER, "control_volume").is_none());
         // control_smarthome là Ask nên vẫn có mặt trong catalog để đề xuất HITL
         assert!(catalog.find(NATIVE_SERVER, "control_smarthome").is_some());
+    }
+
+    /// N29: chỉ `find_file` (gọi `ssd_search`, chỉ đọc) tự chạy; mọi tool khác của
+    /// SmartDrive (`ssd_clean`, `ssd_auto_organize`, kể cả tên lạ) mặc định phải hỏi.
+    #[test]
+    fn smart_drive_chi_find_file_tu_chay_con_lai_phai_hoi() {
+        use crate::smart_drive::{SERVER, TOOL_FIND_FILE};
+        assert_eq!(
+            ExecPolicy::default_for_tool(SERVER, TOOL_FIND_FILE),
+            ExecPolicy::Auto
+        );
+        for ten in ["ssd_clean", "ssd_auto_organize", "ssd_search", "khac"] {
+            assert_eq!(
+                ExecPolicy::default_for_tool(SERVER, ten),
+                ExecPolicy::ProposeOnly,
+                "{ten} không được tự chạy"
+            );
+            // Cùng tên tool nhưng ở server ngoài (cấu hình MCP) cũng phải hỏi.
+            assert_eq!(
+                ExecPolicy::default_for_tool("smartdrive", ten),
+                ExecPolicy::ProposeOnly
+            );
+        }
+        assert_eq!(
+            ExecPolicy::default_for_tool("smartdrive", TOOL_FIND_FILE),
+            ExecPolicy::ProposeOnly
+        );
     }
 }

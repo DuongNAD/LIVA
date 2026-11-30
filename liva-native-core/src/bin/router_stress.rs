@@ -191,6 +191,8 @@ async fn main() -> Result<(), String> {
         &mut n_past,
         n_ctx as i32,
         &mut last_tokens,
+        true, // can_shift — stress test always tests with shiftable model
+        0,    // warm_up_tokens — no warm-up in stress test
     );
     println!("After prune (n_past < n_ctx):");
     println!("- n_past = {} (Expected: 3)", n_past);
@@ -208,6 +210,8 @@ async fn main() -> Result<(), String> {
         &mut n_past,
         n_ctx as i32,
         &mut last_tokens,
+        true,
+        0,
     );
     println!("After prune (n_past = 16):");
     println!("- n_past = {} (Expected: 14)", n_past);
@@ -247,6 +251,8 @@ async fn main() -> Result<(), String> {
         &mut n_past,
         n_ctx as i32,
         &mut last_tokens,
+        true,
+        0,
     );
     println!("After prune (n_past = 20):");
     println!("- n_past = {} (Expected: 18)", n_past);

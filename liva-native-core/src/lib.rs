@@ -771,18 +771,25 @@ pub async fn handle_chat_completion_scoped(
     let done_req_id = if stream { req_id.clone() } else { None };
     let slices_for_inference = prompt_slices;
     let selection_for_inference = prompt_selection;
+    // N14: Trần token sinh từ request (OpenAI API `max_tokens`).
+    let request_cap = payload["max_tokens"]
+        .as_u64()
+        .map(|n| n as usize)
+        .filter(|&n| n > 0);
     let completion_res = tokio::task::spawn_blocking(move || {
         let mut llm_manager = router.blocking_lock();
         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
         // Thực hiện NGAY trong khi đang giữ lock, loại bỏ hoàn toàn race condition check-then-act.
         let _ = llm_manager.maybe_auto_swap_blocking(do_kho);
         let _ = model_tx.send(llm_manager.current_model_path.to_string_lossy().to_string());
-        if stream {
+        let result = if stream {
             let tx_inner =
                 tx.ok_or_else(|| "IPC output channel missing for streaming".to_string())?;
             let req_id_inner =
                 req_id.ok_or_else(|| "Request ID missing for streaming".to_string())?;
             let mut stream_state = llm::engine::CompletionStream::new(&tx_inner);
+            // N14: Đặt trần token sinh từ request ngay trước khi gọi generate.
+            llm_manager.request_max_tokens = request_cap;
             let completion = llm_manager.generate_budgeted_completion_from_slices_dual_channel(
                 &slices_for_inference,
                 &selection_for_inference,
@@ -804,6 +811,7 @@ pub async fn handle_chat_completion_scoped(
             );
             stream_state.finish(completion)
         } else {
+            llm_manager.request_max_tokens = request_cap;
             llm_manager.generate_budgeted_completion_from_slices_dual_channel(
                 &slices_for_inference,
                 &selection_for_inference,
@@ -811,7 +819,10 @@ pub async fn handle_chat_completion_scoped(
                 top_p,
                 |_, _| !llm::engine::is_cancel_requested(),
             )
-        }
+        };
+        // N14: dù lượt sinh có dừng sớm bằng lỗi, không để trần của request này rò sang người gọi sau.
+        llm_manager.request_max_tokens = None;
+        result
     })
     .await;
 
@@ -922,6 +933,8 @@ pub async fn handle_chat_completion_scoped(
     Ok(serde_json::json!({
         "text": completion_output.text,
         "done": true,
+        "stop_reason": serde_json::to_value(&completion_output.stop_reason)
+            .unwrap_or(serde_json::Value::Null),
         "usage": {
             "prompt_tokens": completion_output.prompt_tokens,
             "completion_tokens": completion_output.completion_tokens,

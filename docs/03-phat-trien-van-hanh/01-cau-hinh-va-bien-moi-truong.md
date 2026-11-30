@@ -1,6 +1,6 @@
 ---
 title: "Cấu hình và biến môi trường"
-updated: 2026-11-28
+updated: 2026-11-30
 commit: 2772cf35
 stale-ok: 0159a086
 status: living
@@ -9,6 +9,7 @@ covers:
   - liva-native-core/src/paths.rs
   - liva-native-core/src/boot.rs
   - liva-native-core/src/lib.rs
+  - liva-native-core/src/llm/engine.rs
   - liva-native-core/src/webrtc/vad.rs
   - liva-native-core/src/webrtc/session.rs
   - liva-native-core/src/wake.rs
@@ -88,6 +89,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 |---|---|---|---|
 | `LIVA_LLM_N_CTX` | `4096` | Cửa sổ ngữ cảnh khi nạp router | `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_LLM_N_GPU_LAYERS` | tự tính | Số lớp đưa lên GPU. Không đặt: đọc VRAM trống (NVIDIA), trừ 2 GiB dự phòng, so với kích thước router + mmproj; không đọc được VRAM thì `0` (CPU) | `liva-native-core/src/boot.rs#gpu_layers_mac_dinh`, `liva-native-core/src/boot.rs#DU_PHONG_VRAM` |
+| `LIVA_LLM_MAX_TOKENS` | (không đặt) | Trần số token sinh tối đa mỗi lượt. Không đặt, rỗng, `"0"`, hoặc không phải số dương → không giới hạn (dùng toàn bộ ngữ cảnh còn lại). Số dương → trần token sinh; trần thực tế = min(giá trị này, `max_tokens` của request, `n_ctx − prompt_tokens − 1`), tối thiểu 1 (chỉ vượt phần ngữ cảnh còn lại khi prompt đã chiếm gần hết `n_ctx`) | `liva-native-core/src/llm/engine.rs#env_max_tokens` |
 | `LIVA_LLM_THREADS` | nửa số luồng logic, kẹp `[4, 8]` | Luồng CPU cho llama.cpp. Đo 10/10/2026 trên i5-14600KF: 8 luồng cho prefill và lượt đầu nhanh nhất; 12–14 luồng làm các lượt chat chậm hơn cả 4 | `liva-native-core/src/llm/engine.rs#llm_thread_count`, `liva-native-core/src/llm/engine.rs#default_llm_threads` |
 | `LIVA_LLM_WARMUP` | bật | `0` → bỏ bước nạp sẵn persona vào KV cache sau khi nạp model | `liva-native-core/src/lib.rs#warm_up_router_prefix` |
 | `LIVA_MAX_HISTORY_MESSAGES` | `20` | Số tin nhắn lịch sử giữ lại (không tính `system`) | `liva-native-core/src/agent/state.rs#max_history_messages` |

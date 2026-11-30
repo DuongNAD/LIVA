@@ -21,7 +21,8 @@ pub use decision::{
 };
 pub use embed::get_embedding;
 pub use engine::{
-    CompletionOutput, LlamaEngine, LlamaRouterManager, nen_sinh_tiep, nen_sinh_tiep_async,
+    CompletionOutput, LlamaEngine, LlamaRouterManager, StopReason, nen_sinh_tiep,
+    nen_sinh_tiep_async,
 };
 pub use expert_governor::{ExpertSwapGovernor, ModelRole, SwapDecision};
 pub use output_filter::{

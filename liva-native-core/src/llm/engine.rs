@@ -172,11 +172,25 @@ pub struct LlamaEngine {
 unsafe impl Send for LlamaEngine {}
 unsafe impl Sync for LlamaEngine {}
 
+/// Lý do vòng sinh token dừng lại.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StopReason {
+    /// Model sinh token kết thúc lượt (EOG / `<end_of_turn>`).
+    EndOfTurn,
+    /// Đạt trần số token sinh (`max_new_tokens`).
+    MaxTokens,
+    /// Callback trả `false` (client ngắt kết nối, stream đóng…).
+    CallbackStopped,
+    /// Vượt giới hạn byte thô (`100_000 byte`) hoặc token > `n_ctx * 2`.
+    ByteLimit,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletionOutput {
     pub text: String,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    pub stop_reason: StopReason,
 }
 
 pub struct LlamaRouterManager {
@@ -190,6 +204,18 @@ pub struct LlamaRouterManager {
     /// `MtmdContext` is built lazily from it on the first vision request.
     pub mmproj_path: Option<PathBuf>,
     pub governor: super::expert_governor::ExpertSwapGovernor,
+    /// N14: Có thể dời KV cache không? `true` chỉ khi `rope_type()` là `Norm`
+    /// hoặc `NeoX`. Với `IMROPE` (Qwen3-VL), `kv_cache_seq_add` gây
+    /// `GGML_ABORT` nên cờ này là `false`.
+    pub can_shift_kv: bool,
+    /// N14: Số token đã warm-up bằng [`Self::warm_up_prefix`]. Vị trí cắt của
+    /// `prune_kv_cache` không được nhỏ hơn giá trị này, nếu không sẽ phá hỏng
+    /// phần persona đã prefill.
+    pub warm_up_token_count: usize,
+    /// N14: Trần token sinh do request đặt (ví dụ `max_tokens` trong OpenAI
+    /// API). Người gọi đặt trường này trong lúc giữ khoá, và
+    /// `generate_completion` lấy ra bằng `take()` ngay đầu lượt sinh.
+    pub request_max_tokens: Option<usize>,
 }
 
 unsafe impl Send for LlamaRouterManager {}
@@ -261,6 +287,72 @@ pub fn check_prompt_fits(prompt_tokens_len: usize, n_ctx: usize) -> Result<(), S
          Hay cat bot lich su hoi thoai (LIVA_MAX_HISTORY_MESSAGES) hoac tang LIVA_LLM_N_CTX.",
         prompt_tokens_len, n_ctx, RESERVE_FOR_COMPLETION
     ))
+}
+
+// ─── N14: Hàm thuần cho trần token sinh và vị trí cắt KV cache ────────────
+
+/// N14: Trần số token sinh cho một lượt.
+///
+/// Trả về giá trị nhỏ nhất trong ba ràng buộc:
+/// 1. Phần ngữ cảnh còn lại: `n_ctx − prompt_tokens − 1`.
+/// 2. `env_cap` nếu có (từ `LIVA_LLM_MAX_TOKENS`).
+/// 3. `request_cap` nếu có (từ `max_tokens` của request OpenAI API).
+///
+/// Kết quả tối thiểu là 1 — model luôn được sinh ít nhất 1 token.
+pub fn max_new_tokens(
+    n_ctx: usize,
+    prompt_tokens: usize,
+    env_cap: Option<usize>,
+    request_cap: Option<usize>,
+) -> usize {
+    let context_remaining = n_ctx.saturating_sub(prompt_tokens).saturating_sub(1);
+    let mut cap = context_remaining;
+    if let Some(e) = env_cap {
+        cap = cap.min(e);
+    }
+    if let Some(r) = request_cap {
+        cap = cap.min(r);
+    }
+    cap.max(1)
+}
+
+/// Đọc biến môi trường `LIVA_LLM_MAX_TOKENS`.
+///
+/// Rỗng, `"0"`, hoặc không phải số dương thì trả `None` (không đặt trần).
+/// Gọi mỗi lượt sinh để cho phép thay đổi mà không cần khởi động lại.
+pub fn env_max_tokens() -> Option<usize> {
+    env_max_tokens_from(std::env::var("LIVA_LLM_MAX_TOKENS").ok().as_deref())
+}
+
+/// Phần thuần của [`env_max_tokens`], tách ra để test không phải sửa biến môi trường.
+pub fn env_max_tokens_from(env_value: Option<&str>) -> Option<usize> {
+    env_value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// N14: Vị trí giữ lại tối thiểu khi cắt KV cache (hàm thuần, để test).
+///
+/// Trả về `max(min(n_ctx/8, 512), warm_up_tokens)`. Mục đích: không bao giờ
+/// cắt vào phần persona đã được warm-up.
+pub fn prune_keep_position(n_ctx: i32, warm_up_tokens: usize) -> i32 {
+    let default_s = (n_ctx / 8).min(512);
+    let warm = i32::try_from(warm_up_tokens).unwrap_or(i32::MAX);
+    default_s.max(warm)
+}
+
+/// N14: Kế hoạch cắt KV cache `(s, k)`: giữ `[0, s)`, bỏ `[s, s+k)`, dời phần sau lùi `k`.
+///
+/// `s` = [`prune_keep_position`]; `k` = `min(n_ctx/8, 512)` (kích thước khối bỏ, KHÔNG
+/// phình theo warm-up). Trả `None` khi `s + k > n_past` (không đủ token để bỏ
+/// nguyên một khối): bỏ qua việc cắt thay vì làm lệch vị trí.
+pub fn prune_plan(n_ctx: i32, n_past: i32, warm_up_tokens: usize) -> Option<(i32, i32)> {
+    let s = prune_keep_position(n_ctx, warm_up_tokens);
+    let k = (n_ctx / 8).min(512);
+    if k <= 0 || s.checked_add(k)? > n_past {
+        return None;
+    }
+    Some((s, k))
 }
 
 /// Gửi một chunk qua kênh IPC/WebSocket đồng bộ và quyết định có nên tiếp tục sinh token không.
@@ -347,19 +439,39 @@ pub fn prune_kv_cache(
     n_past: &mut i32,
     n_ctx: i32,
     last_tokens: &mut Vec<LlamaToken>,
+    can_shift: bool,
+    warm_up_tokens: usize,
 ) {
-    let s = (n_ctx / 8).min(512); // Keep early conversation tokens
-    let k = (n_ctx / 8).min(512); // Discard chunk size
+    if *n_past < n_ctx {
+        return;
+    }
+    if !can_shift {
+        tracing::warn!(
+            "prune_kv_cache: model không dời KV được (IMROPE?), bỏ qua. \
+             n_past={}, n_ctx={}",
+            n_past,
+            n_ctx
+        );
+        return;
+    }
 
-    if *n_past >= n_ctx {
-        // Discard sequence entries
-        let _ = context.clear_kv_cache_seq(Some(0), Some(s as u32), Some((s + k) as u32));
-        // Shift remaining token sequence indices
-        let _ = context.kv_cache_seq_add(0, Some((s + k) as u32), Some(*n_past as u32), -k);
-        *n_past -= k;
-        if last_tokens.len() >= (s + k) as usize {
-            last_tokens.drain(s as usize..(s + k) as usize);
-        }
+    let Some((s, k)) = prune_plan(n_ctx, *n_past, warm_up_tokens) else {
+        tracing::warn!(
+            "prune_kv_cache: không đủ chỗ để cắt (n_past={}, n_ctx={}, warm_up={}), bỏ qua",
+            n_past,
+            n_ctx,
+            warm_up_tokens
+        );
+        return;
+    };
+
+    // Discard sequence entries
+    let _ = context.clear_kv_cache_seq(Some(0), Some(s as u32), Some((s + k) as u32));
+    // Shift remaining token sequence indices
+    let _ = context.kv_cache_seq_add(0, Some((s + k) as u32), Some(*n_past as u32), -k);
+    *n_past -= k;
+    if last_tokens.len() >= (s + k) as usize {
+        last_tokens.drain(s as usize..(s + k) as usize);
     }
 }
 
@@ -375,6 +487,9 @@ impl LlamaRouterManager {
             vocab_only: false,
             mmproj_path: None,
             governor: super::expert_governor::ExpertSwapGovernor::default(),
+            can_shift_kv: false,
+            warm_up_token_count: 0,
+            request_max_tokens: None,
         })
     }
 
@@ -416,7 +531,7 @@ impl LlamaRouterManager {
         let new_model_path_buf = new_model_path.to_path_buf();
         let threads = llm_thread_count();
 
-        let engine = tokio::task::spawn_blocking(move || -> Result<LlamaEngine, String> {
+        let result = tokio::task::spawn_blocking(move || -> Result<(LlamaEngine, bool), String> {
             let mut model_params = LlamaModelParams::default();
             model_params = model_params.with_n_gpu_layers(target_n_gpu_layers);
             model_params = model_params.with_use_mmap(true);
@@ -473,20 +588,41 @@ impl LlamaRouterManager {
             let context_static =
                 unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
 
-            Ok(LlamaEngine {
-                context: context_static,
-                mtmd: None,
-                model,
-            })
+            // N14: Phát hiện khả năng dời KV cache từ RoPE type. Chỉ gọi
+            // `rope_type()` MỘT lần vì với IMROPE nó ghi `tracing::error!`.
+            let can_shift = matches!(
+                model.rope_type(),
+                Some(llama_cpp_2::model::RopeType::Norm) | Some(llama_cpp_2::model::RopeType::NeoX)
+            );
+            tracing::info!(
+                "KV cache shift: {}",
+                if can_shift {
+                    "enabled"
+                } else {
+                    "disabled (non-shiftable RoPE)"
+                }
+            );
+
+            Ok((
+                LlamaEngine {
+                    context: context_static,
+                    mtmd: None,
+                    model,
+                },
+                can_shift,
+            ))
         })
         .await
         .map_err(|e| format!("Blocking model loading task panicked: {e}"))??;
 
+        let (engine, can_shift) = result;
         self.engine = Some(engine);
         self.n_ctx = target_n_ctx;
         self.n_gpu_layers = target_n_gpu_layers;
         self.current_model_path = new_model_path.to_path_buf();
         self.vocab_only = target_vocab_only;
+        self.can_shift_kv = can_shift;
+        self.warm_up_token_count = 0;
         update_active_metadata(
             &new_model_path.to_string_lossy(),
             true,
@@ -569,6 +705,20 @@ impl LlamaRouterManager {
         let context_static =
             unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
 
+        // N14: Phát hiện khả năng dời KV cache từ RoPE type (gọi một lần duy nhất).
+        let can_shift = matches!(
+            model.rope_type(),
+            Some(llama_cpp_2::model::RopeType::Norm) | Some(llama_cpp_2::model::RopeType::NeoX)
+        );
+        tracing::info!(
+            "KV cache shift: {}",
+            if can_shift {
+                "enabled"
+            } else {
+                "disabled (non-shiftable RoPE)"
+            }
+        );
+
         self.engine = Some(LlamaEngine {
             context: context_static,
             mtmd: None,
@@ -578,6 +728,8 @@ impl LlamaRouterManager {
         self.n_gpu_layers = target_n_gpu_layers;
         self.current_model_path = new_model_path.to_path_buf();
         self.vocab_only = target_vocab_only;
+        self.can_shift_kv = can_shift;
+        self.warm_up_token_count = 0;
         update_active_metadata(
             &new_model_path.to_string_lossy(),
             true,
@@ -864,6 +1016,7 @@ impl LlamaRouterManager {
             .decode(&mut batch)
             .map_err(|e| format!("Decode failed: {:?}", e))?;
         self.last_tokens = tokens;
+        self.warm_up_token_count = self.last_tokens.len();
         Ok(self.last_tokens.len())
     }
 
@@ -931,6 +1084,9 @@ impl LlamaRouterManager {
             engine.context.clear_kv_cache();
             self.last_tokens.clear();
         }
+
+        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
+        self.warm_up_token_count = self.warm_up_token_count.min(common_len);
 
         let n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
@@ -1001,6 +1157,8 @@ impl LlamaRouterManager {
     where
         F: FnMut(&str) -> bool,
     {
+        // N14: lấy trần của request NGAY, trước mọi `return Err`, để không rò sang lượt sau.
+        let request_cap = self.request_max_tokens.take();
         if self.vocab_only {
             return Err("Cannot generate completions on a vocab-only model".to_string());
         }
@@ -1068,6 +1226,9 @@ impl LlamaRouterManager {
             self.last_tokens.clear();
         }
 
+        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
+        self.warm_up_token_count = self.warm_up_token_count.min(common_len);
+
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
@@ -1090,6 +1251,10 @@ impl LlamaRouterManager {
 
         self.last_tokens = prompt_tokens;
 
+        // N14: Tính trần token sinh.
+        let token_limit =
+            max_new_tokens(self.n_ctx, prompt_tokens_len, env_max_tokens(), request_cap);
+
         let mut sampler = super::sampler::create_sampler(temperature, top_p);
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut response_text = String::with_capacity(1024);
@@ -1097,6 +1262,7 @@ impl LlamaRouterManager {
         let mut output_filter = super::output_filter::VisibleOutputFilter::from_prompt_tail(prompt);
         let mut callback_active = true;
         let mut completion_tokens_count = 0;
+        let mut stop_reason = StopReason::EndOfTurn;
 
         // 4. Token generation loop
         loop {
@@ -1111,6 +1277,8 @@ impl LlamaRouterManager {
                 &mut n_past,
                 self.n_ctx as i32,
                 &mut self.last_tokens,
+                self.can_shift_kv,
+                self.warm_up_token_count,
             );
 
             // -1 = "last logits row" (canonical llama.cpp usage). Index 0 is
@@ -1143,8 +1311,22 @@ impl LlamaRouterManager {
                 );
                 if !keep_running {
                     callback_active = false;
+                    stop_reason = StopReason::CallbackStopped;
                     break;
                 }
+            }
+
+            // N14: Trần token sinh. Kiểm SAU khi token này đã được phát ra (EOG đã
+            // xử lý ở trên nên lượt kết thúc tự nhiên không bị báo nhầm là MaxTokens).
+            if completion_tokens_count >= token_limit {
+                tracing::info!(
+                    "Generation stopped: max_tokens reached (prompt={}, generated={}, limit={})",
+                    prompt_tokens_len,
+                    completion_tokens_count,
+                    token_limit
+                );
+                stop_reason = StopReason::MaxTokens;
+                break;
             }
 
             self.last_tokens.push(token);
@@ -1162,6 +1344,7 @@ impl LlamaRouterManager {
             n_past += 1;
 
             if raw_response_bytes > 100_000 || self.last_tokens.len() > self.n_ctx * 2 {
+                stop_reason = StopReason::ByteLimit;
                 break;
             }
         }
@@ -1180,6 +1363,7 @@ impl LlamaRouterManager {
             text: response_text,
             prompt_tokens: prompt_tokens_len,
             completion_tokens: completion_tokens_count,
+            stop_reason,
         })
     }
 
@@ -1198,6 +1382,8 @@ impl LlamaRouterManager {
     where
         F: FnMut(&str, bool) -> bool,
     {
+        // N14: lấy trần của request NGAY, trước mọi `return Err`, để không rò sang lượt sau.
+        let request_cap = self.request_max_tokens.take();
         if self.vocab_only {
             return Err("Cannot generate completions on a vocab-only model".to_string());
         }
@@ -1251,6 +1437,9 @@ impl LlamaRouterManager {
             self.last_tokens.clear();
         }
 
+        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
+        self.warm_up_token_count = self.warm_up_token_count.min(common_len);
+
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
@@ -1273,6 +1462,10 @@ impl LlamaRouterManager {
 
         self.last_tokens = prompt_tokens;
 
+        // N14: Tính trần token sinh.
+        let token_limit =
+            max_new_tokens(self.n_ctx, prompt_tokens_len, env_max_tokens(), request_cap);
+
         let mut sampler = super::sampler::create_sampler(temperature, top_p);
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut response_text = String::with_capacity(1024);
@@ -1280,6 +1473,7 @@ impl LlamaRouterManager {
         let mut splitter = super::output_filter::ReasoningStreamSplitter::from_prompt_tail(prompt);
         let mut callback_active = true;
         let mut completion_tokens_count = 0;
+        let mut stop_reason = StopReason::EndOfTurn;
 
         // 4. Token generation loop
         loop {
@@ -1294,6 +1488,8 @@ impl LlamaRouterManager {
                 &mut n_past,
                 self.n_ctx as i32,
                 &mut self.last_tokens,
+                self.can_shift_kv,
+                self.warm_up_token_count,
             );
 
             let token = sampler.sample(&engine.context, -1);
@@ -1335,8 +1531,21 @@ impl LlamaRouterManager {
                     }
                 }
                 if !callback_active {
+                    stop_reason = StopReason::CallbackStopped;
                     break;
                 }
+            }
+
+            // N14: Trần token sinh (xem chú thích ở `generate_completion`).
+            if completion_tokens_count >= token_limit {
+                tracing::info!(
+                    "Generation stopped: max_tokens reached (prompt={}, generated={}, limit={})",
+                    prompt_tokens_len,
+                    completion_tokens_count,
+                    token_limit
+                );
+                stop_reason = StopReason::MaxTokens;
+                break;
             }
 
             self.last_tokens.push(token);
@@ -1354,6 +1563,7 @@ impl LlamaRouterManager {
             n_past += 1;
 
             if raw_response_bytes > 100_000 || self.last_tokens.len() > self.n_ctx * 2 {
+                stop_reason = StopReason::ByteLimit;
                 break;
             }
         }
@@ -1384,6 +1594,7 @@ impl LlamaRouterManager {
             text: response_text,
             prompt_tokens: prompt_tokens_len,
             completion_tokens: completion_tokens_count,
+            stop_reason,
         })
     }
 
@@ -1436,6 +1647,9 @@ impl LlamaRouterManager {
         // A vision turn always starts a fresh sequence, so drop any KV-prefix
         // reuse state before borrowing the engine.
         self.last_tokens.clear();
+        self.warm_up_token_count = 0;
+        // N14: trần của request không áp cho đường thị giác (đã cắt ở 512); bỏ để không rò.
+        self.request_max_tokens = None;
         let engine = self.engine.as_mut().ok_or(ERR_NO_MODEL)?;
 
         // Lazily build the multimodal context from the projector.
@@ -1615,6 +1829,7 @@ impl LlamaRouterManager {
             text,
             prompt_tokens,
             completion_tokens,
+            stop_reason: StopReason::EndOfTurn,
         })
     }
 }
@@ -1746,5 +1961,132 @@ mod tests {
         // cong truc tiep se tran va panic o debug build
         assert!(check_prompt_fits(usize::MAX - 1, 4096).is_err());
         assert!(check_prompt_fits(usize::MAX, usize::MAX).is_err());
+    }
+
+    // ─── N14: Tests cho max_new_tokens ──────────────────────────────────────
+
+    #[test]
+    fn max_new_tokens_chi_con_lai_cua_context() {
+        // n_ctx=4096, prompt=3000 → 4096−3000−1 = 1095
+        assert_eq!(max_new_tokens(4096, 3000, None, None), 1095);
+    }
+
+    #[test]
+    fn max_new_tokens_env_cap_thang() {
+        // env_cap nhỏ hơn phần còn lại → lấy env_cap
+        assert_eq!(max_new_tokens(4096, 3000, Some(100), None), 100);
+    }
+
+    #[test]
+    fn max_new_tokens_request_cap_thang() {
+        // request_cap nhỏ hơn cả hai → lấy request_cap
+        assert_eq!(max_new_tokens(4096, 3000, Some(200), Some(50)), 50);
+    }
+
+    #[test]
+    fn max_new_tokens_ca_hai_cap() {
+        // env_cap nhỏ hơn request_cap → lấy env_cap
+        assert_eq!(max_new_tokens(4096, 3000, Some(80), Some(200)), 80);
+    }
+
+    #[test]
+    fn max_new_tokens_toi_thieu_la_1() {
+        // prompt >= n_ctx → context_remaining = 0, nhưng tối thiểu trả 1
+        assert_eq!(max_new_tokens(100, 200, None, None), 1);
+        assert_eq!(max_new_tokens(100, 200, Some(0), None), 1);
+        assert_eq!(max_new_tokens(100, 100, None, None), 1);
+    }
+
+    #[test]
+    fn max_new_tokens_khong_cap() {
+        // Không có cap nào → lấy toàn bộ context_remaining
+        assert_eq!(max_new_tokens(4096, 0, None, None), 4095);
+    }
+
+    #[test]
+    fn max_new_tokens_cap_zero_van_la_1() {
+        // cap = 0 → cap.max(1) = 1
+        assert_eq!(max_new_tokens(4096, 3000, Some(0), None), 1);
+        assert_eq!(max_new_tokens(4096, 3000, None, Some(0)), 1);
+    }
+
+    // ─── N14: Tests cho env_max_tokens_from ─────────────────────────────────
+
+    #[test]
+    fn env_max_tokens_phan_tich_so_duong() {
+        assert_eq!(env_max_tokens_from(Some("512")), Some(512));
+        assert_eq!(env_max_tokens_from(Some(" 100 ")), Some(100));
+    }
+
+    #[test]
+    fn env_max_tokens_bo_qua_rac() {
+        assert_eq!(env_max_tokens_from(Some("")), None);
+        assert_eq!(env_max_tokens_from(Some("0")), None);
+        assert_eq!(env_max_tokens_from(Some("abc")), None);
+        assert_eq!(env_max_tokens_from(Some("-5")), None);
+        assert_eq!(env_max_tokens_from(None), None);
+    }
+
+    // ─── N14: Tests cho prune_keep_position ─────────────────────────────────
+
+    #[test]
+    fn prune_keep_position_mac_dinh() {
+        // n_ctx=4096 → default_s = min(512, 512) = 512, warm_up=0 → 512
+        assert_eq!(prune_keep_position(4096, 0), 512);
+    }
+
+    #[test]
+    fn prune_keep_position_n_ctx_nho() {
+        // n_ctx=16 → default_s = min(2, 512) = 2, warm_up=0 → 2
+        assert_eq!(prune_keep_position(16, 0), 2);
+    }
+
+    #[test]
+    fn prune_keep_position_warm_up_lon_hon() {
+        // n_ctx=4096, warm_up=2239 → max(512, 2239) = 2239
+        assert_eq!(prune_keep_position(4096, 2239), 2239);
+    }
+
+    #[test]
+    fn prune_keep_position_warm_up_nho_hon() {
+        // n_ctx=4096, warm_up=100 → max(512, 100) = 512
+        assert_eq!(prune_keep_position(4096, 100), 512);
+    }
+
+    #[test]
+    fn prune_plan_warm_up_dai_khong_vuot_n_past() {
+        // n_ctx=4096, persona 2239, n_past=4096: s=2239, k=512 → s+k=2751 ≤ 4096
+        let (s, k) = prune_plan(4096, 4096, 2239).unwrap();
+        assert_eq!((s, k), (2239, 512));
+        assert!(s + k <= 4096);
+    }
+
+    #[test]
+    fn prune_plan_bo_qua_khi_khong_du_cho() {
+        // warm-up gần bằng n_ctx: s+k > n_past → không cắt
+        assert_eq!(prune_plan(4096, 4096, 3900), None);
+        assert_eq!(prune_plan(4096, 4096, 4096), None);
+    }
+
+    #[test]
+    fn prune_plan_mac_dinh() {
+        assert_eq!(prune_plan(4096, 4096, 0), Some((512, 512)));
+        assert_eq!(prune_plan(16, 16, 0), Some((2, 2)));
+    }
+
+    #[test]
+    fn prune_plan_luon_giu_s_cong_k_trong_n_past() {
+        for warm in [0usize, 1, 100, 512, 2239, 3584, 3585, 4000, 5000] {
+            if let Some((s, k)) = prune_plan(4096, 4096, warm) {
+                assert!(s >= warm as i32);
+                assert!(s + k <= 4096);
+            }
+        }
+    }
+
+    #[test]
+    fn prune_keep_position_warm_up_bang_default() {
+        // n_ctx=4096, warm_up=512 → max(512, 512) = 512
+        assert_eq!(prune_keep_position(4096, 512), 512);
     }
 }

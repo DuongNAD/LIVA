@@ -165,6 +165,23 @@ async fn read_body(req: Request<Body>) -> Result<serde_json::Value, Response<Bod
 
 // ─── GET /v1/models ─────────────────────────────────────────────────────────
 
+/// N14: Đọc trần token từ body. `max_completion_tokens` (mới) thắng `max_tokens` (cũ);
+/// giá trị không phải số nguyên dương (0, âm, chuỗi, số thực) bị bỏ qua.
+fn doc_tran_token(body: &serde_json::Value) -> Option<u64> {
+    ["max_completion_tokens", "max_tokens"]
+        .iter()
+        .find_map(|key| body[*key].as_u64().filter(|&n| n > 0))
+}
+
+/// N14: Dịch `stop_reason` (serde của `StopReason`) sang `finish_reason` của OpenAI.
+/// Chỉ `MaxTokens` là `"length"`; thiếu hoặc không đọc được thì `"stop"`.
+fn finish_reason(stop_reason: &serde_json::Value) -> &'static str {
+    match serde_json::from_value::<crate::llm::StopReason>(stop_reason.clone()) {
+        Ok(crate::llm::StopReason::MaxTokens) => "length",
+        _ => "stop",
+    }
+}
+
 fn list_models() -> Response<Body> {
     json_ok(serde_json::json!({
         "object": "list",
@@ -220,30 +237,40 @@ async fn chat_completions(state: Arc<AppState>, body: serde_json::Value) -> Resp
     if let Some(p) = body["top_p"].as_f64() {
         payload["top_p"] = serde_json::json!(p);
     }
+    // N14: Chuyển tiếp max_tokens / max_completion_tokens cho trần token sinh.
+    // OpenAI API dùng `max_completion_tokens` (mới) và `max_tokens` (cũ); ưu tiên
+    // bản mới nếu cả hai đều có.
+    if let Some(mt) = doc_tran_token(&body) {
+        payload["max_tokens"] = serde_json::json!(mt);
+    }
 
     if streaming {
         stream_completion(state, payload, scope, id, model)
     } else {
         match crate::handle_chat_completion_scoped(state, payload, None, None, scope).await {
-            Ok(result) => json_ok(serde_json::json!({
-                "id": id,
-                "object": "chat.completion",
-                "created": now_unix(),
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": loc_tag_avatar(result["text"].as_str().unwrap_or_default()),
+            Ok(result) => {
+                // N14: Dịch stop_reason → finish_reason theo chuẩn OpenAI.
+                let finish_reason = finish_reason(&result["stop_reason"]);
+                json_ok(serde_json::json!({
+                    "id": id,
+                    "object": "chat.completion",
+                    "created": now_unix(),
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": loc_tag_avatar(result["text"].as_str().unwrap_or_default()),
+                        },
+                        "finish_reason": finish_reason,
+                    }],
+                    "usage": {
+                        "prompt_tokens": result["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                        "completion_tokens": result["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                        "total_tokens": result["usage"]["total_tokens"].as_u64().unwrap_or(0),
                     },
-                    "finish_reason": "stop",
-                }],
-                "usage": {
-                    "prompt_tokens": result["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-                    "completion_tokens": result["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-                    "total_tokens": result["usage"]["total_tokens"].as_u64().unwrap_or(0),
-                },
-            })),
+                }))
+            }
             Err(error) => loi(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &error,
@@ -325,9 +352,11 @@ fn stream_completion(
         // `token_rx` cạn nghĩa là lượt sinh đã xong HOẶC hỏng. Phải chờ kết quả
         // thật để không đóng luồng bằng "stop" trong khi nó thất bại.
         match completion.await {
-            Ok(Ok(_)) => {
+            Ok(Ok(result)) => {
+                // N14: Dịch stop_reason → finish_reason cho SSE.
+                let finish_reason = finish_reason(&result["stop_reason"]);
                 let _ = sse_tx
-                    .send(Ok(khung(serde_json::json!({}), Some("stop"))))
+                    .send(Ok(khung(serde_json::json!({}), Some(finish_reason))))
                     .await;
             }
             Ok(Err(error)) => {
@@ -572,5 +601,64 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/json")
         );
+    }
+
+    // ─── N14: Tests cho đọc max_tokens từ body ─────────────────────────────
+
+    #[test]
+    fn doc_max_tokens_tu_body() {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100
+        });
+        assert_eq!(doc_tran_token(&body), Some(100));
+    }
+
+    #[test]
+    fn doc_tran_token_bo_qua_gia_tri_khong_hop_le() {
+        for v in [
+            serde_json::json!(0),
+            serde_json::json!(-5),
+            serde_json::json!("100"),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(
+                doc_tran_token(&serde_json::json!({ "max_tokens": v })),
+                None
+            );
+        }
+        // max_completion_tokens không hợp lệ thì rơi về max_tokens hợp lệ.
+        let body = serde_json::json!({"max_completion_tokens": 0, "max_tokens": 7});
+        assert_eq!(doc_tran_token(&body), Some(7));
+    }
+
+    #[test]
+    fn finish_reason_anh_xa_stop_reason() {
+        use crate::llm::StopReason;
+        let v = |r: StopReason| serde_json::to_value(r).unwrap();
+        assert_eq!(finish_reason(&v(StopReason::MaxTokens)), "length");
+        assert_eq!(finish_reason(&v(StopReason::EndOfTurn)), "stop");
+        assert_eq!(finish_reason(&v(StopReason::CallbackStopped)), "stop");
+        assert_eq!(finish_reason(&v(StopReason::ByteLimit)), "stop");
+        assert_eq!(finish_reason(&serde_json::Value::Null), "stop");
+    }
+
+    #[test]
+    fn max_completion_tokens_uu_tien_hon_max_tokens() {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100,
+            "max_completion_tokens": 50
+        });
+        assert_eq!(doc_tran_token(&body), Some(50));
+    }
+
+    #[test]
+    fn khong_co_max_tokens_thi_none() {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        assert_eq!(doc_tran_token(&body), None);
     }
 }

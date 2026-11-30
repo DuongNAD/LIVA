@@ -11,6 +11,19 @@ use liva_native_core::sysinfo::process_memory_bytes;
 use liva_native_core::wake::{WAKE_PAD_TARGET_SAMPLES, WakeGate};
 use std::time::{Duration, Instant};
 
+/// Trả `true` (và in dòng SKIP) khi classifier đánh thức không nạp được
+/// (file ONNX bị gitignore, model tự huấn luyện nên không tải tự động).
+fn skip_without_classifier(test_name: &str) -> bool {
+    let mut probe = WakeGate::from_env();
+    if probe.score_clip(&vec![0.0f32; 16_000]).is_none() {
+        eprintln!(
+            "SKIP {test_name}: thiếu classifier đánh thức models/wake_liva_en_v3.onnx cùng models/wakeword_melspec.onnx và models/wakeword_embedding.onnx (model tự huấn luyện, không tải tự động; xem docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)"
+        );
+        return true;
+    }
+    false
+}
+
 /// Generate synthetic harmonic audio signal resembling vocal formants.
 fn generate_synthetic_audio(num_samples: usize, base_freq: f32) -> Vec<f32> {
     let sample_rate = 16000.0f32;
@@ -150,6 +163,9 @@ fn test_padding_dc_offset_and_clipping_invariants() {
 
 #[test]
 fn test_score_clip_edge_cases_and_adversarial_inputs() {
+    if skip_without_classifier("test_score_clip_edge_cases_and_adversarial_inputs") {
+        return;
+    }
     let mut gate = WakeGate::from_env();
 
     // 1. Empty audio slice
@@ -198,6 +214,17 @@ fn test_score_clip_edge_cases_and_adversarial_inputs() {
 
 #[test]
 fn test_score_clip_100_rapid_calls_stress_and_rss_stability() {
+    // `sysinfo::ram_bytes` / `process_memory_bytes` chỉ có cài đặt thật trên Windows;
+    // nền tảng khác trả `None`, nên không đo được RAM/RSS thì bỏ qua thay vì hỏng.
+    if liva_native_core::sysinfo::ram_bytes().is_none() || process_memory_bytes().is_none() {
+        eprintln!(
+            "SKIP test_score_clip_100_rapid_calls_stress_and_rss_stability: thiếu số đo RAM/RSS của hệ điều hành (liva_native_core::sysinfo chỉ cài đặt trên Windows)"
+        );
+        return;
+    }
+    if skip_without_classifier("test_score_clip_100_rapid_calls_stress_and_rss_stability") {
+        return;
+    }
     // 1. Pre-flight check: RAM free >= 4GB
     let (_, free_bytes) =
         liva_native_core::sysinfo::ram_bytes().expect("ram_bytes must succeed on Windows");

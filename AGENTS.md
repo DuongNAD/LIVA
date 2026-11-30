@@ -12,10 +12,11 @@ All AI agents working on this codebase must adhere to the core principles below.
 - **Strict Non-Assumption Protocol**: Stop after answering. Ask for permission ("Do you want me to implement this?") before writing code. Never perform background modifications based on implied requests. If you don't know, admit it and ask.
 - **Git Operations & Safety**: Do NOT execute `git commit`, `git push`, `git pull`, `git fetch`, `git checkout -b`, `git merge`, or `git tag` autonomously without user confirmation. However, when explicitly requested or permitted by the user (e.g., "commit push đi", "push code"), the agent is authorized and expected to execute them directly.
 
-## 🧠 Single Source of Truth
-Detailed system architectures, coding standards, memory systems, environment configurations, and anti-patterns have been migrated to the Obsidian Vault.
-- **Vault Path**: `teamwork_projects/obsidian_llm_wiki/vault`
-- **Rule**: You MUST use the `search_vault` tool to locate detailed guidelines for any task before implementing code modifications.
+## 🧠 Sources of Truth (in order)
+When two sources disagree, the higher one wins and the lower one gets fixed.
+1. **The code** (and `.github/workflows/*.yml` for what CI really runs).
+2. **`docs/`** — as-built documentation, checked by CI (`docs/README.md` explains the conventions). `docs/04-ke-hoach/` holds the open work; `docs/99-luu-tru/` is a frozen archive and is never a source of truth.
+3. **The Obsidian Vault** (`teamwork_projects/obsidian_llm_wiki/vault`) — shared working notes, coding guidelines and anti-patterns. Search it with `search_vault` before a change, but check what it says against the code: it is not gated by CI and can be stale.
 
 ---
 
@@ -37,6 +38,6 @@ To protect developer machine stability and prevent native out-of-memory crashes,
 - **Memory Pre-flight Check**: Verify that available system RAM is >= 4GB before starting test suites.
 
 ### 2. Never Do
-- NEVER spawn heavy native graph analyzers or background MCP indexers that bypass OS memory limits.
+- NEVER spawn heavy native graph analyzers or background MCP indexers that bypass OS memory limits. Exception: the project's GitNexus index (`node .gitnexus/run.cjs …`, see `CLAUDE.md`) is the sanctioned code-intelligence tool; run it in the foreground, one invocation at a time.
 - NEVER execute git remote operations (`git push`, `git pull`, `git commit`, etc.) autonomously without explicit user authorization. When explicitly commanded by the user, the agent may execute them.
 - NEVER run concurrent workers or multi-agent swarms with simultaneous build/analyze tasks.

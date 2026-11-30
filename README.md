@@ -1,6 +1,6 @@
 <div align="center">
 
-  # LIVA — Local Intelligent Virtual Assistant
+  # Lyra
   *A local-first desktop assistant for Windows*
 
   [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
@@ -11,7 +11,7 @@
 
 ## Overview
 
-LIVA is a desktop assistant for Windows 10/11 x64. It has three parts:
+Lyra (formerly called LIVA) is a desktop assistant for Windows 10/11 x64. The project was renamed; code, crates, environment variables and the repository still use the name `liva`. It has three parts:
 
 - **`liva-native-core`** — a Rust engine for chat (llama.cpp), speech-to-text, text-to-speech, memory, screen capture and desktop automation.
 - **`liva-desktop/src-tauri`** — a Tauri v2 shell that embeds the core **in the same process**.
@@ -259,12 +259,13 @@ Both scripts run `npm run check:installer` and build `liva-ui` first. The instal
 |---|---|
 | Documentation index | [`docs/README.md`](docs/README.md) |
 | Architecture | [`docs/01-kien-truc/`](docs/01-kien-truc/) |
-| Per-crate notes | [`docs/02-crates/`](docs/02-crates/) |
+| Components (crates, `liva-ui`, `liva-voice`) | [`docs/02-thanh-phan/`](docs/02-thanh-phan/) |
 | Configuration and environment variables | [`docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md`](docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) |
 | Models and resources | [`docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md`](docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) |
 | Development and debugging | [`docs/03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md`](docs/03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md) |
 | Testing and CI | [`docs/03-phat-trien-van-hanh/04-kiem-thu-va-ci.md`](docs/03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) |
 | Backup and recovery | [`docs/03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md`](docs/03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md) |
+| Roadmap and open work | [`docs/04-ke-hoach/01-lo-trinh.md`](docs/04-ke-hoach/01-lo-trinh.md) |
 | Historical archive (frozen, not maintained) | [`docs/99-luu-tru/README.md`](docs/99-luu-tru/README.md) |
 | Obsidian vault (working notes; check against the code) | [`teamwork_projects/obsidian_llm_wiki/vault/`](teamwork_projects/obsidian_llm_wiki/vault/) |
 | Security policy | [`SECURITY.md`](SECURITY.md) |
@@ -303,18 +304,18 @@ A screen recording is attached to the `demo-2026-07` tag: <https://github.com/Du
 
 **Nguyen Anh Duong**  
 Software Engineering Student, **FPT University Hanoi**  
-Lead Architect & Developer of LIVA
+Lead Architect & Developer of Lyra
 
 ### Licensing & Usage Terms
 
 - **Workspace Crates**: The core architectural library crates (`crates/liva-core-types`, `crates/liva-storage`, `crates/liva-llm`, `crates/liva-tools`, `crates/liva-cua`) are licensed under either the [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0) or the [MIT License](http://opensource.org/licenses/MIT) at your option.
-- **Application Distribution**: The compiled desktop application binary and user interface are protected under the **Personal & Internal Use License**. You are permitted to download, build, and use LIVA for personal and internal research. Commercial SaaS hosting, public redistribution, and unlicensed resale are strictly prohibited. Refer to [`LICENSE`](LICENSE) for complete legal terms.
+- **Application Distribution**: The compiled desktop application binary and user interface are protected under the **Personal & Internal Use License**. You are permitted to download, build, and use Lyra for personal and internal research. Commercial SaaS hosting, public redistribution, and unlicensed resale are strictly prohibited. Refer to [`LICENSE`](LICENSE) for complete legal terms.
 
 ---
 
 ## Acknowledgments
 
-LIVA is built on these open-source projects and models:
+Lyra is built on these open-source projects and models:
 
 - [llama.cpp](https://github.com/ggerganov/llama.cpp) and [llama-cpp-2](https://github.com/utilityai/llama-cpp-rs) — local LLM inference.
 - [Tauri](https://github.com/tauri-apps/tauri), [Vue.js](https://github.com/vuejs/core), [three.js](https://github.com/mrdoob/three.js) and [three-vrm](https://github.com/pixiv/three-vrm) — desktop shell, UI and avatar.

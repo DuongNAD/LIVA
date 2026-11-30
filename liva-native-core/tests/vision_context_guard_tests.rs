@@ -14,10 +14,10 @@ use tokio::sync::mpsc;
 // HELPER CONSTANTS & INVARIANTS
 // ---------------------------------------------------------------------------
 
-/// Maximum visual token ceiling specified in PROJECT.md (Feature 2).
+/// Maximum visual token ceiling specified in docs/99-luu-tru/nhiem-vu-agent-cu/PROJECT.md (Feature 2).
 pub const MAX_VISION_IMAGE_TOKENS: usize = 2048;
 
-/// Minimum visual tokens specified in PROJECT.md (Feature 2).
+/// Minimum visual tokens specified in docs/99-luu-tru/nhiem-vu-agent-cu/PROJECT.md (Feature 2).
 pub const MIN_VISION_IMAGE_TOKENS: usize = 64;
 
 /// Maximum allowable image slices before token explosion (> 7 slices is rejected).

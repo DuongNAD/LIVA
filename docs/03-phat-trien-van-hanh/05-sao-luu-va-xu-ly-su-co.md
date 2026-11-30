@@ -119,6 +119,6 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 - [01-cau-hinh-va-bien-moi-truong.md](./01-cau-hinh-va-bien-moi-truong.md) — các biến `LIVA_*` nhắc ở trên
 - [03-huong-dan-phat-trien-va-debug.md](./03-huong-dan-phat-trien-va-debug.md) — `--preflight`, `npm run doctor`, log
 - [04-kiem-thu-va-ci.md](./04-kiem-thu-va-ci.md) — kiểm thử và CI
-- [../02-crates/02-liva-storage.md](../02-crates/02-liva-storage.md) — tầng lưu trữ SQLite
-- [../02-crates/06-liva-tools.md](../02-crates/06-liva-tools.md) — CLI `liva-tools`
+- [../02-thanh-phan/02-liva-storage.md](../02-thanh-phan/02-liva-storage.md) — tầng lưu trữ SQLite
+- [../02-thanh-phan/06-liva-tools.md](../02-thanh-phan/06-liva-tools.md) — CLI `liva-tools`
 - [../README.md](../README.md) — quy ước tài liệu

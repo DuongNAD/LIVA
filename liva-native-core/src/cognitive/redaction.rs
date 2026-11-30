@@ -55,7 +55,7 @@ static RE_VIETNAMESE_PHONE: LazyLock<Regex> =
 pub struct SecretScrubber;
 
 impl SecretScrubber {
-    /// Alias for `scrub` to satisfy PROJECT.md interface contract specification.
+    /// Alias for `scrub` to satisfy docs/99-luu-tru/nhiem-vu-agent-cu/PROJECT.md interface contract specification.
     pub fn mask_secrets(input: &str) -> String {
         Self::scrub(input)
     }

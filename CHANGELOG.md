@@ -40,6 +40,13 @@ Changes made after 1.0.0. Short hashes refer to commits in this repository.
 - Active documentation moved to `docs/01-kien-truc/`, `docs/02-crates/` and
   `docs/03-phat-trien-van-hanh/`; older documents moved to the frozen archive
   `docs/99-luu-tru/` (`d3f9598`, 2026-09-29).
+- Documentation layout (2026-11-30): `docs/02-crates/` is now
+  `docs/02-thanh-phan/` and also covers the non-crate components `liva-ui` and
+  `liva-voice`; the CI flag is `--strict-stale=docs/01-kien-truc,docs/02-thanh-phan`.
+  Open work lives in the new `docs/04-ke-hoach/` instead of the archived
+  backlog. The root `PROJECT.md` and `ORIGINAL_REQUEST.md` moved to
+  `docs/99-luu-tru/nhiem-vu-agent-cu/`, and `LIVA_extracted/` to
+  `docs/99-luu-tru/trinh-dien-innostart-2026-09/`.
 
 ### Fixed
 

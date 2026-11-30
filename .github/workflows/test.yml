@@ -30,7 +30,7 @@ jobs:
         components: rustfmt
 
     - name: Check Documentation
-      run: node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-crates
+      run: node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan
 
     - name: Check Documentation Citations
       run: node scripts/docs-citations.mjs --max-unchecked=207

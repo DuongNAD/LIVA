@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
-updated: 2026-11-28
-commit: 2772cf35
+updated: 2026-11-30
+commit: 445e30ca
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -22,9 +22,9 @@ Tài liệu này mô tả một lượt hội thoại đi qua lõi như thế n�
 
 | | Văn bản (`chat:completion`) | Giọng nói (widget) |
 |---|---|---|
-| Lối vào | `liva-native-core/src/commands/llm.rs#handle` → `liva-native-core/src/lib.rs#handle_chat_completion_scoped` | `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ingest_mic_chunk` (VAD, ngắt lượt) → STT → `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::spawn_llm_and_tts` |
+| Lối vào | `liva-native-core/src/commands/llm.rs#handle` (cũng như Telegram và API OpenAI) → `liva-native-core/src/lib.rs#handle_chat_completion_scoped` | `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ingest_mic_chunk` (VAD, ngắt lượt) → STT → `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::spawn_llm_and_tts` |
 | Điều phối | Mã tuần tự trong một hàm | `StateGraph` dựng bởi `liva-native-core/src/agent/graph/pipeline.rs#build_pipeline_graph`, nút vào là `router`, các nút khác: `mcp_tool_exec`, `message_draft`, `tool_exec`, `chat_completion`, `vision` |
-| Phạm vi bộ nhớ | Cố định `local`/`default` | `local`/`<conversation_id>` của phiên thoại |
+| Phạm vi bộ nhớ | `local`/`default` (lệnh IPC); Telegram dùng `telegram:<id>`, API OpenAI dùng hằng `MEMORY_OWNER`/`MEMORY_CONVERSATION` | `local`/`<conversation_id>` của phiên thoại |
 | Trạng thái | **[OK]** | **[OK]** |
 
 Đường văn bản, theo thứ tự trong `handle_chat_completion_scoped`:
@@ -67,6 +67,10 @@ VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms). Ba mốc đếm theo
 | `LIVA_VAD_PROBE_FRAMES` | 6 khung (~192 ms) | Hỏi bộ phân loại Smart Turn |
 | `LIVA_VAD_END_FRAMES` | 14 khung (~448 ms) | VAD tự kết thúc lượt nếu chưa bị cắt sớm |
 
+Mốc 4 và 6 khung còn có công tắc `LIVA_SPECULATIVE_PREFILL_ENABLED` / `LIVA_SILENCE_PROBE_ENABLED` (mặc định bật; tắt thì mốc tương ứng là `None`).
+
+**Cổng từ đánh thức `WakeGate`** **[MỘT PHẦN]**. `liva-native-core/src/wake.rs#WakeGate::from_env` nằm giữa lúc VAD kết thúc lượt và `on_vad_end` trong `liva-native-core/src/webrtc/voice_coordinator.rs`: khi cổng chưa mở thì ở chế độ `asr_prefix`/`hybrid` lượt được chép STT một lần (`transcribe_for_wake`) và đối chiếu cụm đánh thức, còn ở `trained_model` cổng chỉ mở qua classifier chạy theo dòng âm thanh (`check_streaming`); không khớp thì lượt bị bỏ, không tới LLM. Tắt mặc định (`LIVA_WAKE_MODE=off`, mọi lượt đi tiếp); `asr_prefix`, `trained_model` hoặc `hybrid` mới bật cổng. Cụm mặc định là "hey liva" (`LIVA_WAKE_PHRASES` ghi đè được), cổng mở `LIVA_WAKE_WINDOW_SECS` mặc định 45 s sau khớp; chế độ dùng model cần file classifier (mặc định `wake_liva_en_v3.onnx`).
+
 **Smart Turn v3.2** (`liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::evaluate_turn`) là bộ phân loại **âm thanh** dạng ONNX: nhận log-mel 80×800 của 8 giây cuối, trả xác suất người nói đã xong. `crates/liva-core-types/src/lib.rs#AdaptiveTurnDecision::from_probability` chia ba nhánh:
 
 - `p > 0.92` — `ImmediateCutoff`: kết thúc lượt ngay ở mốc dò.
@@ -78,7 +82,7 @@ Trạng thái **[MỘT PHẦN]**: code bật mặc định (`LIVA_TURN_GATE_ENAB
 
 ## 5. Chính sách chạy công cụ
 
-Cổng thật trên đường thoại là `ExecPolicy` (`auto` / `ask` / `block`) trong `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool`: cấu hình người dùng thắng, rồi tới `LIVA_MCP_AUTOEXEC`, còn lại chỉ vài công cụ native trong `liva-native-core/src/llm/tool_calling.rs#NATIVE_AUTOEXEC` được tự chạy, mọi công cụ khác mặc định là `ask` (chỉ đề xuất). `liva-native-core/src/llm/tool_calling.rs#execute_call` từ chối công cụ không phải `auto`. **[OK]**
+Cổng thật trên mọi lời gọi công cụ tới `mcp_tool_exec` là `ExecPolicy` (`auto` / `ask` / `block`) trong `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool`: cấu hình người dùng thắng, rồi tới `LIVA_MCP_AUTOEXEC`, còn lại chỉ vài công cụ native trong `liva-native-core/src/llm/tool_calling.rs#NATIVE_AUTOEXEC` được tự chạy, mọi công cụ khác mặc định là `ask` (chỉ đề xuất). `liva-native-core/src/llm/tool_calling.rs#execute_call` từ chối công cụ không phải `auto`. **[OK]** cho nhánh từ khóa (`liva-native-core/src/agent/graph/intent.rs#route_intent`), là nhánh chạy mặc định. Nhánh để LLM tự chọn công cụ từ lược đồ (`liva-native-core/src/llm/tool_calling.rs#select_tool`) là **[MỘT PHẦN]**: tắt mặc định, bật bằng `LIVA_TOOL_CALLING=1` (`liva-native-core/src/llm/tool_calling.rs#enabled`); server MCP ngoài chỉ vào catalog qua `LIVA_TOOL_CALLING_SERVERS`.
 
 Gửi tin nhắn đi theo hai pha: nút `message_draft` của đồ thị chỉ gọi `message:draft`; việc gửi chỉ xảy ra khi UI phát `message:confirm`. **[OK]**
 
@@ -96,5 +100,5 @@ Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-28
 - [Tổng quan kiến trúc](./01-tong-quan-va-tam-nhin.md) — workspace và bề mặt chạy
 - [Bộ nhớ đa tầng](./03-kien-truc-bo-nho-da-tang.md) — những gì DbActor ghi và RAG đọc
 - [IPC Tauri và giao thức stdin/stdout](./04-giao-thuc-ipc-tauri-v2.md) — cách lệnh và luồng token tới được lõi
-- [Crate liva-llm](../02-crates/03-liva-llm.md) — chi tiết actor
-- [Crate liva-native-core](../02-crates/01-liva-native-core.md)
+- [Crate liva-llm](../02-thanh-phan/03-liva-llm.md) — chi tiết actor
+- [Crate liva-native-core](../02-thanh-phan/01-liva-native-core.md)

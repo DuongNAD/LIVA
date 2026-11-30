@@ -1,7 +1,7 @@
 ---
 title: "Bộ nhớ đa tầng và truy xuất kết hợp"
-updated: 2026-11-28
-commit: 2772cf35
+updated: 2026-11-30
+commit: 445e30ca
 status: living
 covers:
   - crates/liva-storage/src/lib.rs
@@ -102,20 +102,20 @@ Kho bí mật của vỏ desktop (khoá API…) là Stronghold, khoá dẫn xu�
 
 ## 7. Suy giảm và dọn dẹp
 
-- **Hàm suy giảm theo thời gian** **[THIẾU]**. `liva-native-core/src/db/fts_vietnamese.rs#compute_ebbinghaus_decay` tính `exp(-tuổi / (τ · (1 + 0.2 · min(access_count, 5))))` với τ = 180 ngày cho fact cá nhân/sở thích, 30 ngày cho loại khác, kẹp trong [0.1, 1]; fact do người dùng sửa, khai báo rõ hoặc được ghim luôn bằng 1. Hàm này (và bản RRF có suy giảm trong cùng file) không có call-site ngoài test; cột `decay_weight` giữ giá trị mặc định.
+- **Hai hàm suy giảm.** (a) **[THIẾU]** `liva-native-core/src/db/fts_vietnamese.rs#compute_ebbinghaus_decay` tính `exp(-tuổi / (τ · (1 + 0.2 · min(access_count, 5))))` với τ = 180 ngày cho fact cá nhân/sở thích, 30 ngày cho loại khác, kẹp trong [0.1, 1]; fact do người dùng sửa, khai báo rõ hoặc được ghim luôn bằng 1. Hàm này (và bản RRF có suy giảm trong cùng file) không có call-site ngoài test. (b) **[OK]** `liva-native-core/src/db.rs#search_similar_vectors` nhân điểm tương tự với hệ số `exp(-Δngày / (30 · (1 + 0.2 · ln(1 + n))))` kẹp trong [0.05, 1] (Δngày tính từ `last_accessed_at`, không có thì từ `created_at`; n là `access_count`), nên thứ hạng nhánh vector trong RRF có suy giảm theo thời gian; mỗi lần RAG trả ký ức, `liva-native-core/src/agent/graph/memory_scope.rs#recall_context_scoped` gọi `reinforce_memories` làm mới `last_accessed_at` và tăng `access_count`. Cột `decay_weight` có nhân vào điểm nhưng chỉ được ghi bằng hằng 1.0 khi chèn hoặc upsert (`liva-native-core/src/db.rs`), nên trên thực tế không ảnh hưởng thứ hạng.
 - **Xoá theo tuổi** **[MỘT PHẦN]**. Chỉ chạy khi đặt `LIVA_MEMORY_RETENTION_DAYS` (tối đa 36 500); mặc định không tự xoá gì. Khi bật, worker quét mỗi `LIVA_MEMORY_RETENTION_INTERVAL_SECS` (mặc định 3 600 s) và xoá hội thoại cũ theo lô `LIVA_MEMORY_RETENTION_BATCH_SIZE` (mặc định 10, tối đa 25) (`liva-native-core/src/memory_retention.rs#RetentionPolicy::from_env`). Không có bước tỉa cạnh đồ thị theo trọng số.
 
 ## 8. Hạn chế đã biết
 
 - Thiếu model embedding thì L2, L3 trên đường trả lời và việc lưu lượt hội thoại đều tắt mà không báo lỗi cho người dùng (chỉ có log `WARN` lúc khởi động).
 - Mã hoá chỉ phủ `facts.value` và nội dung lượt hội thoại; các loại ký ức khác lưu dạng rõ và được đánh chỉ mục FTS.
-- Suy giảm theo thời gian chưa được dùng khi xếp hạng (mục 7).
+- Hàm suy giảm `compute_ebbinghaus_decay` và bản RRF có suy giảm trong `fts_vietnamese.rs` chỉ có test gọi; suy giảm thật trên đường trả lời nằm trong `search_similar_vectors` (mục 7).
 - Chưa có số đo độ trễ cho trie, truy vấn kết hợp hay PPR; mọi con số kiểu "< 0.1 ms" trong tài liệu cũ không có nguồn.
 
 ## Liên quan
 
 - [Mô hình actor và vòng một lượt hội thoại](./02-nguyen-ly-cognitive-actor.md) — DbActor và hai đường gọi RAG
 - [Tổng quan kiến trúc](./01-tong-quan-va-tam-nhin.md)
-- [Crate liva-storage](../02-crates/02-liva-storage.md) — PRAGMA, sqlite-vec, `FactTrie`
+- [Crate liva-storage](../02-thanh-phan/02-liva-storage.md) — PRAGMA, sqlite-vec, `FactTrie`
 - [Mô hình AI và tài nguyên](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) — lấy model embedding ở đâu
 - [Sao lưu và xử lý sự cố](../03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md)

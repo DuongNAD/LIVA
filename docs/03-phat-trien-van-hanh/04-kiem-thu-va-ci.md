@@ -58,7 +58,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:49-50`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
-| Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-crates` | Có |
+| Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
 | Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:40`) | Có |
 
 `npm run docs:check` (script `docs:check` trong `package.json` gốc) chạy thêm các test Node của script tài liệu nhưng gọi `docs-check.mjs` **không** có `--strict-stale`, nên kết quả có thể xanh trong khi CI đỏ. Muốn tái hiện CI thì dùng đúng lệnh trong bảng.
@@ -75,7 +75,7 @@ rust-check    (ubuntu) ─┘
 
 | Job | Các bước theo thứ tự | Nguồn |
 |---|---|---|
-| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-crates` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:10-61` |
+| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:10-61` |
 | `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:63-95` |
 | `rust-check` | cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:97-134` |
 | `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci` → build `liva-ui` → `cargo test -p liva-native-core` → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:136-194` |
@@ -132,6 +132,6 @@ Chạy tại máy (macOS, không có model, không có `espeak-ng`):
 
 - [03-huong-dan-phat-trien-va-debug.md](./03-huong-dan-phat-trien-va-debug.md) — dựng môi trường, build và log
 - [05-sao-luu-va-xu-ly-su-co.md](./05-sao-luu-va-xu-ly-su-co.md) — sao lưu và xử lý sự cố
-- [../02-crates/01-liva-native-core.md](../02-crates/01-liva-native-core.md) — crate lõi và bộ test của nó
-- [../02-crates/05-liva-cua.md](../02-crates/05-liva-cua.md) — crate `liva-cua`
+- [../02-thanh-phan/01-liva-native-core.md](../02-thanh-phan/01-liva-native-core.md) — crate lõi và bộ test của nó
+- [../02-thanh-phan/05-liva-cua.md](../02-thanh-phan/05-liva-cua.md) — crate `liva-cua`
 - [../README.md](../README.md) — quy ước tài liệu và hai gate tài liệu

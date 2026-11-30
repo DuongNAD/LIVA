@@ -255,5 +255,5 @@ cargo run -p liva-tools -- doctor
 
 - [02-mo-hinh-ai-va-tai-nguyen.md](02-mo-hinh-ai-va-tai-nguyen.md) — model nào được tải, đặt ở đâu, kiểm SHA-256 thế nào
 - [03-huong-dan-phat-trien-va-debug.md](03-huong-dan-phat-trien-va-debug.md) — chạy dev và đọc log
-- [../02-crates/05-liva-cua.md](../02-crates/05-liva-cua.md) — ý nghĩa các biến `LIVA_CUA_*`
-- [../02-crates/07-liva-desktop-src-tauri.md](../02-crates/07-liva-desktop-src-tauri.md) — vault và biến `LIVA_STRONGHOLD_*`
+- [../02-thanh-phan/05-liva-cua.md](../02-thanh-phan/05-liva-cua.md) — ý nghĩa các biến `LIVA_CUA_*`
+- [../02-thanh-phan/07-liva-desktop-src-tauri.md](../02-thanh-phan/07-liva-desktop-src-tauri.md) — vault và biến `LIVA_STRONGHOLD_*`

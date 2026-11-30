@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
-updated: 2026-11-28
-commit: 0159a086
+updated: 2026-11-30
+commit: 0f369d95
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -34,7 +34,7 @@ covers:
 |---|---|---|
 | `widget` | `tauri.conf.json`, `/widget.html` | Trong suốt, không viền, `alwaysOnTop`, `skipTaskbar`, `maximized`, không đổ bóng (`liva-desktop/src-tauri/tauri.conf.json:15-28`). Hiển thị avatar 3D (`three` + `@pixiv/three-vrm` trong `liva-ui/package.json`), mic và nút HITL (`liva-ui/src/WidgetApp.vue:1986`). |
 | `dashboard` | `tauri.conf.json`, `/dashboard.html` | 1200×800, tối thiểu 900×600, **`decorations: false`** — thanh tiêu đề là component Vue riêng (`liva-ui/src/components/dashboard/TitleBar.vue`), ẩn lúc tạo (`liva-desktop/src-tauri/tauri.conf.json:29-43`). Đóng rồi thì `open_dashboard` dựng lại với cùng cấu hình (`liva-desktop/src-tauri/src/lib.rs#open_dashboard`). |
-| `setup` | tạo động, `setup.html` | 680×620, tiêu đề "LIVA — Chuẩn bị lần đầu" (`liva-desktop/src-tauri/src/lib.rs#mo_cua_so_setup`). Chỉ làm một việc: tải model qua `setup:status`, `setup:paths`, `setup:fetch`. Không tạo mật khẩu. Không tự đóng: nút "Bỏ qua, dùng luôn" mở dashboard rồi đóng cửa sổ (`liva-ui/public/setup.js`, dòng 113–116). |
+| `setup` | tạo động, `setup.html` | 680×620, tiêu đề "Lyra — Chuẩn bị lần đầu" (`liva-desktop/src-tauri/src/lib.rs#mo_cua_so_setup`). Chỉ làm một việc: tải model qua `setup:status`, `setup:paths`, `setup:fetch`. Không tạo mật khẩu. Không tự đóng: nút "Bỏ qua, dùng luôn" mở dashboard rồi đóng cửa sổ (`liva-ui/public/setup.js`, dòng 113–116). |
 
 ## 3. Quyền theo cửa sổ và CSP
 
@@ -56,8 +56,8 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 
 - Giao diện gửi danh sách hình chữ nhật tương tác qua `update_interactive_zones` (`liva-ui/src/composables/useWidgetWindow.ts`, `liva-desktop/src-tauri/src/lib.rs#update_interactive_zones`).
 - Một luồng nền thăm dò `cursor_position()` của cửa sổ widget, quy đổi theo `scale_factor`, hit-test bằng `liva-desktop/src-tauri/src/lib.rs#check_cursor_in_zones`, rồi gọi `set_ignore_cursor_events(!is_inside)` khi trạng thái đổi (`liva-desktop/src-tauri/src/lib.rs:852-937`). Không dùng hook `WH_MOUSE_LL`.
-- Chu kỳ thăm dò thích nghi theo khoảng cách tới vùng gần nhất: 30 ms (trong vùng hoặc cách dưới 50 px), 100 ms (dưới 200 px), 500 ms (xa hơn); ở Eco Mode lần lượt 100/300/1000 ms. Danh sách vùng rỗng thì cả cửa sổ cho click xuyên qua.
-- `toggle_ghost_mode` bật/tắt thủ công cùng cờ đó (`liva-desktop/src-tauri/src/lib.rs#toggle_ghost_mode`), được gọi từ `liva-ui/src/platform/TauriAdapter.ts`.
+- Chu kỳ thăm dò thích nghi theo khoảng cách tới vùng gần nhất: 30 ms (trong vùng hoặc cách dưới 50 px), 100 ms (dưới 200 px), 500 ms (xa hơn); ở Eco Mode lần lượt 100/300/1000 ms. Danh sách vùng rỗng thì cả cửa sổ cho click xuyên qua, và khi đó (hoặc khi cửa sổ widget ẩn) luồng ngủ 1000 ms (Eco Mode 2000 ms).
+- `toggle_ghost_mode` bật/tắt thủ công cùng cờ đó (`liva-desktop/src-tauri/src/lib.rs#toggle_ghost_mode`). Phía giao diện, `liva-ui/src/platform/TauriAdapter.ts#TauriAdapter` có hàm gọi lệnh này, nhưng nơi duy nhất gọi hàm đó là `liva-ui/src/App.vue`, mà `App.vue` (trang `index.html`) không nằm trong các đầu vào build của `liva-ui/vite.config.ts` (chỉ `widget.html`, `dashboard.html`); xem [liva-ui](./08-liva-ui.md).
 
 ## 5. Lệnh Tauri
 
@@ -65,7 +65,7 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 
 | Nhóm | Lệnh | Hành vi | Trạng thái |
 |---|---|---|---|
-| Cửa sổ | `toggle_ghost_mode` | Bật/tắt click xuyên qua | **[OK]** |
+| Cửa sổ | `toggle_ghost_mode` | Bật/tắt click xuyên qua | **[THIẾU]** — chỉ `liva-ui/src/App.vue` gọi, và trang đó không được build (mục 4) |
 | | `update_interactive_zones` | Cập nhật vùng nhận click | **[OK]** |
 | | `set_eco_mode` | Chỉ lưu một cờ làm chậm luồng hit-test (`liva-desktop/src-tauri/src/lib.rs#set_eco_mode`) | **[THIẾU]** — 0 call-site trong `liva-ui/src` |
 | | `open_dashboard` | Hiện hoặc dựng lại dashboard | **[OK]** |
@@ -97,9 +97,9 @@ Bộ cài NSIS, cài theo người dùng hiện tại, tiếng Việt và tiến
 ## 9. Hạn chế đã biết
 
 - Không có system tray: không có mã tray trong `src/` và Cargo.toml không bật feature `tray-icon` (`liva-desktop/src-tauri/Cargo.toml:42`).
-- `set_eco_mode`, `open_setup` và hai sự kiện Eco Mode là mã mồ côi (mục 5 và 7).
+- `set_eco_mode`, `open_setup`, `toggle_ghost_mode` và hai sự kiện Eco Mode là mã mồ côi trên bản build (mục 4, 5 và 7).
 - Dashboard có quyền gọi `cua:query_audit_logs` nhưng chưa có màn hình nào hiển thị sổ kiểm toán CUA (xem [liva-cua](05-liva-cua.md)).
-- Ghost Mode dựa trên thăm dò định kỳ, nên trạng thái click xuyên qua có thể trễ tới một chu kỳ (30–500 ms, dài hơn ở Eco Mode) sau khi con trỏ đổi vùng.
+- Ghost Mode dựa trên thăm dò định kỳ, nên trạng thái click xuyên qua có thể trễ tới một chu kỳ (30–500 ms khi có vùng tương tác; 1000 ms khi widget ẩn hoặc danh sách vùng rỗng; dài hơn ở Eco Mode) sau khi con trỏ đổi vùng.
 
 ## Liên quan
 

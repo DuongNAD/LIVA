@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-core-types"
 updated: 2026-11-28
-commit: 2772cf35
+commit: 445e30ca
 status: living
 covers:
   - crates/liva-core-types/Cargo.toml
@@ -74,7 +74,7 @@ Các mốc ~200 ms và ~450 ms chỉ nằm trong chú thích; giá trị thật 
 
 ## 4. Kiểu an ninh — **[THIẾU]** ở mức nối dây
 
-Các kiểu sau có code và test, được re-export qua `liva-native-core/src/authorization/mod.rs`, nhưng không tìm thấy call-site nào từ đường xử lý lệnh mặc định (`handle_command`) tới các module dùng chúng (`SessionModeGovernor`, `ExecutorPolicy`, `ScopedToolRegistry`, `CompactPromptAssembler`) — grep ngày 28/11/2026.
+Các kiểu sau có code và test, được re-export qua `liva-native-core/src/authorization/mod.rs`, nhưng không tìm thấy call-site nào từ đường xử lý lệnh mặc định (`handle_command`) tới các module dùng chúng (`SessionModeGovernor`, `ExecutorPolicy`, `ScopedToolRegistry`) — grep ngày 28/11/2026. `CompactPromptAssembler` cũng **[THIẾU]** ở mức nối dây nhưng không đi qua `authorization/mod.rs`: định nghĩa ở `liva-native-core/src/llm/prompt/compact_assembler.rs`, re-export ở `liva-native-core/src/llm/mod.rs`, chỉ test gọi; prompt thực tế đi qua `DynamicPromptAssembler` (`liva-native-core/src/llm/engine.rs`).
 
 | Nhóm | Kiểu | Ghi chú |
 |---|---|---|

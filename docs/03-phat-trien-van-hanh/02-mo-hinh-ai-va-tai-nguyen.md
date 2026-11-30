@@ -74,7 +74,7 @@ Bản cài không có Node và `scripts/`. Vỏ desktop mở cửa sổ `setup` 
 
 `npm run doctor` (script `doctor` trong `package.json` gốc) chạy `node scripts/models.mjs doctor` (`scripts/models.mjs#doctor`). Với mỗi nhóm manifest, lệnh báo "sẵn sàng", "tắt" (nhóm tuỳ chọn thiếu file) hoặc "HỎNG" (nhóm bắt buộc thiếu file), kèm file thiếu, dung lượng cần tải và hệ quả; thoát mã 1 khi thiếu model bắt buộc. Lệnh chỉ kiểm sự tồn tại và kích thước, **không** băm SHA-256, không kiểm GPU và không nạp phiên ONNX.
 
-`cargo run -p liva-tools -- doctor` là một lệnh khác, hẹp hơn: chỉ kiểm router GGUF và ba file `parakeet_vi.onnx`, `silero_vad_v6.onnx`, `smart_turn_v3.2_cpu.onnx` (xem [liva-tools](../02-crates/06-liva-tools.md)).
+`cargo run -p liva-tools -- doctor` là một lệnh khác, hẹp hơn: chỉ kiểm router GGUF và ba file `parakeet_vi.onnx`, `silero_vad_v6.onnx`, `smart_turn_v3.2_cpu.onnx` (xem [liva-tools](../02-thanh-phan/06-liva-tools.md)).
 
 ## 4. Kiểm SHA-256 lúc nạp
 
@@ -100,6 +100,6 @@ Lệch hash, hoặc GGUF không có hash trong manifest, thì lõi ghi log lỗi
 ## Liên quan
 
 - [01-cau-hinh-va-bien-moi-truong.md](01-cau-hinh-va-bien-moi-truong.md) — biến ghi đè đường dẫn model (`LIVA_*_MODEL_PATH`, `LIVA_EMBEDDING_MODEL_DIR`…)
-- [../02-crates/07-liva-desktop-src-tauri.md](../02-crates/07-liva-desktop-src-tauri.md) — cửa sổ setup của vỏ desktop
-- [../02-crates/06-liva-tools.md](../02-crates/06-liva-tools.md) — `liva-tools doctor`
-- [../02-crates/03-liva-llm.md](../02-crates/03-liva-llm.md) — engine LLM nạp GGUF
+- [../02-thanh-phan/07-liva-desktop-src-tauri.md](../02-thanh-phan/07-liva-desktop-src-tauri.md) — cửa sổ setup của vỏ desktop
+- [../02-thanh-phan/06-liva-tools.md](../02-thanh-phan/06-liva-tools.md) — `liva-tools doctor`
+- [../02-thanh-phan/03-liva-llm.md](../02-thanh-phan/03-liva-llm.md) — engine LLM nạp GGUF

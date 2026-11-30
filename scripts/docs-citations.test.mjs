@@ -145,13 +145,13 @@ test('citation checker bỏ qua đúng snapshot FREEZE từ document inventory',
     'khảo sát agent/memory/evolution cũ phải được bỏ qua như snapshot trong dongBang',
   )
 
-  // 3. Các tài liệu canonical KEEP ở 01-kien-truc, 02-crates, 03-phat-trien-van-hanh KHÔNG được nằm trong dongBang
+  // 3. Các tài liệu canonical KEEP ở 01-kien-truc, 02-thanh-phan, 03-phat-trien-van-hanh KHÔNG được nằm trong dongBang
   assert.ok(
     !report.dongBang.files.includes('docs/01-kien-truc/01-tong-quan-va-tam-nhin.md'),
     'tài liệu kiến trúc canonical KEEP phải tiếp tục được quét (không thuộc dongBang)',
   )
   assert.ok(
-    !report.dongBang.files.includes('docs/02-crates/01-liva-native-core.md'),
+    !report.dongBang.files.includes('docs/02-thanh-phan/01-liva-native-core.md'),
     'tài liệu crate canonical KEEP phải tiếp tục được quét (không thuộc dongBang)',
   )
   assert.ok(
@@ -159,7 +159,17 @@ test('citation checker bỏ qua đúng snapshot FREEZE từ document inventory',
     'tài liệu vận hành canonical KEEP phải tiếp tục được quét (không thuộc dongBang)',
   )
 
-  // 4. Kiểm tra tính toàn vẹn của tập tài liệu sống được quét
-  assert.equal(report.docs, 17, 'phải quét đúng 17 tài liệu sống')
+  // 4. Kiểm tra tính toàn vẹn của tập tài liệu sống được quét: mọi file .md
+  //    trong docs/ ngoài 99-luu-tru/ đều phải được quét, không thiếu cái nào.
+  //    Đếm từ đĩa thay vì ghi cứng một con số (từng là 17), vì con số cứng
+  //    đỏ mỗi lần thêm một tài liệu mà không nói được gì về lỗi thật.
+  const demTaiLieuSong = (dir) =>
+    fs.readdirSync(dir, { withFileTypes: true }).reduce((n, e) => {
+      if (e.isDirectory()) return e.name === '99-luu-tru' ? n : n + demTaiLieuSong(path.join(dir, e.name))
+      return n + (e.name.endsWith('.md') ? 1 : 0)
+    }, 0)
+  const soTaiLieuSong = demTaiLieuSong(path.join(REPO, 'docs'))
+  assert.ok(soTaiLieuSong > 0, 'docs/ phải có tài liệu sống')
+  assert.equal(report.docs, soTaiLieuSong, `phải quét đúng ${soTaiLieuSong} tài liệu sống`)
   assert.deepEqual(report.frozenDocsSkipped, [], 'không còn tài liệu FREEZE nào rải rác ngoài docs/99-luu-tru/')
 })

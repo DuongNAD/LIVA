@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-11-28
-commit: 2772cf35
-stale-ok: 0159a086
+updated: 2026-11-30
+commit: 445e30ca
+stale-ok: 0f369d95
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -52,10 +52,10 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
-| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, `voice:*`, `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và các lệnh `cua:*` gồm cả `cua:execute_action`, `cua:set_mode`; không có `update_config` hay lệnh xoá bộ nhớ |
+| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và các lệnh `cua:*` gồm cả `cua:execute_action`, `cua:set_mode`; không có `update_config` hay lệnh xoá bộ nhớ |
 | Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, `cua:query_audit_logs`… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
-| Bot Telegram | `Telegram` | Chỉ `ping`, `status`, `chat:completion` |
+| Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
 | CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |
 
 Lệnh ngoài danh sách bị từ chối bằng một chuỗi lỗi dạng `principal TauriWidget is not authorized for command '…'`; không có mã lỗi riêng. Thứ bậc `privilege_level` trong `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` tồn tại nhưng `authorize_command` dùng danh sách cho phép, không dùng thứ bậc.
@@ -82,7 +82,7 @@ Payload thật của `chat:completion` là danh sách tin nhắn kiểu OpenAI:
 { "messages": [ { "role": "user", "content": "Xin chào" } ], "stream": true, "temperature": 0.7 }
 ```
 
-Thiếu mảng `messages` thì lõi trả lỗi `Missing or invalid 'messages' array` (`liva-native-core/src/lib.rs#handle_chat_completion_scoped`). Phạm vi bộ nhớ của lệnh này cố định là `local`/`default`; không có trường `session_id` nào được đọc.
+Thiếu mảng `messages` thì lõi trả lỗi `Missing or invalid 'messages' array` (`liva-native-core/src/lib.rs#handle_chat_completion_scoped`). Phạm vi bộ nhớ của lệnh IPC này cố định là `local`/`default` (Telegram và API OpenAI dùng phạm vi riêng); không có trường `session_id` nào được đọc.
 
 ## 5. Kênh sự kiện thoại
 
@@ -125,6 +125,7 @@ await invoke('voice_subscribe', { channel });
 ## 8. Hạn chế đã biết
 
 - **Lỗi đã biết — payload chat của widget.** Khi widget gửi `user_voice_command` (ví dụ `liva-ui/src/WidgetApp.vue:1042`), `liva-ui/src/composables/useWidgetTransport.ts#useWidgetTransport` đổi nó thành `chat:completion` với payload `{ text, session_id }`. Lõi đòi mảng `messages` nên trả lỗi, và UI chỉ ghi cảnh báo vào log.
+- **Luồng mảnh trả lời không có người dùng ở giao diện.** Lõi và vỏ hỗ trợ `native_ipc_call_stream` (mục 4), nhưng `liva-ui/src/composables/useGateway.ts#sendMsg` chỉ đi nhánh luồng khi payload có `stream: true`, và không nơi nào trong `liva-ui/src` gửi payload như vậy. Widget còn bỏ hẳn kết quả của `native_ipc_call` (chỉ gắn `.catch`), nên trong Tauri câu trả lời chữ không tới widget; chi tiết ở [liva-ui](../02-thanh-phan/08-liva-ui.md). **[MỘT PHẦN]**
 - **`voice_interrupt` bỏ qua `epoch_id`.** UI gửi `{ epoch_id }` nhưng hàm Rust không có tham số nào; mọi lời gọi ngắt lượt hiện tại bất kể epoch.
 - **Lệnh `vault_*` không kiểm nhãn cửa sổ trong code Rust.** Lớp chặn duy nhất là capability `dashboard.json`; sửa nhầm file capability là mở kho bí mật cho cửa sổ khác. Các lệnh `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_*` cũng chỉ dựa vào capability.
 - **Widget được phép chạy CUA.** `cua:execute_action` và `cua:set_mode` nằm trong danh sách của widget, nên giao diện nổi có thể đổi chế độ quyền CUA.
@@ -134,6 +135,6 @@ await invoke('voice_subscribe', { channel });
 
 - [Tổng quan kiến trúc](./01-tong-quan-va-tam-nhin.md) — ba bề mặt chạy của lõi
 - [Mô hình actor và vòng một lượt hội thoại](./02-nguyen-ly-cognitive-actor.md) — điều gì xảy ra sau khi lệnh tới lõi
-- [Crate liva-desktop (src-tauri)](../02-crates/07-liva-desktop-src-tauri.md)
-- [Crate liva-core-types](../02-crates/04-liva-core-types.md) — `CommandPrincipal`
+- [Crate liva-desktop (src-tauri)](../02-thanh-phan/07-liva-desktop-src-tauri.md)
+- [Crate liva-core-types](../02-thanh-phan/04-liva-core-types.md) — `CommandPrincipal`
 - [Kiểm thử và CI](../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) — e2e qua stdin

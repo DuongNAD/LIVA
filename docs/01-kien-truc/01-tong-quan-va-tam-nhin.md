@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-11-28
-commit: 2772cf35
+updated: 2026-11-30
+commit: 0f369d95
 status: living
 covers:
   - Cargo.toml
@@ -16,7 +16,7 @@ covers:
 
 # Tổng quan kiến trúc LIVA
 
-Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Nội dung đối chiếu với code tại `2772cf35`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, nhưng vẫn có một API HTTP tuỳ chọn và một dịch vụ Python riêng (`liva-voice`) tự mở cổng khi được chạy tay.
+Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, nhưng vẫn có một API HTTP tuỳ chọn và một dịch vụ Python riêng (`liva-voice`) tự mở cổng khi được chạy tay.
 
 ## 1. LIVA là gì
 
@@ -66,7 +66,7 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 
 | Cơ chế | Hiện trạng | Trạng thái |
 |---|---|---|
-| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`; binary độc lập gọi thẳng `handle_command`, không qua bước này | **[OK]** |
+| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`; binary độc lập gọi thẳng `handle_command`, không qua bước này. Bot Telegram cũng không qua bước này: nó gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ riêng, ranh giới thật là `TELEGRAM_ALLOWED_IDS` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)) | **[OK]** |
 | Xác nhận hai pha | Chỉ cho gửi tin nhắn: `message:draft` tạo bản nháp, `message:confirm` mới gửi (`liva-native-core/src/commands/messaging.rs#OWNED`) | **[OK]** cho nhắn tin |
 | Chế độ quyền CUA | `standard` (chỉ đọc), `bounded` (mặc định: allowlist tiến trình, chặn cửa sổ được bảo vệ và phím tắt nguy hiểm), `unrestricted`; chọn bằng `LIVA_CUA_PERMISSION_MODE` (`crates/liva-cua/src/types.rs#PermissionMode`). Hành động CUA chạy ngay, không có bước chờ duyệt | **[OK]** |
 | Công tắc ngắt CUA | Luồng riêng hỏi phím Esc mỗi 5 ms và dừng hành động đang chạy (`crates/liva-cua/src/kill_switch.rs#KillSwitchController::start_poller`); tắt bằng `LIVA_CUA_KILL_SWITCH=0` | **[OK]** |
@@ -81,7 +81,7 @@ Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; t�
 
 - **Số lớp GPU lúc khởi động.** Không đặt `LIVA_LLM_N_GPU_LAYERS` thì lõi đọc VRAM trống qua NVML: đủ chỗ cho model + projector cộng dự phòng 2 GiB (`liva-native-core/src/boot.rs#DU_PHONG_VRAM`) thì đẩy toàn bộ lớp lên GPU (99), không thì chạy CPU (0) (`liva-native-core/src/boot.rs#gpu_layers_mac_dinh`). **[OK]**
 - **Governor.** Mỗi 5 giây kiểm tra cửa sổ toàn màn hình hoặc tải CPU/GPU đạt ngưỡng (mặc định 80%, `liva-native-core/src/governor.rs#DEFAULT_BUSY_CPU_PERCENT`); khi bận thì hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` (`liva-native-core/src/governor.rs#Governor::game_mode_active`). **[OK]** trên Windows.
-- **Giảm lớp GPU khi chơi game.** Chỉ khi `LIVA_LLM_N_GPU_LAYERS > 0` và `LIVA_GAME_N_GPU_LAYERS` (mặc định 0) khác giá trị đó: nạp lại model với ít lớp hơn khi có cửa sổ toàn màn hình. **[MỘT PHẦN]**
+- **Giảm lớp GPU khi chơi game.** Chỉ khi số lớp GPU đã giải quyết lúc khởi động > 0 (đặt tay bằng `LIVA_LLM_N_GPU_LAYERS`, hoặc tự dò theo VRAM trống khi không đặt biến) và `LIVA_GAME_N_GPU_LAYERS` (mặc định 0) khác giá trị đó: nạp lại model với ít lớp hơn khi có cửa sổ toàn màn hình. **[MỘT PHẦN]**
 - **Giải phóng model thoại rảnh.** TTS/STT không dùng quá `LIVA_MODEL_IDLE_TIMEOUT_SECS` (mặc định 300 s) thì bị gỡ khỏi RAM, nạp lại khi cần (`liva-native-core/src/boot.rs#check_voice_idle_unload`). **[OK]**
 - **`VisualGovernor`.** Đếm phiên thị giác và báo `should_unload` sau 15 s không dùng (`liva-native-core/src/governor.rs#VisualGovernor::should_unload_vlm`), nhưng chỉ được đọc trong lệnh trạng thái; thị giác dùng chung model LLM (Qwen3-VL + projector) nên không có VLM riêng để gỡ. **[THIẾU]**
 
@@ -97,6 +97,6 @@ Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; t�
 - [Mô hình actor và vòng một lượt hội thoại](./02-nguyen-ly-cognitive-actor.md) — hai đường xử lý văn bản và giọng nói
 - [Bộ nhớ đa tầng](./03-kien-truc-bo-nho-da-tang.md) — SQLite, vector, đồ thị tri thức, mã hoá
 - [IPC Tauri và giao thức stdin/stdout](./04-giao-thuc-ipc-tauri-v2.md) — lệnh, principal, sự kiện
-- [Crate liva-native-core](../02-crates/01-liva-native-core.md) — chi tiết lõi
+- [Crate liva-native-core](../02-thanh-phan/01-liva-native-core.md) — chi tiết lõi
 - [Biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) — danh mục `LIVA_*`
 - [Mục lục tài liệu](../README.md)

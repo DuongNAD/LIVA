@@ -2,6 +2,7 @@
 title: "Hướng dẫn môi trường phát triển và debug"
 updated: 2026-11-28
 commit: 2772cf35
+stale-ok: 0f369d95
 status: living
 covers:
   - package.json
@@ -143,5 +144,5 @@ cargo run -p liva-native-core --bin liva-native-core 2> core.log
 - [02-mo-hinh-ai-va-tai-nguyen.md](./02-mo-hinh-ai-va-tai-nguyen.md) — chi tiết model và manifest
 - [04-kiem-thu-va-ci.md](./04-kiem-thu-va-ci.md) — lệnh kiểm thử và các job CI
 - [05-sao-luu-va-xu-ly-su-co.md](./05-sao-luu-va-xu-ly-su-co.md) — sao lưu dữ liệu và xử lý sự cố
-- [../02-crates/06-liva-tools.md](../02-crates/06-liva-tools.md) — CLI `liva-tools` (probe, bench, doctor, eval)
+- [../02-thanh-phan/06-liva-tools.md](../02-thanh-phan/06-liva-tools.md) — CLI `liva-tools` (probe, bench, doctor, eval)
 - [../README.md](../README.md) — quy ước tài liệu

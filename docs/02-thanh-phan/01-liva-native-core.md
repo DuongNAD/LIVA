@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-native-core"
-updated: 2026-11-28
-commit: 2772cf35
+updated: 2026-11-30
+commit: 445e30ca
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -91,9 +91,10 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 | Bước | Thành phần | Model / cấu hình | Trạng thái |
 |---|---|---|---|
 | Khử vọng | `SelfEchoCanceller` (crate `sonora`, AEC3) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
-| Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED` | **[OK]** |
-| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`) | **[OK]** |
-| Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`) | **[OK]** |
+| Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED`; thiếu file model thì thành phần là `None` | **[OK]** |
+| Cổng từ đánh thức | `WakeGate` (`liva-native-core/src/wake.rs#WakeGate::from_env`) | `LIVA_WAKE_MODE` (mặc định `off`), cụm mặc định "hey liva", cửa sổ `LIVA_WAKE_WINDOW_SECS` mặc định 45 s; chế độ dùng model cần file classifier | **[MỘT PHẦN]** |
+| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
+| Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`); thiếu file model thì lượt thoại chỉ dùng VAD | **[OK]** |
 | Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH` | **[OK]** |
 | Tổng hợp | Piper, dự phòng Kokoro; VieNeu bật bằng `LIVA_TTS_VIENEU` hoặc cấu hình (`liva-native-core/src/tts/mod.rs#vieneu_settings`); kèm luồng viseme cho avatar | `LIVA_TTS_MODEL_PATH`, `LIVA_VIENEU_MODEL_DIR` | Piper/Kokoro **[OK]**, VieNeu **[MỘT PHẦN]** |
 

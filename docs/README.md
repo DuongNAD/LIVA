@@ -1,7 +1,7 @@
 ---
 title: "Mục lục bộ tài liệu LIVA"
-updated: 2026-11-28
-commit: 2772cf35
+updated: 2026-11-30
+commit: 445e30ca
 status: index
 covers:
   - Cargo.toml
@@ -11,7 +11,7 @@ covers:
 
 LIVA là trợ lý AI chạy cục bộ trên máy người dùng. Lõi Rust `liva-native-core` (LLM, STT, TTS, agent, bộ nhớ) được vỏ Tauri v2 `liva-desktop` nhúng **trong cùng tiến trình**; giao diện là ứng dụng Vue 3 `liva-ui`. Từ commit `f041c08` (21/09/2026) lõi không còn mở cổng WebSocket 8002: vỏ Tauri gọi lõi trực tiếp, binary độc lập nói JSON theo dòng qua stdin/stdout, và bề mặt mạng duy nhất còn lại là HTTP tương thích OpenAI — tắt mặc định, bật bằng `LIVA_OPENAI_PORT`, bind `127.0.0.1`.
 
-Bộ tài liệu trong `docs/` mô tả **hiện trạng đã xây (as-built)**, không mô tả đích đến. Khi tài liệu và code nói khác nhau, **code thắng**: sửa tài liệu theo [mục 5](#5-cách-cập-nhật-khi-code-đổi).
+Bộ tài liệu trong `docs/01-kien-truc/`, `docs/02-thanh-phan/` và `docs/03-phat-trien-van-hanh/` mô tả **hiện trạng đã xây (as-built)**, không mô tả đích đến; việc còn mở và thiết kế chưa có code chỉ nằm trong `docs/04-ke-hoach/`. Khi tài liệu và code nói khác nhau, **code thắng**: sửa tài liệu theo [mục 5](#5-cách-cập-nhật-khi-code-đổi).
 
 ---
 
@@ -24,21 +24,27 @@ docs/
 │   ├── 01-tong-quan-va-tam-nhin.md        # LIVA là gì, ranh giới local-first, bản đồ workspace
 │   ├── 02-nguyen-ly-cognitive-actor.md    # Mô hình actor của lõi và vòng một lượt hội thoại
 │   ├── 03-kien-truc-bo-nho-da-tang.md     # Bộ nhớ L0–L3 và truy xuất kết hợp FTS + vector
-│   └── 04-giao-thuc-ipc-tauri-v2.md       # IPC nội trình Tauri, giao thức stdin/stdout của binary
-├── 02-crates/                             # Từng crate trong workspace — lỗi thời là LỖI chặn CI
+│   ├── 04-giao-thuc-ipc-tauri-v2.md       # IPC nội trình Tauri, giao thức stdin/stdout của binary
+│   └── 05-harness-va-system-prompt.md     # Vòng một lượt quanh model, lát prompt, persona Lyra, gọi công cụ
+├── 02-thanh-phan/                         # Từng thành phần: 7 crate Rust, giao diện, dịch vụ Python — lỗi thời là LỖI chặn CI
 │   ├── 01-liva-native-core.md
 │   ├── 02-liva-storage.md
 │   ├── 03-liva-llm.md
 │   ├── 04-liva-core-types.md
 │   ├── 05-liva-cua.md
 │   ├── 06-liva-tools.md
-│   └── 07-liva-desktop-src-tauri.md
+│   ├── 07-liva-desktop-src-tauri.md
+│   ├── 08-liva-ui.md                      # Giao diện Vue 3: trang widget/dashboard/setup, lớp nền tảng, test
+│   └── 09-liva-voice.md                   # Dịch vụ Python nhân bản giọng nói (chạy tay, không nằm trong lõi)
 ├── 03-phat-trien-van-hanh/                # Cấu hình, model, build, kiểm thử, vận hành
 │   ├── 01-cau-hinh-va-bien-moi-truong.md  # Danh mục biến môi trường LIVA_* và giá trị mặc định
 │   ├── 02-mo-hinh-ai-va-tai-nguyen.md     # Weights GGUF/ONNX: lấy ở đâu, đặt ở đâu, thiếu thì sao
 │   ├── 03-huong-dan-phat-trien-va-debug.md # Chuẩn bị máy, build, chạy dev, đọc log
 │   ├── 04-kiem-thu-va-ci.md               # Bộ test, e2e qua stdin, các job CI
 │   └── 05-sao-luu-va-xu-ly-su-co.md       # Sao lưu/khôi phục SQLite và sổ tay sự cố
+├── 04-ke-hoach/                           # Việc còn mở và đề xuất chưa có code — lỗi thời chỉ cảnh báo
+│   ├── 01-lo-trinh.md                     # Đường cơ sở cần đo lại, việc còn mở, việc đã đóng, danh sách "không làm"
+│   └── 02-de-xuat-harness-va-prompt.md    # Vấn đề đã đối chiếu và thiết kế cho harness LLM, system prompt
 └── 99-luu-tru/                            # Kho lưu trữ ĐÓNG BĂNG — không sửa, không dùng làm sự thật
 ```
 
@@ -48,10 +54,13 @@ docs/
 
 | Vai trò | Đọc theo thứ tự |
 |---|---|
-| **Người mới tìm hiểu LIVA** | [Tổng quan](01-kien-truc/01-tong-quan-va-tam-nhin.md) → [Mô hình actor](01-kien-truc/02-nguyen-ly-cognitive-actor.md) → [Hướng dẫn phát triển](03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md) |
-| **Lập trình viên Rust** | [liva-native-core](02-crates/01-liva-native-core.md) → [liva-storage](02-crates/02-liva-storage.md) → [liva-llm](02-crates/03-liva-llm.md) → [liva-core-types](02-crates/04-liva-core-types.md) → [Bộ nhớ đa tầng](01-kien-truc/03-kien-truc-bo-nho-da-tang.md) |
-| **Desktop / tự động hoá máy tính** | [liva-desktop (src-tauri)](02-crates/07-liva-desktop-src-tauri.md) → [IPC Tauri](01-kien-truc/04-giao-thuc-ipc-tauri-v2.md) → [liva-cua](02-crates/05-liva-cua.md) |
-| **Kiểm thử / CI** | [Kiểm thử và CI](03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) → [liva-tools](02-crates/06-liva-tools.md) |
+| **Người mới tìm hiểu LIVA** | [Tổng quan](01-kien-truc/01-tong-quan-va-tam-nhin.md) → [Mô hình actor](01-kien-truc/02-nguyen-ly-cognitive-actor.md) → [Harness và system prompt](01-kien-truc/05-harness-va-system-prompt.md) → [Hướng dẫn phát triển](03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md) |
+| **Lập trình viên Rust** | [liva-native-core](02-thanh-phan/01-liva-native-core.md) → [liva-storage](02-thanh-phan/02-liva-storage.md) → [liva-llm](02-thanh-phan/03-liva-llm.md) → [liva-core-types](02-thanh-phan/04-liva-core-types.md) → [Bộ nhớ đa tầng](01-kien-truc/03-kien-truc-bo-nho-da-tang.md) |
+| **Desktop / tự động hoá máy tính** | [liva-desktop (src-tauri)](02-thanh-phan/07-liva-desktop-src-tauri.md) → [IPC Tauri](01-kien-truc/04-giao-thuc-ipc-tauri-v2.md) → [liva-cua](02-thanh-phan/05-liva-cua.md) |
+| **Giao diện (Vue / TypeScript)** | [liva-ui](02-thanh-phan/08-liva-ui.md) → [IPC Tauri](01-kien-truc/04-giao-thuc-ipc-tauri-v2.md) → [liva-desktop (src-tauri)](02-thanh-phan/07-liva-desktop-src-tauri.md) |
+| **Giọng nói** | [liva-native-core §6](02-thanh-phan/01-liva-native-core.md#6-đường-ống-thoại) → [Mô hình actor](01-kien-truc/02-nguyen-ly-cognitive-actor.md) → [liva-voice](02-thanh-phan/09-liva-voice.md) |
+| **Kiểm thử / CI** | [Kiểm thử và CI](03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) → [liva-tools](02-thanh-phan/06-liva-tools.md) |
+| **Chọn việc để làm** | [Lộ trình](04-ke-hoach/01-lo-trinh.md) → [Đề xuất harness và prompt](04-ke-hoach/02-de-xuat-harness-va-prompt.md) |
 | **Vận hành trên máy thật** | [Biến môi trường](03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) → [Mô hình AI](03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) → [Sao lưu và sự cố](03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md) |
 
 ---
@@ -63,7 +72,7 @@ docs/
 | [`README.md`](../README.md) gốc | Giới thiệu, cài đặt và chạy nhanh |
 | [`AGENTS.md`](../AGENTS.md), [`CLAUDE.md`](../CLAUDE.md) | Quy tắc cho agent lập trình: build, test, CI, git |
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`SECURITY.md`](../SECURITY.md) | Quy trình đóng góp, cách báo lỗ hổng |
-| [`99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md`](99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md) | Backlog U1–U33 và đường cơ sở đo được. Nằm trong kho lưu trữ (không bị gate quét) nhưng **vẫn là danh sách việc đang dùng** |
+| [`99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md`](99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md) | Backlog cũ U1–U33 (cập nhật lần cuối 16/08/2026). **Chỉ còn là lịch sử**: từ 30/11/2026 mọi mục đã được phân loại sang [lộ trình](04-ke-hoach/01-lo-trinh.md) |
 | [`99-luu-tru/README.md`](99-luu-tru/README.md) | Mục lục kho lưu trữ |
 | `teamwork_projects/obsidian_llm_wiki/vault` | Kho tri thức Obsidian dùng chung với agent |
 
@@ -126,23 +135,24 @@ Mọi khẳng định về hành vi hệ thống nên kèm trích dẫn, để a
 
 1. **Xác định phạm vi.** Chạy GitNexus `impact` / `detect_changes` để biết thay đổi chạm module nào, rồi tìm tài liệu có `covers` chứa các file đó.
 2. **Sửa nội dung, rồi sửa front-matter đúng nghĩa** theo [mục 4.1](#41-front-matter).
-3. **Lỗi thời trong `docs/01-kien-truc/` và `docs/02-crates/` là LỖI chặn CI**; ở các thư mục khác chỉ là cảnh báo. Thông báo lỗi của `docs-check` in sẵn cả hai cách sửa kèm sha.
+3. **Lỗi thời trong `docs/01-kien-truc/` và `docs/02-thanh-phan/` là LỖI chặn CI**; ở các thư mục khác (kể cả `docs/04-ke-hoach/`) chỉ là cảnh báo. Thông báo lỗi của `docs-check` in sẵn cả hai cách sửa kèm sha.
 4. **Đổi nhãn khi trạng thái nối dây đổi.** Bật một tính năng opt-in thành mặc định thì nâng **[MỘT PHẦN]** → **[OK]**; xoá code mồ côi thì gỡ hẳn mục **[THIẾU]** tương ứng.
 5. **Kiểm lại trích dẫn** nằm trong các file vừa sửa.
 6. **Thêm, xoá hay đổi tên tài liệu** thì sửa [mục 1](#1-sơ-đồ-thư-mục) và [mục 2](#2-đọc-theo-vai-trò) của trang này.
-7. **Không sửa file trong `99-luu-tru/`.** Tài liệu hết hiệu lực thì chuyển vào lưu trữ, đặt `status: frozen` và ghi lý do trong [99-luu-tru/README.md](99-luu-tru/README.md).
-8. **Chạy hai gate với đúng cờ CI**, nếu không sẽ không tái hiện được kết quả của CI:
+7. **Đề xuất và kế hoạch không viết vào tài liệu as-built.** Phát hiện một vấn đề khi đối chiếu thì ghi hiện trạng vào mục "Hạn chế đã biết" của tài liệu tương ứng; cách sửa, thiết kế, so sánh phương án thì viết trong `docs/04-ke-hoach/` và liên kết qua lại. Làm xong một việc thì chuyển nó sang mục "đã đóng" của [lộ trình](04-ke-hoach/01-lo-trinh.md) kèm commit.
+8. **Không sửa file trong `99-luu-tru/`.** Tài liệu hết hiệu lực thì chuyển vào lưu trữ, đặt `status: frozen` và ghi lý do trong [99-luu-tru/README.md](99-luu-tru/README.md).
+9. **Chạy hai gate với đúng cờ CI**, nếu không sẽ không tái hiện được kết quả của CI:
 
    ```bash
-   node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-crates
+   node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan
    ```
 
    ```bash
    node scripts/docs-citations.mjs --max-unchecked=207
    ```
 
-9. **Trên Windows, đừng sửa tài liệu bằng PowerShell `Get-Content -Raw` / `Set-Content -Encoding utf8`.** Cặp lệnh đó đọc UTF-8 thành codepage 1252 và ghi thêm BOM, làm hỏng toàn bộ chữ có dấu. Dùng editor, hoặc `[System.IO.File]::ReadAllText/WriteAllText` với `UTF8Encoding($false)`.
-10. **Không tự commit.** Chỉ chạy `git commit` / `git push` khi người dùng yêu cầu rõ ràng (xem [`AGENTS.md`](../AGENTS.md)).
+10. **Trên Windows, đừng sửa tài liệu bằng PowerShell `Get-Content -Raw` / `Set-Content -Encoding utf8`.** Cặp lệnh đó đọc UTF-8 thành codepage 1252 và ghi thêm BOM, làm hỏng toàn bộ chữ có dấu. Dùng editor, hoặc `[System.IO.File]::ReadAllText/WriteAllText` với `UTF8Encoding($false)`.
+11. **Không tự commit.** Chỉ chạy `git commit` / `git push` khi người dùng yêu cầu rõ ràng (xem [`AGENTS.md`](../AGENTS.md)).
 
 ---
 
@@ -150,4 +160,5 @@ Mọi khẳng định về hành vi hệ thống nên kèm trích dẫn, để a
 
 - [01-kien-truc/01-tong-quan-va-tam-nhin.md](01-kien-truc/01-tong-quan-va-tam-nhin.md) — cửa vào nội dung kỹ thuật
 - [03-phat-trien-van-hanh/04-kiem-thu-va-ci.md](03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) — các gate CI, trong đó có hai gate tài liệu
+- [04-ke-hoach/01-lo-trinh.md](04-ke-hoach/01-lo-trinh.md) — việc còn mở
 - [99-luu-tru/README.md](99-luu-tru/README.md) — mục lục kho lưu trữ

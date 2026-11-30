@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
-updated: 2026-11-30
-commit: cf9c5299
+updated: 2026-12-01
+commit: 84dac6a0
 status: living
 covers:
   - .env.example
@@ -142,7 +142,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
 | `LIVA_TTS_MODEL_PATH` | `models/kokoro-v1.0.onnx` | Model Kokoro (tiếng Anh); không có trong manifest tải model | `liva-native-core/src/boot.rs#build_app_state` |
-| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Chưa có lệnh nào tải file này về `models/` | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Từ U7t2 (`4873af3b`) `npm run setup:models full` tải được file này (nhóm `tts-kokoro` của manifest, SHA-256 ghim); chưa có lần tải thật nào được ghi lại | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_TTS_PIPER_DIR` | `models/piper` | Thư mục giọng Piper | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_LANGUAGE` | `vi` | Ngôn ngữ TTS mặc định | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_VIENEU` | `vieneuEnabled` trong config, không có thì `false` | **[MỘT PHẦN]** Bật VieNeu (ưu tiên trước Piper cho tiếng Việt) | `liva-native-core/src/tts/mod.rs#vieneu_settings` |

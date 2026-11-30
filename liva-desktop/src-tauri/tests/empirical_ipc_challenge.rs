@@ -223,6 +223,9 @@ async fn challenge_completion_stream_lifecycle_and_cancellation() {
             text: "partial".to_string(),
             prompt_tokens: 5,
             completion_tokens: 2,
+            stop_reason: liva_native_core::llm::engine::StopReason::EndOfTurn,
+            reused_prefix_tokens: 0,
+            prefill_ms: None,
         }))
     })
     .await

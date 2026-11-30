@@ -637,6 +637,7 @@ async fn route_input_to_agent(
         None,
         None,
         memory_scope,
+        crate::agent::graph::turn_record::TELEGRAM_ENTRY_PATH,
     )
     .await
     {

@@ -2,8 +2,8 @@
 //! ánh xạ kết quả của node `chat_completion` sang `TurnClose`, và hai hàm ghi
 //! bất đồng bộ (mở/đóng lượt). Lỗi ghi chỉ cảnh báo, không làm hỏng lượt.
 //!
-//! `reused_prefix_tokens`, `dropped_slices` và `partial_reply` luôn để trống:
-//! chưa có số đo hoặc chưa mã hoá phần trả lời dở.
+//! `dropped_slices` và `partial_reply` luôn để trống: chưa mã hoá/cắt phần trả
+//! lời dở. `reused_prefix_tokens` chỉ có ở đường chữ (`chat_close`).
 
 use crate::db::DatabasePool as Database;
 use crate::db::turn_ledger::{TurnClose, TurnOutcome, close_turn, open_turn};
@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Đường vào ghi trong sổ cho node thoại.
 pub const VOICE_ENTRY_PATH: &str = "voice";
+/// Đường vào cho chat gõ chữ (lệnh `chat:completion`).
+pub const CHAT_ENTRY_PATH: &str = "chat";
+/// Đường vào cho tin nhắn Telegram.
+pub const TELEGRAM_ENTRY_PATH: &str = "telegram";
+/// Đường vào cho API tương thích OpenAI.
+pub const OPENAI_ENTRY_PATH: &str = "openai";
 
 static TURN_COUNTER: AtomicU64 = AtomicU64::new(0);
 static BOOT_NANOS: OnceLock<u128> = OnceLock::new();
@@ -106,11 +112,20 @@ pub fn build_close(
 
 /// Mở lượt qua writer bất đồng bộ. Trả handle để lần đóng chờ, giữ đúng thứ tự.
 pub fn spawn_open(db: &Database, turn_id: String) -> tokio::task::JoinHandle<()> {
+    spawn_open_with_path(db, turn_id, VOICE_ENTRY_PATH)
+}
+
+/// Như [`spawn_open`] nhưng ghi đường vào do người gọi chọn.
+pub fn spawn_open_with_path(
+    db: &Database,
+    turn_id: String,
+    entry_path: &'static str,
+) -> tokio::task::JoinHandle<()> {
     let db = db.clone();
     let started = now_ms();
     tokio::spawn(async move {
         if let Err(e) = db
-            .spawn_writer(move |conn| open_turn(conn, &turn_id, VOICE_ENTRY_PATH, started))
+            .spawn_writer(move |conn| open_turn(conn, &turn_id, entry_path, started))
             .await
         {
             tracing::warn!("Failed to open turn ledger row: {e}");
@@ -137,6 +152,71 @@ pub fn spawn_close(
             Err(e) => tracing::warn!("Failed to close turn ledger row: {e}"),
         }
     })
+}
+
+/// Dữ liệu đóng lượt cho đường chữ. `out` là kết quả sinh khi có.
+///
+/// `partial_reply` và `dropped_slices` để trống: đường chữ chưa mã hoá/cắt
+/// phần trả lời dở và chưa nhận danh sách lát bị bỏ từ bộ dựng prompt.
+pub fn chat_close(
+    outcome: TurnOutcome,
+    err_kind: Option<&str>,
+    model_id: &str,
+    out: Option<&crate::llm::engine::CompletionOutput>,
+) -> TurnClose {
+    TurnClose {
+        ended_at_ms: now_ms(),
+        outcome,
+        model_id: (!model_id.is_empty()).then(|| model_id.to_string()),
+        prompt_tokens: out.map(|o| o.prompt_tokens as i64),
+        reused_prefix_tokens: out.map(|o| o.reused_prefix_tokens as i64),
+        completion_tokens: out.map(|o| o.completion_tokens as i64),
+        dropped_slices: None,
+        partial_reply: None,
+        err_kind: err_kind.map(str::to_string),
+    }
+}
+
+/// Giữ một lượt đã mở cho tới khi đóng. `finish` đóng với kết quả thật; nếu
+/// guard bị drop mà chưa `finish` (nhánh `return` sót, future bị huỷ) thì
+/// đóng thành `aborted` để dòng không treo mở.
+pub struct ChatTurnGuard {
+    db: Database,
+    turn_id: String,
+    opened: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ChatTurnGuard {
+    /// Mở lượt cho `entry_path` (ghi bất đồng bộ).
+    pub fn open(db: &Database, entry_path: &'static str) -> Self {
+        let turn_id = next_turn_id();
+        let opened = Some(spawn_open_with_path(db, turn_id.clone(), entry_path));
+        Self {
+            db: db.clone(),
+            turn_id,
+            opened,
+        }
+    }
+
+    /// Đóng lượt với dữ liệu đã dựng.
+    pub fn finish(mut self, close: TurnClose) {
+        if let Some(opened) = self.opened.take() {
+            spawn_close(&self.db, self.turn_id.clone(), opened, close);
+        }
+    }
+}
+
+impl Drop for ChatTurnGuard {
+    fn drop(&mut self) {
+        let Some(opened) = self.opened.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let close = chat_close(TurnOutcome::Aborted, None, "", None);
+        spawn_close(&self.db, self.turn_id.clone(), opened, close);
+    }
 }
 
 #[cfg(test)]

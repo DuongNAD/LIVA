@@ -61,7 +61,15 @@ pub async fn handle(
         "llm:cancel" => cancel(state).await,
         "chat:completion" => {
             let memory_scope = agent::graph::ConversationMemoryScope::new("local", "default")?;
-            handle_chat_completion_scoped(state, payload, tx, req_id, memory_scope).await
+            handle_chat_completion_scoped(
+                state,
+                payload,
+                tx,
+                req_id,
+                memory_scope,
+                agent::graph::turn_record::CHAT_ENTRY_PATH,
+            )
+            .await
         }
         "task_plan_chat" => task_plan_chat(state, payload, tx).await,
         "telemetry:summary" => telemetry_summary(state, payload).await,

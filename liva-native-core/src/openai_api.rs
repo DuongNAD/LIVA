@@ -247,7 +247,16 @@ async fn chat_completions(state: Arc<AppState>, body: serde_json::Value) -> Resp
     if streaming {
         stream_completion(state, payload, scope, id, model)
     } else {
-        match crate::handle_chat_completion_scoped(state, payload, None, None, scope).await {
+        match crate::handle_chat_completion_scoped(
+            state,
+            payload,
+            None,
+            None,
+            scope,
+            crate::agent::graph::turn_record::OPENAI_ENTRY_PATH,
+        )
+        .await
+        {
             Ok(result) => {
                 // N14: Dịch stop_reason → finish_reason theo chuẩn OpenAI.
                 let finish_reason = finish_reason(&result["stop_reason"]);
@@ -316,6 +325,7 @@ fn stream_completion(
             Some(token_tx),
             Some(req_id),
             scope,
+            crate::agent::graph::turn_record::OPENAI_ENTRY_PATH,
         ));
 
         // Mẩu đầu tiên khai `role` — SDK của OpenAI trông đợi đúng thứ tự này.

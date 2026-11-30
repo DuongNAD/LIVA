@@ -4,6 +4,8 @@
 pub mod ai_router_integration_tests;
 #[path = "../budgeted_completion_entry_tests.rs"]
 pub mod budgeted_completion_entry_tests;
+#[path = "../chat_turn_ledger_tests.rs"]
+pub mod chat_turn_ledger_tests;
 #[path = "../completion_stream_tests.rs"]
 pub mod completion_stream_tests;
 #[path = "../complexity_adversarial_challenge.rs"]

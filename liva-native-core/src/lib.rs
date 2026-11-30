@@ -572,13 +572,33 @@ pub async fn reload_llm_gpu_layers(state: Arc<AppState>, n_gpu_layers: u32) -> b
     true
 }
 
+/// Ghi một dòng `turn_telemetry` bất đồng bộ; lỗi ghi chỉ cảnh báo.
+fn spawn_chat_telemetry(db: &db::DatabasePool, record: db::TurnTelemetryRecord) {
+    let db = db.clone();
+    tokio::spawn(async move {
+        if let Err(e) = db
+            .spawn_writer(move |conn| db::record_turn_telemetry(conn, &record))
+            .await
+        {
+            tracing::warn!("Failed to record turn telemetry: {e}");
+        }
+    });
+}
+
+/// Điểm vào chung của đường chữ. `entry_path` là một trong
+/// `turn_record::{CHAT,TELEGRAM,OPENAI}_ENTRY_PATH`; được ghi vào cả
+/// `turn_telemetry` lẫn `turn_ledger`.
 pub async fn handle_chat_completion_scoped(
     state: Arc<AppState>,
     payload: serde_json::Value,
     tx: Option<tokio::sync::mpsc::Sender<String>>,
     req_id: Option<String>,
     memory_scope: agent::graph::ConversationMemoryScope,
+    entry_path: &'static str,
 ) -> Result<serde_json::Value, String> {
+    use agent::graph::turn_record::{ChatTurnGuard, chat_close, classify_error};
+    use db::turn_ledger::TurnOutcome;
+
     let raw_messages_val = payload["messages"]
         .as_array()
         .ok_or_else(|| "Missing or invalid 'messages' array".to_string())?;
@@ -757,7 +777,23 @@ pub async fn handle_chat_completion_scoped(
         return Ok(serde_json::json!({ "text": recall_reply }));
     }
 
-    let router = state.llm.require_router()?;
+    // Từ đây chắc chắn có lượt sinh: mở dòng sổ. Đường active-recall ở trên trả
+    // lời không qua LLM (0 token) nên không mở lượt. Mọi lối thoát bên dưới
+    // phải `finish`; guard bị drop sót sẽ tự đóng thành `aborted`.
+    let turn_guard = ChatTurnGuard::open(&state.db, entry_path);
+
+    let router = match state.llm.require_router() {
+        Ok(router) => router,
+        Err(err) => {
+            turn_guard.finish(chat_close(
+                TurnOutcome::Error,
+                Some(classify_error(&err)),
+                "",
+                None,
+            ));
+            return Err(err);
+        }
+    };
     let do_kho = crate::agent::graph::phan_loai_do_kho(&last_user_text);
 
     let start_instant = std::time::Instant::now();
@@ -854,77 +890,89 @@ pub async fn handle_chat_completion_scoped(
         .as_secs() as i64;
     let completion_output = match completion_res {
         Ok(Ok(out)) => {
-            let record = crate::db::TurnTelemetryRecord {
-                id: None,
-                event_id: None,
-                ts: now_ts,
-                entry_path: "chat".to_string(),
-                model_id: model_id.clone(),
-                prompt_tokens: out.prompt_tokens as i64,
-                completion_tokens: out.completion_tokens as i64,
-                latency_ms,
-                outcome: "ok".to_string(),
-                err_kind: None,
+            // Không stream: huỷ theo vé làm callback dừng sớm và engine vẫn trả
+            // `Ok`, nên phải kiểm vé/`CallbackStopped` để sổ ghi `aborted`.
+            let outcome = if llm::engine::is_ticket_cancelled(turn_ticket)
+                || out.stop_reason == llm::engine::StopReason::CallbackStopped
+            {
+                TurnOutcome::Aborted
+            } else if out.stop_reason == llm::engine::StopReason::MaxTokens {
+                TurnOutcome::MaxTokens
+            } else {
+                TurnOutcome::Completed
             };
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if let Err(e) = db
-                    .spawn_writer(move |conn| crate::db::record_turn_telemetry(conn, &record))
-                    .await
-                {
-                    tracing::warn!("Failed to record turn telemetry: {e}");
-                }
-            });
+            turn_guard.finish(chat_close(outcome, None, &model_id, Some(&out)));
+            spawn_chat_telemetry(
+                &state.db,
+                db::TurnTelemetryRecord {
+                    id: None,
+                    event_id: None,
+                    ts: now_ts,
+                    entry_path: entry_path.to_string(),
+                    model_id: model_id.clone(),
+                    prompt_tokens: out.prompt_tokens as i64,
+                    completion_tokens: out.completion_tokens as i64,
+                    latency_ms,
+                    outcome: "ok".to_string(),
+                    err_kind: None,
+                },
+            );
             out
         }
         Ok(Err(err)) => {
             // Lượt bị huỷ theo vé là "aborted", không lẫn với lỗi thật.
             let aborted = llm::engine::is_ticket_cancelled(turn_ticket);
-            let record = crate::db::TurnTelemetryRecord {
-                id: None,
-                event_id: None,
-                ts: now_ts,
-                entry_path: "chat".to_string(),
-                model_id: model_id.clone(),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                latency_ms,
-                outcome: err_turn_outcome(aborted).0.to_string(),
-                err_kind: err_turn_outcome(aborted).1.map(str::to_string),
+            let close = if aborted {
+                chat_close(TurnOutcome::Aborted, None, &model_id, None)
+            } else {
+                chat_close(
+                    TurnOutcome::Error,
+                    Some(classify_error(&err)),
+                    &model_id,
+                    None,
+                )
             };
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if let Err(e) = db
-                    .spawn_writer(move |conn| crate::db::record_turn_telemetry(conn, &record))
-                    .await
-                {
-                    tracing::warn!("Failed to record turn telemetry: {e}");
-                }
-            });
+            turn_guard.finish(close);
+            let (outcome, err_kind) = err_turn_outcome(aborted);
+            spawn_chat_telemetry(
+                &state.db,
+                db::TurnTelemetryRecord {
+                    id: None,
+                    event_id: None,
+                    ts: now_ts,
+                    entry_path: entry_path.to_string(),
+                    model_id,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    latency_ms,
+                    outcome: outcome.to_string(),
+                    err_kind: err_kind.map(str::to_string),
+                },
+            );
             return Err(err);
         }
         Err(e) => {
-            let record = crate::db::TurnTelemetryRecord {
-                id: None,
-                event_id: None,
-                ts: now_ts,
-                entry_path: "chat".to_string(),
-                model_id,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                latency_ms,
-                outcome: "err".to_string(),
-                err_kind: Some(format!("panic: {e}")),
-            };
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if let Err(e) = db
-                    .spawn_writer(move |conn| crate::db::record_turn_telemetry(conn, &record))
-                    .await
-                {
-                    tracing::warn!("Failed to record turn telemetry: {e}");
-                }
-            });
+            turn_guard.finish(chat_close(
+                TurnOutcome::Error,
+                Some("panic"),
+                &model_id,
+                None,
+            ));
+            spawn_chat_telemetry(
+                &state.db,
+                db::TurnTelemetryRecord {
+                    id: None,
+                    event_id: None,
+                    ts: now_ts,
+                    entry_path: entry_path.to_string(),
+                    model_id,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    latency_ms,
+                    outcome: "err".to_string(),
+                    err_kind: Some(format!("panic: {e}")),
+                },
+            );
             return Err(format!("Blocking task panicked: {e}"));
         }
     };

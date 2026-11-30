@@ -440,6 +440,9 @@ pub fn check_prompt_fits(prompt_tokens_len: usize, n_ctx: usize) -> Result<(), S
 
 // ─── N14: Hàm thuần cho trần token sinh và vị trí cắt KV cache ────────────
 
+/// Trần token cho câu trả lời chọn tool có grammar (`TOOL: n` + `ARGS: {...}`).
+pub const TOOL_SELECTION_MAX_TOKENS: usize = 256;
+
 /// N14: Trần số token sinh cho một lượt.
 ///
 /// Trả về giá trị nhỏ nhất trong ba ràng buộc:
@@ -1392,6 +1395,38 @@ impl LlamaRouterManager {
         prompt: &str,
         temperature: f32,
         top_p: f32,
+        token_callback: F,
+    ) -> Result<CompletionOutput, String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_completion_inner(prompt, temperature, top_p, None, token_callback)
+    }
+
+    /// Sinh có ràng buộc grammar GBNF, greedy (nhiệt độ 0), trần token nhỏ
+    /// ([`TOOL_SELECTION_MAX_TOKENS`]) — dành cho câu trả lời chọn tool.
+    ///
+    /// Grammar không dựng được (llama.cpp từ chối) thì cảnh báo và rơi về đúng
+    /// đường sinh không grammar như `generate_completion(prompt, 0.0, 1.0, ..)`;
+    /// khi đó không áp trần nhỏ (caller vẫn phải parse khoan dung).
+    pub fn generate_completion_grammar<F>(
+        &mut self,
+        prompt: &str,
+        grammar: &str,
+        token_callback: F,
+    ) -> Result<CompletionOutput, String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_completion_inner(prompt, 0.0, 1.0, Some(grammar), token_callback)
+    }
+
+    fn generate_completion_inner<F>(
+        &mut self,
+        prompt: &str,
+        temperature: f32,
+        top_p: f32,
+        grammar: Option<&str>,
         mut token_callback: F,
     ) -> Result<CompletionOutput, String>
     where
@@ -1491,11 +1526,32 @@ impl LlamaRouterManager {
 
         self.last_tokens = prompt_tokens;
 
+        // Grammar (nếu có) dựng trước để biết có áp trần nhỏ hay không.
+        let grammar_sampler =
+            grammar.and_then(
+                |g| match super::sampler::create_grammar_sampler(&engine.model, g) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::warn!("không dựng được grammar ({e}); sinh không grammar");
+                        None
+                    }
+                },
+            );
+        let use_grammar = grammar_sampler.is_some();
+        let request_cap = if use_grammar {
+            Some(request_cap.map_or(TOOL_SELECTION_MAX_TOKENS, |r| {
+                r.min(TOOL_SELECTION_MAX_TOKENS)
+            }))
+        } else {
+            request_cap
+        };
+
         // N14: Tính trần token sinh.
         let token_limit =
             max_new_tokens(self.n_ctx, prompt_tokens_len, env_max_tokens(), request_cap);
 
-        let mut sampler = super::sampler::create_sampler(temperature, top_p);
+        let mut sampler =
+            grammar_sampler.unwrap_or_else(|| super::sampler::create_sampler(temperature, top_p));
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut response_text = String::with_capacity(1024);
         let mut raw_response_bytes = 0usize;
@@ -1525,7 +1581,12 @@ impl LlamaRouterManager {
             // only coincidentally correct for single-token batches and reads
             // the wrong row right after a multi-token prefill.
             let token = sampler.sample(&engine.context, -1);
-            sampler.accept(token);
+            // `LlamaSampler::sample` (llama_sampler_sample) đã tự accept token.
+            // Grammar có trạng thái: accept lần hai sẽ lệch và có thể ném
+            // ngoại lệ C++ qua FFI, nên với grammar không accept thủ công.
+            if !use_grammar {
+                sampler.accept(token);
+            }
             completion_tokens_count += 1;
 
             // is_eog_token covers <eos> plus chat-turn terminators like

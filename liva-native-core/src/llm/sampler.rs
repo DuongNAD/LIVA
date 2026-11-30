@@ -1,4 +1,11 @@
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
+
+/// Chuỗi sampler: grammar GBNF (gốc `root`) rồi greedy.
+pub fn create_grammar_sampler(model: &LlamaModel, grammar: &str) -> Result<LlamaSampler, String> {
+    let g = LlamaSampler::grammar(model, grammar, "root").map_err(|e| format!("{e:?}"))?;
+    Ok(LlamaSampler::chain_simple([g, LlamaSampler::greedy()]))
+}
 
 pub fn create_sampler(temperature: f32, top_p: f32) -> LlamaSampler {
     // Standard sampler parameters

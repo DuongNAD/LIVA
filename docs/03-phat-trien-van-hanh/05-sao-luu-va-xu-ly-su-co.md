@@ -129,6 +129,55 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 - **[MỘT PHẦN]** Wake word: có code nhưng tắt mặc định, bật bằng `LIVA_WAKE_MODE`.
 - `probe db --path` có thể tạo DB mới hoặc thêm một tiến trình ghi vào DB đang dùng (mục 4.4).
 
+## 6. Kế hoạch chạy thử trên máy Windows sạch (U2, R6-2)
+
+**Trạng thái: KẾ HOẠCH, CHƯA CHẠY.** Mọi ô "Kết quả" bên dưới để trống cho đến khi có người chạy trên máy thật; tài liệu này không chứa kết quả nào và không suy kết quả từ code. Hàng U2 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md) vẫn mở cho tới khi các ô được điền từ lần chạy thật. Nguồn các mục phải kiểm: R6-2 trong [nghiên cứu phát hành Beta](../04-ke-hoach/09-nghien-cuu-phat-hanh-beta-windows.md).
+
+**Vì sao đặt ở tài liệu này** (không đặt ở `03-huong-dan-phat-trien-va-debug.md`): checklist là việc của người vận hành/người thử trên máy không có công cụ dev, và kết quả của nó là đầu vào cho mục xử lý sự cố (thiếu runtime, bị chặn, không nạp được model). Tài liệu `03-` dành cho người có mã nguồn; chỉ trỏ sang đó cho phần log (§6.1 của nó).
+
+### 6.1. Máy và bản cài cần có
+
+Phiên bản tối thiểu theo U2 và R6-2: ít nhất Windows 10 và Windows 11; một máy chưa có VC++ Redistributable; một máy Windows 11 bật Smart App Control; một máy không có GPU NVIDIA. Một máy có thể nằm trong nhiều dòng. Bản cài: `npm run installer:windows:cuda` (hoặc artifact của `release.yml`); ghi tên file và SHA-256 của bộ cài (`SHA256SUMS.txt` do CI sinh) để biết đã thử đúng bản nào.
+
+| Máy | Windows (bản, build) | Đã có VC++ Redist? | Đã có WebView2? | GPU | Smart App Control | Ghi chú |
+|---|---|---|---|---|---|---|
+| M1 | | | | | | |
+| M2 | | | | | | |
+| M3 | | | | | | |
+| M4 | | | | | | |
+
+### 6.2. Các bước và điều phải ghi lại
+
+Ghi mỗi bước cho từng máy; bước nào có hộp thoại thì chụp ảnh nguyên màn hình. Không sửa bước để "cho qua": lỗi nào thấy thì ghi nguyên văn và dừng.
+
+| # | Bước người kiểm làm | Phải ghi lại | Kết quả |
+|---|---|---|---|
+| 0 | Trước khi cài: kiểm máy thật sự sạch (không có thư mục LIVA, không VC++ x64 trong "Apps", không WebView2 nếu là máy thử thiếu runtime). Bấm đồng hồ bắt đầu từ lúc mở bộ cài | Bản Windows (`winver`), danh sách VC++ Redistributable đã cài, phiên bản WebView2 (nếu có), GPU, trạng thái Smart App Control | |
+| 1 | Tải/chép bộ cài vào máy rồi chạy. Với bản tải từ mạng, Mark-of-the-Web phải còn | Ảnh từng hộp thoại SmartScreen ("Windows protected your PC"?), Smart App Control (chặn hẳn?), UAC; có phải bấm "Run anyway" không; Defender có báo gì không (R6-7) | |
+| 2 | Đi hết bộ cài NSIS (`currentUser`) | Có đòi quyền quản trị không (chụp ảnh UAC nếu có); thư mục cài thật; thời gian của bộ cài; lỗi nếu có. Nếu máy chưa có WebView2, bộ cài WebView2 chạy ngay trong bước này: quan sát và ghi tại bước 3 | |
+| 3 | **WebView2** (quan sát ngay trong lúc bước 2 chạy, ghi tại đây): máy chưa có thì xem bộ cài WebView2 offline (`offlineInstaller`) chạy ra sao; máy đã có thì ghi là có | Cài WebView2 có hiện hộp thoại/UAC không (câu hỏi (b) ở nghiên cứu phát hành Beta §WebView2); phiên bản sau khi cài | |
+| 4 | **VC++ runtime**: mở LIVA lần đầu trên máy chưa có VC++ Redist | Có lỗi thiếu `VCRUNTIME140`/`MSVCP140` (hoặc DLL khác) không; nguyên văn hộp thoại; sau khi cài `vc_redist.x64.exe` thì hết chưa | |
+| 5 | **DLL theo `scripts/check-dll-deps.mjs`**: bộ cài NSIS chỉ có một binary là `liva-desktop.exe`: lõi được nhúng như thư viện (`liva-desktop/src-tauri/Cargo.toml` phụ thuộc `liva-native-core` bằng `path`; `tauri.conf.json` không có `externalBin`). Ngoài binary, `bundle.resources` còn cài `models-manifest.json` và `cuda-redist` (các DLL CUDA) cạnh `.exe`. Script đọc đệ quy các DLL nằm cạnh binary, nên phải chạy `node scripts/check-dll-deps.mjs <thư mục cài>\liva-desktop.exe` với file nằm **ngay trong thư mục cài** (hoặc bản sao cả thư mục), không chép riêng mỗi `.exe`; nếu không, các DLL CUDA đi kèm sẽ không được đọc. Ghi lại cả danh sách DLL CUDA đã kèm. `liva-native-core.exe` **không nằm trong bộ cài**: chỉ kiểm được bản dựng riêng ở `target/release/` hoặc artifact CI (`release.yml` kiểm nó ở đó), và phải ghi rõ nó lấy từ đâu. Đối chiếu từng DLL với kết quả bước 4 | Danh sách DLL in ra cho từng file đã kiểm (kèm đường dẫn); DLL nào lạ so với `scripts/dll-allowlist.json`; DLL nào máy sạch thiếu thật; quyết định (R6-1 điều kiện 4): cần VC++ Redist không, `onnxruntime.dll` có kèm gói không. Lưu ý script chỉ thấy phụ thuộc lúc nạp, không thấy DLL nạp bằng `LoadLibrary` | |
+| 6 | **Khởi động lõi**: mở LIVA (`liva-desktop.exe`); nếu máy không có model thì lõi vẫn chạy và chat báo `No model loaded` (mục 4.7) | Lõi lên được không; thời gian từ bấm mở tới khi giao diện dùng được; có báo cáo `model_load_failed` không. `--preflight` (CUDA/GPU, `espeak-ng`, `ffmpeg`, `vec0`, khoá mặc định) chỉ chạy được với binary `liva-native-core.exe`, mà bộ cài không có file đó: trên máy chỉ có bản cài thì ghi "chưa có đường lấy preflight" (kết quả hợp lệ) và ghi GPU bằng cách khác (`nvidia-smi`, Trình quản lý tác vụ). Nếu chép `liva-native-core.exe` từ artifact CI sang để chạy `--preflight`, ghi rõ đó là bản ngoài bộ cài | |
+| 7 | **Tải model lần đầu** qua cửa sổ setup ([mô hình](./02-mo-hinh-ai-va-tai-nguyen.md) §2.2), mạng thường của người thử | Từng file: tên, dung lượng, thời gian tải, có lệch SHA-256 bị từ chối không (nguyên văn lỗi); dừng mạng giữa chừng một lần để kiểm xem cửa sổ setup có tải lại (resume) không (tài liệu mô hình §2.2 chỉ nói nó dùng cùng manifest và quy tắc profile, chưa khẳng định có resume; ghi đúng điều quan sát được); sau khi xong, chạy `npm run doctor` (nếu có Node) hoặc ghi file nào còn thiếu | |
+| 8 | **Kiểm SHA-256 độc lập**: với mỗi file model đã tải, tính `Get-FileHash -Algorithm SHA256 <file>` và so với giá trị ghi trong `data/models-manifest.json` nằm trong thư mục cài (`bundle.resources`; máy sạch không có repo) | Bảng tên file / SHA-256 tính được / SHA-256 trong manifest / khớp? Chỉ GGUF và wake classifier được lõi kiểm lúc nạp, ONNX thì chỉ được kiểm SHA-256 lúc tải (bước 7; tài liệu mô hình §5), không kiểm lại lúc nạp, nên bước này là kiểm độc lập duy nhất sau khi tải cho chúng | |
+| 9 | **Chat thử**: gõ một câu ngắn và đợi trả lời; sau đó nếu có micro thì thử một lượt thoại | Hai số đo tách riêng: (i) từ bấm bộ cài (bước 0) tới khi giao diện dùng được, không tính tải model; (ii) sau khi model sẵn sàng, từ gửi câu tới token đầu và tới câu trả lời đầu tiên. Tổng "bộ cài → câu trả lời đầu" (R6-2) cộng cả tải model nhiều GB, nên nếu ghi thì kèm thời gian tải ở bước 7; lỗi nếu có; GPU có được dùng không (CUDA hay CPU) | |
+| 10 | Dòng log `llama_system_info` của lần nạp model (R2-1). Chỉ lấy được khi lõi chạy như binary độc lập (log file chỉ do binary đó ghi, §6.3; vỏ Tauri ghi ra stderr, bản cài không có console). Với bản cài, ghi "chưa có đường lấy" (kết quả hợp lệ); hoặc chạy `liva-native-core.exe` từ artifact CI trên cùng máy và ghi rõ đó là bản ngoài bộ cài | Nguyên văn dòng "llama.cpp: thông tin hệ thống sau khi nạp model" (cờ AVX2, AVX512...) hoặc "chưa có đường lấy", để đối chiếu giả thuyết ở [nghiên cứu prefill](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md) §2.2 | |
+| 11 | Cùng máy nếu có Node và mã nguồn: `node scripts/e2e-gateway-ci.mjs --release` (có model) và `node scripts/llm-turn-bench.mjs` bản release | Kết quả x/y phép kiểm; số đo `llm turn`. Nếu máy sạch không có Node thì ghi "không chạy" và lý do | |
+| 12 | Gỡ cài đặt rồi cài lại một lần | Gỡ có sạch thư mục không; dữ liệu người dùng và model còn hay mất; cài lại có lỗi không | |
+
+### 6.3. Log cục bộ để gửi kèm (R65)
+
+Ở mọi bước có lỗi, đính kèm log của lõi nếu có; với bản cài thường là **không có** (xem gạch thứ hai), và "không có log" là kết quả hợp lệ phải ghi lại. Log nằm trong `<data_dir>/logs/`: `liva.log` là file hiện tại, `liva.1.log` … cũ hơn (xoay vòng, giới hạn dung lượng và số file đặt ở `liva-native-core/src/logging.rs`, xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) §6.1). Mức `info` mặc định không chứa lời người dùng, nội dung trả lời hay khoá (test `liva-native-core/tests/log_privacy_tests.rs`), nhưng vẫn có thể có đường dẫn trên máy: xem lại trước khi gửi. Không có đường tự gửi; người kiểm nén thư mục lại và gửi tay.
+
+- Ghi vào kết quả **đường dẫn `<data_dir>` thật** trên máy đó (chưa kiểm trên Windows).
+- Log file chỉ do binary độc lập `liva-native-core` ghi; vỏ Tauri chưa ghi file (giới hạn đã biết ở §6.1 của tài liệu `03-`), nên lỗi chỉ xảy ra trong vỏ có thể không có trong log: chụp ảnh lỗi thay thế.
+- Với lỗi lúc cài (bước 1 đến 4) log của lõi chưa tồn tại; chỉ có ảnh chụp và nhật ký của bộ cài.
+
+### 6.4. Tiêu chí đóng U2
+
+U2 chỉ đóng khi các ô Kết quả của bước 0 đến 12 được điền từ lần chạy thật, trên đủ các loại máy mà U2 (b) và R6-2 đòi: Windows 10, Windows 11, một máy chưa có VC++ Redistributable, một máy Windows 11 bật Smart App Control và một máy không có GPU NVIDIA (một máy có thể thuộc nhiều loại), kèm ảnh chụp SmartScreen/UAC/WebView2. Bước 11 (`e2e-gateway-ci --release`, `llm-turn-bench`) bắt buộc theo ghi chú U2 và phải chạy trên máy Windows thật: ít nhất một máy trong bộ phải có Node và mã nguồn để có kết quả x/y và số đo `llm turn`. Máy khác trong bộ không có Node thì ghi "không chạy" cùng lý do ở dòng của máy đó; nếu không máy nào chạy được bước 11 thì U2 chưa đóng. Ô bị giới hạn bởi bản cài (bước 6 và 10: không có preflight, không có log) ghi "chưa có đường lấy" thì tính là đã điền. Tài liệu này không hạ tiêu chí: muốn nới (ví dụ ghi "chưa thử" cho Smart App Control hoặc máy không GPU) thì cần chủ dự án duyệt. Người điền ghi ngày chạy, commit và tên bộ cài.
+
 ## Liên quan
 
 - [01-cau-hinh-va-bien-moi-truong.md](./01-cau-hinh-va-bien-moi-truong.md) — các biến `LIVA_*` nhắc ở trên

@@ -20,6 +20,7 @@ from .hallucination_filter import HallucinationFilter
 from .speaker_verifier import SpeakerVerifier
 from .vietnamese_normalizer import VietnameseNormalizer
 from .gpt_sovits_core import GPTSoVITSCore, TrainingConfig
+from .safety import validate_voice_name, safe_child
 
 
 @dataclass
@@ -117,6 +118,9 @@ class VoicePipeline:
         Returns:
             CloneResult với status, model_path, stats
         """
+        # Kiểm tra tên giọng ngay từ đầu để báo lỗi sớm (cả CLI lẫn API)
+        validate_voice_name(voice_name)
+
         # ════════════════════════════════════════════════════════════════════════
         # GPU LOCK - Prevent race condition
         # ════════════════════════════════════════════════════════════════════════
@@ -423,8 +427,9 @@ class VoicePipeline:
         # Prepare data
         audio_chunks = [Path(item['audio']) for item in dataset]
         texts = [item['text'] for item in dataset]
-        
-        output_dir = self.workspace / "models" / voice_name
+
+        name = validate_voice_name(voice_name)
+        output_dir = safe_child(self.workspace / "models", name)
         
         config = self.gpt_sovits.prepare_data(
             audio_chunks=audio_chunks,
@@ -437,7 +442,7 @@ class VoicePipeline:
         
         # Hot-swap
         if self.gpt_sovits.initialized:
-            await self.gpt_sovits.hot_swap(model_path, voice_name)
+            await self.gpt_sovits.hot_swap(model_path, name)
         
         # Release VRAM
         VRAMManager.release()

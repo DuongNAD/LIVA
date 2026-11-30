@@ -15,6 +15,12 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from src.voice_pipeline import VoicePipeline, CloneResult
+from src.safety import (
+    validate_voice_name,
+    safe_child,
+    validate_audio_url,
+    resolve_reference_audio,
+)
 
 
 # Models
@@ -94,7 +100,7 @@ async def clone_voice(
     {
         "audio_url": "https://youtube.com/...",
         "voice_name": "my_voice",
-        "reference_audio": "/path/to/reference.wav",  // optional
+        "reference_audio": "ref.wav",  // optional, tương đối theo workspace/
         "do_speaker_verify": true
     }
     ```
@@ -109,7 +115,19 @@ async def clone_voice(
     ```
     """
     import uuid
-    
+
+    # Validate client input trước khi lên lịch tác vụ nền
+    try:
+        voice_name = validate_voice_name(request.voice_name)
+        audio_url = validate_audio_url(request.audio_url)
+        reference_audio = request.reference_audio
+        if reference_audio is not None:
+            reference_audio = str(
+                resolve_reference_audio(reference_audio, pipeline.workspace)
+            )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     # Generate task ID
     task_id = str(uuid.uuid4())[:8]
     
@@ -124,9 +142,9 @@ async def clone_voice(
     background_tasks.add_task(
         run_clone_task,
         task_id,
-        request.audio_url,
-        request.voice_name,
-        request.reference_audio,
+        audio_url,
+        voice_name,
+        reference_audio,
         request.do_speaker_verify
     )
     
@@ -185,15 +203,19 @@ async def list_voices():
 @app.delete("/voices/{voice_name}")
 async def delete_voice(voice_name: str):
     """Delete a voice model"""
-    model_path = pipeline.workspace / "models" / voice_name
-    
+    try:
+        name = validate_voice_name(voice_name)
+        model_path = safe_child(pipeline.workspace / "models", name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if not model_path.exists():
         raise HTTPException(status_code=404, detail="Voice not found")
-    
+
     import shutil
     shutil.rmtree(model_path)
-    
-    return {"status": "deleted", "voice_name": voice_name}
+
+    return {"status": "deleted", "voice_name": name}
 
 
 @app.post("/inference")
@@ -209,49 +231,56 @@ async def run_inference(
     ```
     voice_name: my_voice
     text: "Xin chào, tôi là LIVA"
-    reference_audio: /path/to/audio.wav  // optional
+    reference_audio: ref.wav  // optional, tương đối theo workspace/
     ```
     """
     from src.gpt_sovits_core import GPTSoVITSCore
     from src.vram_manager import VRAMManager
     from src.vietnamese_normalizer import get_normalizer
-    
-    # Get model path
-    model_path = pipeline.workspace / "models" / voice_name
-    
+
+    # Validate client input trước khi dựng đường dẫn
+    try:
+        name = validate_voice_name(voice_name)
+        model_path = safe_child(pipeline.workspace / "models", name)
+        ref_audio = reference_audio
+        if ref_audio is not None:
+            ref_audio = str(resolve_reference_audio(ref_audio, pipeline.workspace))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if not model_path.exists():
         raise HTTPException(status_code=404, detail="Voice not found")
-    
+
     # Normalize text
     normalizer = get_normalizer()
     text_normalized = normalizer.normalize(text)
-    
+
     # Generate output path
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         output_path = Path(f.name)
-    
+
     # Run inference
     gpt_sovits = GPTSoVITSCore()
-    
+
     try:
         # Get reference audio
-        if reference_audio is None:
+        if ref_audio is None:
             chunks_dir = pipeline.workspace / "chunks"
             chunks = list(chunks_dir.glob("*.wav"))
             if chunks:
-                reference_audio = str(chunks[0])
-        
+                ref_audio = str(chunks[0])
+
         async with VRAMManager.gpu_lock:
             result_path = await gpt_sovits.inference(
                 model_dir=model_path,
                 text=text_normalized,
-                reference_audio=Path(reference_audio) if reference_audio else None,
+                reference_audio=Path(ref_audio) if ref_audio else None,
                 output_path=output_path,
             )
         
         return FileResponse(
             path=result_path,
-            filename=f"{voice_name}_output.wav",
+            filename=f"{name}_output.wav",
             media_type="audio/wav"
         )
         
@@ -378,7 +407,7 @@ async def run_clone_task(
 
 
 # CLI to run server
-def run_server(host: str = "0.0.0.0", port: int = 8765):
+def run_server(host: str = "127.0.0.1", port: int = 8765):
     """Run FastAPI server"""
     uvicorn.run(
         "liva_api:app",
@@ -392,7 +421,7 @@ if __name__ == "__main__":
     import argparse
     
     parser = argparse.ArgumentParser(description="LIVA 2.0 API Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Host")
+    parser.add_argument("--host", default="127.0.0.1", help="Host")
     parser.add_argument("--port", type=int, default=8765, help="Port")
     
     args = parser.parse_args()

@@ -478,11 +478,55 @@ pub fn render_selection_prompt(tools: &[&CatalogTool], user_text: &str) -> Strin
 /// để biết đến lượt nó nói.
 ///
 /// Một message `user` là đủ cho cả hai họ template (Gemma và ChatML).
+///
+/// Mở đầu bằng ĐÚNG persona (tin `system`, `PERSONA_LIVA`) như lượt chat, để
+/// dùng chung tiền tố KV đã warm-up; lời dặn chọn tool nằm ở tin `user`.
 pub fn compile_selection_prompt(tools: &[&CatalogTool], user_text: &str) -> Result<String, String> {
-    crate::llm::compile_prompt(&[crate::llm::ChatMessage {
-        role: "user".to_string(),
-        content: render_selection_prompt(tools, user_text),
-    }])
+    crate::llm::compile_prompt(&[
+        crate::llm::ChatMessage {
+            role: "system".to_string(),
+            content: crate::llm::persona::PERSONA_LIVA.to_string(),
+        },
+        crate::llm::ChatMessage {
+            role: "user".to_string(),
+            content: render_selection_prompt(tools, user_text),
+        },
+    ])
+}
+
+/// Dựng chuỗi GBNF (gốc `root`) cho hợp đồng output của bộ chọn tool:
+///
+/// ```text
+/// TOOL: NONE\nARGS: {}
+/// TOOL: <một trong 1..=n>\nARGS: <object JSON>
+/// ```
+///
+/// Các số được liệt kê tường minh nên không thể sinh số ngoài phạm vi. `n = 0`
+/// chỉ cho phép nhánh `NONE`.
+pub fn build_selection_grammar(so_tool: usize) -> String {
+    let mut g = String::with_capacity(768);
+    g.push_str("root ::= none | pick\n");
+    g.push_str("none ::= \"TOOL: NONE\\nARGS: {}\"\n");
+    if so_tool == 0 {
+        g.push_str("pick ::= none\n");
+    } else {
+        let so: Vec<String> = (1..=so_tool).map(|i| format!("\"{i}\"")).collect();
+        g.push_str(&format!(
+            "pick ::= \"TOOL: \" num \"\\nARGS: \" object\nnum ::= {}\n",
+            so.join(" | ")
+        ));
+    }
+    g.push_str(
+        "object ::= \"{\" ws ( pair ( \",\" ws pair )* )? \"}\"\n\
+         pair ::= string ws \":\" ws value ws\n\
+         array ::= \"[\" ws ( value ws ( \",\" ws value ws )* )? \"]\"\n\
+         value ::= object | array | string | number | \"true\" | \"false\" | \"null\"\n\
+         string ::= \"\\\"\" char* \"\\\"\"\n\
+         char ::= [^\"\\\\\\x00-\\x1f] | \"\\\\\" ( [\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] )\n\
+         number ::= \"-\"? ( \"0\" | [1-9] [0-9]* ) ( \".\" [0-9]+ )? ( [eE] [-+]? [0-9]+ )?\n\
+         ws ::= \" \"?\n",
+    );
+    g
 }
 
 // ── Đọc output của LLM ──────────────────────────────────────────────────────
@@ -1066,11 +1110,12 @@ pub async fn select_tool(
                 return None;
             }
         };
+        let grammar = build_selection_grammar(ung_vien.len());
         let completion_res = tokio::task::spawn_blocking(move || {
             let mut llm = router.blocking_lock();
-            // temperature 0 + top_p 1: đây là quyết định phân loại, không phải sáng
-            // tác. Sampling ngẫu nhiên ở đây chỉ tạo ra kết quả không lặp lại được.
-            llm.generate_completion(&prompt, 0.0, 1.0, |_| true)
+            // Grammar + greedy (nhiệt độ 0): đây là quyết định phân loại, không phải
+            // sáng tác. Grammar hỏng thì engine tự rơi về đường không grammar.
+            llm.generate_completion_grammar(&prompt, &grammar, |_| true)
         })
         .await
         .ok()?;
@@ -1391,6 +1436,79 @@ mod tests {
         assert_eq!(start["event"], "tool_start");
         assert_eq!(finish["event"], "tool_result");
         assert_eq!(finish["payload"]["ok"], true);
+    }
+
+    /// Các lựa chọn số liệt kê trong luật `num` của grammar.
+    fn so_trong_grammar(g: &str) -> Vec<usize> {
+        let dong = g
+            .lines()
+            .find(|l| l.starts_with("num ::= "))
+            .expect("grammar có luật num");
+        dong["num ::= ".len()..]
+            .split('|')
+            .map(|p| p.trim().trim_matches('"').parse().expect("số nguyên"))
+            .collect()
+    }
+
+    #[test]
+    fn grammar_liet_ke_dung_cac_so_trong_pham_vi() {
+        for n in [1usize, 3, 11] {
+            let g = build_selection_grammar(n);
+            assert_eq!(so_trong_grammar(&g), (1..=n).collect::<Vec<_>>(), "n = {n}");
+            assert!(g.contains("TOOL: NONE\\nARGS: {}"));
+            assert!(g.contains("root ::= none | pick"));
+            // Không có số ngoài phạm vi dưới dạng một lựa chọn nguyên văn.
+            let ngoai = format!("\"{}\"", n + 1);
+            assert!(!g.contains(&ngoai), "n = {n} không được chứa {ngoai}");
+            assert!(!so_trong_grammar(&g).contains(&0));
+            for lon in (n + 1)..=(n + 20) {
+                assert!(!g.contains(&format!("\"{lon}\"")), "n = {n}, thừa {lon}");
+            }
+            // Mỗi luật được tham chiếu đều có định nghĩa `tên ::=`.
+            for luat in [
+                "none", "pick", "object", "pair", "array", "value", "string", "char", "number",
+                "ws",
+            ] {
+                assert!(g.contains(&format!("{luat} ::=")), "thiếu luật {luat}");
+            }
+        }
+    }
+
+    #[test]
+    fn grammar_khong_tool_chi_cho_none() {
+        let g = build_selection_grammar(0);
+        assert!(g.contains("pick ::= none"));
+        assert!(!g.contains("num ::="));
+    }
+
+    #[test]
+    fn prompt_chon_tool_bat_dau_bang_persona() {
+        let t = tool(NATIVE_SERVER, "a", "mô tả", json!({}));
+        let prompt = compile_selection_prompt(&[&t], "xin chào").unwrap();
+        let persona = crate::llm::persona::PERSONA_LIVA;
+        let vi_tri = prompt.find(persona).expect("prompt chứa persona");
+        // Chỉ được có dấu mở lượt của template (ngắn) đứng trước persona.
+        assert!(
+            vi_tri < 32,
+            "persona phải ở đầu prompt, thấy ở byte {vi_tri}"
+        );
+        assert!(prompt[..vi_tri].contains("turn") || prompt[..vi_tri].contains("im_start"));
+        let loi_dan = prompt.find("Bạn là bộ chọn công cụ").unwrap();
+        assert!(vi_tri + persona.len() <= loi_dan);
+        // Tiền tố giống hệt lượt chat có cùng persona (để dùng chung KV).
+        let chat = crate::llm::compile_prompt(&[
+            crate::llm::ChatMessage {
+                role: "system".to_string(),
+                content: persona.to_string(),
+            },
+            crate::llm::ChatMessage {
+                role: "user".to_string(),
+                content: "x".to_string(),
+            },
+        ])
+        .unwrap();
+        let chung = vi_tri + persona.len();
+        assert_eq!(&prompt[..chung], &chat[..chung]);
     }
 
     fn tool(server: &str, name: &str, desc: &str, schema: Value) -> CatalogTool {

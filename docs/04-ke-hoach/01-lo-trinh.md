@@ -82,7 +82,7 @@ Ba dòng của bảng cũ bị bỏ, có lý do: "E2E WebSocket" (cổng đã xo
 | Lệnh | Kết quả |
 |---|---|
 | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | xanh — 22 tài liệu, 20 neo `#anchor`, "✅ Tài liệu sạch." (trước đợt này: 6 tài liệu strict lỗi thời, đo cũng ngày 30/11/2026) |
-| `node scripts/docs-citations.mjs --max-unchecked=207` | xanh — 22 tài liệu, 972 trích dẫn (794 neo ký hiệu, 178 toạ độ), 0 neo hỏng; 3 047 trích dẫn trong 121 tài liệu đông lạnh nằm ngoài phạm vi kiểm (trước đợt này: 1 neo hỏng ở hàng N3, `scripts/e2e-memory.mjs#PORT`) |
+| `node scripts/docs-citations.mjs --max-unchecked=207` | xanh — 22 tài liệu, 972 trích dẫn (794 neo ký hiệu, 178 toạ độ), 0 neo hỏng; 3 047 trích dẫn trong 121 tài liệu đông lạnh nằm ngoài phạm vi kiểm (trước đợt này: 1 neo hỏng ở hàng N3, trỏ tới hằng `PORT` đã bị xoá khỏi `scripts/e2e-memory.mjs`) |
 
 Câu "`docs-citations` hiện kiểm **0** trích dẫn" trong `CLAUDE.md` không còn đúng: từ khi tài liệu sống có lại trích dẫn, cổng kiểm hàng trăm trích dẫn như bảng trên.
 

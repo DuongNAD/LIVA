@@ -577,17 +577,12 @@ impl WebRTCActor {
         let active_session_id_stt = Arc::clone(&self.active_session_id);
 
         tokio::task::spawn_blocking(move || {
-            if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-                return;
-            }
-            let mut manager = match state_shared.stt.try_lock() {
-                Ok(m) => m,
-                Err(_) => return,
-            };
-            if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-                return;
-            }
-            let _ = manager.feed_chunk(&chunk, false);
+            feed_live_stt(
+                &state_shared.stt,
+                &active_session_id_stt,
+                session_id,
+                &chunk,
+            );
         });
     }
 
@@ -730,7 +725,7 @@ impl WebRTCActor {
                 if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("STT cancelled post-lock".to_string());
                 }
-                manager.feed_audio(&audio_data, true)
+                manager.feed_full_utterance(&audio_data, true)
             })
             .await
             .map_err(|e| format!("STT task panicked: {}", e))
@@ -1171,6 +1166,52 @@ impl Drop for WebRTCActor {
         if let Some(h) = self.tts_handle.take() {
             h.abort();
         }
+    }
+}
+
+/// Thân đồng bộ của `WebRTCActor::feed_stt_chunk` (chạy trong `spawn_blocking`).
+/// Không chờ khoá STT; bỏ khúc nếu lượt đã đổi. Trả `true` nếu có chạy suy luận.
+fn feed_live_stt(
+    stt: &tokio::sync::Mutex<crate::stt::SttManager>,
+    active_session_id: &std::sync::atomic::AtomicU64,
+    session_id: u64,
+    chunk: &[f32],
+) -> bool {
+    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+        return false;
+    }
+    let Ok(mut manager) = stt.try_lock() else {
+        return false;
+    };
+    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+        return false;
+    }
+    manager.feed_live_chunk(chunk)
+}
+
+#[cfg(test)]
+mod live_stt_tests {
+    use super::*;
+    use crate::stt::test_support::manager_with_double;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn parakeet_live_chunks_run_no_inference_on_default_voice_path() {
+        let (stt, (calls, _)) = manager_with_double();
+        let stt = tokio::sync::Mutex::new(stt);
+        let active = AtomicU64::new(7);
+        for _ in 0..20 {
+            assert!(!feed_live_stt(&stt, &active, 7, &[0.1; 512]));
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn stale_session_chunk_is_dropped() {
+        let (stt, _) = manager_with_double();
+        let stt = tokio::sync::Mutex::new(stt);
+        let active = AtomicU64::new(8);
+        assert!(!feed_live_stt(&stt, &active, 7, &[0.1; 512]));
     }
 }
 

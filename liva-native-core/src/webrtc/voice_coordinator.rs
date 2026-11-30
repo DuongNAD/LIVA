@@ -327,7 +327,9 @@ impl VoiceCoordinator {
                                 Ok(m) => m,
                                 Err(_) => return None,
                             };
-                            stt.feed_audio(&audio_for_spec, false).ok().flatten()
+                            stt.feed_full_utterance(&audio_for_spec, false)
+                                .ok()
+                                .flatten()
                         })
                         .await
                         .ok()

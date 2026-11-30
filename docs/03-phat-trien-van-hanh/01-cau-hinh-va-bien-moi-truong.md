@@ -1,8 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: 2772cf35
-stale-ok: 0159a086
+commit: 3e4a3ba1
 status: living
 covers:
   - .env.example
@@ -92,7 +91,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_LLM_MAX_TOKENS` | (không đặt) | Trần số token sinh tối đa mỗi lượt. Không đặt, rỗng, `"0"`, hoặc không phải số dương → không giới hạn (dùng toàn bộ ngữ cảnh còn lại). Số dương → trần token sinh; trần thực tế = min(giá trị này, `max_tokens` của request, `n_ctx − prompt_tokens − 1`), tối thiểu 1 (chỉ vượt phần ngữ cảnh còn lại khi prompt đã chiếm gần hết `n_ctx`) | `liva-native-core/src/llm/engine.rs#env_max_tokens` |
 | `LIVA_LLM_THREADS` | nửa số luồng logic, kẹp `[4, 8]` | Luồng CPU cho llama.cpp. Đo 10/10/2026 trên i5-14600KF: 8 luồng cho prefill và lượt đầu nhanh nhất; 12–14 luồng làm các lượt chat chậm hơn cả 4 | `liva-native-core/src/llm/engine.rs#llm_thread_count`, `liva-native-core/src/llm/engine.rs#default_llm_threads` |
 | `LIVA_LLM_WARMUP` | bật | `0` → bỏ bước nạp sẵn persona vào KV cache sau khi nạp model | `liva-native-core/src/lib.rs#warm_up_router_prefix` |
-| `LIVA_MAX_HISTORY_MESSAGES` | `20` | Số tin nhắn lịch sử giữ lại (không tính `system`) | `liva-native-core/src/agent/state.rs#max_history_messages` |
+| `LIVA_MAX_HISTORY_MESSAGES` | `20` | Trần số tin nhắn lịch sử (không tính `system`). Vượt trần thì cắt theo bậc xuống `cap / 2` và giữ ranh giới lượt (phần thân bắt đầu bằng tin `user`), nên sau khi cắt lịch sử ngắn hơn trần (N17, `fd23ca0c`) | `liva-native-core/src/agent/state.rs#max_history_messages` |
 | `LIVA_EXPERT_MODEL_PATH` | `ai.expertModel` trong config | Đường dẫn GGUF expert; không có thì không có expert | `liva-native-core/src/paths.rs#configured_expert_model_path` |
 | `LIVA_DISABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi bật | `1`/`true` → tắt tự đổi router ↔ expert theo độ khó | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
 | `LIVA_EXPERT_COOLDOWN_SECS` | `120` | Thời gian giữ expert trước khi trả về router | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |

@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
-commit: 445e30ca
+commit: 3e4a3ba1
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -34,6 +34,10 @@ Tài liệu này mô tả một lượt hội thoại đi qua lõi như thế n�
 3. Active Recall: `liva-native-core/src/active_recall.rs#ActiveRecallManager::try_intercept_turn` có thể trả lời thẳng mà không gọi LLM; chỉ bật khi `LIVA_ENABLE_ACTIVE_RECALL=1` (`liva-native-core/src/active_recall.rs#ActiveRecallConfig::from_env`). **[MỘT PHẦN]**
 4. Khoá engine llama.cpp dùng chung (`liva-native-core/src/llm/service.rs#LlmService::require_router`), tự tráo sang model expert theo độ khó nếu file model expert đã được cấu hình và tồn tại, rồi sinh có ngân sách token; khi `stream: true` từng mảnh được đẩy qua kênh `tx` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)).
 5. Lưu lượt hội thoại qua DbActor bằng `liva-native-core/src/agent/graph/memory_scope.rs#persist_turn_scoped` — cũng cần model embedding; thiếu thì lượt không được lưu vào bộ nhớ dài hạn.
+
+Trần token sinh (N14, `3e4a3ba1`): trước khi sinh, bước 4 đặt `request_max_tokens` từ trường `max_tokens` của payload (chỉ API OpenAI điền trường này) và xoá nó sau lượt; kết quả trả thêm `stop_reason` (`liva-native-core/src/llm/engine.rs#StopReason`). Trần thực tế còn tính với `LIVA_LLM_MAX_TOKENS` và phần ngữ cảnh còn lại (`liva-native-core/src/llm/engine.rs#max_new_tokens`; chi tiết ở [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Đường thoại không có `max_tokens` của request nên chỉ chịu hai ràng buộc còn lại.
+
+Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`): chỉ nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`). Đường văn bản chưa ghi sổ này. **[MỘT PHẦN]**
 
 ## 2. Actor LLM và engine dùng chung
 

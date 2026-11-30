@@ -1,8 +1,7 @@
 ---
 title: "Sao lưu dữ liệu và xử lý sự cố"
-updated: 2026-11-28
-commit: 2772cf35
-stale-ok: e0cd2dc3
+updated: 2026-11-30
+commit: 3e4a3ba1
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs
@@ -107,6 +106,13 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 - **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid`. Cụm từ mặc định là "hey liva" (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`), đổi bằng `LIVA_WAKE_PHRASES`.
 - **Micro được thu trong WebView**, qua `navigator.mediaDevices.getUserMedia` (`liva-ui/src/composables/useVoicePipeline.ts:671`), không phải trong lõi Rust. Lỗi quyền được phân loại và hiện trên giao diện (`liva-ui/src/composables/useVoicePipeline.ts#classifyMicError`). Trên Windows, mở Settings → Privacy & security → Microphone và kiểm cả quyền cho ứng dụng desktop.
 - **`liva-tools probe stt` không dùng micro.** Nó chạy model Parakeet trên tệp WAV truyền qua `--clip`, hoặc trên 1 giây im lặng nếu không có `--clip`. Thiếu model Parakeet thì nó chỉ in kết quả giả lập rồi thoát thành công (`crates/liva-tools/src/main.rs#run_probe`). Chỉ dùng nó để kiểm model STT với một tệp ghi âm sẵn.
+
+### 4.6. Lõi chết giữa một lượt thoại
+
+- Mỗi lượt thoại mở một dòng bảng `turn_ledger` lúc bắt đầu và đóng lúc kết thúc (`liva-native-core/src/db/turn_ledger.rs#open_turn`, `liva-native-core/src/db/turn_ledger.rs#close_turn`). Tiến trình chết giữa lượt thì dòng đó còn mở.
+- Lần khởi động sau, `liva-native-core/src/boot.rs#build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns`: mọi dòng chưa đóng thành `outcome = 'interrupted'`, `ended_at` = giờ lúc khởi động, và log `INFO` ghi số dòng đã đóng. Không xoá dòng nào. Lỗi khi sửa chỉ ghi `WARN`, lõi vẫn khởi động.
+- **Giả định một tiến trình chủ trên một file DB.** Hàm sửa đóng *mọi* lượt còn mở, nên chạy một phiên LIVA thứ hai (hoặc dựng `AppState` bằng công cụ khác) trên cùng file lúc phiên đầu đang trả lời sẽ đóng nhầm lượt đang chạy thật. Vì vậy việc sửa chỉ nằm ở `build_app_state`, không nằm trong `Database::new`.
+- Mới đường thoại ghi sổ này; lượt chat văn bản, Telegram và API OpenAI chưa, nên chết giữa các lượt đó không để lại dấu vết trong `turn_ledger`. **[MỘT PHẦN]**
 
 ## 5. Hạn chế đã biết
 

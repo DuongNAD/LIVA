@@ -1,7 +1,7 @@
 ---
 title: "Đề xuất cho harness LLM và system prompt"
 updated: 2026-11-30
-commit: 0f369d95
+commit: 3e4a3ba1
 status: living
 covers:
   - liva-native-core/src/llm/prompt/persona.rs
@@ -150,7 +150,9 @@ Thứ tự làm, việc rủi ro thấp trước:
 
 ## 3. Đối chiếu với DeepSeek Harness và các nguyên tắc harness bền (30/11/2026)
 
-Nhãn: **[THIẾU]** cho mọi thiết kế trong mục này; chưa có dòng code nào. Ghi ngày 30/11/2026, đối chiếu với code ở `0f369d95`. Hiện trạng tương ứng (có trích dẫn) nằm ở mục 10 "Hạn chế đã biết" của [tài liệu harness](../01-kien-truc/05-harness-va-system-prompt.md), các mục 5 và 8–11.
+**Cập nhật theo HEAD `3e4a3ba1` (30/11/2026):** ba phần đã có code và được đánh dấu **[OK]** hoặc **[MỘT PHẦN]** ở chỗ của chúng: thiết kế E (N14, `3e4a3ba1`), thiết kế D (N13a `4f914ff8` và N13b `b27d1198`, mới đường thoại) và kỹ thuật 3 ở mục 3.8 (N17, `fd23ca0c`). Các thiết kế A, B, C và các kỹ thuật còn lại vẫn **[THIẾU]**.
+
+Nhãn **[THIẾU]** cho các thiết kế chưa được đánh dấu khác: chưa có dòng code nào. Ghi ngày 30/11/2026, đối chiếu với code ở `0f369d95`. Hiện trạng tương ứng (có trích dẫn) nằm ở mục 10 "Hạn chế đã biết" của [tài liệu harness](../01-kien-truc/05-harness-va-system-prompt.md), các mục 5 và 8–11.
 
 ### 3.1 Nguồn
 
@@ -174,7 +176,7 @@ Bối cảnh khác nhau cần nhớ khi mượn: `dsh` là agent nhiều bước
 | Cổng kiểm chứng tất định | `liva-native-core/src/llm/tool_calling.rs#validate_arguments` kiểm tham số trước khi chạy | Kiểm tham số, rồi hợp đồng đầu ra chuẩn của công cụ (giá trị có kiểu, chỉ lưu bản đã render) | Đủ cho một lần gọi công cụ |
 | Phân tầng rủi ro và người duyệt | `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool` (`auto`/`ask`/`block`); nhắn tin đi qua hai pha nháp/xác nhận | Quyết định trước khi chạy: cho phép, từ chối, huỷ, hoặc hỏi; **đóng khi lỗi**: không có người trả lời, người trả lời lỗi hay lựa chọn lạ đều là từ chối; mỗi lần hỏi ghi một cặp sự kiện hỏi/quyết định | Ghi cặp hỏi/quyết định vào sổ sự kiện (thiết kế D) |
 | Huỷ lượt | Cờ huỷ toàn cục, bị xoá khi vào lượt mới (hạn chế 5) | Một tín hiệu huỷ cho mỗi lượt, tạo trước khi lượt báo "đang chạy", truyền tường minh tới mọi bước; nguyên nhân huỷ là một tập đóng; chỉ lưu `aborted` | → thiết kế B |
-| Sổ sự kiện, phục hồi khi sập | `turn_telemetry` chỉ ghi lúc lượt xong | Mọi sự kiện nằm giữa `turn/start` và `turn/end`; khi nạp lại, lượt dở được đóng bằng `interrupted` chứ không bị cắt | → thiết kế D |
+| Sổ sự kiện, phục hồi khi sập | `turn_telemetry` chỉ ghi lúc lượt xong; từ N13a/N13b, đường thoại còn ghi `turn_ledger` và lượt dở thành `interrupted` lúc khởi động (các đường khác chưa) | Mọi sự kiện nằm giữa `turn/start` và `turn/end`; khi nạp lại, lượt dở được đóng bằng `interrupted` chứ không bị cắt | → thiết kế D |
 
 ### 3.3 Thiết kế A — prompt giữ tiền tố KV
 
@@ -212,6 +214,8 @@ Nghiệm thu: unit test dựng chuỗi grammar cho 1, 3 và 11 công cụ; chạ
 
 ### 3.6 Thiết kế D — sổ sự kiện theo lượt
 
+**Trạng thái: [MỘT PHẦN] — đã hiện thực N13a (`4f914ff8`) và N13b (`b27d1198`) cho đường thoại; phần còn lại ở N13 trong [lộ trình](./01-lo-trinh.md).** Đã có: bảng `turn_ledger` qua migration 13 (`liva-native-core/src/db.rs#MIGRATIONS`), `liva-native-core/src/db/turn_ledger.rs#repair_open_turns` đóng lượt dở thành `interrupted` lúc khởi động (giả định một tiến trình chủ trên một file DB), đường thoại mở và đóng một dòng cho mỗi lượt (`liva-native-core/src/agent/graph/turn_record.rs`). Lệch so với thiết kế: bảng riêng, `turn_telemetry` không đổi (đúng hướng đã chọn ở dưới). Chưa có: đường `chat`, `telegram`, `openai`; các cột số token dùng lại, lát bị cắt và phần đã nói đều để trống; cặp sự kiện hỏi/quyết định.
+
 Theo bất biến "bao lượt" của `dsh`: mọi sự kiện của một lượt nằm giữa sự kiện mở và đóng lượt.
 
 - **Bảng mới** qua khung `liva-native-core/src/db.rs#MIGRATIONS` (đã có `PRAGMA user_version`): mỗi lượt một dòng, ghi lúc **bắt đầu** (mã lượt, đường vào `chat`/`voice`/`telegram`/`openai`, thời điểm bắt đầu) và cập nhật lúc kết thúc (lý do kết thúc ở thiết kế B, số token prompt, số token dùng lại, số token sinh, lát bị cắt, phần đã nói nếu bị ngắt). Có thể gộp với `turn_telemetry` bằng cách thêm cột, nhưng `liva-native-core/src/db.rs#TurnTelemetryRecord` đang được dựng ở hơn hai mươi chỗ (kể cả test), nên bảng riêng ít đụng chạm hơn.
@@ -223,6 +227,8 @@ Theo bất biến "bao lượt" của `dsh`: mọi sự kiện của một lư�
 Nghiệm thu: test migration trên DB cũ và DB mới; test mở lượt, "sập" (không đóng), khởi động lại thì lượt thành `interrupted`; lệnh đọc telemetry hiện có không đổi kết quả.
 
 ### 3.7 Thiết kế E — trần token sinh và dịch ngữ cảnh
+
+**Trạng thái: [OK] cho phần chính — đã hiện thực ở N14 (`3e4a3ba1`).** Đã có: trần `liva-native-core/src/llm/engine.rs#max_new_tokens` (= nhỏ nhất của `n_ctx − prompt − 1`, biến `LIVA_LLM_MAX_TOKENS` và `max_tokens` của request; tối thiểu 1), lý do dừng `liva-native-core/src/llm/engine.rs#StopReason`, cờ `can_shift_kv` từ `rope_type()` (`prune_kv_cache` bỏ qua với model không cho dời), vị trí giữ lại không nhỏ hơn tiền tố warm-up (`liva-native-core/src/llm/engine.rs#prune_keep_position`), API OpenAI đọc `max_completion_tokens`/`max_tokens` và trả `finish_reason: "length"`. Lệch so với thiết kế: `prune_kv_cache` vẫn còn (không còn chạm persona và không chạy với model không dời được) thay vì không bao giờ tới; tên biến chốt là `LIVA_LLM_MAX_TOKENS`. Chưa có: ngân sách thời gian cho mỗi lần sinh; trần của request chưa áp cho đường thị giác; kiểm trên máy có Qwen3-VL (một câu dài kết thúc `max_tokens`) chưa chạy; test đã thấy là test đơn vị cho các hàm thuần, không phải một vòng sinh thật.
 
 Thêm, ngoài bốn nhóm trên, theo nguyên tắc "giới hạn cứng".
 
@@ -241,11 +247,11 @@ Nghiệm thu: test vòng sinh dừng ở trần và trả `max_tokens`; test v�
 |---|---|---|---|---|
 | 1 | **Tráo model có đường lui, warm-up sau khi tráo** | Không cần API mới | Chưa: harness hạn chế 12 | Nạp expert lỗi thì nạp lại router thay vì để engine trống; warm-up persona sau mỗi lần tráo (hoặc giữ trạng thái KV của router trong RAM bằng `state_seq_get`/`state_seq_set` trong lúc expert chạy). Rủi ro thấp |
 | 2 | **Lưu KV persona ra đĩa**, nạp lại lúc khởi động và sau khi tráo | `state_seq_save_file(path, seq_id, tokens)` và `state_seq_load_file(path, seq_id, max_tokens)`; bản cả context `state_save_file`/`state_load_file` | Chưa: warm-up chạy lại sau mỗi lần nạp model | Lượt nguội thành một lần đọc file, mỗi cặp model + persona một lần (ước tính). Rủi ro: file KV lạ hoặc cũ cho câu trả lời sai mà không báo; llama.cpp chỉ kiểm magic, phiên bản và số token, không kiểm model nào đã ghi. Khoá file theo định danh model, mã token của persona, kiểu KV (`Q8_0`) và phiên bản crate; chỉ dùng khi dãy token trả về trùng khớp đúng tiền tố vừa token hoá, không thì warm-up như thường |
-| 3 | **Cắt lịch sử theo bậc** (có trễ) | Không cần API | Chưa: harness hạn chế 14 | Khi phải cắt thì cắt xuống một mốc thấp (ví dụ một tỷ lệ của trần prompt, chốt khi đo), rồi để lịch sử mọc lại tới trần mà không cắt; giữa hai lần cắt, tiền tố đứng yên và được dùng lại. Rủi ro: mất ngữ cảnh sớm hơn |
+| 3 | **Cắt lịch sử theo bậc** (có trễ) | Không cần API | **Đã làm một phần ở N17 (`fd23ca0c`)**: `liva-native-core/src/agent/state.rs#trim_messages` cắt xuống `cap / 2` (chưa đo) và giữ ranh giới lượt; cắt theo ngân sách token ở `compile_exact_budgeted_prompt` chưa đổi (harness hạn chế 14) | Khi phải cắt thì cắt xuống một mốc thấp (ví dụ một tỷ lệ của trần prompt, chốt khi đo), rồi để lịch sử mọc lại tới trần mà không cắt; giữa hai lần cắt, tiền tố đứng yên và được dùng lại. Rủi ro: mất ngữ cảnh sớm hơn |
 | 4 | **Số đo prefill thật** cho từng lượt | `LlamaContext::timings()` / `reset_timings()` cho số token đã prefill và thời gian prefill | Chưa: chỉ có bản giả lập trong `liva-native-core/src/bin/ttft_bench.rs` | Là phép nghiệm thu cho thiết kế A, C và kỹ thuật 1–3, 5. Rủi ro không đáng kể |
 | 5 | **Prefill theo khúc** để huỷ được giữa chừng | `LlamaContext::n_ubatch()` và `decode` | Chưa: harness hạn chế 13 | Decode từng khúc `n_ubatch`, chỉ lấy logits ở token cuối, kiểm cờ huỷ (thiết kế B) và ngân sách thời gian (thiết kế E) giữa các khúc; bị huỷ thì giữ phần đã decode làm tiền tố cho lượt sau. Rủi ro thấp: llama.cpp vốn đã chia khúc bên trong |
 | 6 | **Lời gọi phụ không đè KV của lượt chính** | Cách rẻ: lời gọi phụ mở đầu bằng đúng persona (thiết kế C). Cách đầy đủ: chuỗi riêng với `with_n_seq_max` + `with_kv_unified(true)`, chép tiền tố bằng `copy_kv_cache_seq`, dọn bằng `clear_kv_cache_seq` | Chưa: bộ chọn công cụ, `liva-native-core/src/evolution/mod.rs` và đường thị giác đều sinh trên cùng chuỗi với prompt không có persona | Tránh prefill lại persona sau mỗi lời gọi phụ (ước tính tới cả lượt nguội trên CPU). Rủi ro trung bình: mỗi chuỗi cần `last_tokens` riêng; không bật KV hợp nhất thì llama.cpp chia `n_ctx` cho các chuỗi |
-| 7 | Dời KV để bỏ lượt cũ mà không prefill lại | `kv_cache_seq_rm`, `kv_cache_seq_add` | Chỉ có bản trong `prune_kv_cache` (đang lỗi, harness hạn chế 10) | Không làm được với Qwen3-VL; với Gemma chỉ khi giữ mặc định `swa_full`; dời khoá K đã lượng tử hoá `Q8_0` không khớp từng bit. Để sau kỹ thuật 3, nếu còn cần |
+| 7 | Dời KV để bỏ lượt cũ mà không prefill lại | `kv_cache_seq_rm`, `kv_cache_seq_add` | Chỉ có bản trong `prune_kv_cache` (từ N14 bỏ qua với model không cho dời, harness hạn chế 10) | Không làm được với Qwen3-VL; với Gemma chỉ khi giữ mặc định `swa_full`; dời khoá K đã lượng tử hoá `Q8_0` không khớp từng bit. Để sau kỹ thuật 3, nếu còn cần |
 | 8 | Phạt lặp (`penalties`, DRY) | `LlamaSampler::penalties`, `LlamaSampler::dry` | Chưa: `liva-native-core/src/llm/sampler.rs#create_sampler` | Có thể phạt nhầm token tiếng Việt lặp hợp lệ; chỉ bật sau khi chạy bộ đánh giá tiếng Việt trong `liva-native-core/src/eval/` |
 | 9 | Chỉnh `n_ubatch` | `with_n_ubatch` | Chưa đặt, dùng mặc định của llama.cpp; `n_batch` đã đặt bằng `n_ctx` | Chưa biết; đo bằng `ttft_bench` trước khi đổi |
 
@@ -253,7 +259,7 @@ Nghiệm thu: test vòng sinh dừng ở trần và trả `max_tokens`; test v�
 
 ### 3.9 Thứ tự làm đề xuất
 
-1. Thiết kế E trước: nó chặn một đường làm lõi chết với Qwen3-VL, và rủi ro thấp.
+1. Thiết kế E trước: nó chặn một đường làm lõi chết với Qwen3-VL, và rủi ro thấp. (Đã làm ở N14, `3e4a3ba1`; còn kiểm trên Qwen3-VL thật.)
 2. Số đo (A.5 và mục 3.8, kỹ thuật 4): không có số token prefill thật thì không chứng minh được lợi ích của các bước sau.
 3. Thiết kế A (đường thoại là đường chính), rồi sửa tráo model hỏng (mục 3.8, kỹ thuật 1).
 4. Thiết kế B, rồi D (D dùng lý do kết thúc lượt của B).

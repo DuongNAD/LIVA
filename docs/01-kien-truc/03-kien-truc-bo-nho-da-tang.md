@@ -1,7 +1,7 @@
 ---
 title: "Bộ nhớ đa tầng và truy xuất kết hợp"
 updated: 2026-11-30
-commit: 445e30ca
+commit: 3e4a3ba1
 status: living
 covers:
   - crates/liva-storage/src/lib.rs
@@ -23,7 +23,7 @@ Tài liệu này mô tả nơi LIVA lưu ký ức, cách truy hồi chúng khi t
 | Tầng | Thành phần | Nơi sống | Trạng thái |
 |---|---|---|---|
 | L0 — Active Recall | Cây tiền tố ký tự `FactTrie` + bộ quản lý câu hỏi ôn tập | RAM | **[MỘT PHẦN]** — bật bằng `LIVA_ENABLE_ACTIVE_RECALL=1` |
-| L1 — SQLite WAL | Các bảng quan hệ: `facts`, `events`, `session_events`, `action_audit_ledger`, `cua_audit_ledger`… | File DB | **[OK]** |
+| L1 — SQLite WAL | Các bảng quan hệ: `facts`, `events`, `session_events`, `action_audit_ledger`, `cua_audit_ledger`, `turn_ledger`… | File DB | **[OK]** |
 | L2 — Vector + FTS5 | `vec_idx` (sqlite-vec), `vectors_meta`, `vectors_fts` | File DB | **[MỘT PHẦN]** — cần model embedding |
 | L3 — Đồ thị tri thức | `l3_nodes`, `l3_edges` + bản nén CSR trong RAM | File DB + RAM | **[MỘT PHẦN]** — chỉ được đọc trên đường RAG, nên cũng cần model embedding |
 
@@ -56,6 +56,8 @@ PRAGMA cho mọi kết nối (`crates/liva-storage/src/pragmas.rs#configure_conn
 | `synchronous` | `NORMAL` | mọi kết nối |
 | `journal_size_limit` | `67108864` (64 MB) | kết nối ghi |
 | `wal_autocheckpoint` | `1000` (trang) | kết nối ghi |
+
+**Sổ lượt `turn_ledger`** (migration 13, `liva-native-core/src/db.rs#SCHEMA_VERSION` = 13; `liva-native-core/src/db/turn_ledger.rs`): mỗi lượt một dòng, mở lúc bắt đầu (`open_turn`) và đóng lúc kết thúc (`close_turn`) với `outcome` thuộc `completed`, `aborted`, `error`, `max_tokens`, `interrupted` (ràng buộc CHECK). Lúc khởi động, `repair_open_turns` đóng mọi dòng còn mở thành `interrupted`; việc này giả định một tiến trình chủ trên một file DB. Bảng này tách khỏi `turn_telemetry`, không đổi bảng đó. **[MỘT PHẦN]**: mới đường thoại ghi sổ (`liva-native-core/src/agent/graph/turn_record.rs`); chat văn bản, Telegram và API OpenAI chưa. Các cột `reused_prefix_tokens`, `dropped_slices`, `partial_reply` luôn để trống vì chưa có số đo hoặc chưa mã hoá phần trả lời dở (`partial_reply` sẽ lưu plaintext nếu ghi mà chưa mã hoá). Giá trị `max_tokens` của `outcome` có trong ràng buộc nhưng đường thoại hiện chỉ ánh xạ `completed`, `aborted` và `error`.
 
 ## 4. L2 — Vector và FTS5
 

@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-11-30
-commit: 445e30ca
+commit: 3e4a3ba1
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -52,7 +52,7 @@ Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào kh�
 Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 
 1. **Đường dẫn DB.** `LIVA_DB_PATH`, mặc định `<data_dir>/agents/liva_core/structured_memory.sqlite`. `data_dir` là `data/` của repo nếu tìm thấy `data/liva-config.json` từ thư mục chạy (hoặc `..`, `../..`), ngược lại là `<home>/data` với `<home>` = `LIVA_HOME` hoặc `%LOCALAPPDATA%\com.liva.cognitive-os` (`liva-native-core/src/paths.rs#data_dir`, `liva-native-core/src/paths.rs#user_home_dir`). Có DB lạc chỗ khác thì chỉ ghi cảnh báo, không tự di trú.
-2. **Mở `DatabasePool`** (hoặc bản trong RAM khi `LIVA_DB_IN_MEMORY` bật). Bước này chạy `init_schemas`, migration và nạp đồ thị L3 vào `CsrGraph` (`liva-native-core/src/db.rs#DatabasePool::new`). `db.rs` khai báo 33 tên bảng thường qua `CREATE TABLE`, cộng bảng ảo FTS5 `facts_fts`, `vectors_fts` và bảng vec0 `vec_idx` (đếm bằng grep ngày 28/11/2026).
+2. **Mở `DatabasePool`** (hoặc bản trong RAM khi `LIVA_DB_IN_MEMORY` bật). Bước này chạy `init_schemas`, migration và nạp đồ thị L3 vào `CsrGraph` (`liva-native-core/src/db.rs#DatabasePool::new`). `db.rs` khai báo 34 tên bảng thường qua `CREATE TABLE` (thêm `turn_ledger` ở migration 13, `liva-native-core/src/db.rs#SCHEMA_VERSION` = 13), cộng bảng ảo FTS5 `facts_fts`, `vectors_fts` và bảng vec0 `vec_idx` (đếm bằng grep ngày 30/11/2026). Ngay sau khi mở pool, `build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns` để đóng mọi dòng `turn_ledger` còn mở (tiến trình chết giữa lượt) thành `interrupted`; lỗi chỉ ghi cảnh báo, không làm hỏng khởi động. Việc sửa này giả định **một tiến trình chủ trên một file DB**: nó đóng *mọi* lượt chưa kết thúc, nên một tiến trình thứ hai khởi động trên cùng file sẽ đóng nhầm lượt đang chạy của tiến trình đầu.
 3. **Khoá mã hoá** (`liva-native-core/src/lib.rs#resolve_and_rekey`): dùng `LIVA_ENCRYPTION_KEY` nếu có và khác khoá mặc định; ngược lại dùng khoá thiết bị niêm phong DPAPI trong file `.device_key` cạnh DB (`liva-native-core/src/keystore.rs#load_or_create_device_key`), sinh mới nếu chưa có. Sau đó rekey dữ liệu đang mã bằng khoá mặc định hoặc `LIVA_ENCRYPTION_KEY_OLD`. Vault Stronghold không nằm ở đây mà ở vỏ Tauri ([liva-desktop](./07-liva-desktop-src-tauri.md)).
 4. **Thiết bị phát âm thanh** `rodio`; không có thiết bị thì chỉ mất tiếng, phần còn lại vẫn chạy.
 5. **STT và TTS**: `LIVA_STT_MODEL_DIR` (mặc định `models/nemotron-asr`), `LIVA_TTS_MODEL_PATH` (mặc định `models/kokoro-v1.0.onnx`). TTS khởi tạo lỗi thì `tts = None` và lệnh TTS báo lỗi.
@@ -81,6 +81,8 @@ Không có miền `db:*`. Lệnh không khớp miền nào trả `Unknown comman
 ## 5. LLM: engine dùng chung và actor
 
 `liva-native-core/src/llm/service.rs#LlmService::require_router` trả engine llama.cpp (`Arc<tokio::sync::Mutex<LlamaRouterManager>>`). Mọi việc cần model đi qua engine này: nạp/tráo model, `chat:completion`, `task_plan_chat`, `vision:ask`, chọn tool. Trước khi nạp, file GGUF được kiểm SHA-256 với manifest nhúng trong binary (`liva-native-core/src/artifact_trust.rs#verify_model_artifact`).
+
+Từ `3e4a3ba1` (N14) engine có thêm: trần token sinh mỗi lượt (`liva-native-core/src/llm/engine.rs#max_new_tokens`, gộp `LIVA_LLM_MAX_TOKENS`, `request_max_tokens` và phần ngữ cảnh còn lại), kết quả trả `StopReason` (`liva-native-core/src/llm/engine.rs#StopReason`), và cờ `can_shift_kv` tính lúc nạp model từ kiểu RoPE (chỉ `Norm`/`NeoX` được dời KV); model không dời được thì `prune_kv_cache` bỏ qua việc cắt và chỉ ghi cảnh báo. Vị trí giữ lại khi cắt không nhỏ hơn số token đã warm-up (`liva-native-core/src/llm/engine.rs#prune_keep_position`).
 
 `LlmService` cũng `Deref` sang `liva_llm::LlmActorHandle`, nhưng ở HEAD không có call-site `generate_text*` nào trong `liva-native-core/src` hay `liva-desktop/src-tauri/src`; chỉ `crates/liva-tools` dùng. Hàng đợi ưu tiên và cơ chế ngắt theo ưu tiên vì vậy là **[THIẾU]** trên đường mặc định (chi tiết ở [liva-llm](./03-liva-llm.md)). Lịch sử: từ `f041c08` tới 10/10/2026 actor giữ một engine không bao giờ được nạp model nên mọi câu trả lời là `"Simulated response to: <prompt>"`.
 

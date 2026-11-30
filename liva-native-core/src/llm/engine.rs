@@ -354,7 +354,7 @@ fn prefilled_len_after(common_len: usize, chunks: &[std::ops::Range<usize>], don
 /// Prefill `tokens[common_len..]` theo khúc, giữ `last_tokens` khớp phần KV đã decode.
 /// Trả chỉ số logits (trong batch của khúc cuối) của token cuối, hoặc -1 nếu đuôi rỗng.
 /// Lỗi huỷ dùng cùng chuỗi với vòng sinh; lỗi decode ở khúc k xoá KV từ đầu khúc k.
-fn prefill_tail(
+pub fn prefill_tail(
     context: &mut LlamaContext,
     last_tokens: &mut Vec<LlamaToken>,
     tokens: &[LlamaToken],
@@ -409,6 +409,34 @@ fn log_llm_turn(o: &CompletionOutput) {
         stop_reason = ?o.stop_reason,
         "llm turn"
     );
+}
+
+/// Token hoá tiền tố persona đúng như warm-up (`compile_prompt` +
+/// `AddBos::Always`): dựng một prompt thật với câu người dùng là một dấu mốc, rồi
+/// cắt ngay trước dấu mốc — phần còn lại đúng là thứ mọi prompt sau này đều mở
+/// đầu bằng. Dùng chung cho `warm_up_prefix` và công cụ đo `kv_snapshot_probe`.
+pub fn persona_prefix_tokens(
+    model: &LlamaModel,
+    system_prompt: &str,
+) -> Result<Vec<LlamaToken>, String> {
+    const MOC: &str = "\u{E000}";
+    let compiled = super::prompt::compile_prompt(&[
+        super::ChatMessage {
+            role: "system".to_string(),
+            content: system_prompt.to_string(),
+        },
+        super::ChatMessage {
+            role: "user".to_string(),
+            content: MOC.to_string(),
+        },
+    ])?;
+    let prefix = compiled
+        .split(MOC)
+        .next()
+        .ok_or("warm-up: không dựng được tiền tố prompt")?;
+    model
+        .str_to_token(prefix, AddBos::Always)
+        .map_err(|e| format!("StringToTokenError: {:?}", e))
 }
 
 /// Tham số nạp model dùng cho tráo/đường lui.
@@ -1371,28 +1399,7 @@ impl LlamaRouterManager {
         }
         let engine = self.engine.as_mut().ok_or(ERR_NO_MODEL)?;
 
-        // Dựng một prompt thật với câu người dùng là một dấu mốc, rồi cắt ngay
-        // trước dấu mốc: phần còn lại đúng là thứ mọi prompt sau này đều mở đầu bằng.
-        const MOC: &str = "\u{E000}";
-        let compiled = super::prompt::compile_prompt(&[
-            super::ChatMessage {
-                role: "system".to_string(),
-                content: system_prompt.to_string(),
-            },
-            super::ChatMessage {
-                role: "user".to_string(),
-                content: MOC.to_string(),
-            },
-        ])?;
-        let prefix = compiled
-            .split(MOC)
-            .next()
-            .ok_or("warm-up: không dựng được tiền tố prompt")?;
-
-        let tokens = engine
-            .model
-            .str_to_token(prefix, AddBos::Always)
-            .map_err(|e| format!("StringToTokenError: {:?}", e))?;
+        let tokens = persona_prefix_tokens(&engine.model, system_prompt)?;
         check_prompt_fits(tokens.len(), self.n_ctx)?;
 
         // N16: thử nạp KV persona từ đĩa trước khi prefill.

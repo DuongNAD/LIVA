@@ -13,7 +13,7 @@ pub const TOP_P_DEFAULT: f32 = 0.9;
 
 /// Core persona for LIVA's spoken conversation paths (voice pipeline,
 /// WebSocket voice commands, and the generic chat completion fallback).
-pub const PERSONA_LIVA: &str = concat!("\
+pub const PERSONA_LIVA: &str = "\
 You are Lyra, a calm, precise personal voice assistant running locally on the user's PC.
 You are Vietnamese-first: always reply in the language the user is currently speaking.
 If the user speaks Vietnamese, answer in natural, plain Vietnamese.
@@ -32,9 +32,7 @@ Expression tags are [happy], [sad], [angry], [surprised], [neutral], and [relaxe
 These avatar control tags are not markdown and do not represent device or tool actions. Use them only when they genuinely fit the conversational context; do not use a tag in every reply and never scatter tags through the spoken text. Keep expressions understated: prefer [nod] or [neutral], and use the others rarely.
 Examples: User: \"hello\" Reply: [nod] Hello. I am listening. User: \"cảm ơn nhé\" Reply: [nod] Không có gì. User: \"2 + 2 bằng mấy?\" Reply: Bằng 4. User: \"Lyra ơi\" Reply: Tôi đang nghe.
 When a <tool_result> is present, report the result briefly in the user's language.
-If you are unsure or do not know something, say so honestly instead of guessing.",
-"\nAnimation catalog: prefer a stable numeric ID tag in the form [anim:ID] at the start of a reply, for example [anim:201] to wave or [anim:202] to nod. Only choose entries where modelSelectable is true. The catalog is JSON and its context field explains when an animation fits:\n",
-include_str!("../../../../liva-ui/src/assets/avatar-animations.json"));
+If you are unsure or do not know something, say so honestly instead of guessing.";
 
 /// System prompt for the task-planning chat ("task_plan_chat" command).
 ///
@@ -105,11 +103,10 @@ mod tests {
     }
 
     #[test]
-    fn persona_huong_dan_model_chon_animation_bang_id_on_dinh() {
+    fn persona_khong_nhung_catalog_animation_va_khong_nhac_anim_id() {
         let prompt = PERSONA_LIVA.to_ascii_lowercase();
-        assert!(prompt.contains("[anim:201]"));
-        assert!(prompt.contains("animation catalog"));
-        assert!(prompt.contains("numeric id"));
+        assert!(!prompt.contains("[anim:"));
+        assert!(!prompt.contains("animation catalog"));
     }
 
     #[test]

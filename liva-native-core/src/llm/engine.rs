@@ -53,10 +53,85 @@ pub fn get_backend() -> Result<&'static LlamaBackend, String> {
     try_get_backend()
 }
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static GLOBAL_LLM_IS_GENERATING: AtomicBool = AtomicBool::new(false);
-static GLOBAL_LLM_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Bộ đếm vé huỷ theo lượt. Tách thành struct để test thuần dùng bộ đếm riêng.
+pub struct CancelTickets {
+    /// Số thứ tự vé đã cấp gần nhất (vé đầu tiên là 1).
+    last_issued: AtomicU64,
+    /// Mọi vé có số <= mốc này đều đã bị huỷ.
+    cancel_upto: AtomicU64,
+}
+
+impl CancelTickets {
+    pub const fn new() -> Self {
+        Self {
+            last_issued: AtomicU64::new(0),
+            cancel_upto: AtomicU64::new(0),
+        }
+    }
+
+    pub fn issue(&self) -> u64 {
+        self.last_issued.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_cancelled(&self, ticket: u64) -> bool {
+        ticket <= self.cancel_upto.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_all_issued(&self) {
+        let upto = self.last_issued.load(Ordering::SeqCst);
+        self.cancel_upto.fetch_max(upto, Ordering::SeqCst);
+    }
+}
+
+impl Default for CancelTickets {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static GLOBAL_TICKETS: CancelTickets = CancelTickets::new();
+
+/// Khoá chung cho mọi test chạm bộ đếm vé toàn cục (chống chạy song song làm nhiễu).
+#[cfg(test)]
+pub(crate) static CANCEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    /// Vé đã cấp sẵn cho lượt sắp vào guard trên luồng này (xem `adopt_turn_ticket`).
+    static PENDING_TICKET: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Vé của lượt đang giữ engine trên luồng này.
+    static CURRENT_TICKET: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Độ sâu lồng của `GeneratingGuard` trên luồng này.
+    static GUARD_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Cấp vé tăng dần cho một lượt ngay khi nhận request, trước khi chờ khoá engine.
+pub fn issue_turn_ticket() -> u64 {
+    GLOBAL_TICKETS.issue()
+}
+
+/// Vé này đã bị `request_cancel()` huỷ chưa.
+pub fn is_ticket_cancelled(ticket: u64) -> bool {
+    GLOBAL_TICKETS.is_cancelled(ticket)
+}
+
+/// Giao vé đã cấp cho luồng hiện tại; `GeneratingGuard::enter` ngoài cùng sẽ dùng vé này.
+/// Scope trả về xoá vé chưa dùng khi rơi.
+pub fn adopt_turn_ticket(ticket: u64) -> TicketScope {
+    PENDING_TICKET.with(|c| c.set(Some(ticket)));
+    TicketScope
+}
+
+pub struct TicketScope;
+
+impl Drop for TicketScope {
+    fn drop(&mut self) {
+        PENDING_TICKET.with(|c| c.set(None));
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LlmActiveMetadata {
@@ -95,16 +170,16 @@ pub fn set_generating(val: bool) {
     }
 }
 
+/// Lượt đang giữ engine (trên luồng này) có bị huỷ không. Ngoài guard thì luôn `false`.
 pub fn is_cancel_requested() -> bool {
-    GLOBAL_LLM_CANCEL_REQUESTED.load(Ordering::Relaxed)
+    CURRENT_TICKET
+        .with(|c| c.get())
+        .is_some_and(is_ticket_cancelled)
 }
 
+/// Huỷ mọi lượt đã được cấp vé tới thời điểm này (kể cả lượt đang xếp hàng).
 pub fn request_cancel() {
-    GLOBAL_LLM_CANCEL_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-pub fn reset_cancel() {
-    GLOBAL_LLM_CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    GLOBAL_TICKETS.cancel_all_issued();
 }
 
 pub fn update_active_metadata(
@@ -148,13 +223,31 @@ pub struct GeneratingGuard;
 impl GeneratingGuard {
     pub fn enter() -> Self {
         set_generating(true);
-        reset_cancel();
+        let depth = GUARD_DEPTH.with(|d| {
+            let v = d.get();
+            d.set(v + 1);
+            v
+        });
+        if depth == 0 {
+            let ticket = PENDING_TICKET
+                .with(|c| c.take())
+                .unwrap_or_else(issue_turn_ticket);
+            CURRENT_TICKET.with(|c| c.set(Some(ticket)));
+        }
         Self
     }
 }
 
 impl Drop for GeneratingGuard {
     fn drop(&mut self) {
+        let depth = GUARD_DEPTH.with(|d| {
+            let v = d.get().saturating_sub(1);
+            d.set(v);
+            v
+        });
+        if depth == 0 {
+            CURRENT_TICKET.with(|c| c.set(None));
+        }
         set_generating(false);
     }
 }
@@ -483,6 +576,9 @@ impl<'a> CompletionStream<'a> {
         completion: Result<CompletionOutput, String>,
     ) -> Result<CompletionOutput, String> {
         let output = completion?;
+        // Lưu ý: guard của lượt đã rơi trước khi vào đây nên `is_cancel_requested()` luôn
+        // `false`; huỷ đến sau token cuối thì lượt trả `Ok` (huỷ giữa lúc sinh đã đặt
+        // `self.cancelled` trong `forward`).
         if self.cancelled || self.tx.is_closed() || is_cancel_requested() {
             return Err("LLM stream cancelled: output channel closed or cancelled".to_string());
         }
@@ -2335,5 +2431,69 @@ mod tests {
     fn prune_keep_position_warm_up_bang_default() {
         // n_ctx=4096, warm_up=512 → max(512, 512) = 512
         assert_eq!(prune_keep_position(4096, 512), 512);
+    }
+
+    #[test]
+    fn cancel_ticket_issued_before_cancel_is_cancelled_on_enter() {
+        let _lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = issue_turn_ticket();
+        request_cancel();
+        let _scope = adopt_turn_ticket(ticket);
+        let guard = GeneratingGuard::enter();
+        assert!(is_cancel_requested());
+        assert!(is_ticket_cancelled(ticket));
+        drop(guard);
+        assert!(!is_cancel_requested());
+    }
+
+    #[test]
+    fn cancel_when_idle_does_not_affect_later_tickets() {
+        let _lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        request_cancel();
+        let ticket = issue_turn_ticket();
+        assert!(!is_ticket_cancelled(ticket));
+        let _scope = adopt_turn_ticket(ticket);
+        let _guard = GeneratingGuard::enter();
+        assert!(!is_cancel_requested());
+    }
+
+    #[test]
+    fn cancel_nested_guard_shares_outer_ticket() {
+        let _lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = issue_turn_ticket();
+        let _scope = adopt_turn_ticket(ticket);
+        let outer = GeneratingGuard::enter();
+        let inner = GeneratingGuard::enter();
+        assert!(!is_cancel_requested());
+        request_cancel();
+        assert!(is_cancel_requested());
+        drop(inner);
+        // Guard trong đã rơi nhưng lượt ngoài vẫn giữ vé và vẫn bị huỷ.
+        assert!(is_cancel_requested());
+        drop(outer);
+        assert!(!is_cancel_requested());
+    }
+
+    #[test]
+    fn cancel_tickets_pure_semantics() {
+        let t = CancelTickets::new();
+        let queued = t.issue();
+        t.cancel_all_issued();
+        assert!(t.is_cancelled(queued));
+        let later = t.issue();
+        assert!(!t.is_cancelled(later));
+        t.cancel_all_issued();
+        assert!(t.is_cancelled(later));
+        assert!(!t.is_cancelled(t.issue()));
+    }
+
+    #[test]
+    fn cancel_enter_without_ticket_issues_its_own() {
+        let _lock = CANCEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = GeneratingGuard::enter();
+        assert!(!is_cancel_requested());
+        request_cancel();
+        assert!(is_cancel_requested());
+        drop(guard);
     }
 }

@@ -425,19 +425,31 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // khoá test cố ý giữ suốt test để loại nhiễu song song
     async fn test_llm_cancel_sets_atomic_flag() {
+        let _lock = llm::engine::CANCEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = create_test_state();
         let res = handle(state, "llm:cancel", json!({}), None, None)
             .await
             .expect("cancel handle");
         assert_eq!(res["cancelled"], true);
         assert_eq!(res["status"], "cancellation_requested");
-        assert!(llm::engine::is_cancel_requested());
-
-        // Reset so subsequent tests start clean
-        let guard = llm::engine::GeneratingGuard::enter();
-        drop(guard);
-        assert!(!llm::engine::is_cancel_requested());
+        // Ngữ nghĩa mới: lệnh huỷ chỉ trúng lượt đã có vé; lượt cấp vé trước đó bị huỷ,
+        // lượt cấp sau thì không.
+        let queued = llm::engine::issue_turn_ticket();
+        let _ = handle(create_test_state(), "llm:cancel", json!({}), None, None)
+            .await
+            .expect("cancel handle");
+        assert!(llm::engine::is_ticket_cancelled(queued));
+        {
+            let _scope = llm::engine::adopt_turn_ticket(queued);
+            let _guard = llm::engine::GeneratingGuard::enter();
+            assert!(llm::engine::is_cancel_requested());
+        }
+        let after = llm::engine::issue_turn_ticket();
+        assert!(!llm::engine::is_ticket_cancelled(after));
     }
 
     #[tokio::test]

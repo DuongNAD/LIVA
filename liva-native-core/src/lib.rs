@@ -776,7 +776,10 @@ pub async fn handle_chat_completion_scoped(
         .as_u64()
         .map(|n| n as usize)
         .filter(|&n| n > 0);
+    // Vé huỷ theo lượt: cấp ngay khi nhận request, trước khi chờ khoá engine.
+    let turn_ticket = llm::engine::issue_turn_ticket();
     let completion_res = tokio::task::spawn_blocking(move || {
+        let _ticket_scope = llm::engine::adopt_turn_ticket(turn_ticket);
         let mut llm_manager = router.blocking_lock();
         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
         // Thực hiện NGAY trong khi đang giữ lock, loại bỏ hoàn toàn race condition check-then-act.
@@ -875,6 +878,8 @@ pub async fn handle_chat_completion_scoped(
             out
         }
         Ok(Err(err)) => {
+            // Lượt bị huỷ theo vé là "aborted", không lẫn với lỗi thật.
+            let aborted = llm::engine::is_ticket_cancelled(turn_ticket);
             let record = crate::db::TurnTelemetryRecord {
                 id: None,
                 event_id: None,
@@ -884,8 +889,8 @@ pub async fn handle_chat_completion_scoped(
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 latency_ms,
-                outcome: "err".to_string(),
-                err_kind: Some("llm_error".to_string()),
+                outcome: err_turn_outcome(aborted).0.to_string(),
+                err_kind: err_turn_outcome(aborted).1.map(str::to_string),
             };
             let db = state.db.clone();
             tokio::spawn(async move {
@@ -1052,5 +1057,26 @@ pub async fn handle_command(
     Err(format!("Unknown command: {}", command))
 }
 
+/// Telemetry cho lượt chat lỗi: huỷ theo vé → ("aborted", không err_kind); lỗi thật → ("err", "llm_error").
+/// Nhãn suy ra từ trạng thái huỷ lúc xử lý lỗi, không từ nguyên nhân lỗi (hiếm khi lệch).
+fn err_turn_outcome(aborted: bool) -> (&'static str, Option<&'static str>) {
+    if aborted {
+        ("aborted", None)
+    } else {
+        ("err", Some("llm_error"))
+    }
+}
+
 #[cfg(test)]
 mod lib_tests;
+
+#[cfg(test)]
+mod cancel_outcome_tests {
+    use super::err_turn_outcome;
+
+    #[test]
+    fn cancel_outcome_aborted_vs_err() {
+        assert_eq!(err_turn_outcome(true), ("aborted", None));
+        assert_eq!(err_turn_outcome(false), ("err", Some("llm_error")));
+    }
+}

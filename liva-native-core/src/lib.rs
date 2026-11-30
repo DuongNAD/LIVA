@@ -586,6 +586,44 @@ fn spawn_chat_telemetry(db: &db::DatabasePool, record: db::TurnTelemetryRecord) 
     });
 }
 
+/// Log `dropped_slice_ids` và `n_ctx` của lượt chat (N10b). Đo lại ngân sách
+/// bằng đúng bộ dựng/tokenizer mà engine dùng; lỗi đo chỉ bỏ qua dòng log,
+/// không ảnh hưởng lượt sinh.
+fn log_chat_prompt_budget(
+    manager: &llm::engine::LlamaRouterManager,
+    slices: &[llm::PromptSlice],
+    selection: &llm::prompt::dynamic_prompt::PromptSelection,
+) {
+    use llm::prompt::dynamic_prompt::{ContextTokenBudget, DynamicPromptAssembler};
+    let Some(engine) = manager.engine.as_ref() else {
+        return;
+    };
+    let Ok(budget) = ContextTokenBudget::new(manager.n_ctx, llm::engine::RESERVE_FOR_COMPLETION)
+    else {
+        return;
+    };
+    let compiled = DynamicPromptAssembler::compile_exact_budgeted_prompt(
+        slices,
+        selection,
+        &budget,
+        llm::prompt::compile_prompt,
+        |prompt| {
+            engine
+                .model
+                .str_to_token(prompt, llama_cpp_2::model::AddBos::Always)
+                .map(|tokens| tokens.len())
+                .map_err(|_| "Token measurement failed".to_string())
+        },
+    );
+    if let Ok(compiled) = compiled {
+        tracing::info!(
+            dropped_slice_ids = ?compiled.dropped_slice_ids,
+            n_ctx = manager.n_ctx,
+            "chat prompt budget"
+        );
+    }
+}
+
 /// Điểm vào chung của đường chữ. `entry_path` là một trong
 /// `turn_record::{CHAT,TELEGRAM,OPENAI}_ENTRY_PATH`; được ghi vào cả
 /// `turn_telemetry` lẫn `turn_ledger`.
@@ -618,118 +656,46 @@ pub async fn handle_chat_completion_scoped(
 
     let last_user_text = raw_messages[latest_user_idx].content.clone();
 
-    // 1. P0: System Core Persona & Invariants (Mandatory, never evicted)
-    let core_persona_content = raw_messages
-        .iter()
-        .find(|m| m.role == "system")
-        .map(|m| m.content.clone())
-        .unwrap_or_else(|| llm::persona::PERSONA_LIVA.to_string());
-
-    let mut prompt_slices = Vec::new();
-    let mut prompt_selection = llm::prompt::dynamic_prompt::PromptSelection::default();
-
-    prompt_slices.push(llm::PromptSlice::new(
-        "p0_core_persona",
-        llm::SlicePriority::P0_SystemCore,
-        0,
-        llm::ChatMessage {
-            role: "system".to_string(),
-            content: core_persona_content,
-        },
-    ));
-    prompt_selection
-        .mandatory_ids
-        .push("p0_core_persona".to_string());
-
-    // 2. P1: Active Tool Schemas from native MCP server (compact format)
-    let tools_list = state.mcp_server.list_tools().tools;
-    if !tools_list.is_empty() {
-        let mut tool_lines = Vec::new();
-        for t in &tools_list {
-            let cat_tool = crate::llm::tool_calling::CatalogTool {
-                server: "native".into(),
-                name: t.name.clone(),
-                description: t.description.clone(),
-                input_schema: serde_json::to_value(&t.input_schema).unwrap_or_default(),
-                embed_extra: "".into(),
-            };
-            tool_lines.push(llm::DynamicPromptAssembler::format_compact_tool_schema(
-                &cat_tool,
-            ));
-        }
-        let tools_schema_msg = format!(
-            "Available Tools (Compact Schema):\n{}",
-            tool_lines.join("\n")
-        );
-        prompt_slices.push(llm::PromptSlice::new(
-            "p1_active_tool_schemas",
-            llm::SlicePriority::P1_BaseCapabilities,
-            1,
-            llm::ChatMessage {
-                role: "system".to_string(),
-                content: tools_schema_msg,
-            },
-        ));
-    }
-
-    // 3. P3: Recalled Long-term Semantic Facts (if available)
-    if let Some(memories) =
-        agent::graph::recall_context_scoped(&state, &last_user_text, &memory_scope).await
-    {
-        prompt_slices.push(llm::PromptSlice::new(
-            "p3_recalled_facts",
-            llm::SlicePriority::P3_DomainSkills,
-            2,
-            llm::ChatMessage {
-                role: "system".to_string(),
-                content: agent::graph::memory_system_message(&memories),
-            },
-        ));
-    }
-
-    // 4. Conversation History (P4) and Latest User Turn (P2/Mandatory)
-    let mut current_turn_group = Vec::new();
-    let mut seq = 10;
-    for (idx, msg) in raw_messages.into_iter().enumerate() {
-        if msg.role == "system" {
-            // Already handled in P0
-            continue;
-        }
-        seq += 1;
-        let slice_id = format!("turn_{idx}");
-        if idx < latest_user_idx {
-            // P4: History turns (evicted LIFO by atomic groups)
-            if msg.role == "user" && !current_turn_group.is_empty() {
-                prompt_selection
-                    .atomic_groups
-                    .push(std::mem::take(&mut current_turn_group));
-            }
-            current_turn_group.push(slice_id.clone());
-            prompt_slices.push(llm::PromptSlice::new(
-                slice_id,
-                llm::SlicePriority::P4_DynamicContext,
-                seq,
-                msg,
-            ));
+    // Thiết kế A (N10b): persona (+ lược đồ tool nếu bật tool-calling) đứng
+    // đầu và ổn định giữa các lượt; ký ức đi vào lượt người dùng cuối, còn
+    // lịch sử/checkpoint/persist dùng câu gốc (`last_user_text`).
+    let tools_schema = if llm::tool_calling::enabled() {
+        let tools_list = state.mcp_server.list_tools().tools;
+        if tools_list.is_empty() {
+            None
         } else {
-            // Latest user turn (Mandatory)
-            if !current_turn_group.is_empty() {
-                prompt_selection
-                    .atomic_groups
-                    .push(std::mem::take(&mut current_turn_group));
-            }
-            prompt_selection.mandatory_ids.push(slice_id.clone());
-            prompt_slices.push(llm::PromptSlice::new(
-                slice_id,
-                llm::SlicePriority::P0_SystemCore,
-                seq,
-                msg,
-            ));
+            let tool_lines: Vec<String> = tools_list
+                .iter()
+                .map(|t| {
+                    let cat_tool = crate::llm::tool_calling::CatalogTool {
+                        server: "native".into(),
+                        name: t.name.clone(),
+                        description: t.description.clone(),
+                        input_schema: serde_json::to_value(&t.input_schema).unwrap_or_default(),
+                        embed_extra: "".into(),
+                    };
+                    llm::DynamicPromptAssembler::format_compact_tool_schema(&cat_tool)
+                })
+                .collect();
+            Some(format!(
+                "Available Tools (Compact Schema):\n{}",
+                tool_lines.join("\n")
+            ))
         }
-    }
-    if !current_turn_group.is_empty() {
-        prompt_selection.atomic_groups.push(current_turn_group);
-    }
+    } else {
+        None
+    };
+    let memories =
+        agent::graph::recall_context_scoped(&state, &last_user_text, &memory_scope).await;
+    let llm::prompt::chat_prompt::ChatPromptSlices {
+        slices: prompt_slices,
+        selection: prompt_selection,
+    } = llm::prompt::chat_prompt::build_chat_prompt_slices(
+        raw_messages,
+        latest_user_idx,
+        memories.as_deref(),
+        tools_schema,
+    );
 
     let temperature = payload["temperature"]
         .as_f64()
@@ -824,6 +790,11 @@ pub async fn handle_chat_completion_scoped(
             tracing::warn!("[AutoSwap] Tráo model thất bại, dùng model hiện có nếu còn: {e}");
         }
         let _ = model_tx.send(llm_manager.current_model_path.to_string_lossy().to_string());
+        log_chat_prompt_budget(
+            &llm_manager,
+            &slices_for_inference,
+            &selection_for_inference,
+        );
         let result = if stream {
             let tx_inner =
                 tx.ok_or_else(|| "IPC output channel missing for streaming".to_string())?;

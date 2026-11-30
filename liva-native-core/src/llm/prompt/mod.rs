@@ -1,3 +1,4 @@
+pub mod chat_prompt;
 pub mod dynamic_prompt;
 pub mod persona;
 

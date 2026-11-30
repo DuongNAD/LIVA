@@ -2,6 +2,7 @@
 title: "Sao lưu dữ liệu và xử lý sự cố"
 updated: 2026-11-28
 commit: 2772cf35
+stale-ok: e0cd2dc3
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs

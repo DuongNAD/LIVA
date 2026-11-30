@@ -1,7 +1,7 @@
 ---
 title: "Thành phần liva-voice: dịch vụ nhân bản giọng nói (Python)"
 updated: 2026-11-30
-commit: 445e30ca
+commit: e0cd2dc3
 status: living
 covers:
   - liva-voice/liva_api.py
@@ -14,17 +14,19 @@ covers:
   - liva-voice/src/vietnamese_normalizer.py
   - liva-voice/src/gpt_sovits_core.py
   - liva-voice/src/vram_manager.py
+  - liva-voice/src/safety.py
+  - liva-voice/tests/test_safety.py
   - liva-voice/test_integration.py
   - liva-voice/test_voices.py
 ---
 
 # Thành phần liva-voice: dịch vụ nhân bản giọng nói (Python)
 
-`liva-voice/` là một dịch vụ Python riêng, dựng trên FastAPI, chạy bằng tay. Nó làm hai việc: nhân bản giọng nói từ một URL âm thanh bằng GPT-SoVITS, và đọc văn bản thành tiếng bằng `edge-tts`. Dịch vụ không thuộc Cargo workspace, không nằm trong bộ cài desktop, và không phải backend Python cũ (`liva-ai-engine`/`liva-gateway`) đã bị xoá. Tài liệu mô tả code tại commit `445e30ca`. Mã Python và `requirements.txt` trong thư mục này không đổi từ 03/07/2026 (`git log -1` theo từng file).
+`liva-voice/` là một dịch vụ Python riêng, dựng trên FastAPI, chạy bằng tay. Nó làm hai việc: nhân bản giọng nói từ một URL âm thanh bằng GPT-SoVITS, và đọc văn bản thành tiếng bằng `edge-tts`. Dịch vụ không thuộc Cargo workspace, không nằm trong bộ cài desktop, và không phải backend Python cũ (`liva-ai-engine`/`liva-gateway`) đã bị xoá. Tài liệu mô tả code tại commit `e0cd2dc3`, lần gia cố gần nhất (bind `127.0.0.1`, kiểm đầu vào bằng `liva-voice/src/safety.py`).
 
 Không có thành phần nào của LIVA gọi tới dịch vụ này (mục 6). Theo định nghĩa ở [docs/README.md §4.2](../README.md#42-nhãn-trạng-thái), vì vậy không mục nào ở đây đạt **[OK]**. Tài liệu dùng **[MỘT PHẦN]** cho phần chạy được khi có người tự khởi động dịch vụ và đủ các điều kiện ghi kèm, và **[THIẾU]** cho phần mồ côi hoặc phần mà theo đọc code không thể đi tới kết quả.
 
-Mọi trích dẫn Python dưới đây ghi đường dẫn đầy đủ kèm tên hàm hoặc lớp. `scripts/docs-citations.mjs` không nhận đuôi `.py`, nên các trích dẫn này không được máy kiểm; người viết đã mở từng chỗ tại `445e30ca`.
+Mọi trích dẫn Python dưới đây ghi đường dẫn đầy đủ kèm tên hàm hoặc lớp. `scripts/docs-citations.mjs` không nhận đuôi `.py`, nên các trích dẫn này không được máy kiểm; người viết đã mở từng chỗ tại `e0cd2dc3`.
 
 ## 1. Vai trò và các file
 
@@ -39,6 +41,8 @@ Mọi trích dẫn Python dưới đây ghi đường dẫn đầy đủ kèm t�
 | `liva-voice/src/vietnamese_normalizer.py` | Lớp `VietnameseNormalizer`: đổi số, từ viết tắt, từ ngoại lai thành chữ |
 | `liva-voice/src/gpt_sovits_core.py` | Lớp `GPTSoVITSCore`: chạy script train/inference của một bản checkout GPT-SoVITS bên ngoài |
 | `liva-voice/src/vram_manager.py` | Lớp `VRAMManager` và `GPULockContext`: khoá GPU toàn cục, bảng ngân sách VRAM |
+| `liva-voice/src/safety.py` | Kiểm đầu vào, chỉ dùng thư viện chuẩn: `validate_voice_name`, `safe_child`, `validate_audio_url`, `resolve_reference_audio` (mục 8) |
+| `liva-voice/tests/test_safety.py` | Unit test của `safety.py` và lệnh `yt-dlp` (mục 7) |
 | `liva-voice/test_voices.py`, `liva-voice/test_integration.py` | Script thử chạy bằng tay (mục 7) |
 | `liva-voice/workspace/voice_samples/` | 7 file `.mp3` do `test_voices.py` sinh ra, được git theo dõi |
 
@@ -46,13 +50,13 @@ Mọi trích dẫn Python dưới đây ghi đường dẫn đầy đủ kèm t�
 
 ```bash
 cd liva-voice
-python liva_api.py                     # nghe 0.0.0.0:8765
-python liva_api.py --host 127.0.0.1    # chỉ nhận kết nối từ máy này
+python liva_api.py                     # nghe 127.0.0.1:8765
+python liva_api.py --host 0.0.0.0      # chủ động mở ra mọi network interface
 ```
 
-- **Địa chỉ mặc định là `0.0.0.0:8765`.** Giá trị này khai báo hai lần trong `liva-voice/liva_api.py`: ở tham số mặc định của hàm `run_server` và ở `argparse` trong khối `if __name__ == "__main__"`. Chỉ có hai tuỳ chọn `--host` và `--port`. Dịch vụ không đọc biến môi trường nào: tìm `os.environ`/`getenv` trong `liva-voice/` chỉ ra một chỗ, `GPTSoVITSCore.run_subprocess`, nơi gộp môi trường cho tiến trình con.
-- `0.0.0.0` là nghe trên mọi network interface. Bề mặt HTTP tuỳ chọn của lõi thì làm ngược lại, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`). Khẳng định "lõi không mở cổng" vẫn đúng, vì không gì trong LIVA khởi động dịch vụ này (mục 6). Nhưng ai chạy nó bằng lệnh mặc định là đang mở ra mạng LAN một cổng không có xác thực.
-- **Không có xác thực, không có CORS.** `app` không gắn middleware hay dependency nào. Tìm `auth`, `token`, `api_key`, `cors`, `middleware`, `origin` (không phân biệt hoa thường) trong `liva-voice/` không ra kết quả nào liên quan; chỉ khớp `__author__`, chữ "Token" trong tên bước "Semantic Token Extraction" và biến `original`.
+- **Địa chỉ mặc định là `127.0.0.1:8765`.** Giá trị này khai báo hai lần trong `liva-voice/liva_api.py`: ở tham số mặc định của hàm `run_server` và ở `argparse` trong khối `if __name__ == "__main__"`. Chỉ có hai tuỳ chọn `--host` và `--port`. Dịch vụ không đọc biến môi trường nào: tìm `os.environ`/`getenv` trong `liva-voice/` chỉ ra một chỗ, `GPTSoVITSCore.run_subprocess`, nơi gộp môi trường cho tiến trình con.
+- Mặc định chỉ nhận kết nối từ chính máy này, giống bề mặt HTTP tuỳ chọn của lõi (`liva-native-core/src/openai_api.rs#configured_addr`). Ai truyền `--host 0.0.0.0` là chủ động mở ra mạng LAN một cổng không có xác thực. Mặc định `127.0.0.1` có từ commit `e0cd2dc3`; trước đó là `0.0.0.0`. Khẳng định "lõi không mở cổng" vẫn đúng vì không gì trong LIVA khởi động dịch vụ này (mục 6).
+- **Vẫn không có xác thực, không có CORS.** `app` không gắn middleware hay dependency nào. Tìm `auth`, `token`, `api_key`, `cors`, `middleware`, `origin` (không phân biệt hoa thường) trong `liva-voice/` không ra kết quả nào liên quan; chỉ khớp `__author__`, chữ "Token" trong tên bước "Semantic Token Extraction" và biến `original`.
 - Lệnh dựng `FastAPI(...)` không tắt `docs_url`/`redoc_url`. Vì vậy FastAPI tự phục vụ thêm `/docs`, `/redoc` và `/openapi.json`. Đây là mặc định của FastAPI và không nằm trong 10 route ở mục 3.
 - **Tác dụng phụ lúc nạp mô-đun.** Dòng `pipeline = VoicePipeline()` chạy ở cấp mô-đun, nên ngay lúc khởi động nó:
   - tạo `./workspace` theo thư mục làm việc hiện tại;
@@ -70,12 +74,12 @@ Có 10 route, đếm theo decorator `@app.` trong `liva-voice/liva_api.py`: 9 HT
 |---|---|---|---|---|
 | `GET /` | — | Hằng `{"service", "version": "2.0.0", "status": "ready"}` (hàm `root`) | — | **[MỘT PHẦN]** khi dịch vụ chạy |
 | `GET /health` | — | Định trả `{"service": "healthy", "gpu_available", "vram_free_mb", "vram_total_mb"}` (hàm `health`) | `torch.cuda` qua `VRAMManager` | **[THIẾU]**: theo đọc code luôn lỗi 500, xem bên dưới |
-| `POST /clone` | JSON `CloneRequest`: `audio_url`, `voice_name` (bắt buộc); `reference_audio` (đường dẫn **trên máy chạy dịch vụ**, tuỳ chọn); `do_speaker_verify` (mặc định `true`) | `CloneResponse`: `status` luôn là `"success"`, `message`, `task_id` là 8 ký tự đầu của một `uuid4` (hàm `clone_voice`). Việc chạy nền qua `BackgroundTasks` và hàm `run_clone_task` | Đường ống ở mục 4 | **[THIẾU]**: không thể kết thúc ở `completed` (mục 4.3) |
+| `POST /clone` | JSON `CloneRequest`: `audio_url`, `voice_name` (bắt buộc); `reference_audio` (tuỳ chọn; đường dẫn tương đối theo `workspace/`, hoặc tuyệt đối nhưng phải nằm trong `workspace/`; phải là file có sẵn **trên máy chạy dịch vụ**); `do_speaker_verify` (mặc định `true`) | `CloneResponse`: `status` luôn là `"success"`, `message`, `task_id` là 8 ký tự đầu của một `uuid4` (hàm `clone_voice`). Đầu vào sai (tên giọng, URL, `reference_audio`) trả 400 trước khi lên lịch tác vụ. Việc chạy nền qua `BackgroundTasks` và hàm `run_clone_task` | Đường ống ở mục 4 | **[THIẾU]**: không thể kết thúc ở `completed` (mục 4.3) |
 | `GET /status/{task_id}` | `task_id` | `TaskStatus`: `task_id`, `status` (`pending`/`running`/`completed`/`failed`), `result`, `error`; 404 nếu không có (hàm `get_status`) | dict `tasks` | **[MỘT PHẦN]** |
 | `GET /result/{task_id}` | `task_id` | `model_path`, `sample_path`, `stats`; 404 nếu không có, 400 nếu chưa `completed` (hàm `get_result`) | dict `tasks` | **[MỘT PHẦN]**: không bao giờ tới nhánh thành công khi `/clone` chưa xong được |
 | `GET /voices` | — | `{"voices": [...]}`: tên các thư mục con của `workspace/models` (`VoicePipeline.list_voices`) | hệ thống file | **[MỘT PHẦN]** |
-| `DELETE /voices/{voice_name}` | `voice_name` | `{"status": "deleted", "voice_name"}`; 404 nếu không có (hàm `delete_voice`) | `shutil.rmtree` | **[MỘT PHẦN]**: xem mục 8 về giá trị `..` |
-| `POST /inference` | Ba tham số kiểu vô hướng `voice_name`, `text`, `reference_audio` (tuỳ chọn). FastAPI đọc tham số vô hướng từ **query string**, không từ body JSON | File WAV (`FileResponse`, `audio/wav`, tên `<voice_name>_output.wav`); 404/500 (hàm `run_inference`) | `VietnameseNormalizer` và script `inference.py` của GPT-SoVITS | **[MỘT PHẦN]**: cần bản checkout GPT-SoVITS và một thư mục `workspace/models/<voice_name>` có sẵn; treo vô thời hạn sau lần gọi `/clone` đầu tiên (mục 4.3) |
+| `DELETE /voices/{voice_name}` | `voice_name` | `{"status": "deleted", "voice_name"}`; 400 nếu tên không hợp lệ, 404 nếu không có (hàm `delete_voice`) | `validate_voice_name`, `safe_child`, `shutil.rmtree` | **[MỘT PHẦN]**: đã chặn `..` và dấu phân cách (mục 8); vẫn không xác thực |
+| `POST /inference` | Ba tham số kiểu vô hướng `voice_name`, `text`, `reference_audio` (tuỳ chọn, cùng quy tắc như `/clone`). FastAPI đọc tham số vô hướng từ **query string**, không từ body JSON | File WAV (`FileResponse`, `audio/wav`, tên `<voice_name>_output.wav`); 400 nếu đầu vào sai, 404/500 (hàm `run_inference`) | `VietnameseNormalizer` và script `inference.py` của GPT-SoVITS | **[MỘT PHẦN]**: cần bản checkout GPT-SoVITS và một thư mục `workspace/models/<voice_name>` có sẵn; treo vô thời hạn sau lần gọi `/clone` đầu tiên (mục 4.3) |
 | `POST /tts` | JSON `{"text"}` | `{"status": "ok", "audio": "<base64>"}`; 500 nếu lỗi (hàm `http_tts`) | `edge-tts`, giọng cố định `vi-VN-HoaiMyNeural`, `rate="+10%"` | **[MỘT PHẦN]**: cần Internet; văn bản được gửi lên dịch vụ trực tuyến của Microsoft |
 | `WS /ws` | Khung text JSON `{"type": "set_voice", "voice"}` hoặc `{"type": "tts", "text"}` | `{"type": "audio", "data": "<base64>"}`. Lỗi chỉ in ra stdout, không báo về client (hàm `websocket_endpoint`) | `edge-tts`; giọng mặc định `vi-VN-HoaiMyNeural`, giữ riêng cho từng kết nối | **[MỘT PHẦN]**: như `/tts`. JSON hỏng làm đóng kết nối |
 
@@ -87,7 +91,7 @@ Có 10 route, đếm theo decorator `@app.` trong `liva-voice/liva_api.py`: 9 HT
 
 `/clone` và CLI `liva-voice/liva_voice.py` cùng gọi `VoicePipeline.clone_voice` (`liva-voice/src/voice_pipeline.py`). Cả hàm chạy bên trong `GPULockContext`, nên mỗi lúc chỉ có một lượt nhân bản.
 
-1. **Tải và cắt đoạn** (`AudioProcessor.process_url`). `AudioProcessor.download` gọi `yt-dlp -x --audio-format wav --postprocessor-args "-ar 16000 -ac 1"` để ghi ra `workspace/raw/download.wav`, tức WAV 16 kHz mono. `AudioProcessor.vad_chunking` cắt file bằng `load_silero_vad()` với ngưỡng `0.5`, đoạn nói dài 1000 ms đến 12 s, khoảng lặng tối thiểu 300 ms, đệm 200 ms mỗi đầu; kết quả là `workspace/chunks/chunk_NNNN.wav`. Nếu `import silero_vad` thất bại, `AudioProcessor._manual_chunking` cắt đều mỗi đoạn 10 s và bỏ đoạn ngắn hơn 1 s. File tải về bị xoá sau khi cắt.
+1. **Tải và cắt đoạn** (`AudioProcessor.process_url`). `AudioProcessor.download` kiểm URL bằng `validate_audio_url`, rồi gọi `yt-dlp -x --audio-format wav --postprocessor-args "-ar 16000 -ac 1" -o <đường dẫn> -- <url>` (có `--` trước URL) để ghi ra `workspace/raw/download.wav`, tức WAV 16 kHz mono. `AudioProcessor.vad_chunking` cắt file bằng `load_silero_vad()` với ngưỡng `0.5`, đoạn nói dài 1000 ms đến 12 s, khoảng lặng tối thiểu 300 ms, đệm 200 ms mỗi đầu; kết quả là `workspace/chunks/chunk_NNNN.wav`. Nếu `import silero_vad` thất bại, `AudioProcessor._manual_chunking` cắt đều mỗi đoạn 10 s và bỏ đoạn ngắn hơn 1 s. File tải về bị xoá sau khi cắt.
 2. **Xác minh người nói** (`VoicePipeline._step2_speaker_verify`) **[MỘT PHẦN]**. Bước này chỉ chạy khi `do_speaker_verify` bật và có `reference_audio`. Model là `speechbrain/spkrec-ecapa-voxceleb`; một đoạn được giữ khi độ tương đồng cosine đạt ít nhất `0.80` (`SIMILARITY_THRESHOLD` trong `liva-voice/src/speaker_verifier.py`). Có lỗi bất kỳ thì bước này bị bỏ qua và mọi đoạn được giữ lại.
 3. **Chép lời** (`VoicePipeline._step3_transcribe`). Dùng faster-whisper `large-v3-turbo` nếu VRAM trống đạt ít nhất 1400 MB × 1.3 = 1820 MB (`VRAMManager.can_allocate`), ngược lại dùng `small`. Không có CUDA thì VRAM trống được tính là 0, nên luôn chạy `small` trên CPU. `compute_type` là `int8` ở cả hai nhánh. Các tham số chép: `language="vi"`, `condition_on_previous_text=False`, `no_speech_threshold=0.6`. Sau đó `HallucinationFilter.filter` loại một đoạn khi gặp một trong các điều kiện sau: văn bản ngắn hơn 2 ký tự; `no_speech_prob` lớn hơn 0.6; tốc độ nằm ngoài khoảng 1.0–5.0 từ/giây; khớp một mẫu trong `HALLUCINATION_PATTERNS`; hoặc tỉ lệ từ nghi ngờ vượt 0.2.
 4. **Chuẩn hoá** (`VietnameseNormalizer.normalize`). Chuyển văn bản về chữ thường, đổi số thành chữ bằng `num2words(..., lang='vi')`, rồi thay từ viết tắt và từ ngoại lai theo từ điển viết sẵn.
@@ -155,25 +159,28 @@ Muốn nối dây thì cần đủ ba thứ: một client (trong lõi, hoặc tr
 
 ## 7. Kiểm thử
 
-Thư mục không có bộ test tự động, và không job CI nào nhắc tới `liva-voice` (tìm trong `.github/` không ra gì). Hai file `test_*.py` là script chạy bằng `python`, không phải bộ test pytest. Các hàm `test_*` của chúng nhận tham số mà không có fixture tương ứng, và `pytest` không có trong `requirements.txt`.
+Có một bộ unit test tự động duy nhất, `liva-voice/tests/test_safety.py` (26 test trong 5 lớp `TestCase`, chỉ cần thư viện chuẩn), chạy từ gốc repo:
+
+```bash
+python3 -m unittest discover -s liva-voice/tests -t liva-voice
+```
+
+Bộ này phủ bốn hàm trong `safety.py` và lớp `YtDlpCommandTests` kiểm lệnh `yt-dlp` có `--` trước URL. Nó không chạm FastAPI, `torch` hay mạng. Người viết đã chạy lệnh trên tại `e0cd2dc3`: 26 test qua. Không job CI nào nhắc tới `liva-voice` (tìm trong `.github/` không ra gì). Hai file `test_*.py` ở gốc `liva-voice/` vẫn là script chạy bằng `python`, không phải bộ test pytest. Các hàm `test_*` của chúng nhận tham số mà không có fixture tương ứng, và `pytest` không có trong `requirements.txt`.
 
 | Script | Làm gì | Cách chạy | Ghi chú |
 |---|---|---|---|
 | `liva-voice/test_voices.py` | Gọi thẳng `edge-tts` cho 7 giọng trong `FEMALE_VOICES`, ghi `workspace/voice_samples/sample_<id>.mp3` | `cd liva-voice; python test_voices.py` | Không chạm dịch vụ. Cần Internet. 7 file `.mp3` đang được git theo dõi khớp với 7 mã giọng này |
 | `liva-voice/test_integration.py` | 10 kiểm tra trên `/tts` và `/ws`; trả mã thoát 0 khi qua ít nhất 8 | Chạy dịch vụ với `--port 8002`, rồi `python test_integration.py` | Script gọi cứng `http://127.0.0.1:8002` và `ws://127.0.0.1:8002/ws`; docstring yêu cầu `voice_engine.py`, file không có trong repo. Chạy dịch vụ ở cổng mặc định 8765 thì cả 10 kiểm tra đều thất bại. Các kiểm tra `set_voice` chỉ xác nhận gửi được, không chờ phản hồi. Script cần `httpx` và `websockets`, nhưng hai gói này không được ghi trực tiếp trong `requirements.txt`. Kết quả ghi vào `workspace/integ_test_output/` (đã gitignore) |
 
-Chưa có kiểm thử nào cho `/clone`, `/inference`, `/health` hay `DELETE /voices`. Đó cũng là lý do lỗi ở mục 3 và mục 4.3 chưa từng bị phát hiện.
+Chưa có kiểm thử nào cho chính các route `/clone`, `/inference`, `/health` hay `DELETE /voices` (chỉ các hàm kiểm đầu vào mà chúng gọi được test). Đó cũng là lý do lỗi ở mục 3 và mục 4.3 chưa từng bị phát hiện.
 
 ## 8. Bảo mật và quyền riêng tư
 
-- **Mở ra mạng, không xác thực.** Mặc định dịch vụ nghe `0.0.0.0` (mục 2), và cả 10 route đều không có xác thực, kể cả `DELETE /voices/{voice_name}` và `/ws`. [SECURITY.md](../../SECURITY.md) cũng ghi nhận điều này.
-- **WebSocket không bị CORS chặn.** Vì không có `CORSMiddleware`, trình duyệt chặn trang web khác đọc phản hồi JSON của các route HTTP. WebSocket thì không chịu CORS, và `websocket_endpoint` không kiểm header `Origin`. Do đó một trang web bất kỳ, mở trên máy tới được cổng này, có thể mở `/ws` và khiến dịch vụ gửi văn bản lên Microsoft.
-- **`voice_name` không được kiểm tra trước khi ghép đường dẫn.** Giá trị này được ghép thẳng vào `workspace / "models" / voice_name` trong `delete_voice`, `run_inference` và `VoicePipeline._step5_train_tts`.
-  - Người viết kiểm trên Starlette 1.6.0: `starlette.routing.Route.matches` khớp `/voices/..` với `voice_name=".."`. uvicorn 0.51.0 giải mã phần trăm trong đường dẫn (`unquote` trong `h11_impl.py` và `httptools_impl.py`), nên `DELETE /voices/%2E%2E` dẫn tới `shutil.rmtree(workspace/models/..)`, tức xoá **toàn bộ `workspace/`**. Trên macOS/Linux, phép kiểm `model_path.exists()` chỉ đúng khi `workspace/models` đã tồn tại; trên Windows, `..` được chuẩn hoá theo chuỗi nên không cần điều kiện đó. Chuỗi đầu-cuối này chưa chạy thử.
-  - Ở `/inference`, `voice_name` là tham số query nên được phép chứa cả `/`.
-  - Khi lỗi ở mục 4.3 được sửa, `/clone` sẽ ghi file vào `workspace/models/<voice_name>` mà không giới hạn trong `workspace/`.
-- **Client chỉ định được đường dẫn trên máy chủ.** `reference_audio` của `/clone` và `/inference` là đường dẫn file trên máy chạy dịch vụ. File đó được đọc rồi đưa cho SpeechBrain hoặc GPT-SoVITS. API không có route nào để tải file lên.
-- **`audio_url` được dùng nguyên văn.** Dịch vụ tải bất kỳ URL nào client gửi. Chuỗi này được truyền làm đối số cuối của `yt-dlp`, không có `--` ngăn cách và không kiểm định dạng URL, nên một giá trị bắt đầu bằng `-` sẽ bị `yt-dlp` hiểu là tuỳ chọn. Chưa thử khai thác.
+- **Không xác thực.** Cả 10 route đều không có xác thực, kể cả `DELETE /voices/{voice_name}` và `/ws`. Mặc định bind `127.0.0.1` (mục 2), nên chỉ tiến trình trên cùng máy tới được, trừ khi ai đó truyền `--host 0.0.0.0`. [SECURITY.md](../../SECURITY.md) và `liva-voice/README.md` vẫn ghi mặc định cũ `0.0.0.0` (mục 9).
+- **WebSocket không bị CORS chặn.** Vì không có `CORSMiddleware`, trình duyệt chặn trang web khác đọc phản hồi JSON của các route HTTP. WebSocket thì không chịu CORS, và `websocket_endpoint` không kiểm header `Origin`. Bind `127.0.0.1` không chặn được kịch bản này: một trang web mở trong trình duyệt ngay trên máy đó vẫn có thể mở `ws://127.0.0.1:8765/ws` và khiến dịch vụ gửi văn bản lên Microsoft. Suy ra từ code, chưa chạy thử.
+- **`voice_name` đã được kiểm trước khi ghép đường dẫn.** `validate_voice_name` (`liva-voice/src/safety.py`) chỉ nhận 1–64 ký tự `A-Za-z0-9_-`, từ chối `.`, `..`, `/`, `\` và ký tự điều khiển. `safe_child` (cùng file) `resolve()` đường dẫn rồi từ chối kết quả nằm ngoài thư mục gốc. Hai hàm được dùng trong `delete_voice` và `run_inference` (`liva-voice/liva_api.py`) và `VoicePipeline._step5_train_tts`; `VoicePipeline.clone_voice` kiểm tên ngay từ đầu nên CLI cũng được che. Nhờ đó `DELETE /voices/%2E%2E` (xoá cả `workspace/` ở bản code trước) và `/` trong tên giọng ở `/inference` đều bị chặn bằng 400. Bằng chứng: đọc code cùng unit test của hai hàm (mục 7); chưa chạy dịch vụ đầu-cuối.
+- **`reference_audio` đã bị giới hạn trong `workspace/`.** `resolve_reference_audio` (`liva-voice/src/safety.py`) ghép đường dẫn tương đối với `workspace/`, `resolve()`, rồi từ chối file nằm ngoài, không phải file, hoặc không tồn tại. `/clone` và `/inference` đều gọi nó, nên client không còn trỏ được tới file tuỳ ý trên máy chủ. Vẫn còn: API không có route tải file lên, nên file phải được đặt sẵn trong `workspace/` bằng cách khác.
+- **`audio_url`: đã kiểm định dạng, chưa giới hạn đích.** `validate_audio_url` (`liva-voice/src/safety.py`) chỉ nhận `http://` hoặc `https://` có host và từ chối chuỗi bắt đầu bằng `-`. `AudioProcessor.download` gọi lại hàm này rồi chèn `--` trước URL khi chạy `yt-dlp`, nên giá trị không còn bị hiểu là tuỳ chọn. Nhưng host nào cũng qua, kể cả `127.0.0.1` hay địa chỉ mạng nội bộ (không có chống SSRF). Suy ra từ code, chưa thử khai thác.
 - **Dữ liệu rời khỏi máy.** `/tts` và `/ws` gửi văn bản lên Microsoft qua `edge-tts`. `/clone` tải âm thanh từ URL bên ngoài. faster-whisper và SpeechBrain tự tải weights ở lần dùng đầu (hành vi của thư viện).
 - **File ghi ra đĩa và không được dọn:**
   - `workspace/chunks/*.wav`: giọng của người trong audio nguồn, tích luỹ qua các lượt chạy;
@@ -187,7 +194,7 @@ Chưa có kiểm thử nào cho `/clone`, `/inference`, `/health` hay `DELETE /v
 ## 9. Hạn chế đã biết
 
 - **[THIẾU]** nối dây vào LIVA: không có call-site và không có cách khởi động tự động (mục 6).
-- **[THIẾU]** `/clone` và CLI không thể thành công, và làm rò khoá GPU khiến `/inference` treo (mục 4.3).
+- **[THIẾU]** `/clone` và CLI không thể thành công (vẫn đúng sau `e0cd2dc3`), và làm rò khoá GPU khiến `/inference` treo (mục 4.3).
 - **[THIẾU]** `/health` trả 500 (mục 3).
 - **[THIẾU]** DeepFilterNet và mục `xtts` trong bảng VRAM: có khai báo nhưng không có code dùng (mục 5).
 - Phía API không đặt được thư mục GPT-SoVITS. Tên script chưa được đối chiếu với GPT-SoVITS thượng nguồn (mục 4.2).
@@ -196,7 +203,9 @@ Chưa có kiểm thử nào cho `/clone`, `/inference`, `/health` hay `DELETE /v
 - Khi không truyền `reference_audio`, `/inference` dùng file WAV đầu tiên trong `workspace/chunks`. File đó không gắn với `voice_name` được yêu cầu.
 - Trạng thái tác vụ chỉ nằm trong bộ nhớ và không được dọn (mục 3).
 - 7 trong 18 dòng của `requirements.txt` không được import (mục 5). `test_integration.py` nhắm vào cổng 8002 thay vì 8765 (mục 7).
-- Các rủi ro bảo mật và quyền riêng tư ở mục 8, nặng nhất là bind `0.0.0.0` không xác thực cùng với `DELETE /voices/%2E%2E`.
+- Rủi ro bảo mật và quyền riêng tư còn lại ở mục 8: không xác thực, `/ws` mở cho trang web trên cùng máy, không chống SSRF ở `audio_url`, không có bước xác nhận đồng ý.
+- Đã sửa ở `e0cd2dc3`, không còn là hạn chế: bind mặc định `0.0.0.0`, `voice_name` thoát khỏi `workspace/models`, `reference_audio` tuỳ ý, `audio_url` bị `yt-dlp` hiểu là tuỳ chọn. Còn nguyên: lỗi `VRAMManager._debug` ở mục 4.3. Đọc lại `liva-voice/src/vram_manager.py`: `VRAMManager.release` vẫn đọc `VRAMManager._debug`, còn `_debug` chỉ được gán trong `__init__`.
+- Tài liệu ngoài phạm vi việc này chưa theo kịp: `liva-voice/README.md` và `SECURITY.md` vẫn ghi mặc định `0.0.0.0`.
 
 ## Liên quan
 

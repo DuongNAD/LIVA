@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-11-30
-commit: 0f369d95
+commit: e0cd2dc3
 status: living
 covers:
   - Cargo.toml
@@ -80,7 +80,7 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; tài liệu này không đặt trần tài nguyên. Những gì code thực sự làm:
 
 - **Số lớp GPU lúc khởi động.** Không đặt `LIVA_LLM_N_GPU_LAYERS` thì lõi đọc VRAM trống qua NVML: đủ chỗ cho model + projector cộng dự phòng 2 GiB (`liva-native-core/src/boot.rs#DU_PHONG_VRAM`) thì đẩy toàn bộ lớp lên GPU (99), không thì chạy CPU (0) (`liva-native-core/src/boot.rs#gpu_layers_mac_dinh`). **[OK]**
-- **Governor.** Mỗi 5 giây kiểm tra cửa sổ toàn màn hình hoặc tải CPU/GPU đạt ngưỡng (mặc định 80%, `liva-native-core/src/governor.rs#DEFAULT_BUSY_CPU_PERCENT`); khi bận thì hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` (`liva-native-core/src/governor.rs#Governor::game_mode_active`). **[OK]** trên Windows.
+- **Governor.** Mỗi 5 giây kiểm tra cửa sổ toàn màn hình hoặc tải CPU/GPU đạt ngưỡng (mặc định 80%, `liva-native-core/src/governor.rs#DEFAULT_BUSY_CPU_PERCENT`). Khi chưa tách được phần GPU của chính LIVA, nhánh GPU bỏ tín hiệu nếu LIVA có thể đang dùng GPU. "Đang dùng GPU" lấy từ số lớp THẬT của model đã nạp (`n_gpu_layers > 0`); chỉ khi chưa nạp model mới rơi về biến `LIVA_LLM_N_GPU_LAYERS` (`liva-native-core/src/governor.rs#liva_dang_dung_gpu`). Trong lúc nạp model lần đầu, metadata chưa cập nhật nên có một khoảng ngắn hàm có thể trả `false`. Khi bận thì hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` (`liva-native-core/src/governor.rs#Governor::game_mode_active`). **[OK]** trên Windows.
 - **Giảm lớp GPU khi chơi game.** Chỉ khi số lớp GPU đã giải quyết lúc khởi động > 0 (đặt tay bằng `LIVA_LLM_N_GPU_LAYERS`, hoặc tự dò theo VRAM trống khi không đặt biến) và `LIVA_GAME_N_GPU_LAYERS` (mặc định 0) khác giá trị đó: nạp lại model với ít lớp hơn khi có cửa sổ toàn màn hình. **[MỘT PHẦN]**
 - **Giải phóng model thoại rảnh.** TTS/STT không dùng quá `LIVA_MODEL_IDLE_TIMEOUT_SECS` (mặc định 300 s) thì bị gỡ khỏi RAM, nạp lại khi cần (`liva-native-core/src/boot.rs#check_voice_idle_unload`). **[OK]**
 - **`VisualGovernor`.** Đếm phiên thị giác và báo `should_unload` sau 15 s không dùng (`liva-native-core/src/governor.rs#VisualGovernor::should_unload_vlm`), nhưng chỉ được đọc trong lệnh trạng thái; thị giác dùng chung model LLM (Qwen3-VL + projector) nên không có VLM riêng để gỡ. **[THIẾU]**

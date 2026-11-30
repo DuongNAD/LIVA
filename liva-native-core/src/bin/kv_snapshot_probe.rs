@@ -23,7 +23,6 @@ use liva_native_core::llm::kv_cache_file::{cache_path_in, temp_path_in};
 use liva_native_core::llm::persona::PERSONA_LIVA;
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::session::LlamaStateSeqFlags;
-use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::AddBos;
 use llama_cpp_2::token::LlamaToken;
 use std::path::PathBuf;
@@ -135,31 +134,43 @@ fn ms_since(t: Instant) -> f64 {
 /// Kết quả một lần sinh 1 bước từ đuôi kiểm.
 struct Buoc {
     top1: i32,
+    /// Toàn bộ logits của bước kế (so max |diff| trên cả vocab).
     logits: Vec<f32>,
 }
 
-/// Decode `duoi` ngay sau `n` token đã có trong KV, lấy logits bước kế, rồi cắt
-/// phần đuôi khỏi KV để KV trở lại đúng `n` token tiền tố.
-fn sinh_mot_buoc(ctx: &mut LlamaContext, n: usize, duoi: &[LlamaToken]) -> Result<Buoc, String> {
-    let mut batch = LlamaBatch::new(duoi.len(), 1);
-    for (i, t) in duoi.iter().enumerate() {
-        batch
-            .add(*t, (n + i) as i32, &[0], i + 1 == duoi.len())
-            .map_err(|e| format!("batch.add: {e:?}"))?;
+/// Decode `duoi` ngay sau `tien_to` (đã có trong KV) bằng đúng `prefill_tail` của
+/// vòng sinh (logits chỉ ở token cuối của khúc cuối), đọc logits ở chỉ số đó, rồi
+/// cắt phần đuôi khỏi KV để KV trở lại đúng `tien_to.len()` token.
+fn sinh_mot_buoc(
+    ctx: &mut LlamaContext,
+    tien_to: &[LlamaToken],
+    duoi: &[LlamaToken],
+) -> Result<Buoc, String> {
+    let n = tien_to.len();
+    let tat_ca: Vec<LlamaToken> = tien_to.iter().chain(duoi).copied().collect();
+    let mut ghi = Vec::new();
+    moc("step.prefill_tail", "begin");
+    let idx = prefill_tail(ctx, &mut ghi, &tat_ca, n, "Decode đuôi kiểm lỗi")?;
+    moc("step.prefill_tail", "end");
+    if idx < 0 {
+        return Err("đuôi kiểm rỗng, không có logits".to_string());
     }
-    ctx.decode(&mut batch)
-        .map_err(|e| format!("decode đuôi kiểm: {e:?}"))?;
-    // Như vòng sinh của lõi: đọc logits theo chỉ số của token cuối trong batch
-    // (`get_logits_ith`, có assert chỉ số đã khởi tạo) thay vì `get_logits()`
-    // đọc con trỏ thô của llama.cpp.
-    let logits = ctx.get_logits_ith(duoi.len() as i32 - 1).to_vec();
+    moc("step.logits", "begin");
+    let logits = ctx.get_logits_ith(idx).to_vec();
     let top1 = logits
         .iter()
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i as i32)
         .ok_or("logits rỗng")?;
-    let _ = ctx.clear_kv_cache_seq(Some(0), Some(n as u32), None);
+    moc("step.logits", "end");
+    moc("step.trim", "begin");
+    match ctx.clear_kv_cache_seq(Some(0), Some(n as u32), None) {
+        Ok(true) => {}
+        Ok(false) => return Err("cắt đuôi kiểm khỏi KV thất bại (trả false)".to_string()),
+        Err(e) => return Err(format!("cắt đuôi kiểm khỏi KV lỗi: {e:?}")),
+    }
+    moc("step.trim", "end");
     Ok(Buoc { top1, logits })
 }
 
@@ -243,7 +254,7 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
         moc(&nhan, "end");
     }
     moc("reference", "begin");
-    let tham_chieu = sinh_mot_buoc(&mut engine.context, n, &duoi)?;
+    let tham_chieu = sinh_mot_buoc(&mut engine.context, &tokens, &duoi)?;
     moc("reference", "end");
 
     // (b) chụp RAM.
@@ -278,7 +289,7 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
     let kiem_ram = so_sanh(
         "RAM",
         &tham_chieu,
-        &sinh_mot_buoc(&mut engine.context, n, &duoi)?,
+        &sinh_mot_buoc(&mut engine.context, &tokens, &duoi)?,
     );
     moc("check", "end");
 
@@ -322,7 +333,7 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
         let kq = so_sanh(
             "file",
             &tham_chieu,
-            &sinh_mot_buoc(&mut engine.context, n, &duoi)?,
+            &sinh_mot_buoc(&mut engine.context, &tokens, &duoi)?,
         );
         moc("check_file", "end");
         Ok(kq)

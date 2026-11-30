@@ -45,6 +45,12 @@ fn neutralize_block_tags(text: &str) -> String {
 /// Khối ký ức: lời dặn hiện có + nội dung đã cắt trần và vô hiệu thẻ, trong thẻ bao.
 pub fn recalled_memory_block(memories: &str) -> String {
     let safe = neutralize_block_tags(memories);
+    let chars = safe.chars().count();
+    if chars > MAX_RECALLED_MEMORY_CHARS {
+        tracing::info!(
+            "[Memory] Ký ức {chars} ký tự vượt trần {MAX_RECALLED_MEMORY_CHARS}, đã cắt bớt"
+        );
+    }
     let capped = truncate_chars(&safe, MAX_RECALLED_MEMORY_CHARS);
     format!(
         "{RECALLED_MEMORY_OPEN}\n{}\n{RECALLED_MEMORY_CLOSE}",
@@ -57,6 +63,19 @@ pub fn recalled_memory_block(memories: &str) -> String {
 /// vẫn trùng tới hết câu người dùng.
 pub fn user_turn_with_memory(memories: &str, user_text: &str) -> String {
     format!("{user_text}\n\n{}", recalled_memory_block(memories))
+}
+
+/// Đường thoại: gắn khối ký ức vào tin người dùng MỚI NHẤT của `messages`
+/// (bản sao dùng để dựng prompt, không phải lịch sử/checkpoint). Trả `false` và
+/// không đổi gì nếu không có tin người dùng nào. Tin đó vốn đã là P0 bắt buộc ở
+/// `select_chat_messages` nên ngân sách không đổi; phần ký ức vượt trần bị cắt
+/// có log, không bị bỏ lặng lẽ.
+pub fn inject_memory_into_latest_user(messages: &mut [ChatMessage], memories: &str) -> bool {
+    let Some(idx) = messages.iter().rposition(|m| m.role == "user") else {
+        return false;
+    };
+    messages[idx].content = user_turn_with_memory(memories, &messages[idx].content);
+    true
 }
 
 /// Kết quả dựng: các lát + lựa chọn cho bộ dựng ngân sách.

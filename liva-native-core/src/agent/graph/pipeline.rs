@@ -2,9 +2,7 @@ use super::StateGraph;
 use super::complexity::{DoKho, phan_loai_do_kho_with_embedder};
 use super::heard_reply::{SpokenTracker, interrupted_turn_recovery, partial_reply_for_ledger};
 use super::intent::{Intent, route_intent};
-use super::memory_scope::{
-    ConversationMemoryScope, memory_system_message, persist_turn_scoped, recall_context_scoped,
-};
+use super::memory_scope::{ConversationMemoryScope, persist_turn_scoped, recall_context_scoped};
 use crate::AppState;
 use crate::agent::state::AgentState;
 use serde_json::json;
@@ -462,8 +460,10 @@ pub fn build_pipeline_graph_with_tracker(
                 );
             }
 
-            // RAG — chèn ký ức liên quan ngay sau persona. Không có model
-            // embedding thì bỏ qua và hành xử đúng như trước khi có RAG.
+            // RAG — ký ức đi vào tin người dùng mới nhất, SAU câu hỏi (thiết kế A):
+            // lịch sử giữ câu gốc nên KV dùng lại được. Chỉ bản sao dựng prompt
+            // bị đổi; checkpoint, lịch sử và persist dùng câu gốc. Không có model
+            // embedding thì bỏ qua như trước khi có RAG.
             let user_text = chat_messages
                 .iter()
                 .rev()
@@ -471,12 +471,9 @@ pub fn build_pipeline_graph_with_tracker(
                 .map(|m| m.content.clone())
                 .unwrap_or_default();
             if let Some(memories) = recall_context_scoped(&ss, &user_text, &memory_scope).await {
-                chat_messages.insert(
-                    1,
-                    crate::llm::ChatMessage {
-                        role: "system".to_string(),
-                        content: memory_system_message(&memories),
-                    },
+                crate::llm::prompt::chat_prompt::inject_memory_into_latest_user(
+                    &mut chat_messages,
+                    &memories,
                 );
             }
 

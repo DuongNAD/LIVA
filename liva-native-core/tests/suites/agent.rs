@@ -31,3 +31,5 @@ pub mod m4_escalation_adversarial_challenge;
 pub mod self_correction_stress;
 #[path = "../swarm_stress_tests.rs"]
 pub mod swarm_stress_tests;
+#[path = "../voice_prompt_prefix_tests.rs"]
+pub mod voice_prompt_prefix_tests;

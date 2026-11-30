@@ -947,7 +947,7 @@ export function useGateway() {
     watchStarting.value = true;
     if (!sendMsg('vision:capture', {})) {
       watchStarting.value = false;
-      watchError.value = 'Chưa kết nối tới LIVA Core.';
+      watchError.value = 'Chưa kết nối tới Lyra Core.';
     }
   };
 

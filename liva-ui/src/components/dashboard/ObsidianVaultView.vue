@@ -42,21 +42,21 @@ const categories = ['All', 'Architecture', 'AI Core', 'PKM', 'Daily Briefings', 
 const notes = ref<NoteItem[]>([
   {
     id: 'liva-core-architecture',
-    title: 'LIVA Unified Native Architecture (Rust + Tauri v2)',
+    title: 'Lyra Unified Native Architecture (Rust + Tauri v2)',
     category: 'Architecture',
     path: '01-architecture/liva-core-architecture.md',
     tags: ['rust', 'native-core', 'tauri-v2', 'sqlite-wal'],
     updatedAt: '2026-08-16 14:15',
     wordCount: 840,
     frontmatter: {
-      title: 'LIVA Unified Native Architecture',
+      title: 'Lyra Unified Native Architecture',
       version: '3.0.0',
       status: 'production',
       engine: 'liva-native-core (Rust 2024)',
     },
-    content: `# LIVA Unified Native Architecture
+    content: `# Lyra Unified Native Architecture
 
-The LIVA engine is fully unified in **Rust** (\`liva-native-core\`), operating in-process with **Tauri v2**.
+The Lyra engine is fully unified in **Rust** (\`liva-native-core\`), operating in-process with **Tauri v2**.
 
 ## Key Subsystems
 1. **SQLite WAL Bifurcated Pool**: Dedicated 1-writer and 4-readers pool eliminating disk lock contention.
@@ -87,7 +87,7 @@ See also: [[hybrid-rag-vector-search]], [[sqlite-wal-pool-spec]], [[swarm-dag-or
     },
     content: `# Hybrid RAG & Vector Search
 
-LIVA uses a hybrid retrieval pipeline combining semantic vector similarity and keyword BM25/FTS5 matching.
+Lyra uses a hybrid retrieval pipeline combining semantic vector similarity and keyword BM25/FTS5 matching.
 
 ## Reciprocal Rank Fusion Formula
 $$RRF(d) = \\sum_{m \\in M} \\frac{1}{K + rank_m(d)}$$
@@ -153,7 +153,7 @@ Related notes: [[liva-core-architecture]], [[security-pdg-audit]].`,
     },
     content: `# Security & Compliance Hardening
 
-LIVA enforces rigorous zero-trust boundaries:
+Lyra enforces rigorous zero-trust boundaries:
 1. **Windows DPAPI Keystore**: Master secret encrypted via OS DPAPI, never stored in plain text.
 2. **AES-256-GCM Transcripts**: All session memories encrypted before disk writes.
 3. **Program Dependence Graph (PDG)**: Static taint analysis prevents untrusted user input from reaching command execution sinks.

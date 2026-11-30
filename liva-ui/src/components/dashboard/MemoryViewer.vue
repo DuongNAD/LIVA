@@ -534,7 +534,7 @@ onDeactivated(() => {
                 <p>{{ event.rawUserMsg }}</p>
               </div>
               <div class="msg-bubble ai-bubble">
-                <span class="bubble-sender">🤖 LIVA</span>
+                <span class="bubble-sender">🤖 Lyra</span>
                 <p>{{ event.rawAiReply }}</p>
               </div>
             </div>

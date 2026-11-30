@@ -23,9 +23,9 @@ const onAsk = () => {
 
 const errorText = (code: string): string => {
   if (code === 'timeout') {
-    return 'Hết thời gian chờ. Đảm bảo LIVA Core chạy bản release (vision cần release).';
+    return 'Hết thời gian chờ. Đảm bảo Lyra Core chạy bản release (vision cần release).';
   }
-  if (code === 'not_connected') return 'Chưa kết nối tới LIVA Core.';
+  if (code === 'not_connected') return 'Chưa kết nối tới Lyra Core.';
   // Lõi nay trả về lý do thật thay vì để client chờ hết giờ. Trường hợp hay
   // gặp nhất là chạy bản debug — dịch sang tiếng Việt kèm cách khắc phục,
   // thay vì ném nguyên văn tiếng Anh của llama.cpp vào giao diện.
@@ -45,7 +45,7 @@ const errorText = (code: string): string => {
     <header class="vision-header">
       <h2>Nhìn màn hình</h2>
       <p class="vision-sub">
-        LIVA dùng lõi Qwen3-VL đọc màn hình của bạn. Khi có game chạy toàn màn hình,
+        Lyra dùng lõi Qwen3-VL đọc màn hình của bạn. Khi có game chạy toàn màn hình,
         ảnh được cắt nhỏ quanh con trỏ chuột để nhẹ máy — không làm tụt FPS.
       </p>
     </header>
@@ -68,12 +68,12 @@ const errorText = (code: string): string => {
     <div v-if="visionError" class="vision-error">{{ errorText(visionError) }}</div>
 
     <div v-if="visionAnswer" class="vision-answer">
-      <div class="vision-answer-label">LIVA thấy</div>
+      <div class="vision-answer-label">Lyra thấy</div>
       <p>{{ visionAnswer }}</p>
     </div>
     <div v-else-if="!visionBusy && !visionError" class="vision-hint">
-      Bấm “Nhìn màn hình” để LIVA chụp và mô tả những gì đang hiển thị. Bạn cũng có
-      thể ra lệnh bằng giọng nói: <em>“LIVA, nhìn màn hình xem có gì.”</em>
+      Bấm “Nhìn màn hình” để Lyra chụp và mô tả những gì đang hiển thị. Bạn cũng có
+      thể ra lệnh bằng giọng nói: <em>“Lyra, nhìn màn hình xem có gì.”</em>
     </div>
 
     <!-- Canh chừng màn hình: diff vùng mỗi 3 giây, KHÔNG gọi model — chỉ so

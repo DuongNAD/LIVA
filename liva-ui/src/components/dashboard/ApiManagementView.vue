@@ -305,7 +305,7 @@ onActivated(() => {
                 <input type="checkbox" v-model="useTelegram" class="form-checkbox h-5 w-5" />
                 <div class="flex flex-col">
                   <span class="section-subtitle mb-0">Telegram Remote Control</span>
-                  <span class="text-xs text-gray-400">Điều khiển máy tính và nhận báo cáo bảo mật từ LIVA từ xa qua Telegram.</span>
+                  <span class="text-xs text-gray-400">Điều khiển máy tính và nhận báo cáo bảo mật từ Lyra từ xa qua Telegram.</span>
                 </div>
               </label>
               
@@ -331,7 +331,7 @@ onActivated(() => {
                 <input type="checkbox" v-model="useZalo" class="form-checkbox h-5 w-5" />
                 <div class="flex flex-col">
                   <span class="section-subtitle mb-0">Zalo OA (Tự động hóa tin nhắn)</span>
-                  <span class="text-xs text-gray-400">Cho phép LIVA gửi báo cáo đẩy và thông báo khẩn cấp qua Zalo OA.</span>
+                  <span class="text-xs text-gray-400">Cho phép Lyra gửi báo cáo đẩy và thông báo khẩn cấp qua Zalo OA.</span>
                 </div>
               </label>
 
@@ -369,7 +369,7 @@ onActivated(() => {
                 <input type="checkbox" v-model="useEmail" class="form-checkbox h-5 w-5" />
                 <div class="flex flex-col">
                   <span class="section-subtitle mb-0">Email IMAP/SMTP</span>
-                  <span class="text-xs text-gray-400">Cho phép LIVA quét hộp thư quan trọng và hỗ trợ gửi email phản hồi.</span>
+                  <span class="text-xs text-gray-400">Cho phép Lyra quét hộp thư quan trọng và hỗ trợ gửi email phản hồi.</span>
                 </div>
               </label>
 
@@ -416,7 +416,7 @@ onActivated(() => {
                   <label class="form-label">Google Client Secret</label>
                   <input v-model="googleSecret" class="input" placeholder="GOCSPX-..." />
                 </div>
-                <p class="form-help text-warning mt-2">Lưu ý: Bạn cũng cần tải file <b>credentials.json</b> đặt vào thư mục gốc của LIVA Gateway (liva-gateway).</p>
+                <p class="form-help text-warning mt-2">Lưu ý: Bạn cũng cần tải file <b>credentials.json</b> đặt vào thư mục gốc của Lyra Gateway (liva-gateway).</p>
               </div>
             </div>
 

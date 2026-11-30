@@ -66,8 +66,8 @@ watch(isLightMode, (val) => {
     <!-- Branding -->
     <div class="titlebar-brand">
       <div class="titlebar-logo">
-        <img src="/liva-logo.png" alt="LIVA" class="w-5 h-5 object-contain drop-shadow-[0_0_8px_rgba(107,92,246,0.5)]" />
-        <span class="logo-text">LIVA</span>
+        <img src="/liva-logo.png" alt="Lyra" class="w-5 h-5 object-contain drop-shadow-[0_0_8px_rgba(107,92,246,0.5)]" />
+        <span class="logo-text">Lyra</span>
         <span class="logo-badge">Dashboard</span>
       </div>
     </div>

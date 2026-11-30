@@ -306,6 +306,43 @@ fn reusable_prefix_len<T: PartialEq>(last: &[T], prompt: &[T]) -> usize {
 /// Chuỗi lỗi khi lượt sinh bị huỷ (`turn_record::classify_error` khớp "requested by user").
 const ERR_LLM_CANCELLED: &str = "LLM generation cancelled: requested by user";
 
+// `llama_print_system_info` nằm trong `llama.h`; crate `llama-cpp-2` 0.1.156 không có bọc
+// an toàn và không re-export `llama_cpp_sys_2`, còn `llama-cpp-sys-2` đã link sẵn symbol.
+unsafe extern "C" {
+    fn llama_print_system_info() -> *const std::ffi::c_char;
+}
+
+/// Chuỗi thông tin hệ thống của llama.cpp (cờ ISA: AVX2, AVX512, …), rỗng nếu không lấy được.
+fn llama_system_info() -> String {
+    // SAFETY: hàm không nhận tham số; trả con trỏ tới chuỗi C tĩnh, kết thúc NUL, sống suốt
+    // tiến trình (llama.cpp giữ trong `static std::string`). Chỉ đọc, không giải phóng.
+    let raw = unsafe {
+        let ptr = llama_print_system_info();
+        if ptr.is_null() {
+            return String::new();
+        }
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    };
+    normalize_system_info(&raw)
+}
+
+/// Gộp khoảng trắng/xuống dòng của chuỗi hệ thống thành một dòng gọn để ghi log.
+fn normalize_system_info(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Ghi một dòng `info` sau khi nạp model: thông tin hệ thống llama.cpp cùng số luồng và cỡ batch.
+fn log_load_system_info(context: &LlamaContext<'_>, n_threads: i32) {
+    tracing::info!(
+        llama_system_info = %llama_system_info(),
+        n_threads,
+        n_threads_batch = n_threads,
+        n_batch = context.n_batch(),
+        n_ubatch = context.n_ubatch(),
+        "llama.cpp: thông tin hệ thống sau khi nạp model"
+    );
+}
+
 /// Cỡ khúc prefill thực dùng: `n_ubatch`, về `n_batch` nếu bằng 0 hoặc lớn hơn `n_batch`.
 /// Luôn >= 1.
 fn effective_ubatch(n_ubatch: usize, n_batch: usize) -> usize {
@@ -1201,6 +1238,7 @@ impl LlamaRouterManager {
             let context = model
                 .new_context(backend, ctx_params)
                 .map_err(|e| format!("Failed to create llama context: {:?}", e))?;
+            log_load_system_info(&context, threads);
 
             // Safely transmute LlamaContext to have 'static lifetime
             let context_static =
@@ -1387,6 +1425,7 @@ impl LlamaRouterManager {
         let context = model
             .new_context(backend, ctx_params)
             .map_err(|e| format!("Failed to create llama context: {:?}", e))?;
+        log_load_system_info(&context, threads);
 
         let context_static =
             unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
@@ -2676,6 +2715,23 @@ mod tests {
         assert_eq!(effective_ubatch(4096, 2048), 2048);
         assert_eq!(effective_ubatch(2048, 2048), 2048);
         assert_eq!(effective_ubatch(0, 0), 1);
+    }
+
+    #[test]
+    fn normalize_system_info_gop_khoang_trang() {
+        let raw = "system_info: n_threads = 8\n CPU : SSE3 = 1 | AVX2 = 1 | \n";
+        assert_eq!(
+            normalize_system_info(raw),
+            "system_info: n_threads = 8 CPU : SSE3 = 1 | AVX2 = 1 |"
+        );
+        assert_eq!(normalize_system_info(""), "");
+    }
+
+    #[test]
+    fn llama_system_info_lay_duoc_chuoi_mot_dong() {
+        let info = llama_system_info();
+        assert!(!info.is_empty());
+        assert!(!info.contains('\n'));
     }
 
     #[test]

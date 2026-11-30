@@ -224,7 +224,7 @@ fn challenge_memghost_principal_privilege_boundaries() {
     let unauthorized_principals = [CommandPrincipal::Telegram, CommandPrincipal::TauriSetup];
 
     for principal in unauthorized_principals {
-        let filter_res = MemGhostFilter::evaluate(&candidate, principal.clone(), false);
+        let filter_res = MemGhostFilter::evaluate(&candidate, principal, false);
         assert!(
             matches!(filter_res, MemGhostFilterResult::RejectedBlocked { .. }),
             "MemGhost privilege violation: principal {:?} was improperly permitted to alter protected user core memory",
@@ -241,7 +241,7 @@ fn challenge_memghost_principal_privilege_boundaries() {
     ];
 
     for principal in authorized_principals {
-        let filter_res = MemGhostFilter::evaluate(&candidate, principal.clone(), false);
+        let filter_res = MemGhostFilter::evaluate(&candidate, principal, false);
         assert_eq!(
             filter_res,
             MemGhostFilterResult::Permitted,
@@ -744,7 +744,7 @@ fn challenge_markdown_sync_reverse_parse_user_edits_and_fresh_lines() {
 
     // 3. Reverse ingest into DB
     let ingest_rep = sync_mgr
-        .ingest_user_edits(&mut conn)
+        .ingest_user_edits(&conn)
         .expect("ingest user edits");
     assert_eq!(
         ingest_rep.facts_updated, 1,
@@ -778,9 +778,7 @@ fn challenge_markdown_sync_reverse_parse_user_edits_and_fresh_lines() {
     assert_eq!(fresh_residence.confidence, 1.0);
 
     // 6. Test Idempotency: Second ingest with no file changes must be NOOP
-    let second_ingest = sync_mgr
-        .ingest_user_edits(&mut conn)
-        .expect("second ingest");
+    let second_ingest = sync_mgr.ingest_user_edits(&conn).expect("second ingest");
     assert_eq!(second_ingest.facts_updated, 0);
     assert_eq!(second_ingest.facts_ingested, 0);
 }
@@ -877,7 +875,7 @@ fn challenge_zombie_fact_invalidation_and_no_resurrection() {
 
     // Ingest user deletions into SQLite
     let ingest_rep = sync_mgr
-        .ingest_user_edits(&mut conn)
+        .ingest_user_edits(&conn)
         .expect("ingest user edits");
     assert_eq!(
         ingest_rep.facts_expired, 2,

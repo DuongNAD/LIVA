@@ -2,33 +2,43 @@ use crate::AppState;
 use rusqlite::OptionalExtension;
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::utils::command::BotCommands;
 use tracing::{error, info, warn};
 
-#[derive(BotCommands, Clone)]
-#[command(
-    rename_rule = "lowercase",
-    description = "LIVA Remote Control Commands:"
-)]
-pub enum TelegramCommand {
-    #[command(description = "Start the bot and display Chat ID.")]
-    Start,
-    #[command(description = "Display help menu.")]
-    Help,
-    #[command(description = "Show system status.")]
-    Status,
-    #[command(description = "🔴 Panic! Kill active environments and processes.")]
-    Panic,
-    #[command(description = "Ask LIVA a question. Example: /ask hello")]
-    Ask(String),
-    #[command(description = "Fetch latest agent response from short-term memory.")]
-    Latest,
-    #[command(description = "Barge-in and stop current response generation.")]
-    Stop,
-    #[command(description = "Explore directory. Example: /ls src")]
-    Ls(String),
-    #[command(description = "View file contents. Example: /cat Cargo.toml")]
-    Cat(String),
+pub use command::TelegramCommand;
+
+/// Holds only the `BotCommands` derive. teloxide-macros 0.10.0 (latest) emits
+/// code that rustc >= 1.100 flags as `unreachable_code` inside the macro
+/// expansion. An `allow` on the enum does not reach the derived impl (checked),
+/// so it sits on this module, which contains nothing else.
+#[allow(unreachable_code)]
+mod command {
+    use teloxide::utils::command::BotCommands;
+
+    #[derive(BotCommands, Clone)]
+    #[command(
+        rename_rule = "lowercase",
+        description = "LIVA Remote Control Commands:"
+    )]
+    pub enum TelegramCommand {
+        #[command(description = "Start the bot and display Chat ID.")]
+        Start,
+        #[command(description = "Display help menu.")]
+        Help,
+        #[command(description = "Show system status.")]
+        Status,
+        #[command(description = "🔴 Panic! Kill active environments and processes.")]
+        Panic,
+        #[command(description = "Ask LIVA a question. Example: /ask hello")]
+        Ask(String),
+        #[command(description = "Fetch latest agent response from short-term memory.")]
+        Latest,
+        #[command(description = "Barge-in and stop current response generation.")]
+        Stop,
+        #[command(description = "Explore directory. Example: /ls src")]
+        Ls(String),
+        #[command(description = "View file contents. Example: /cat Cargo.toml")]
+        Cat(String),
+    }
 }
 
 /// Bot Telegram đã thật sự được khởi động trong tiến trình NÀY chưa.

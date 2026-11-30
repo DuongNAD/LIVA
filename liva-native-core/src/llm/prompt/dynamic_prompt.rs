@@ -17,7 +17,7 @@ impl ContextTokenBudget {
         let max_prompt = n_ctx
             .checked_sub(reserve_response_tokens)
             .and_then(|remaining| remaining.checked_sub(1));
-        if reserve_response_tokens == 0 || !max_prompt.is_some_and(|tokens| tokens > 0) {
+        if reserve_response_tokens == 0 || max_prompt.is_none_or(|tokens| tokens == 0) {
             return Err(PromptAssemblyError::InvalidConfiguration);
         }
         Ok(Self {

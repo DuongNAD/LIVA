@@ -18,10 +18,50 @@ no-default-features = false
 # khớp behavior cũ của cargo-audit (exit 0 cho unmaintained/unsound).
 # ─────────────────────────────────────────────────────────────────────
 [advisories]
+# Mỗi mục: ID cụ thể (không ignore theo crate, để advisory MỚI vẫn nổ), lý do
+# reachability đã kiểm, và ĐIỀU KIỆN GỠ. Thêm 2026-11-28 (nhánh fix-ci-red) sau
+# khi `cargo update` tương thích semver đã sửa url/cookie/webpki-root-certs/
+# ctutils; các mục dưới đây là phần KHÔNG sửa được bằng lockfile.
+# Kiểm lại định kỳ:  grep -n "GỠ KHI" deny.toml
 ignore = [
-    # Thêm advisory ID vào đây khi cần ignore với lý do cụ thể.
-    # Ví dụ:
-    # { id = "RUSTSEC-0000-0000", reason = "transitive dep, no attack surface" },
+    # ── crypto-bigint 0.5.5 ← elliptic-curve 0.13 ← k256 0.13 ← iota-crypto 0.23
+    #    ← iota_stronghold 2.1 ← tauri-plugin-stronghold. Bản vá chỉ có ở 0.7.6.
+    #    LIVA dùng Stronghold làm kho KV mã hoá (client.store().get/insert trong
+    #    liva-desktop/src-tauri/src/lib.rs); plugin không được đăng ký cho webview
+    #    và không gọi procedure nào → mã secp256k1/k256 không chạy trên bí mật.
+    #    GỠ KHI: iota_stronghold/iota-crypto lên k256 >= 0.14 (crypto-bigint >= 0.7.6), hoặc bỏ Stronghold.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 only via Stronghold's k256; LIVA uses Stronghold as KV store, never runs secp256k1 procedures; no upstream fix" },
+
+    # ── zip: hai bản trong đồ thị, cả hai chưa có đường lên >= 9.0.5.
+    #  (a) zip 8.6.0 = BUILD-dependency của libsodium-sys-stable 1.24.0 (bản mới
+    #      nhất, khoá `zip = "8.5"`). Build script trên MSVC gọi
+    #      `ZipArchive::extract` — nhưng CHỈ trên libsodium-1.0.22-stable-msvc.zip
+    #      sau khi verify chữ ký minisign với public key cứng trong build.rs. Bật
+    #      đúng feature `deflate` → mã AES (0545) và Shrink/Reduce/Implode (0547)
+    #      không được biên dịch.
+    #  (b) zip 0.5.13 ← ndarray-npy 0.8 (NpzReader cho vieneu_v3_heads.npz, file
+    #      tải từ URL ghim commit + sha256 trong data/models-manifest.json). Chỉ
+    #      gọi by_name/by_index + read_npy: không extract(), không ZipStreamReader.
+    #      ndarray-npy 0.10 vẫn dùng zip 6 → nâng cấp không giúp.
+    #  GỠ KHI: libsodium-sys-stable cho phép zip >= 9.0.5 VÀ zip 0.5.13 rời đồ thị
+    #          (ndarray-npy dùng zip >= 9.0.5, hoặc đọc npz bằng zip >= 9.0.5 trực tiếp).
+    { id = "RUSTSEC-2026-0367", reason = "zip SUID/SGID on extract: 8.6.0 extracts only a minisign-verified libsodium archive at build time; 0.5.13 never extracts" },
+    { id = "RUSTSEC-2026-0368", reason = "zip symlink targets on extract: same as RUSTSEC-2026-0367" },
+    { id = "RUSTSEC-2026-0369", reason = "zip permissions through symlinks on extract/ZipStreamReader: same as RUSTSEC-2026-0367; ZipStreamReader unused" },
+    { id = "RUSTSEC-2026-0429", reason = "zip abort on large symlink entry in extract: same as RUSTSEC-2026-0367" },
+    { id = "RUSTSEC-2026-0545", reason = "zip AES auth: only zip 8.6.0, built with `deflate` only, AES not compiled" },
+    { id = "RUSTSEC-2026-0546", reason = "zip extract outside destination: only zip 8.6.0, extracts only a minisign-verified libsodium archive at build time" },
+    { id = "RUSTSEC-2026-0547", reason = "zip legacy Shrink/Reduce/Implode decoders: only zip 8.6.0, legacy codecs not compiled" },
+    { id = "RUSTSEC-2026-0548", reason = "zip ZipStreamReader name mismatch: ZipStreamReader unused by libsodium-sys-stable and ndarray-npy" },
+
+    # ── TẠM THỜI. libsqlite3-sys 0.28.0 (SQLite < 3.54): mở DB kèm -wal có page
+    #    size khác → đọc page-cache chưa khởi tạo. Vector cục bộ, cần nạn nhân mở
+    #    cặp file do bên kém tin cậy viết. Hiện SQLite chỉ mở DB của chính LIVA
+    #    trong thư mục app-data (+ in-memory); persistence_backup::restore_database
+    #    (mở file backup từ ngoài) CHƯA có nơi gọi.
+    #    GỠ KHI: nâng rusqlite 0.31 → >= 0.41 (libsqlite3-sys >= 0.39) — việc riêng;
+    #            và PHẢI gỡ trước khi nối restore_database vào bất kỳ đường chạy nào.
+    { id = "RUSTSEC-2026-0459", reason = "TEMPORARY: SQLite WAL page-size bug, local vector; LIVA opens only its own app-data DBs today; remove with the rusqlite >= 0.41 upgrade" },
 ]
 
 # ─────────────────────────────────────────────────────────────────────

@@ -6,9 +6,13 @@
 //! 3. UWP `ApplicationFrameHost` resolution detecting inner `Windows.UI.Core.CoreWindow` app PID.
 //! 4. UI Automation (`IUIAutomation`) tree walker fallback bounded by a 2.0s single-flight deadline.
 
+#[cfg(windows)]
 use std::collections::HashSet;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
 
 use thiserror::Error;

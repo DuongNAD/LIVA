@@ -95,7 +95,7 @@ fn test_empirical_aec3_frame_boundary_and_alignment() {
         let chunk = vec![0.05f32; chunk_size];
         let out = aec.process_capture(&chunk).expect("Prime chunk process");
         assert!(
-            out.len() % 160 == 0,
+            out.len().is_multiple_of(160),
             "Emitted samples must always be a multiple of 160"
         );
         total_emitted += out.len();
@@ -622,7 +622,7 @@ fn test_empirical_simd_diff_single_pixel_boundary_locations() {
         // 1. native-core find_changes_u32
         let bbox = find_changes_u32(&baseline, &modified, width, height, stride_bytes)
             .expect("find_changes_u32")
-            .expect(&format!("Must detect 1-pixel change at {}", label));
+            .unwrap_or_else(|| panic!("Must detect 1-pixel change at {}", label));
 
         assert_eq!(
             bbox,

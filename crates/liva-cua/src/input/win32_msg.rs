@@ -5,6 +5,7 @@
 //! activation via DefWindowProcW, and discovers focused child windows for keyboard routing.
 
 use crate::types::{CuaError, MouseButton};
+#[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -29,6 +30,7 @@ pub const MK_MBUTTON: usize = 0x0010;
 /// Maximum recursion depth for child window traversal to prevent cyclic loops.
 pub const MAX_CHILD_RECURSION_DEPTH: usize = 16;
 
+#[cfg(windows)]
 use crate::geometry::pack_lparam_clamped as pack_lparam;
 
 #[cfg(windows)]

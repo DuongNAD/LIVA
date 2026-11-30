@@ -327,7 +327,7 @@ fn challenge_four_action_reconciliation_lifecycle_and_foreign_keys() {
     assert_eq!(history[0].valid_to, Some(3000));
     assert_eq!(history[1].fact_id, "fact_drink_02");
     assert_eq!(history[1].superseded_by, None);
-    assert_eq!(history[1].is_active(), true);
+    assert!(history[1].is_active());
 
     // 5. Test atomic_supersede_fact helper directly
     let sup_id = atomic_supersede_fact(

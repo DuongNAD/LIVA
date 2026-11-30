@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-cua: tự động hoá máy tính (CUA)"
-updated: 2026-11-28
-commit: 2772cf35
+updated: 2026-11-30
+commit: 750d3e1d
 status: living
 covers:
   - crates/liva-cua/Cargo.toml
@@ -91,8 +91,8 @@ Mỗi thao tác (kể cả bị chặn) thành một `CuaAuditEvent` (`crates/li
 
 ## 5. Hạn chế đã biết
 
-- **Test của crate không chạy trong CI.** Job `native-core-and-tauri` chỉ chạy `cargo test -p liva-native-core` và `cargo test -p liva-desktop` (`.github/workflows/test.yml:180-188`).
-- **Clippy `-D warnings` hỏng trên máy không phải Windows.** Đo ngày 28/11/2026 trên macOS với `cargo clippy --all-targets -- -D warnings` trong `liva-native-core/`: 20 lỗi, đều đến từ import/biến trong `crates/liva-cua` chỉ được dùng ở nhánh `#[cfg(windows)]`. Job `rust-check` chạy đúng lệnh này trên ubuntu (`.github/workflows/test.yml:128-130`) nên nhiều khả năng gặp cùng lỗi; chưa xác minh trên CI.
+- **Test của crate không chạy trong CI.** Job `native-core-and-tauri` chỉ chạy `cargo test -p liva-native-core` và `cargo test -p liva-desktop` (`.github/workflows/test.yml:200-204`).
+- **Clippy `-D warnings` ngoài Windows — đã sửa trong code, chưa xác minh bằng lần chạy CI.** Ngày 28/11/2026 `cargo clippy --all-targets -- -D warnings` trong `liva-native-core/` trên macOS báo 20 lỗi, đều đến từ import/biến trong `crates/liva-cua` chỉ được dùng ở nhánh `#[cfg(windows)]`. Commit `976ee526` đặt `#[cfg(windows)]` lên các import và mục đó (kể cả `AGENT_INTEGRITY` trong `crates/liva-cua/src/input/uipi.rs`) và đã vào `liva-body` qua merge nhánh fix-ci-red (`ac84ac27`). Thân các commit N13c, N18, N19 và N22a ghi cổng `rust/clippy=ok` (kết quả của người điều phối, không phải phép đo của đợt cập nhật tài liệu này); job `rust-check` trên CI vẫn chưa có lần chạy xanh trên một PR thật (xem N1 trong [lộ trình](../04-ke-hoach/01-lo-trinh.md)). Trên Windows chưa đo lại.
 - **Giao diện chưa hiển thị sổ kiểm toán CUA.** **[THIẾU]** Cửa sổ dashboard được cấp quyền `cua:query_audit_logs` (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) nhưng `liva-ui/src` không có chỗ nào gọi lệnh `cua:*`.
 - **Allowlist mặc định lẫn tên tiến trình dùng cho test** (`test.exe`, `app.exe`, `bank.exe`, `storm.exe`…) và lõi dùng nguyên mặc định này qua `..Default::default()` (`crates/liva-cua/src/types.rs#CuaConfig::default`).
 - **Ngoài Windows** nhiều phương thức của `Win32CuaDriver` là no-op trả `Ok(())` (`crates/liva-cua/src/lib.rs:943-945`), nên kết quả "thành công" trên macOS/Linux không chứng minh thao tác đã xảy ra.

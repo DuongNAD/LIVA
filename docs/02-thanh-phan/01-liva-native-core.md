@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-11-30
-commit: 3e4a3ba1
+commit: 750d3e1d
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -52,7 +52,7 @@ Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào kh�
 Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 
 1. **Đường dẫn DB.** `LIVA_DB_PATH`, mặc định `<data_dir>/agents/liva_core/structured_memory.sqlite`. `data_dir` là `data/` của repo nếu tìm thấy `data/liva-config.json` từ thư mục chạy (hoặc `..`, `../..`), ngược lại là `<home>/data` với `<home>` = `LIVA_HOME` hoặc `%LOCALAPPDATA%\com.liva.cognitive-os` (`liva-native-core/src/paths.rs#data_dir`, `liva-native-core/src/paths.rs#user_home_dir`). Có DB lạc chỗ khác thì chỉ ghi cảnh báo, không tự di trú.
-2. **Mở `DatabasePool`** (hoặc bản trong RAM khi `LIVA_DB_IN_MEMORY` bật). Bước này chạy `init_schemas`, migration và nạp đồ thị L3 vào `CsrGraph` (`liva-native-core/src/db.rs#DatabasePool::new`). `db.rs` khai báo 34 tên bảng thường qua `CREATE TABLE` (thêm `turn_ledger` ở migration 13, `liva-native-core/src/db.rs#SCHEMA_VERSION` = 13), cộng bảng ảo FTS5 `facts_fts`, `vectors_fts` và bảng vec0 `vec_idx` (đếm bằng grep ngày 30/11/2026). Ngay sau khi mở pool, `build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns` để đóng mọi dòng `turn_ledger` còn mở (tiến trình chết giữa lượt) thành `interrupted`; lỗi chỉ ghi cảnh báo, không làm hỏng khởi động. Việc sửa này giả định **một tiến trình chủ trên một file DB**: nó đóng *mọi* lượt chưa kết thúc, nên một tiến trình thứ hai khởi động trên cùng file sẽ đóng nhầm lượt đang chạy của tiến trình đầu.
+2. **Mở `DatabasePool`** (hoặc bản trong RAM khi `LIVA_DB_IN_MEMORY` bật). Bước này chạy `init_schemas`, migration và nạp đồ thị L3 vào `CsrGraph` (`liva-native-core/src/db.rs#DatabasePool::new`). `db.rs` khai báo 34 tên bảng thường qua `CREATE TABLE` (thêm `turn_ledger` ở migration 13 và `lyra_reports` ở migration 14, `liva-native-core/src/db.rs#SCHEMA_VERSION` = 14), cộng bảng ảo FTS5 `facts_fts`, `vectors_fts` và bảng vec0 `vec_idx` (đếm lại bằng grep ngày 30/11/2026 tại `750d3e1d`: 40 dòng `CREATE TABLE`, trong đó 6 tên xuất hiện cả ở baseline lẫn migration, nên còn 34 tên khác nhau). Ngay sau khi mở pool, `build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns` để đóng mọi dòng `turn_ledger` còn mở (tiến trình chết giữa lượt) thành `interrupted`; lỗi chỉ ghi cảnh báo, không làm hỏng khởi động. Việc sửa này giả định **một tiến trình chủ trên một file DB**: nó đóng *mọi* lượt chưa kết thúc, nên một tiến trình thứ hai khởi động trên cùng file sẽ đóng nhầm lượt đang chạy của tiến trình đầu.
 3. **Khoá mã hoá** (`liva-native-core/src/lib.rs#resolve_and_rekey`): dùng `LIVA_ENCRYPTION_KEY` nếu có và khác khoá mặc định; ngược lại dùng khoá thiết bị niêm phong DPAPI trong file `.device_key` cạnh DB (`liva-native-core/src/keystore.rs#load_or_create_device_key`), sinh mới nếu chưa có. Sau đó rekey dữ liệu đang mã bằng khoá mặc định hoặc `LIVA_ENCRYPTION_KEY_OLD`. Vault Stronghold không nằm ở đây mà ở vỏ Tauri ([liva-desktop](./07-liva-desktop-src-tauri.md)).
 4. **Thiết bị phát âm thanh** `rodio`; không có thiết bị thì chỉ mất tiếng, phần còn lại vẫn chạy.
 5. **STT và TTS**: `LIVA_STT_MODEL_DIR` (mặc định `models/nemotron-asr`), `LIVA_TTS_MODEL_PATH` (mặc định `models/kokoro-v1.0.onnx`). TTS khởi tạo lỗi thì `tts = None` và lệnh TTS báo lỗi.
@@ -60,7 +60,7 @@ Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 7. **MCP, vision, embedder, thành phần thoại** (`liva-native-core/src/webrtc/session.rs#VoiceRuntimeComponents::from_env`), rồi **CUA**.
 8. Dựng `AppState`. `ActiveRecallManager::new()` tạo trie rỗng; trie chỉ được nạp lười từ SQLite khi có lượt chat và tính năng đang bật (`liva-native-core/src/active_recall.rs#ActiveRecallManager::refresh_from_db`).
 
-Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
+Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); sau lần tự nạp đó, nếu provider là local mà engine vẫn trống thì ghi một báo cáo `important` vào sổ Lyra (`liva-native-core/src/boot.rs#report_if_router_model_missing`, `kind = model_load_failed`, tiêu đề không chứa đường dẫn, đường dẫn nằm trong `body` mã hoá); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
 
 ## 4. Định tuyến lệnh
 
@@ -74,6 +74,7 @@ Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét r
 | CUA | tiền tố `cua:` | `liva-native-core/src/commands/cua.rs#handle` | `list_windows`, `execute_action`, `emergency_stop`, `inspect_ui_tree`, `list_devices`… |
 | Cấu hình, task, setup, tích hợp, nhắn tin, skill, MCP | danh sách `owns()` của từng module | `commands::{config, task, setup, integrations, messaging, skill_store, mcp}` | tên phẳng như `ping`, `get_config` |
 | LLM | `owns()` | `commands::llm` | `chat:completion`, `task_plan_chat`, `llm:swap_model`, `llm:cancel` |
+| Sổ báo cáo (N22a, `750d3e1d`) | `owns()` | `liva-native-core/src/commands/reports.rs#handle` | `reports:list` (`limit` mặc định 50, tối đa 200; `unread_only`), `reports:mark_read` (`id` hoặc `all`); chỉ cửa sổ dashboard (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) |
 | Bộ nhớ | `owns()` (`liva-native-core/src/commands/memory.rs#OWNED`) | `commands::memory` | `memory:set_fact`, `memory:search_hybrid`, `get_memory_data` |
 
 Không có miền `db:*`. Lệnh không khớp miền nào trả `Unknown command`. Trước khi gọi LLM, `chat:completion` thử `ActiveRecallManager::try_intercept_turn` (`liva-native-core/src/lib.rs#handle_chat_completion_scoped`); khi tính năng tắt, bước này trả `None` ngay.
@@ -110,7 +111,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 
 ## 8. Hạn chế đã biết
 
-- Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, đặt cờ toàn cục `liva-native-core/src/llm/engine.rs#request_cancel`.
+- Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, gọi `liva-native-core/src/llm/engine.rs#request_cancel`; từ N11 (`92850962`) lệnh này huỷ theo vé của từng lượt (mọi lượt đã cấp vé tới lúc đó, kể cả lượt đang chờ khoá), không còn là cờ toàn cục bị xoá khi vào lượt mới.
 - Binary stdin bỏ qua `authorize_command`: mọi lệnh nhận qua stdin được thực thi với toàn quyền.
 - Sidecar Job Object và `SessionActor` là code mồ côi (mục 7).
 - Mốc `T_gate ≤ 225 ms` chưa có số đo. Commit `2772cf35` thêm bộ đo bốn mốc mỗi lượt thoại (`liva-native-core/src/webrtc/pipeline.rs#TurnMilestone::fire`), nhưng chưa có kết quả đo được ghi lại.

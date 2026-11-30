@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-llm"
-updated: 2026-11-28
-commit: 2772cf35
-stale-ok: 3e4a3ba1
+updated: 2026-11-30
+commit: 750d3e1d
 status: living
 covers:
   - crates/liva-llm/Cargo.toml
@@ -43,7 +42,7 @@ Phụ thuộc chỉ gồm `tokio` (features `sync`, `rt`, `rt-multi-thread`, `ma
 4. Kết quả (kể cả lỗi do bị huỷ) trả về người gọi qua `oneshot`. Lượt bị huỷ không được xếp lại.
 5. Gặp `Shutdown` khi đã tới lượt xử lý, vòng lặp thoát.
 
-Việc dừng sinh token phụ thuộc backend có đọc cờ huỷ hay không. Backend do `build_app_state` cắm vào đọc cờ này cùng cờ toàn cục `llm::engine::is_cancel_requested()` sau mỗi mẩu chữ (`liva-native-core/src/boot.rs:311-345`).
+Việc dừng sinh token phụ thuộc backend có đọc cờ huỷ hay không. Backend do `build_app_state` cắm vào đọc cờ này cùng `llm::engine::is_cancel_requested()` (từ N11, `92850962`, kiểm vé huỷ của lượt đang giữ engine thay vì một cờ toàn cục) sau mỗi mẩu chữ (`liva-native-core/src/boot.rs:311-345`).
 
 **Không có backend:** actor trả `"Simulated response to: <prompt>"` (và stream ba mẩu chữ giả nếu có `token_tx`). Đây là nguồn của lỗi lịch sử từ `f041c08` tới 10/10/2026, khi mọi câu trả lời chat đều là chuỗi này. `liva-native-core/src/lib.rs#AppState::mock_llm` vẫn dựng actor không backend cho test.
 

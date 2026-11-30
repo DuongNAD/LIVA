@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: 3e4a3ba1
+commit: 750d3e1d
 status: living
 covers:
   - .env.example
@@ -214,6 +214,9 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 |---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | (không đặt) → bot không chạy | **[MỘT PHẦN]** Token bot Telegram | `liva-native-core/src/boot.rs#spawn_background_services` |
 | `TELEGRAM_ALLOWED_IDS` | `""` | CSV ID được phép nhắn bot | `liva-native-core/src/boot.rs#spawn_background_services` |
+| `LIVA_REPORT_PUSH` | bật | **[MỘT PHẦN]** Sổ báo cáo Lyra (N22a): đặt `0` (đã cắt khoảng trắng) để tắt hẳn việc đẩy báo cáo qua Telegram; giá trị khác hoặc không đặt thì bật. Báo cáo vẫn được ghi vào SQLite. Chỉ tin `important`/`urgent` được đẩy, và chỉ tiêu đề (tối đa 80 ký tự); đích là `TELEGRAM_BOT_TOKEN` cùng `TELEGRAM_ALLOWED_IDS` ở trên (thiếu một trong hai thì không đẩy, không lỗi) | `liva-native-core/src/reports.rs#PushConfig::from_env` |
+| `LIVA_REPORT_QUIET_HOURS` | `22-7` | Giờ yên lặng `bắt_đầu-kết_thúc`, giờ địa phương, mỗi số 0–23, có thể vắt qua nửa đêm; trong khoảng này chỉ `urgent` được đẩy. Hai số bằng nhau nghĩa là không có giờ yên lặng. Sai định dạng thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#parse_quiet_hours` |
+| `LIVA_REPORT_PUSH_PER_HOUR` | `6` | Số tin đẩy tối đa trong 60 phút gần nhất, áp cho cả `urgent`. Không phải số nguyên dương thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#should_push` |
 | `LIVA_TELEGRAM_DOWNLOAD_TIMEOUT_SECS` | `30` | Timeout tải file voice từ Telegram | `liva-native-core/src/telegram.rs:415` |
 | `LIVA_TELEGRAM_FFMPEG_TIMEOUT_SECS` | `30` | Timeout chuyển mã bằng `ffmpeg` | `liva-native-core/src/telegram.rs:462` |
 | `LIVA_MESSENGER_CDP_PORT` | `9222` | **[MỘT PHẦN]** Cổng CDP của trình duyệt Messenger; chỉ có khi build với feature `messenger` | `liva-native-core/src/integrations/messenger.rs#cong` |

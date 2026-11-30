@@ -2,6 +2,7 @@
 title: "Crate liva-core-types"
 updated: 2026-11-28
 commit: 445e30ca
+stale-ok: 750d3e1d
 status: living
 covers:
   - crates/liva-core-types/Cargo.toml

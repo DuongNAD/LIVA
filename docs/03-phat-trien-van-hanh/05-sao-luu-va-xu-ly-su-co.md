@@ -1,7 +1,7 @@
 ---
 title: "Sao lưu dữ liệu và xử lý sự cố"
 updated: 2026-11-30
-commit: 3e4a3ba1
+commit: 750d3e1d
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs
@@ -112,7 +112,12 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 - Mỗi lượt thoại mở một dòng bảng `turn_ledger` lúc bắt đầu và đóng lúc kết thúc (`liva-native-core/src/db/turn_ledger.rs#open_turn`, `liva-native-core/src/db/turn_ledger.rs#close_turn`). Tiến trình chết giữa lượt thì dòng đó còn mở.
 - Lần khởi động sau, `liva-native-core/src/boot.rs#build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns`: mọi dòng chưa đóng thành `outcome = 'interrupted'`, `ended_at` = giờ lúc khởi động, và log `INFO` ghi số dòng đã đóng. Không xoá dòng nào. Lỗi khi sửa chỉ ghi `WARN`, lõi vẫn khởi động.
 - **Giả định một tiến trình chủ trên một file DB.** Hàm sửa đóng *mọi* lượt còn mở, nên chạy một phiên LIVA thứ hai (hoặc dựng `AppState` bằng công cụ khác) trên cùng file lúc phiên đầu đang trả lời sẽ đóng nhầm lượt đang chạy thật. Vì vậy việc sửa chỉ nằm ở `build_app_state`, không nằm trong `Database::new`.
-- Mới đường thoại ghi sổ này; lượt chat văn bản, Telegram và API OpenAI chưa, nên chết giữa các lượt đó không để lại dấu vết trong `turn_ledger`. **[MỘT PHẦN]**
+- Từ N13c (`7fad0203`) lượt chat văn bản, Telegram và API OpenAI cũng ghi sổ này (`entry_path` = `chat`, `telegram`, `openai`), nên chết giữa các lượt đó cũng để lại dòng mở để `repair_open_turns` đóng thành `interrupted`. Lượt chữ mà đường vào bị huỷ giữa chừng (guard bị drop, không phải tiến trình chết) được đóng thành `aborted`. Lượt trả lời bằng Active Recall (không qua LLM) không mở dòng nào. **[MỘT PHẦN]**: `err_kind` trống cho mọi lượt `aborted`, và `dropped_slices`, `partial_reply` luôn trống (xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 10 điểm 11).
+
+### 4.7. Không có model khi khởi động
+
+- Nếu `ai.provider` là `local` mà lõi không nạp được model lúc khởi động, lõi vẫn chạy và chat trả `No model loaded`. Từ N22a (`750d3e1d`) lõi còn ghi một báo cáo `important` (`kind = model_load_failed`, tiêu đề "Lyra chưa nạp được model ngôn ngữ") vào bảng `lyra_reports` (`liva-native-core/src/boot.rs#report_if_router_model_missing`); đường dẫn model nằm trong `body` mã hoá, nguyên nhân chi tiết nằm ở nhật ký khởi động. Báo cáo xem được qua lệnh `reports:list` (chỉ cửa sổ dashboard; chưa có màn hình trong `liva-ui`).
+- Nếu có `TELEGRAM_BOT_TOKEN` và `TELEGRAM_ALLOWED_IDS`, tiêu đề đó cũng được đẩy tới các ID trong danh sách, trừ khi tắt bằng `LIVA_REPORT_PUSH=0`, đang trong giờ yên lặng (`LIVA_REPORT_QUIET_HOURS`, mặc định `22-7`; chỉ `urgent` vượt được) hoặc đã đủ `LIVA_REPORT_PUSH_PER_HOUR` tin trong 60 phút. Chi tiết ở [cấu hình](./01-cau-hinh-va-bien-moi-truong.md).
 
 ## 5. Hạn chế đã biết
 

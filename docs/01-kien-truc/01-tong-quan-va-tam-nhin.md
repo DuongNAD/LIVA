@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-11-30
-commit: 3e4a3ba1
+commit: 750d3e1d
 status: living
 covers:
   - Cargo.toml
@@ -22,7 +22,7 @@ Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồ
 
 LIVA là trợ lý AI chạy cục bộ trên máy người dùng (mục tiêu chính là Windows 10/11 x64). Lõi Rust `liva-native-core` làm LLM (llama.cpp), STT, TTS, thị giác màn hình, bộ nhớ dài hạn và tự động hoá desktop; vỏ Tauri v2 `liva-desktop` nhúng lõi **trong cùng tiến trình**; giao diện là ứng dụng Vue 3 + Three.js (`liva-ui`, avatar VRM qua `@pixiv/three-vrm`).
 
-Dữ liệu (SQLite, vector, đồ thị tri thức) nằm trên máy. Các đường đưa dữ liệu ra ngoài đều phải bật tay: bot Telegram chỉ chạy khi có `TELEGRAM_BOT_TOKEN` (`liva-native-core/src/boot.rs#spawn_background_services`), gửi tin nhắn đi phải qua bước xác nhận (mục 5).
+Dữ liệu (SQLite, vector, đồ thị tri thức) nằm trên máy. Các đường đưa dữ liệu ra ngoài đều phải bật tay: bot Telegram chỉ chạy khi có `TELEGRAM_BOT_TOKEN` (`liva-native-core/src/boot.rs#spawn_background_services`), gửi tin nhắn đi phải qua bước xác nhận (mục 5). Từ N22a (`750d3e1d`) lõi có thêm sổ báo cáo riêng `lyra_reports` (`liva-native-core/src/reports.rs#record`): báo cáo nằm trong SQLite, nội dung mã hoá; chỉ tin mức `important`/`urgent` đẩy **một tiêu đề ngắn** (tối đa 80 ký tự) qua Telegram, tới các ID trong `TELEGRAM_ALLOWED_IDS`, và chỉ khi có cả `TELEGRAM_BOT_TOKEN` (cấu hình `LIVA_REPORT_*` ở [biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Nguồn báo cáo duy nhất đã nối ở HEAD là lúc khởi động mà model ngôn ngữ không nạp được (`liva-native-core/src/boot.rs#spawn_background_services`).
 
 ## 2. Workspace: bảy thành viên
 

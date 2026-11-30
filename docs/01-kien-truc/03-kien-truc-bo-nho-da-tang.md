@@ -1,7 +1,7 @@
 ---
 title: "Bộ nhớ đa tầng và truy xuất kết hợp"
 updated: 2026-11-30
-commit: 3e4a3ba1
+commit: 750d3e1d
 status: living
 covers:
   - crates/liva-storage/src/lib.rs
@@ -23,7 +23,7 @@ Tài liệu này mô tả nơi LIVA lưu ký ức, cách truy hồi chúng khi t
 | Tầng | Thành phần | Nơi sống | Trạng thái |
 |---|---|---|---|
 | L0 — Active Recall | Cây tiền tố ký tự `FactTrie` + bộ quản lý câu hỏi ôn tập | RAM | **[MỘT PHẦN]** — bật bằng `LIVA_ENABLE_ACTIVE_RECALL=1` |
-| L1 — SQLite WAL | Các bảng quan hệ: `facts`, `events`, `session_events`, `action_audit_ledger`, `cua_audit_ledger`, `turn_ledger`… | File DB | **[OK]** |
+| L1 — SQLite WAL | Các bảng quan hệ: `facts`, `events`, `session_events`, `action_audit_ledger`, `cua_audit_ledger`, `turn_ledger`, `lyra_reports`… | File DB | **[OK]** |
 | L2 — Vector + FTS5 | `vec_idx` (sqlite-vec), `vectors_meta`, `vectors_fts` | File DB | **[MỘT PHẦN]** — cần model embedding |
 | L3 — Đồ thị tri thức | `l3_nodes`, `l3_edges` + bản nén CSR trong RAM | File DB + RAM | **[MỘT PHẦN]** — chỉ được đọc trên đường RAG, nên cũng cần model embedding |
 
@@ -57,7 +57,9 @@ PRAGMA cho mọi kết nối (`crates/liva-storage/src/pragmas.rs#configure_conn
 | `journal_size_limit` | `67108864` (64 MB) | kết nối ghi |
 | `wal_autocheckpoint` | `1000` (trang) | kết nối ghi |
 
-**Sổ lượt `turn_ledger`** (migration 13, `liva-native-core/src/db.rs#SCHEMA_VERSION` = 13; `liva-native-core/src/db/turn_ledger.rs`): mỗi lượt một dòng, mở lúc bắt đầu (`open_turn`) và đóng lúc kết thúc (`close_turn`) với `outcome` thuộc `completed`, `aborted`, `error`, `max_tokens`, `interrupted` (ràng buộc CHECK). Lúc khởi động, `repair_open_turns` đóng mọi dòng còn mở thành `interrupted`; việc này giả định một tiến trình chủ trên một file DB. Bảng này tách khỏi `turn_telemetry`, không đổi bảng đó. **[MỘT PHẦN]**: mới đường thoại ghi sổ (`liva-native-core/src/agent/graph/turn_record.rs`); chat văn bản, Telegram và API OpenAI chưa. Các cột `reused_prefix_tokens`, `dropped_slices`, `partial_reply` luôn để trống vì chưa có số đo hoặc chưa mã hoá phần trả lời dở (`partial_reply` sẽ lưu plaintext nếu ghi mà chưa mã hoá). Giá trị `max_tokens` của `outcome` có trong ràng buộc nhưng đường thoại hiện chỉ ánh xạ `completed`, `aborted` và `error`.
+**Sổ báo cáo `lyra_reports`** (migration 14, `liva-native-core/src/db.rs#SCHEMA_VERSION` = 14; `liva-native-core/src/db/reports.rs`; N22a, `750d3e1d`): mỗi báo cáo một dòng gồm `created_at`, `kind`, `level` (CHECK `info`/`important`/`urgent`), `title` (ngắn, không nhạy cảm: phần duy nhất được đẩy ra ngoài), `body` (BLOB: bản mã, cùng bộ mã hoá với các trường nhạy cảm khác, NULL nếu rỗng), `source`, `read_at`, `pushed_at`. Ghi qua writer actor (`liva-native-core/src/reports.rs#record_with`); đọc qua lệnh `reports:list`, đánh dấu đã đọc qua `reports:mark_read`, chỉ cấp cho cửa sổ dashboard (`liva-native-core/src/commands/reports.rs`). Chưa có màn hình trong `liva-ui` (grep `reports:` trong `liva-ui/src`: không có). **[MỘT PHẦN]**
+
+**Sổ lượt `turn_ledger`** (migration 13, tạo ở `liva-native-core/src/db.rs#MIGRATIONS`; `liva-native-core/src/db/turn_ledger.rs`): mỗi lượt một dòng, mở lúc bắt đầu (`open_turn`) và đóng lúc kết thúc (`close_turn`) với `outcome` thuộc `completed`, `aborted`, `error`, `max_tokens`, `interrupted` (ràng buộc CHECK). Lúc khởi động, `repair_open_turns` đóng mọi dòng còn mở thành `interrupted`; việc này giả định một tiến trình chủ trên một file DB. Bảng này tách khỏi `turn_telemetry`, không đổi bảng đó. **[MỘT PHẦN]**: đường thoại ghi sổ từ N13b, đường chat văn bản, Telegram và API OpenAI từ N13c (`7fad0203`; `entry_path` là `chat`, `telegram` hoặc `openai`, `liva-native-core/src/agent/graph/turn_record.rs`). Cột `reused_prefix_tokens` có giá trị ở đường văn bản (`liva-native-core/src/agent/graph/turn_record.rs#chat_close`) nhưng vẫn trống ở đường thoại; `dropped_slices` và `partial_reply` luôn trống ở cả hai vì chưa có danh sách lát bị cắt và chưa mã hoá phần trả lời dở (`partial_reply` sẽ lưu plaintext nếu ghi mà chưa mã hoá). Giá trị `max_tokens` của `outcome` được ánh xạ ở đường văn bản (`StopReason::MaxTokens`); đường thoại chỉ ánh xạ `completed`, `aborted` và `error`.
 
 ## 4. L2 — Vector và FTS5
 

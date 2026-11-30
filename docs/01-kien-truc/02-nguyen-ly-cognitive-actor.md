@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
-commit: 3e4a3ba1
+commit: 750d3e1d
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -37,7 +37,7 @@ Tài liệu này mô tả một lượt hội thoại đi qua lõi như thế n�
 
 Trần token sinh (N14, `3e4a3ba1`): trước khi sinh, bước 4 đặt `request_max_tokens` từ trường `max_tokens` của payload (chỉ API OpenAI điền trường này) và xoá nó sau lượt; kết quả trả thêm `stop_reason` (`liva-native-core/src/llm/engine.rs#StopReason`). Trần thực tế còn tính với `LIVA_LLM_MAX_TOKENS` và phần ngữ cảnh còn lại (`liva-native-core/src/llm/engine.rs#max_new_tokens`; chi tiết ở [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Đường thoại không có `max_tokens` của request nên chỉ chịu hai ràng buộc còn lại.
 
-Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`): chỉ nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`). Đường văn bản chưa ghi sổ này. **[MỘT PHẦN]**
+Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`; `aborted` không mang nhãn lý do, xem [harness](./05-harness-va-system-prompt.md) mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). **[MỘT PHẦN]**
 
 ## 2. Actor LLM và engine dùng chung
 

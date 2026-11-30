@@ -196,7 +196,13 @@ impl VoiceCoordinator {
             }
         });
 
-        let turn_audio = Arc::new(Mutex::new(TurnAudioBuffer::new(1536)));
+        let mut turn_buffer = TurnAudioBuffer::new(1536);
+        // R5-3: tắt mặc định (`LIVA_TURN_EXTEND_ENABLED`), chưa đo trên giọng thật.
+        turn_buffer.set_turn_extension(
+            crate::webrtc::turn_taking::turn_extend_enabled(),
+            crate::webrtc::turn_taking::TURN_EXTEND_MAX_MS,
+        );
+        let turn_audio = Arc::new(Mutex::new(turn_buffer));
         let wake_gate = Arc::new(Mutex::new(crate::wake::WakeGate::from_env()));
 
         Self {
@@ -361,6 +367,18 @@ impl VoiceCoordinator {
                     .await
                     .ok()
                     .flatten();
+
+                    // R5-3: nhớ kết quả "chưa xong" để `TurnAudioBuffer` giữ lượt khi
+                    // VAD báo hết tiếng nói (chỉ có tác dụng khi cờ bật).
+                    let incomplete = matches!(
+                        decision,
+                        Some(Ok(
+                            crate::webrtc::turn_shadow::AdaptiveTurnDecision::Incomplete { .. }
+                        ))
+                    );
+                    if let Ok(mut turn_guard) = self.turn_audio.lock() {
+                        turn_guard.note_turn_incomplete(incomplete);
+                    }
 
                     let inference_duration_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
                     let silence_duration_ms = (consecutive_silence_frames as u64) * 32;

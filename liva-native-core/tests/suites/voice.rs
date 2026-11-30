@@ -30,6 +30,8 @@ pub mod stt_adversarial_stress;
 pub mod stt_latency_bench;
 #[path = "../task_cancellation_aec_adversarial_stress.rs"]
 pub mod task_cancellation_aec_adversarial_stress;
+#[path = "../turn_extension_tests.rs"]
+pub mod turn_extension_tests;
 #[path = "../turn_telemetry_tests.rs"]
 pub mod turn_telemetry_tests;
 #[path = "../vad_adversarial_stress.rs"]

@@ -7,6 +7,10 @@ use std::sync::Arc;
 
 pub type NodeFuture = Pin<Box<dyn Future<Output = Result<AgentState, String>> + Send>>;
 pub type NodeFn = Box<dyn Fn(AgentState) -> NodeFuture + Send + Sync>;
+/// Móc phục hồi khi một nút trả `Err`: nhận state TRƯỚC nút và thông báo lỗi;
+/// trả `Some(state)` thì state đó được lưu checkpoint (lỗi vẫn được trả nguyên
+/// cho người gọi), `None` thì không lưu gì thêm.
+pub type ErrorRecoveryFn = Box<dyn Fn(AgentState, &str) -> Option<AgentState> + Send + Sync>;
 
 pub struct StateGraph {
     nodes: HashMap<String, NodeFn>,
@@ -14,6 +18,7 @@ pub struct StateGraph {
     entry_point: String,
     checkpointer: Option<Arc<SqliteCheckpointer>>,
     thread_id: Option<String>,
+    error_recovery: Option<ErrorRecoveryFn>,
     pub max_iterations: usize,
 }
 
@@ -31,6 +36,7 @@ impl StateGraph {
             entry_point: "START".to_string(),
             checkpointer: None,
             thread_id: None,
+            error_recovery: None,
             max_iterations: 25,
         }
     }
@@ -78,6 +84,14 @@ impl StateGraph {
     ) {
         self.checkpointer = Some(checkpointer);
         self.thread_id = Some(thread_id.into());
+    }
+
+    /// Đặt móc phục hồi khi nút trả `Err` (xem [`ErrorRecoveryFn`]).
+    pub fn set_error_recovery<F>(&mut self, hook: F)
+    where
+        F: Fn(AgentState, &str) -> Option<AgentState> + Send + Sync + 'static,
+    {
+        self.error_recovery = Some(Box::new(hook));
     }
 
     /// Clear the checkpointer configuration.
@@ -129,7 +143,27 @@ impl StateGraph {
                 .get(&current)
                 .ok_or_else(|| format!("Node '{}' not found", current))?;
 
-            state = node_fn(state.clone()).await?;
+            let before = state.clone();
+            state = match node_fn(state).await {
+                Ok(next) => next,
+                Err(e) => {
+                    if let (Some(hook), Some((cp, tid))) =
+                        (self.error_recovery.as_ref(), active_checkpoint)
+                    {
+                        if let Some(recovered) = hook(before, &e) {
+                            if let Err(save_err) = cp.save_checkpoint(tid, &recovered).await {
+                                tracing::warn!(
+                                    "[StateGraph] Failed to save recovery checkpoint for thread '{}' after node '{}' failed: {}",
+                                    tid,
+                                    current,
+                                    save_err
+                                );
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+            };
 
             if state.current_node == current {
                 if let Some(next) = self.edges.get(&current) {
@@ -192,6 +226,7 @@ impl StateGraph {
 }
 
 mod complexity;
+mod heard_reply;
 mod intent;
 mod memory_scope;
 mod pipeline;
@@ -202,12 +237,19 @@ pub use complexity::{
     EMBEDDING_DIM, RoutingTier, phan_loai_do_kho, phan_loai_do_kho_with_embedder, route_llm,
     route_llm_with_embedder,
 };
+pub use heard_reply::{
+    HeardReply, INTERRUPTED_TURN_KEY, MAX_PARTIAL_REPLY_CHARS, SpokenClause, SpokenTracker,
+    heard_assistant_message, interrupted_turn_recovery, partial_reply_for_ledger,
+};
 pub use intent::{Intent, route_intent};
 pub use memory_scope::{
     ConversationMemoryScope, memory_system_message, persist_turn, persist_turn_scoped,
     recall_context, recall_context_scoped,
 };
-pub use pipeline::{build_pipeline_graph, finish_streamed_completion, send_llm_chunk_if_current};
+pub use pipeline::{
+    build_pipeline_graph, build_pipeline_graph_with_tracker, finish_streamed_completion,
+    send_llm_chunk_if_current,
+};
 
 #[cfg(test)]
 use intent::tach_nhan_tin;

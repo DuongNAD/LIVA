@@ -2,8 +2,10 @@
 //! ánh xạ kết quả của node `chat_completion` sang `TurnClose`, và hai hàm ghi
 //! bất đồng bộ (mở/đóng lượt). Lỗi ghi chỉ cảnh báo, không làm hỏng lượt.
 //!
-//! `dropped_slices` và `partial_reply` luôn để trống: chưa mã hoá/cắt phần trả
-//! lời dở. `reused_prefix_tokens` chỉ có ở đường chữ (`chat_close`).
+//! `dropped_slices` luôn để trống. `partial_reply` chỉ có giá trị khi nút
+//! `chat_completion` bị huỷ sau khi người dùng đã nghe >= 1 mệnh đề
+//! ([`build_close_with_partial`], đã cắt độ dài và mã hoá); đường chữ
+//! (`chat_close`) vẫn để trống. `reused_prefix_tokens` chỉ có ở đường chữ.
 
 use crate::db::DatabasePool as Database;
 use crate::db::turn_ledger::{TurnClose, TurnOutcome, close_turn, open_turn};
@@ -108,6 +110,20 @@ pub fn build_close(
         partial_reply: None,
         err_kind,
     }
+}
+
+/// Như [`build_close`] nhưng kèm phần trả lời dở ĐÃ cắt độ dài và mã hoá
+/// (`heard_reply::partial_reply_for_ledger`). Người gọi không được truyền
+/// plaintext vào đây.
+pub fn build_close_with_partial(
+    result: &Result<TurnTokens, String>,
+    model_id: &str,
+    ended_at_ms: i64,
+    partial_reply_encrypted: Option<String>,
+) -> TurnClose {
+    let mut close = build_close(result, model_id, ended_at_ms);
+    close.partial_reply = partial_reply_encrypted;
+    close
 }
 
 /// Mở lượt qua writer bất đồng bộ. Trả handle để lần đóng chờ, giữ đúng thứ tự.
@@ -228,6 +244,18 @@ mod tests {
             prompt: 10,
             completion: 4,
         })
+    }
+
+    #[test]
+    fn build_close_with_partial_giu_ban_ma_va_ket_qua_huy() {
+        let crypto = crate::crypto::EncryptionEngine::new("n23-close-partial-test-key-32-by");
+        let enc = crate::agent::graph::heard_reply::partial_reply_for_ledger(&crypto, "xin chào");
+        let err: Result<TurnTokens, String> = Err("LLM stream aborted: session cancelled".into());
+        let c = build_close_with_partial(&err, "m", 5, enc);
+        let v = c.partial_reply.expect("có partial_reply");
+        assert!(v.starts_with("v2:"), "phải là bản mã");
+        assert_eq!(c.outcome, TurnOutcome::Aborted);
+        assert!(build_close(&err, "m", 5).partial_reply.is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::StateGraph;
 use super::complexity::{DoKho, phan_loai_do_kho_with_embedder};
+use super::heard_reply::{SpokenTracker, interrupted_turn_recovery, partial_reply_for_ledger};
 use super::intent::{Intent, route_intent};
 use super::memory_scope::{
     ConversationMemoryScope, memory_system_message, persist_turn_scoped, recall_context_scoped,
@@ -65,6 +66,16 @@ pub async fn send_llm_chunk_if_current(
     }
 }
 
+/// Phần đã nghe của lượt, đã cắt độ dài và mã hoá, để ghi `partial_reply`.
+fn heard_partial_reply(
+    tracker: &SpokenTracker,
+    crypto: &crate::crypto::EncryptionEngine,
+) -> Option<String> {
+    let heard = tracker.heard_reply()?;
+    let text = heard.message.get("content")?.as_str()?;
+    partial_reply_for_ledger(crypto, text)
+}
+
 pub fn finish_streamed_completion(
     text: String,
     stream_error: Option<String>,
@@ -88,7 +99,34 @@ pub fn build_pipeline_graph(
     session_id: u64,
     active_session_id: Arc<std::sync::atomic::AtomicU64>,
 ) -> StateGraph {
+    // Bộ ghi rỗng không ai điền ⇒ k = 0 ⇒ lượt bị huỷ không thêm tin nào,
+    // đúng hành vi trước N23.
+    build_pipeline_graph_with_tracker(
+        state_shared,
+        memory_scope,
+        llm_chunk_tx,
+        tool_event_tx,
+        session_id,
+        active_session_id,
+        SpokenTracker::new(),
+    )
+}
+
+/// Như [`build_pipeline_graph`] nhưng nhận bộ ghi mệnh đề đã nghe. Nơi phát
+/// (đường thoại) điền `tracker`; khi `chat_completion` bị huỷ mà người dùng đã
+/// nghe k >= 1 mệnh đề, checkpoint có tin `assistant` gồm đúng k mệnh đề và
+/// `turn_ledger.partial_reply` có giá trị (đã cắt, đã mã hoá).
+pub fn build_pipeline_graph_with_tracker(
+    state_shared: Arc<AppState>,
+    memory_scope: ConversationMemoryScope,
+    llm_chunk_tx: mpsc::Sender<String>,
+    tool_event_tx: Option<mpsc::Sender<String>>,
+    session_id: u64,
+    active_session_id: Arc<std::sync::atomic::AtomicU64>,
+    tracker: SpokenTracker,
+) -> StateGraph {
     let mut graph = StateGraph::new();
+    graph.set_error_recovery(interrupted_turn_recovery(tracker.clone()));
 
     let ss1 = Arc::clone(&state_shared);
     let tx1 = llm_chunk_tx.clone();
@@ -379,7 +417,9 @@ pub fn build_pipeline_graph(
     let tx3 = llm_chunk_tx.clone();
     let as3 = Arc::clone(&active_session_id);
     let memory_scope_chat = memory_scope.clone();
+    let tracker_chat = tracker.clone();
     graph.add_node("chat_completion", move |mut state: AgentState| {
+        let tracker = tracker_chat.clone();
         let ss = Arc::clone(&ss3);
         let tx = tx3.clone();
         let as_val = Arc::clone(&as3);
@@ -553,10 +593,11 @@ pub fn build_pipeline_graph(
                                     // Giữ hành vi cũ: thoát node với lỗi nguyên văn,
                                     // không ghi turn_telemetry; chỉ đóng sổ lượt.
                                     let model_id = model_rx.await.unwrap_or_default();
-                                    let close = super::turn_record::build_close(
+                                    let close = super::turn_record::build_close_with_partial(
                                         &Err(e.clone()),
                                         &model_id,
                                         super::turn_record::now_ms(),
+                                        heard_partial_reply(&tracker, &ss.crypto),
                                     );
                                     super::turn_record::spawn_close(
                                         &ss.db,
@@ -581,10 +622,16 @@ pub fn build_pipeline_graph(
                         prompt: *p,
                         completion: *c,
                     });
-                let close = super::turn_record::build_close(
+                let partial = if res.is_err() {
+                    heard_partial_reply(&tracker, &ss_persist.crypto)
+                } else {
+                    None
+                };
+                let close = super::turn_record::build_close_with_partial(
                     &ledger_result.map_err(|e| e.clone()),
                     &model_id,
                     super::turn_record::now_ms(),
+                    partial,
                 );
                 super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
             }
@@ -630,6 +677,10 @@ pub fn build_pipeline_graph(
             // dung bị cắt khỏi cửa sổ ngữ cảnh sẽ mất hẳn.
             persist_turn_scoped(&ss_persist, &user_text, &final_text, &memory_scope).await;
 
+            // Lượt này trọn vẹn: bỏ cờ "bị ngắt lời" của lượt trước (nếu có).
+            state
+                .context
+                .remove(super::heard_reply::INTERRUPTED_TURN_KEY);
             state.messages.push(json!({
                 "role": "assistant",
                 "content": final_text
@@ -820,6 +871,94 @@ mod tests {
         let scope = ConversationMemoryScope::new("test_user", "test_conv").unwrap();
         let active_id = Arc::new(AtomicU64::new(1));
         build_pipeline_graph(state, scope, tx, None, 1, active_id)
+    }
+
+    #[test]
+    fn heard_partial_reply_chi_chua_phan_da_nghe_va_la_ban_ma() {
+        let crypto = crate::crypto::EncryptionEngine::new("n23-heard-partial-test-key-32-by");
+        let t = SpokenTracker::new();
+        assert!(heard_partial_reply(&t, &crypto).is_none(), "k = 0");
+        t.record_clause("một", Some(1));
+        t.record_clause("hai", Some(5));
+        t.mark_played(2);
+        let enc = heard_partial_reply(&t, &crypto).expect("k = 1");
+        assert!(enc.starts_with("v2:"));
+        assert_eq!(crypto.try_decrypt(&enc).unwrap(), "một");
+    }
+
+    /// Đồ thị THẬT (`build_pipeline_graph_with_tracker`): phiên bị huỷ trước khi
+    /// `chat_completion` sinh (không cần model). Người dùng đã nghe k = 1 mệnh
+    /// đề ⇒ checkpoint có tin `assistant` = mệnh đề đó, `turn_ledger.partial_reply`
+    /// là bản mã giải ra đúng mệnh đề đó. Giới hạn: không chạy LLM thật nên chỉ
+    /// phủ nhánh huỷ-trước-khoá, không phủ nhánh `finish_streamed_completion`.
+    #[tokio::test]
+    async fn do_thi_that_bi_huy_ghi_checkpoint_va_partial_reply() {
+        use crate::agent::memory::SqliteCheckpointer;
+        let state_shared = state_khong_co_embedder();
+        let scope = ConversationMemoryScope::new("test_user", "n23_conv").unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        // Phiên hiện hành là 2, đồ thị chạy phiên 1 ⇒ coi như đã bị huỷ.
+        let active_id = Arc::new(AtomicU64::new(2));
+        let tracker = SpokenTracker::new();
+        tracker.record_clause("một", Some(1));
+        tracker.record_clause("hai", Some(5));
+        tracker.mark_played(2);
+
+        let cp_db = crate::db::DatabasePool::new_in_memory().expect("in-memory db");
+        let cp = Arc::new(SqliteCheckpointer::new(
+            Arc::new(cp_db),
+            crate::crypto::EncryptionEngine::new("n23-real-graph-test-key-32-byt"),
+        ));
+        let graph = build_pipeline_graph_with_tracker(
+            Arc::clone(&state_shared),
+            scope,
+            tx,
+            None,
+            1,
+            active_id,
+            tracker,
+        )
+        .with_checkpointer(cp.clone(), "n23-real-graph");
+
+        let mut init = AgentState::default();
+        init.messages.push(json!({
+            "role": "user",
+            "content": "Xin chào LIVA, hôm nay bạn cảm thấy thế nào?"
+        }));
+        let err = graph.run(init).await.unwrap_err();
+        assert!(err.contains("cancelled"), "lỗi gốc giữ nguyên: {err}");
+
+        let saved = cp
+            .load_checkpoint("n23-real-graph")
+            .await
+            .unwrap()
+            .expect("có checkpoint");
+        assert_eq!(saved.messages.len(), 2);
+        assert_eq!(saved.messages[1]["role"], "assistant");
+        assert_eq!(saved.messages[1]["content"], "một");
+        assert_eq!(saved.current_node, "__END__");
+
+        // Sổ lượt được đóng bất đồng bộ: chờ tối đa ~3 giây.
+        let mut partial: Option<String> = None;
+        for _ in 0..60 {
+            partial = {
+                let conn = state_shared.db.readers.get().unwrap();
+                conn.query_row(
+                    "SELECT partial_reply FROM turn_ledger WHERE ended_at IS NOT NULL",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+            };
+            if partial.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let enc = partial.expect("turn_ledger.partial_reply có giá trị");
+        assert!(enc.starts_with("v2:"), "phải là bản mã, không plaintext");
+        assert_eq!(state_shared.crypto.try_decrypt(&enc).unwrap(), "một");
     }
 
     #[tokio::test]

@@ -141,6 +141,66 @@ pub(super) fn recall_embedded_context(
     ))
 }
 
+/// Số thực thể gốc (hạt giống PPR) khớp trong câu hỏi.
+const GRAPH_MAX_SEEDS: usize = 3;
+/// Số bước lan truyền PPR. Câu hỏi nhiều bước ("món đặc sản ở nơi Trâm làm việc") cần
+/// Trâm → công ty → thành phố → món = 3 cạnh; thêm 1 bước dự phòng.
+const GRAPH_PPR_ITERATIONS: usize = 4;
+/// Số nút PPR giữ lại. Trước đây là 3 và hạt giống tự chiếm một chỗ, nên nút ở xa
+/// (hop thứ 3) bị cắt khỏi khối ký ức — nguyên nhân lỗi U13b.
+const GRAPH_PPR_TOP_K: usize = 8;
+const GRAPH_PPR_DAMPING: f32 = 0.85;
+
+/// Dựng khối "tri thức đồ thị" chèn vào prompt cho `query`, hoặc chuỗi rỗng nếu không có
+/// thực thể nào khớp. Khối liệt kê **cạnh có quan hệ** giữa các nút được kích hoạt
+/// (ví dụ `Trâm works_at Zeta Labs`) chứ không chỉ tên nút: model nhỏ cần quan hệ để
+/// nối các bước, danh sách tên trơn không nói "Zeta Labs" là nơi Trâm làm việc.
+pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) -> String {
+    let seeds = graph.find_seed_nodes(query, GRAPH_MAX_SEEDS);
+    if seeds.is_empty() {
+        return String::new();
+    }
+    let seed_refs: Vec<(&str, f32)> = seeds.iter().map(|(id, w)| (id.as_str(), *w)).collect();
+    let ppr_nodes = graph.personalized_pagerank_readonly(
+        &seed_refs,
+        GRAPH_PPR_ITERATIONS,
+        GRAPH_PPR_DAMPING,
+        GRAPH_PPR_TOP_K,
+    );
+    if ppr_nodes.is_empty() {
+        return String::new();
+    }
+
+    let node_ids: Vec<String> = ppr_nodes.iter().map(|(id, _)| id.clone()).collect();
+    let edges = graph.edges_among(&node_ids);
+    let mut lines = Vec::new();
+    let mut in_edge: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (src, relation, dst) in &edges {
+        lines.push(format!("- [Tri thức] {src} {relation} {dst}"));
+        in_edge.insert(src.clone());
+        in_edge.insert(dst.clone());
+    }
+    for (node_id, score) in &ppr_nodes {
+        let Some(idx) = graph.get_node_index(node_id) else {
+            continue;
+        };
+        let label = graph.get_node_label(idx).unwrap_or(node_id);
+        let props = graph.get_node_properties(idx).unwrap_or("{}");
+        let has_props = props != "{}" && !props.is_empty();
+        if has_props {
+            lines.push(format!(
+                "- [Tri thức] {label}: {props} (kích hoạt: {score:.2})"
+            ));
+        } else if !in_edge.contains(label) {
+            lines.push(format!("- [Tri thức] {label} (kích hoạt: {score:.2})"));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("\n[HippoRAG Knowledge Graph]\n{}", lines.join("\n"))
+}
+
 pub async fn recall_context(state: &Arc<AppState>, query: &str) -> Option<String> {
     let scope = ConversationMemoryScope::new("local", "default")
         .expect("default memory scope must be valid");
@@ -205,40 +265,10 @@ pub async fn recall_context_scoped(
         }
 
         // 2. HippoRAG Knowledge Graph multi-hop retrieval
-        let mut graph_context = String::new();
-        {
+        let graph_context = {
             let graph = state.db.get_compiled_csr_graph();
-            let seeds = graph.find_seed_nodes(&query, 3);
-            if !seeds.is_empty() {
-                let seed_refs: Vec<(&str, f32)> =
-                    seeds.iter().map(|(id, w)| (id.as_str(), *w)).collect();
-                let ppr_nodes = graph.personalized_pagerank_readonly(&seed_refs, 3, 0.85, 3);
-                if !ppr_nodes.is_empty() {
-                    let mut lines = Vec::new();
-                    for (node_id, score) in ppr_nodes {
-                        if let Some(idx) = graph.get_node_index(&node_id) {
-                            let label = graph.get_node_label(idx).unwrap_or(&node_id);
-                            let props = graph.get_node_properties(idx).unwrap_or("{}");
-                            if props != "{}" && !props.is_empty() {
-                                lines.push(format!(
-                                    "- [Tri thức] {}: {} (kích hoạt: {:.2})",
-                                    label, props, score
-                                ));
-                            } else {
-                                lines.push(format!(
-                                    "- [Tri thức] {} (kích hoạt: {:.2})",
-                                    label, score
-                                ));
-                            }
-                        }
-                    }
-                    if !lines.is_empty() {
-                        graph_context =
-                            format!("\n[HippoRAG Knowledge Graph]\n{}", lines.join("\n"));
-                    }
-                }
-            }
-        }
+            graph_context_block(&graph, &query)
+        };
 
         if hits.is_empty() && graph_context.is_empty() {
             return None;
@@ -328,5 +358,59 @@ pub async fn persist_turn_scoped(
         .await
     {
         tracing::warn!("[RAG] DbActor persist_turn that bai: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graph_context_block;
+    use crate::db::csr_graph::CsrGraph;
+
+    const CAU_HOI_PHIEN_4: &str = "Trâm nên thử món đặc sản nào ở nơi Trâm làm việc?";
+
+    fn do_thi_ba_canh() -> CsrGraph {
+        let mut g = CsrGraph::new();
+        g.add_edge("Trâm", "Zeta Labs", "works_at", 1.0, true);
+        g.add_edge("Zeta Labs", "Đà Lạt", "located_in", 1.0, true);
+        g.add_edge("Bánh tráng nướng", "Đà Lạt", "part_of", 1.0, true);
+        g.compile_csr();
+        g
+    }
+
+    #[test]
+    fn cau_hoi_nhieu_buoc_dua_du_ba_thuc_the_vao_khoi_ky_uc() {
+        let block = graph_context_block(&do_thi_ba_canh(), CAU_HOI_PHIEN_4);
+        for entity in ["Zeta Labs", "Đà Lạt", "Bánh tráng nướng"] {
+            assert!(block.contains(entity), "thiếu {entity} trong:\n{block}");
+        }
+        // Quan hệ phải đi kèm để model nối được các bước.
+        assert!(block.contains("Trâm works_at Zeta Labs"), "{block}");
+        assert!(block.contains("Zeta Labs located_in Đà Lạt"), "{block}");
+        assert!(block.contains("Bánh tráng nướng part_of Đà Lạt"), "{block}");
+    }
+
+    #[test]
+    fn do_thi_chua_bien_dich_van_truy_hoi_du() {
+        let mut g = CsrGraph::new();
+        g.add_edge("Trâm", "Zeta Labs", "works_at", 1.0, true);
+        g.add_edge("Zeta Labs", "Đà Lạt", "located_in", 1.0, true);
+        g.add_edge("Bánh tráng nướng", "Đà Lạt", "part_of", 1.0, true);
+        assert!(g.is_dirty());
+        let block = graph_context_block(&g, CAU_HOI_PHIEN_4);
+        assert!(block.contains("Bánh tráng nướng part_of Đà Lạt"), "{block}");
+    }
+
+    #[test]
+    fn ten_go_dang_to_hop_van_khop_hat_giong() {
+        // "Trâm" ở dạng NFD (a + dấu mũ + dấu nặng... tách rời) vẫn phải khớp nút NFC.
+        let nfd = "Tra\u{0302}m";
+        let query = format!("{nfd} làm ở đâu?");
+        let block = graph_context_block(&do_thi_ba_canh(), &query);
+        assert!(block.contains("Zeta Labs"), "{block}");
+    }
+
+    #[test]
+    fn khong_khop_thuc_the_thi_khoi_rong() {
+        assert!(graph_context_block(&do_thi_ba_canh(), "Thời tiết hôm nay?").is_empty());
     }
 }

@@ -8,12 +8,22 @@
 use rusqlite::Connection;
 use std::collections::HashMap;
 
+/// Chuẩn hoá chuỗi để so khớp tên thực thể: NFC rồi chữ thường. Chuỗi tiếng Việt gõ
+/// dạng tổ hợp (NFD, "a" + dấu) và dạng dựng sẵn (NFC) trông giống nhau nhưng
+/// `contains` byte-wise sẽ không khớp.
+fn fold_for_match(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase()
+}
+
 /// An edge representation during dynamic graph editing.
 #[derive(Debug, Clone)]
 pub struct DynamicEdge {
     pub target: usize,
     pub relation: String,
     pub weight: f32,
+    /// `true` nếu đây là cạnh ngược tự thêm cho đồ thị hai chiều (không phải chiều gốc).
+    pub reverse: bool,
 }
 
 /// Compressed Sparse Row (CSR) Graph Cache in RAM.
@@ -43,6 +53,8 @@ pub struct CsrGraph {
     weights: Vec<f32>,
     /// CSR Relations for path explanation: length M.
     edge_relations: Vec<String>,
+    /// Cờ cạnh ngược song song với `edge_relations`: length M.
+    edge_reverse: Vec<bool>,
 
     /// Flag indicating whether CSR flat arrays need recompilation after graph mutations.
     dirty: bool,
@@ -69,6 +81,7 @@ impl CsrGraph {
             col_indices: Vec::new(),
             weights: Vec::new(),
             edge_relations: Vec::new(),
+            edge_reverse: Vec::new(),
             dirty: false,
         }
     }
@@ -114,7 +127,7 @@ impl CsrGraph {
 
     /// Adds or updates a node in the graph cache.
     pub fn add_node(&mut self, id: String, label: String, properties: String) -> usize {
-        let label_lower = label.to_lowercase();
+        let label_lower = fold_for_match(&label);
         if let Some(&idx) = self.node_to_idx.get(&id) {
             self.node_labels[idx] = label;
             if idx < self.node_labels_lower.len() {
@@ -124,7 +137,7 @@ impl CsrGraph {
             idx
         } else {
             let idx = self.idx_to_node.len();
-            let id_lower = id.to_lowercase();
+            let id_lower = fold_for_match(&id);
             self.node_to_idx.insert(id.clone(), idx);
             self.idx_to_node.push(id);
             self.node_labels.push(label);
@@ -157,27 +170,37 @@ impl CsrGraph {
         };
 
         // Add u -> v
-        self.add_or_update_adjacency(u, v, relation, weight);
+        self.add_or_update_adjacency(u, v, relation, weight, false);
 
         // Add v -> u if bidirectional
         if bidirectional {
-            self.add_or_update_adjacency(v, u, relation, weight);
+            self.add_or_update_adjacency(v, u, relation, weight, true);
         }
 
         self.dirty = true;
     }
 
-    fn add_or_update_adjacency(&mut self, u: usize, v: usize, relation: &str, weight: f32) {
+    fn add_or_update_adjacency(
+        &mut self,
+        u: usize,
+        v: usize,
+        relation: &str,
+        weight: f32,
+        reverse: bool,
+    ) {
         if let Some(existing) = self.adjacency[u]
             .iter_mut()
             .find(|e| e.target == v && e.relation == relation)
         {
             existing.weight = weight;
+            // Một cạnh gốc cùng chiều luôn thắng cạnh ngược tự thêm.
+            existing.reverse = existing.reverse && reverse;
         } else {
             self.adjacency[u].push(DynamicEdge {
                 target: v,
                 relation: relation.to_string(),
                 weight,
+                reverse,
             });
         }
     }
@@ -192,6 +215,7 @@ impl CsrGraph {
         let mut col_indices = Vec::with_capacity(total_edges);
         let mut weights = Vec::with_capacity(total_edges);
         let mut edge_relations = Vec::with_capacity(total_edges);
+        let mut edge_reverse = Vec::with_capacity(total_edges);
 
         let mut current_offset = 0;
         row_ptr.push(0);
@@ -212,6 +236,7 @@ impl CsrGraph {
             for edge in edges {
                 col_indices.push(edge.target);
                 edge_relations.push(edge.relation.clone());
+                edge_reverse.push(edge.reverse);
 
                 let norm_weight = if raw_sum > 0.0 {
                     edge.weight.max(0.0) / raw_sum
@@ -229,11 +254,12 @@ impl CsrGraph {
         self.col_indices = col_indices;
         self.weights = weights;
         self.edge_relations = edge_relations;
+        self.edge_reverse = edge_reverse;
         if self.node_ids_lower.len() != self.idx_to_node.len() {
-            self.node_ids_lower = self.idx_to_node.iter().map(|s| s.to_lowercase()).collect();
+            self.node_ids_lower = self.idx_to_node.iter().map(|s| fold_for_match(s)).collect();
         }
         if self.node_labels_lower.len() != self.node_labels.len() {
-            self.node_labels_lower = self.node_labels.iter().map(|s| s.to_lowercase()).collect();
+            self.node_labels_lower = self.node_labels.iter().map(|s| fold_for_match(s)).collect();
         }
         self.dirty = false;
     }
@@ -255,6 +281,7 @@ impl CsrGraph {
             col_indices: self.col_indices.clone(),
             weights: self.weights.clone(),
             edge_relations: self.edge_relations.clone(),
+            edge_reverse: self.edge_reverse.clone(),
             dirty: false,
         }
     }
@@ -518,9 +545,47 @@ impl CsrGraph {
             .collect()
     }
 
+    /// Liệt kê các cạnh gốc (đúng chiều đã lưu, không kèm cạnh ngược tự thêm) mà cả hai
+    /// đầu đều nằm trong `node_ids`. Trả `(nhãn nguồn, quan hệ, nhãn đích)`, thứ tự theo
+    /// thứ tự `node_ids` rồi thứ tự cạnh — ổn định giữa các lần gọi.
+    pub fn edges_among(&self, node_ids: &[String]) -> Vec<(String, String, String)> {
+        let members: Vec<usize> = node_ids
+            .iter()
+            .filter_map(|id| self.node_to_idx.get(id).copied())
+            .collect();
+        let member_set: std::collections::HashSet<usize> = members.iter().copied().collect();
+        let mut out = Vec::new();
+        for &u in &members {
+            if !self.dirty {
+                let (start, end) = (self.row_ptr[u], self.row_ptr[u + 1]);
+                for e in start..end {
+                    let v = self.col_indices[e];
+                    if !self.edge_reverse[e] && member_set.contains(&v) {
+                        out.push((
+                            self.node_labels[u].clone(),
+                            self.edge_relations[e].clone(),
+                            self.node_labels[v].clone(),
+                        ));
+                    }
+                }
+            } else {
+                for edge in &self.adjacency[u] {
+                    if !edge.reverse && member_set.contains(&edge.target) {
+                        out.push((
+                            self.node_labels[u].clone(),
+                            edge.relation.clone(),
+                            self.node_labels[edge.target].clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Finds seed nodes in the graph that match words or phrases from the query text.
     pub fn find_seed_nodes(&self, query: &str, max_seeds: usize) -> Vec<(String, f32)> {
-        let query_lower = query.to_lowercase();
+        let query_lower = fold_for_match(query);
         let mut matched = Vec::new();
 
         for (idx, id) in self.idx_to_node.iter().enumerate() {

@@ -352,6 +352,32 @@ mod tests {
     }
 
     #[test]
+    fn luot_tro_ly_khong_sinh_thuc_the_l3() {
+        let pool = DatabasePool::new_in_memory().expect("in-memory db");
+        let conn = pool.writer.get().expect("writer");
+        persist_conversation_event_vector(
+            &conn,
+            &test_crypto(),
+            "turn_assistant_only",
+            "Người dùng: Trâm làm việc ở đâu nhỉ?\n\
+             LIVA: Tôi không có thông tin về người tên Trâm làm việc tại Zeta Labs",
+            &vec![0.2; MEMORY_VECTOR_DIM],
+            "memory_owner:local",
+            "conversation:default",
+        )
+        .expect("seed event");
+
+        let result = super::process_pending_batch(&conn, &test_crypto(), "projection-worker", 10)
+            .expect("consume");
+        assert_eq!(result.consolidated, 1);
+        assert_eq!(result.l3_triples_extracted, 0);
+        let nodes: i64 = conn
+            .query_row("SELECT count(*) FROM l3_nodes", [], |r| r.get(0))
+            .expect("count nodes");
+        assert_eq!(nodes, 0, "lời trợ lý không được sinh thực thể");
+    }
+
+    #[test]
     fn projection_thieu_retry_ba_lan_roi_vao_dlq_mot_lan() {
         let pool = DatabasePool::new_in_memory().expect("in-memory db");
         let conn = pool.writer.get().expect("writer");

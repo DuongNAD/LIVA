@@ -32,7 +32,7 @@ fn test_end_to_end_semantic_consolidation_populates_l3_nodes_and_edges() {
             source_event_ids, created_at
          ) VALUES (
             'turn_1', 'conversation_turn',
-            'User: Alice là bạn của Bob.\nAssistant: Đúng vậy, Bob làm việc tại Google.',
+            'User: Alice là bạn của Bob. Bob làm việc tại Google.\nAssistant: Đúng vậy, tôi đã ghi nhớ.',
             'memory_owner:local', 'conversation:default',
             '[\"turn_1\"]', 1000
          )",
@@ -59,7 +59,7 @@ fn test_end_to_end_semantic_consolidation_populates_l3_nodes_and_edges() {
             source_event_ids, created_at
          ) VALUES (
             'turn_2', 'conversation_turn',
-            'User: Paris là thủ đô của nước Pháp.\nAssistant: Và Tháp Eiffel nằm ở Paris.',
+            'User: Paris là thủ đô của nước Pháp. Tháp Eiffel nằm ở Paris.\nAssistant: Đã ghi nhớ.',
             'memory_owner:local', 'conversation:default',
             '[\"turn_2\"]', 2000
          )",
@@ -211,7 +211,7 @@ async fn test_async_consolidation_updates_in_memory_csr_cache() {
                 source_event_ids, created_at
              ) VALUES (
                 'event_async_1', 'conversation_turn',
-                'User: Paris là thủ đô của nước Pháp.\nAssistant: Đúng, và Tháp Eiffel nằm ở Paris.',
+                'User: Paris là thủ đô của nước Pháp. Tháp Eiffel nằm ở Paris.\nAssistant: Đúng vậy.',
                 'memory_owner:local', 'conversation:default',
                 '[\"event_async_1\"]', 1000
              )",
@@ -274,7 +274,7 @@ async fn test_encrypted_conversation_turn_consolidation_populates_l3_graph() {
             &conn,
             &crypto,
             "turn_crypto_1",
-            "User: Satoshi Nakamoto là tác giả của Bitcoin.\nAssistant: Đúng, và Bitcoin là tiền mã hóa.",
+            "User: Satoshi Nakamoto là tác giả của Bitcoin. Bitcoin là tiền mã hóa.\nAssistant: Đúng vậy.",
             &vec![0.1f32; MEMORY_VECTOR_DIM],
             "memory_owner:local",
             "conversation:default",

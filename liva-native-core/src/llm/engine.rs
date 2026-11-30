@@ -284,6 +284,36 @@ pub struct CompletionOutput {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub stop_reason: StopReason,
+    /// Số token đầu prompt được dùng lại từ KV cache (`common_len` sau khi kẹp).
+    pub reused_prefix_tokens: usize,
+    /// Thời gian prefill phần đuôi (ms), đo bằng `Instant` quanh `decode`;
+    /// `None` khi đường sinh không có bước prefill riêng (vision).
+    pub prefill_ms: Option<u64>,
+}
+
+/// Độ dài tiền tố chung của hai dãy token.
+fn common_prefix_len<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Số token KV được dùng lại: tiền tố chung, kẹp `len - 1` để luôn còn ít nhất
+/// một token prefill (logits của token cuối phải được tính mới từ chính prompt này;
+/// nếu không, `sample(-1)` đọc logits còn sót của lượt trước).
+fn reusable_prefix_len<T: PartialEq>(last: &[T], prompt: &[T]) -> usize {
+    common_prefix_len(last, prompt).min(prompt.len().saturating_sub(1))
+}
+
+/// Một dòng log mỗi lượt sinh, có trường tên để `grep`.
+fn log_llm_turn(o: &CompletionOutput) {
+    tracing::info!(
+        prompt_tokens = o.prompt_tokens,
+        reused_prefix_tokens = o.reused_prefix_tokens,
+        prefill_tokens = o.prompt_tokens.saturating_sub(o.reused_prefix_tokens),
+        prefill_ms = ?o.prefill_ms,
+        completion_tokens = o.completion_tokens,
+        stop_reason = ?o.stop_reason,
+        "llm turn"
+    );
 }
 
 /// Tham số nạp model dùng cho tráo/đường lui.
@@ -631,6 +661,30 @@ pub fn prune_kv_cache(
 }
 
 impl LlamaRouterManager {
+    /// Tìm tiền tố chung giữa `last_tokens` và prompt mới, xoá KV phía sau,
+    /// cắt `last_tokens`, kẹp `warm_up_token_count`; trả `common_len`.
+    /// Nhận từng trường (không `&mut self`) vì caller đang mượn `self.engine`.
+    fn reuse_kv_prefix(
+        context: &mut LlamaContext<'static>,
+        last_tokens: &mut Vec<LlamaToken>,
+        warm_up_token_count: &mut usize,
+        prompt_tokens: &[LlamaToken],
+    ) -> usize {
+        let common_len = reusable_prefix_len(last_tokens, prompt_tokens);
+        if common_len > 0 {
+            if common_len < last_tokens.len() {
+                let _ = context.clear_kv_cache_seq(Some(0), Some(common_len as u32), None);
+                last_tokens.truncate(common_len);
+            }
+        } else {
+            context.clear_kv_cache();
+            last_tokens.clear();
+        }
+        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
+        *warm_up_token_count = (*warm_up_token_count).min(common_len);
+        common_len
+    }
+
     pub fn new(n_ctx: usize, n_gpu_layers: u32) -> Result<Self, String> {
         let _ = get_backend()?;
         Ok(Self {
@@ -1297,39 +1351,15 @@ impl LlamaRouterManager {
 
         check_prompt_fits(prompt_tokens_len, self.n_ctx)?;
 
-        // 1. Tìm tiền tố chung với `self.last_tokens` để tái sử dụng KV cache
-        //    (đặc biệt hiệu quả khi nhiều quyết định cùng chia sẻ lượt `State:`).
-        let mut common_len = 0;
-        for (i, (&t1, &t2)) in self
-            .last_tokens
-            .iter()
-            .zip(prompt_tokens.iter())
-            .enumerate()
-        {
-            if t1 == t2 {
-                common_len = i + 1;
-            } else {
-                break;
-            }
-        }
-        // Luôn decode ít nhất token cuối cùng để hàng logits cuối luôn được tính mới.
-        common_len = common_len.min(prompt_tokens_len.saturating_sub(1));
-
-        // 2. Xoá phần đuôi KV cache lệch khỏi tiền tố chung
-        if common_len > 0 {
-            if common_len < self.last_tokens.len() {
-                let _ = engine
-                    .context
-                    .clear_kv_cache_seq(Some(0), Some(common_len as u32), None);
-                self.last_tokens.truncate(common_len);
-            }
-        } else {
-            engine.context.clear_kv_cache();
-            self.last_tokens.clear();
-        }
-
-        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
-        self.warm_up_token_count = self.warm_up_token_count.min(common_len);
+        // 1+2. Tìm tiền tố chung với `self.last_tokens` để tái sử dụng KV cache
+        //    (đặc biệt hiệu quả khi nhiều quyết định cùng chia sẻ lượt `State:`),
+        //    cắt KV lệch và kẹp warm-up — xem `reuse_kv_prefix`.
+        let common_len = Self::reuse_kv_prefix(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &mut self.warm_up_token_count,
+            &prompt_tokens,
+        );
 
         let n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
@@ -1468,46 +1498,22 @@ impl LlamaRouterManager {
         // kể cả những chỗ quên cắt lịch sử.
         check_prompt_fits(prompt_tokens_len, self.n_ctx)?;
 
-        // 1. Find common prefix with last processed tokens
-        let mut common_len = 0;
-        for (i, (&t1, &t2)) in self
-            .last_tokens
-            .iter()
-            .zip(prompt_tokens.iter())
-            .enumerate()
-        {
-            if t1 == t2 {
-                common_len = i + 1;
-            } else {
-                break;
-            }
-        }
-        // Luôn decode lại ít nhất token cuối của prompt: token đầu tiên phải được
-        // sample từ logits của CHÍNH prompt này. Khi prompt mới trùng trọn một tiền
-        // tố của lượt trước (gửi lại đúng một request), phần đuôi rỗng, không decode
-        // nào chạy, và `sample(-1)` đọc logits còn sót của token cuối lượt trước.
-        common_len = common_len.min(prompt_tokens.len().saturating_sub(1));
-
-        // 2. Clear KV cache after common prefix
-        if common_len > 0 {
-            if common_len < self.last_tokens.len() {
-                let _ = engine
-                    .context
-                    .clear_kv_cache_seq(Some(0), Some(common_len as u32), None);
-                self.last_tokens.truncate(common_len);
-            }
-        } else {
-            engine.context.clear_kv_cache();
-            self.last_tokens.clear();
-        }
-
-        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
-        self.warm_up_token_count = self.warm_up_token_count.min(common_len);
+        // 1+2. Tìm tiền tố chung với token lượt trước, cắt KV phía sau, kẹp warm-up.
+        let common_len = Self::reuse_kv_prefix(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &mut self.warm_up_token_count,
+            &prompt_tokens,
+        );
 
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
         // 3. Prefill tail tokens
+        // `prefill_ms` đo bằng `Instant` quanh `decode` prefill (không dùng
+        // `timings()`: bộ đếm đó cộng dồn cả decode từng token và phải reset
+        // thủ công, dễ lẫn giữa các lượt). `decode` đồng bộ nên số đo là thật.
+        let prefill_started = std::time::Instant::now();
         if !tail_tokens.is_empty() {
             let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tail_tokens.len(), 1);
             for (i, token) in tail_tokens.iter().enumerate() {
@@ -1523,6 +1529,7 @@ impl LlamaRouterManager {
                 .map_err(|e| format!("Decode failed: {:?}", e))?;
             n_past += tail_tokens.len() as i32;
         }
+        let prefill_ms = Some(prefill_started.elapsed().as_millis() as u64);
 
         self.last_tokens = prompt_tokens;
 
@@ -1660,12 +1667,16 @@ impl LlamaRouterManager {
             let _ = token_callback(&tail);
         }
 
-        Ok(CompletionOutput {
+        let output = CompletionOutput {
             text: response_text,
             prompt_tokens: prompt_tokens_len,
             completion_tokens: completion_tokens_count,
             stop_reason,
-        })
+            reused_prefix_tokens: common_len,
+            prefill_ms,
+        };
+        log_llm_turn(&output);
+        Ok(output)
     }
 
     /// Generate one assistant response using real-time Dual-Channel Chain-of-Thought (CoT) streaming.
@@ -1710,41 +1721,18 @@ impl LlamaRouterManager {
         check_prompt_fits(prompt_tokens_len, self.n_ctx)?;
 
         // 1. Find common prefix with last processed tokens
-        let mut common_len = 0;
-        for (i, (&t1, &t2)) in self
-            .last_tokens
-            .iter()
-            .zip(prompt_tokens.iter())
-            .enumerate()
-        {
-            if t1 == t2 {
-                common_len = i + 1;
-            } else {
-                break;
-            }
-        }
-        common_len = common_len.min(prompt_tokens.len().saturating_sub(1));
-
-        // 2. Clear KV cache after common prefix
-        if common_len > 0 {
-            if common_len < self.last_tokens.len() {
-                let _ = engine
-                    .context
-                    .clear_kv_cache_seq(Some(0), Some(common_len as u32), None);
-                self.last_tokens.truncate(common_len);
-            }
-        } else {
-            engine.context.clear_kv_cache();
-            self.last_tokens.clear();
-        }
-
-        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
-        self.warm_up_token_count = self.warm_up_token_count.min(common_len);
+        let common_len = Self::reuse_kv_prefix(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &mut self.warm_up_token_count,
+            &prompt_tokens,
+        );
 
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
-        // 3. Prefill tail tokens
+        // 3. Prefill tail tokens (đo `prefill_ms` bằng `Instant`, như bản thường)
+        let prefill_started = std::time::Instant::now();
         if !tail_tokens.is_empty() {
             let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tail_tokens.len(), 1);
             for (i, token) in tail_tokens.iter().enumerate() {
@@ -1760,6 +1748,7 @@ impl LlamaRouterManager {
                 .map_err(|e| format!("Decode failed: {:?}", e))?;
             n_past += tail_tokens.len() as i32;
         }
+        let prefill_ms = Some(prefill_started.elapsed().as_millis() as u64);
 
         self.last_tokens = prompt_tokens;
 
@@ -1891,12 +1880,16 @@ impl LlamaRouterManager {
             }
         }
 
-        Ok(CompletionOutput {
+        let output = CompletionOutput {
             text: response_text,
             prompt_tokens: prompt_tokens_len,
             completion_tokens: completion_tokens_count,
             stop_reason,
-        })
+            reused_prefix_tokens: common_len,
+            prefill_ms,
+        };
+        log_llm_turn(&output);
+        Ok(output)
     }
 
     /// Answer a question about an image using the multimodal (vision) path of a
@@ -2126,11 +2119,15 @@ impl LlamaRouterManager {
             let _ = token_callback(&tail);
         }
 
+        // Đường vision (mtmd) không dùng tiền tố KV của `last_tokens` và không
+        // tách prefill riêng, nên không có số đo.
         Ok(CompletionOutput {
             text,
             prompt_tokens,
             completion_tokens,
             stop_reason: StopReason::EndOfTurn,
+            reused_prefix_tokens: 0,
+            prefill_ms: None,
         })
     }
 }
@@ -2139,6 +2136,24 @@ impl LlamaRouterManager {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn reusable_prefix_len_cases() {
+        let t = |v: &[i32]| v.iter().map(|&x| x as u32).collect::<Vec<_>>();
+        assert_eq!(reusable_prefix_len::<u32>(&[], &[]), 0);
+        assert_eq!(reusable_prefix_len(&[], &t(&[1, 2])), 0);
+        assert_eq!(reusable_prefix_len(&t(&[1, 2]), &[]), 0);
+        // Trùng hết: kẹp còn len - 1.
+        assert_eq!(reusable_prefix_len(&t(&[1, 2, 3]), &t(&[1, 2, 3])), 2);
+        // Khác từ token đầu.
+        assert_eq!(reusable_prefix_len(&t(&[9, 2, 3]), &t(&[1, 2, 3])), 0);
+        // Prompt ngắn hơn last_tokens, là tiền tố của nó.
+        assert_eq!(reusable_prefix_len(&t(&[1, 2, 3, 4]), &t(&[1, 2])), 1);
+        // Prompt dài hơn, chia sẻ tiền tố.
+        assert_eq!(reusable_prefix_len(&t(&[1, 2]), &t(&[1, 2, 5, 6])), 2);
+        // Lệch giữa chừng.
+        assert_eq!(reusable_prefix_len(&t(&[1, 2, 7]), &t(&[1, 2, 3])), 2);
+    }
 
     fn fake_params() -> SwapLoadParams {
         params(128)

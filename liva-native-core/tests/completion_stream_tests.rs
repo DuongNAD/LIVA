@@ -6,6 +6,8 @@ fn completion() -> CompletionOutput {
         prompt_tokens: 10,
         completion_tokens: 1,
         stop_reason: StopReason::EndOfTurn,
+        reused_prefix_tokens: 0,
+        prefill_ms: None,
     }
 }
 

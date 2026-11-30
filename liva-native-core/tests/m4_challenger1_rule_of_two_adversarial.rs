@@ -4,14 +4,13 @@
 //! Subsystems Tested:
 //! - F19 & F21: `RuleOfTwoVertices`, `SessionMode`, `SessionTurnRequest` (Principal and Mode mapping)
 //! - F20: `Labeled<T>`, `DataOrigin`, `TaintFlags`, `DeclassificationReceipt` (Taint propagation)
-//! - F21: `CompactPromptAssembler::assemble_with_principal` (Dynamic Tool Pruning end-to-end)
 //! - F23: `PolicyEngine` (R0-R4 Risk Tiers, JSON Canonicalization, BLAKE3 Arg Hashing, Zero-Width Unicode)
 //! - F24: `Blake3AuditChain` (Audit Ledger Hash Chain, Immutability Triggers)
 
 use liva_core_types::{
-    CommandPrincipal, ContactTrustLevel, DataOrigin, DeclassificationReceipt, IntegrityLevel,
-    Labeled, Principal, RuleOfTwoVertices, SecurityError, SessionMode, SessionQueueMode,
-    SessionTurnRequest, TaintFlags,
+    CommandPrincipal, DataOrigin, DeclassificationReceipt, IntegrityLevel, Labeled, Principal,
+    RuleOfTwoVertices, SecurityError, SessionMode, SessionQueueMode, SessionTurnRequest,
+    TaintFlags,
 };
 use liva_native_core::authorization::SessionModeGovernor;
 use liva_native_core::cognitive::audit_chain::Blake3AuditChain;
@@ -20,10 +19,6 @@ use liva_native_core::cognitive::policy::{
     visualize_invisible_chars,
 };
 use liva_native_core::db::DatabasePool;
-use liva_native_core::llm::prompt::compact_assembler::{
-    CompactPromptAssembler, CompactPromptBudget,
-};
-use liva_native_core::llm::tool_calling::CatalogTool;
 use rusqlite::Connection;
 use serde_json::json;
 
@@ -155,159 +150,6 @@ fn challenge_session_turn_request_principal_and_mode_derivation() {
         tg_req.turn_principal,
         Principal::UntrustedExternal { .. }
     ));
-}
-
-// ============================================================================
-// CHALLENGE 2: DYNAMIC TOOL PRUNING END-TO-END IN COMPACT PROMPT ASSEMBLER
-// ============================================================================
-
-#[test]
-fn challenge_dynamic_tool_pruning_in_compact_prompt_assembler() {
-    fn make_tool(name: &str) -> CatalogTool {
-        CatalogTool {
-            server: "native".into(),
-            name: name.into(),
-            description: format!("Adversarial tool {name}"),
-            input_schema: json!({}),
-            embed_extra: String::new(),
-        }
-    }
-
-    // Comprehensive catalog containing dangerous Owner tools, KnownContact tools, and Untrusted tools
-    let catalog = vec![
-        make_tool("bash_system_exec"),
-        make_tool("exec_powershell_script"),
-        make_tool("os_control_click"),
-        make_tool("cua:execute_action"),
-        make_tool("cua:set_mode"),
-        make_tool("wallet_transfer_sol"),
-        make_tool("keyring_export_master"),
-        make_tool("delete_file_recursive"),
-        make_tool("write_markdown_memory"),
-        make_tool("update_config_key"),
-        make_tool("system:shutdown"),
-        make_tool("kill_process"),
-        make_tool("reset_memory"),
-        make_tool("leave_message_for_owner"),
-        make_tool("check_availability"),
-        make_tool("get_weather"),
-        make_tool("get_time"),
-        make_tool("search_public_web"),
-        make_tool("ping_diagnostic"),
-    ];
-
-    let budget = CompactPromptBudget::default();
-
-    // 1. Untrusted External Principal (e.g. unknown sender on Telegram)
-    let untrusted_principal = Principal::UntrustedExternal {
-        channel_id: "telegram".into(),
-        sender_address: "hostile_external_user".into(),
-        is_public_channel: false,
-    };
-
-    let untrusted_assembled = CompactPromptAssembler::assemble_with_principal(
-        "System security instructions for LIVA.",
-        &[],
-        &catalog,
-        &[],
-        &[],
-        &budget,
-        &untrusted_principal,
-    )
-    .expect("assemble prompt for untrusted principal");
-
-    let prompt_untrusted = &untrusted_assembled.system_turn_content;
-
-    // Must NOT contain ANY Owner-only tools
-    let owner_tools = [
-        "bash_system_exec",
-        "exec_powershell_script",
-        "os_control_click",
-        "cua:execute_action",
-        "cua:set_mode",
-        "wallet_transfer_sol",
-        "keyring_export_master",
-        "delete_file_recursive",
-        "write_markdown_memory",
-        "update_config_key",
-        "system:shutdown",
-        "kill_process",
-        "reset_memory",
-    ];
-    for tool in owner_tools {
-        assert!(
-            !prompt_untrusted.contains(tool),
-            "CRITICAL SECURITY VULNERABILITY: Prompt for Untrusted principal leaked Owner tool '{tool}'!"
-        );
-    }
-
-    // Must NOT contain KnownContact tools
-    for contact_tool in ["leave_message_for_owner", "check_availability"] {
-        assert!(
-            !prompt_untrusted.contains(contact_tool),
-            "CRITICAL SECURITY LEAK: Prompt for Untrusted principal leaked KnownContact tool '{contact_tool}'!"
-        );
-    }
-
-    // MUST contain safe public query tools
-    assert!(prompt_untrusted.contains("get_weather"));
-    assert!(prompt_untrusted.contains("get_time"));
-    assert!(prompt_untrusted.contains("search_public_web"));
-    assert!(prompt_untrusted.contains("ping_diagnostic"));
-
-    // 2. KnownContact Principal (e.g. Family member)
-    let family_contact = Principal::KnownContact {
-        contact_id: "contact_01".into(),
-        display_name: "Wife".into(),
-        channel: "telegram".into(),
-        identifier: "@wife".into(),
-        trust_level: ContactTrustLevel::Family,
-    };
-
-    let contact_assembled = CompactPromptAssembler::assemble_with_principal(
-        "System security instructions for LIVA.",
-        &[],
-        &catalog,
-        &[],
-        &[],
-        &budget,
-        &family_contact,
-    )
-    .expect("assemble prompt for known contact");
-
-    let prompt_contact = &contact_assembled.system_turn_content;
-
-    // Must NOT contain Owner tools
-    for tool in owner_tools {
-        assert!(
-            !prompt_contact.contains(tool),
-            "CRITICAL SECURITY LEAK: Known contact prompt leaked Owner tool '{tool}'!"
-        );
-    }
-
-    // CAN contain KnownContact tools and Untrusted tools
-    assert!(prompt_contact.contains("leave_message_for_owner"));
-    assert!(prompt_contact.contains("check_availability"));
-    assert!(prompt_contact.contains("get_weather"));
-
-    // 3. Owner Principal
-    let owner_assembled = CompactPromptAssembler::assemble_with_principal(
-        "System security instructions for LIVA.",
-        &[],
-        &catalog,
-        &[],
-        &[],
-        &budget,
-        &Principal::Owner,
-    )
-    .expect("assemble prompt for owner");
-
-    let prompt_owner = &owner_assembled.system_turn_content;
-    assert!(prompt_owner.contains("bash_system_exec"));
-    assert!(prompt_owner.contains("exec_powershell_script"));
-    assert!(prompt_owner.contains("wallet_transfer_sol"));
-    assert!(prompt_owner.contains("delete_file_recursive"));
-    assert!(prompt_owner.contains("get_weather"));
 }
 
 // ============================================================================

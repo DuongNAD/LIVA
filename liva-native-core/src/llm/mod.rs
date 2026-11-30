@@ -30,10 +30,8 @@ pub use output_filter::{
 };
 pub use prompt::persona;
 pub use prompt::{
-    AssembledCompactPrompt, ChatMessage, CompactPromptAssembler, CompactPromptBudget,
-    DynamicPromptAssembler, MemoryFactEntry, PromptAssemblyError, PromptBudget, PromptSlice,
-    SkillDefinition, SkillIndexEntry, SlicePriority, compile_gemma_prompt, compile_prompt,
-    estimate_tokens,
+    ChatMessage, DynamicPromptAssembler, PromptAssemblyError, PromptBudget, PromptSlice,
+    SkillDefinition, SlicePriority, compile_gemma_prompt, compile_prompt,
 };
 pub use sampler::{create_greedy_sampler, create_sampler};
 pub use scoped_tool_registry::{

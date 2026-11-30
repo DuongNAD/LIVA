@@ -3,6 +3,7 @@ pub mod bitemporal;
 pub mod csr_graph;
 mod deletion;
 pub mod fts_vietnamese;
+pub mod turn_ledger;
 
 pub use crate::cognitive::audit_chain::{AuditBlock, Blake3AuditChain};
 pub use deletion::{
@@ -625,7 +626,7 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1038,6 +1039,29 @@ const MIGRATIONS: &[(i64, &str)] = &[
          BEGIN
              SELECT RAISE(ABORT, 'Audit log is strictly append-only: DELETE operations are prohibited');
          END;",
+    ),
+    // Sổ sự kiện theo lượt: mở lúc bắt đầu, đóng lúc kết thúc; lượt mở dở được
+    // sửa thành 'interrupted' lúc khởi động (boot.rs). Không đổi turn_telemetry.
+    (
+        13,
+        "CREATE TABLE IF NOT EXISTS turn_ledger (
+             turn_id TEXT PRIMARY KEY,
+             entry_path TEXT NOT NULL,
+             started_at INTEGER NOT NULL,
+             ended_at INTEGER,
+             outcome TEXT CHECK (outcome IS NULL OR outcome IN
+                 ('completed','aborted','error','max_tokens','interrupted')),
+             model_id TEXT,
+             prompt_tokens INTEGER,
+             reused_prefix_tokens INTEGER,
+             completion_tokens INTEGER,
+             dropped_slices TEXT,
+             partial_reply TEXT,
+             err_kind TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_turn_ledger_started ON turn_ledger(started_at);
+         CREATE INDEX IF NOT EXISTS idx_turn_ledger_open ON turn_ledger(started_at)
+             WHERE ended_at IS NULL;",
     ),
 ];
 

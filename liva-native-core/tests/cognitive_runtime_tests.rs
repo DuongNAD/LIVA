@@ -383,7 +383,6 @@ fn test_schema_version_and_tables_verification() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("query user_version");
     assert_eq!(version, db::SCHEMA_VERSION);
-    assert_eq!(version, 12);
 
     // Verify tables exist
     let count_idemp: i64 = conn
@@ -421,4 +420,13 @@ fn test_schema_version_and_tables_verification() {
         )
         .expect("check facts_history table");
     assert_eq!(count_history, 1);
+
+    let count_ledger: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_ledger'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("check turn_ledger table");
+    assert_eq!(count_ledger, 1);
 }

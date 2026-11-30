@@ -233,6 +233,19 @@ pub fn build_app_state() -> Result<Boot, BootError> {
         db::DatabasePool::new(&db_path).map_err(BootError::db)?
     };
 
+    // Đóng các lượt mở dở từ lần chạy trước (tiến trình chết giữa lượt). Chỉ làm
+    // ở đây, KHÔNG trong Database::new: công cụ khác mở cùng file DB lúc app
+    // chạy sẽ đóng nhầm lượt đang chạy thật. Lỗi không được làm hỏng khởi động.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    match db.with_writer(move |conn| db::turn_ledger::repair_open_turns(conn, now_ms)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("turn_ledger: đã đóng {n} lượt mở dở từ lần chạy trước"),
+        Err(e) => tracing::warn!("turn_ledger: không sửa được lượt mở dở: {e}"),
+    }
+
     // BỎ KHOÁ MẶC ĐỊNH: khoá thật từ env → khoá thiết bị DPAPI (sinh mới nếu
     // chưa có), rồi rekey facts về nó để cứu dữ liệu đang mã bằng khoá cũ.
     let boot_crypto = crate::resolve_and_rekey(&db, std::path::Path::new(&db_path), in_memory)

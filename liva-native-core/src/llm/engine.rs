@@ -1395,6 +1395,53 @@ impl LlamaRouterManager {
             .map_err(|e| format!("StringToTokenError: {:?}", e))?;
         check_prompt_fits(tokens.len(), self.n_ctx)?;
 
+        // N16: thử nạp KV persona từ đĩa trước khi prefill.
+        let cache_key = if super::kv_cache_file::enabled() {
+            super::kv_cache_file::key_for_model(&self.current_model_path, &tokens, self.n_ctx)
+                .map(|k| k.digest())
+        } else {
+            None
+        };
+        let cache_dir = super::kv_cache_file::cache_dir();
+        if let Some(key) = &cache_key {
+            let path = super::kv_cache_file::cache_path_in(&cache_dir, key);
+            if path.is_file() {
+                engine.context.clear_kv_cache();
+                self.last_tokens.clear();
+                self.warm_up_token_count = 0;
+                let loaded = engine
+                    .context
+                    .state_seq_load_file(&path, 0, tokens.len())
+                    .map(|(t, _)| t);
+                let decision = match &loaded {
+                    Ok(t) => super::kv_cache_file::decide_loaded(&tokens, t),
+                    Err(_) => super::kv_cache_file::LoadDecision::Discard,
+                };
+                match decision {
+                    super::kv_cache_file::LoadDecision::Use(n) => {
+                        tracing::info!("KV persona: nạp {n} token từ file {path:?}");
+                        self.last_tokens = tokens;
+                        self.warm_up_token_count = n;
+                        return Ok(n);
+                    }
+                    super::kv_cache_file::LoadDecision::Discard => {
+                        match &loaded {
+                            Ok(_) => tracing::warn!(
+                                "KV persona: dãy token trong file không trùng tiền tố persona, bỏ file {path:?}"
+                            ),
+                            Err(e) => tracing::warn!(
+                                "KV persona: không nạp được file {path:?}: {e}; bỏ file"
+                            ),
+                        }
+                        if let Err(e) = std::fs::remove_file(&path) {
+                            tracing::warn!("KV persona: không xoá được file {path:?}: {e}");
+                        }
+                        engine.context.clear_kv_cache();
+                    }
+                }
+            }
+        }
+
         engine.context.clear_kv_cache();
         self.last_tokens.clear();
         self.warm_up_token_count = 0;
@@ -1407,6 +1454,32 @@ impl LlamaRouterManager {
         )?;
         self.last_tokens = tokens;
         self.warm_up_token_count = self.last_tokens.len();
+
+        // N16: lưu KV vừa prefill; lỗi chỉ cảnh báo.
+        if let Some(key) = &cache_key {
+            let path = super::kv_cache_file::cache_path_in(&cache_dir, key);
+            let tmp = super::kv_cache_file::temp_path_in(&cache_dir, key);
+            let saved = std::fs::create_dir_all(&cache_dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    engine
+                        .context
+                        .state_seq_save_file(&tmp, 0, &self.last_tokens)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|bytes| {
+                    std::fs::rename(&tmp, &path)
+                        .map(|()| bytes)
+                        .map_err(|e| e.to_string())
+                });
+            match saved {
+                Ok(bytes) => tracing::info!("KV persona: đã lưu {bytes} byte vào {path:?}"),
+                Err(e) => {
+                    tracing::warn!("KV persona: không lưu được file {path:?}: {e}");
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
         Ok(self.last_tokens.len())
     }
 

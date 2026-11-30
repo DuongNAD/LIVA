@@ -4,6 +4,7 @@ pub mod embedder;
 pub mod embedding;
 pub mod engine;
 pub mod expert_governor;
+pub mod kv_cache_file;
 pub mod output_filter;
 pub mod prompt;
 pub mod sampler;

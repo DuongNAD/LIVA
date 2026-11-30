@@ -446,8 +446,13 @@ pub fn prefill_tail_with(
                 .map_err(|e| format!("Failed to add token: {:?}", e))?;
         }
         if let Err(e) = context.decode(&mut batch) {
-            let _ = context.clear_kv_cache_seq(Some(0), Some(range.start as u32), None);
-            last_tokens.truncate(range.start);
+            if context.clear_kv_cache_seq(Some(0), Some(range.start as u32), None) == Ok(true) {
+                last_tokens.truncate(range.start);
+            } else {
+                // R4-4: không cắt được → xoá hết để `last_tokens` khớp KV thật.
+                context.clear_kv_cache();
+                last_tokens.clear();
+            }
             return Err(format!("{decode_err}: {:?}", e));
         }
         last_tokens.extend_from_slice(chunk);
@@ -999,6 +1004,44 @@ impl<'a> CompletionStream<'a> {
     }
 }
 
+/// R4-4: Lõi thuần của `reuse_kv_prefix`. `kv(Some(p))` cắt KV chuỗi 0 từ vị trí `p`
+/// và trả `true` nếu cắt được; `kv(None)` xoá toàn bộ KV chuỗi 0. Model có bộ nhớ không
+/// cắt được giữa chừng (lai attention + hồi quy) trả `false` → xoá hết, `last_tokens`
+/// rỗng, `warm_up_token_count = 0`, trả 0 (prefill lại toàn bộ): không bao giờ để
+/// `last_tokens` khác KV thật.
+fn reuse_prefix_with<T: PartialEq>(
+    last_tokens: &mut Vec<T>,
+    warm_up_token_count: &mut usize,
+    prompt_tokens: &[T],
+    kv: &mut dyn FnMut(Option<usize>) -> bool,
+) -> usize {
+    let mut common_len = reusable_prefix_len(last_tokens, prompt_tokens);
+    if common_len > 0 {
+        if common_len < last_tokens.len() {
+            if kv(Some(common_len)) {
+                last_tokens.truncate(common_len);
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "reuse_kv_prefix: bộ nhớ model không cắt được giữa chừng, \
+                         xoá toàn bộ KV và prefill lại từ đầu"
+                    );
+                });
+                kv(None);
+                last_tokens.clear();
+                common_len = 0;
+            }
+        }
+    } else {
+        kv(None);
+        last_tokens.clear();
+    }
+    // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
+    *warm_up_token_count = (*warm_up_token_count).min(common_len);
+    common_len
+}
+
 pub fn prune_kv_cache(
     context: &mut LlamaContext,
     n_past: &mut i32,
@@ -1031,7 +1074,13 @@ pub fn prune_kv_cache(
     };
 
     // Discard sequence entries
-    let _ = context.clear_kv_cache_seq(Some(0), Some(s as u32), Some((s + k) as u32));
+    // R4-4: `seq_rm` trả false/lỗi (bộ nhớ không cắt được giữa chừng) thì KV không đổi;
+    // giữ nguyên `n_past`/`last_tokens` cho khớp KV thật và không dời. Không xoá hết
+    // ở đây vì đang giữa lượt sinh: về 0 sẽ làm hỏng phần đang sinh.
+    if context.clear_kv_cache_seq(Some(0), Some(s as u32), Some((s + k) as u32)) != Ok(true) {
+        tracing::warn!("prune_kv_cache: bộ nhớ model không cắt được đoạn giữa, bỏ qua");
+        return;
+    }
     // Shift remaining token sequence indices
     let _ = context.kv_cache_seq_add(0, Some((s + k) as u32), Some(*n_past as u32), -k);
     *n_past -= k;
@@ -1050,19 +1099,18 @@ impl LlamaRouterManager {
         warm_up_token_count: &mut usize,
         prompt_tokens: &[LlamaToken],
     ) -> usize {
-        let common_len = reusable_prefix_len(last_tokens, prompt_tokens);
-        if common_len > 0 {
-            if common_len < last_tokens.len() {
-                let _ = context.clear_kv_cache_seq(Some(0), Some(common_len as u32), None);
-                last_tokens.truncate(common_len);
-            }
-        } else {
-            context.clear_kv_cache();
-            last_tokens.clear();
-        }
-        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
-        *warm_up_token_count = (*warm_up_token_count).min(common_len);
-        common_len
+        reuse_prefix_with(
+            last_tokens,
+            warm_up_token_count,
+            prompt_tokens,
+            &mut |from| match from {
+                Some(p) => context.clear_kv_cache_seq(Some(0), Some(p as u32), None) == Ok(true),
+                None => {
+                    context.clear_kv_cache();
+                    true
+                }
+            },
+        )
     }
 
     pub fn new(n_ctx: usize, n_gpu_layers: u32) -> Result<Self, String> {
@@ -2706,6 +2754,63 @@ mod tests {
         assert_eq!(reusable_prefix_len(&t(&[1, 2]), &t(&[1, 2, 5, 6])), 2);
         // Lệch giữa chừng.
         assert_eq!(reusable_prefix_len(&t(&[1, 2, 7]), &t(&[1, 2, 3])), 2);
+    }
+
+    #[test]
+    fn reuse_prefix_cat_duoc_giu_hanh_vi_cu() {
+        let mut calls: Vec<Option<usize>> = Vec::new();
+        let mut last = vec![1u32, 2, 3, 4];
+        let mut warm = 4usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[1, 2, 9], &mut |f| {
+            calls.push(f);
+            true
+        });
+        assert_eq!(n, 2);
+        assert_eq!(last, vec![1, 2]);
+        assert_eq!(warm, 2);
+        assert_eq!(calls, vec![Some(2)]);
+    }
+
+    #[test]
+    fn reuse_prefix_cat_that_bai_xoa_het_va_tra_0() {
+        let mut calls: Vec<Option<usize>> = Vec::new();
+        let mut last = vec![1u32, 2, 3, 4];
+        let mut warm = 3usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[1, 2, 9], &mut |f| {
+            calls.push(f);
+            f.is_none()
+        });
+        assert_eq!(n, 0);
+        assert!(last.is_empty());
+        assert_eq!(warm, 0);
+        assert_eq!(calls, vec![Some(2), None]);
+    }
+
+    #[test]
+    fn reuse_prefix_chung_bang_0_xoa_het() {
+        let mut calls: Vec<Option<usize>> = Vec::new();
+        let mut last = vec![1u32, 2];
+        let mut warm = 2usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[9, 8], &mut |f| {
+            calls.push(f);
+            true
+        });
+        assert_eq!(n, 0);
+        assert!(last.is_empty());
+        assert_eq!(warm, 0);
+        assert_eq!(calls, vec![None]);
+    }
+
+    #[test]
+    fn reuse_prefix_khong_can_cat_thi_khong_goi_kv() {
+        let mut last = vec![1u32, 2];
+        let mut warm = 2usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[1, 2, 5], &mut |_| {
+            panic!("không được gọi")
+        });
+        assert_eq!(n, 2);
+        assert_eq!(last, vec![1, 2]);
+        assert_eq!(warm, 2);
     }
 
     #[test]

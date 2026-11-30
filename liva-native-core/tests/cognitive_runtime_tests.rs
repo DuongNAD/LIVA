@@ -429,4 +429,13 @@ fn test_schema_version_and_tables_verification() {
         )
         .expect("check turn_ledger table");
     assert_eq!(count_ledger, 1);
+
+    let count_reports: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='lyra_reports'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("check lyra_reports table");
+    assert_eq!(count_reports, 1);
 }

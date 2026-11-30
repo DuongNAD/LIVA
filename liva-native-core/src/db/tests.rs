@@ -1688,11 +1688,11 @@ mod tests {
     fn turn_ledger_db_moi_co_bang_va_version_13() {
         let pool = DatabasePool::new_in_memory().expect("db");
         let conn = pool.writer.get().unwrap();
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 13);
+        assert_eq!(v, 14);
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_ledger'",
@@ -1740,7 +1740,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 13);
+            assert_eq!(v, 14);
             let (n, lat): (i64, i64) = conn
                 .query_row(
                     "SELECT count(*), max(latency_ms) FROM turn_telemetry",
@@ -1750,6 +1750,74 @@ mod tests {
                 .unwrap();
             assert_eq!((n, lat), (1, 7));
             open_turn(&conn, "t", "chat", 1).expect("bang turn_ledger dung duoc");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn lyra_reports_db_moi_co_bang_va_index() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='lyra_reports'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' \
+                 AND name IN ('idx_lyra_reports_created','idx_lyra_reports_unread')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 2);
+        // CHECK mức độ.
+        assert!(
+            super::reports::insert(&conn, 1, "k", "loud", "t", None, "s").is_err(),
+            "level ngoài tập cho phép phải bị CHECK chặn"
+        );
+        assert!(super::reports::insert(&conn, 1, "k", "info", "t", None, "s").is_ok());
+    }
+
+    #[test]
+    fn lyra_reports_nang_tu_v13_khong_mat_turn_ledger() {
+        let path = std::env::temp_dir().join(format!(
+            "liva_lyra_reports_v13_{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let pool = DatabasePool::new(&path).expect("tao db");
+            let conn = pool.writer.get().unwrap();
+            open_turn(&conn, "giu-lai", "chat", 5).unwrap();
+        }
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("DROP TABLE lyra_reports; PRAGMA user_version = 13;")
+                .unwrap();
+        }
+        {
+            let pool = DatabasePool::new(&path).expect("mo lai v13");
+            let conn = pool.writer.get().unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 14);
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM turn_ledger WHERE turn_id = 'giu-lai'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            super::reports::insert(&conn, 1, "k", "info", "t", None, "s")
+                .expect("bang lyra_reports dung duoc");
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

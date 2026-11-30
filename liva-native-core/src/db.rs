@@ -3,6 +3,7 @@ pub mod bitemporal;
 pub mod csr_graph;
 mod deletion;
 pub mod fts_vietnamese;
+pub mod reports;
 pub mod turn_ledger;
 
 pub use crate::cognitive::audit_chain::{AuditBlock, Blake3AuditChain};
@@ -626,7 +627,7 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1062,6 +1063,25 @@ const MIGRATIONS: &[(i64, &str)] = &[
          CREATE INDEX IF NOT EXISTS idx_turn_ledger_started ON turn_ledger(started_at);
          CREATE INDEX IF NOT EXISTS idx_turn_ledger_open ON turn_ledger(started_at)
              WHERE ended_at IS NULL;",
+    ),
+    // Sổ báo cáo riêng của Lyra (kênh viết khi chủ vắng mặt). `title` ngắn, không
+    // nhạy cảm — phần duy nhất được đẩy ra ngoài; `body` là bản mã.
+    (
+        14,
+        "CREATE TABLE IF NOT EXISTS lyra_reports (
+             id INTEGER PRIMARY KEY,
+             created_at INTEGER NOT NULL,
+             kind TEXT NOT NULL,
+             level TEXT NOT NULL CHECK (level IN ('info','important','urgent')),
+             title TEXT NOT NULL,
+             body BLOB,
+             source TEXT NOT NULL,
+             read_at INTEGER,
+             pushed_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_lyra_reports_created ON lyra_reports(created_at);
+         CREATE INDEX IF NOT EXISTS idx_lyra_reports_unread ON lyra_reports(created_at)
+             WHERE read_at IS NULL;",
     ),
 ];
 

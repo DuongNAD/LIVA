@@ -475,6 +475,40 @@ impl ServiceOptions {
     }
 }
 
+/// Sau lần tự nạp model lúc khởi động: nếu provider là local mà engine vẫn
+/// trống (nạp thất bại hoặc bị từ chối), ghi báo cáo `important` vào sổ Lyra.
+/// Tiêu đề không chứa đường dẫn; đường dẫn nằm trong `body` (mã hoá lúc lưu).
+/// Lỗi chi tiết nằm ở nhật ký (`load_configured_router_model` đã log).
+async fn report_if_router_model_missing(state: &Arc<AppState>) {
+    let Some(path) = crate::configured_router_model_path() else {
+        return; // provider không phải local: không có model để nạp
+    };
+    let Some(router) = state.llm.router() else {
+        return; // actor kiểm thử không có engine
+    };
+    if router.lock().await.engine.is_some() {
+        return;
+    }
+    let body = format!(
+        "Không nạp được model LLM lúc khởi động. Lõi vẫn chạy nhưng chat sẽ trả \
+         \"No model loaded\" cho tới khi nạp được model.\nĐường dẫn cấu hình: {}\n\
+         Chi tiết lỗi xem trong nhật ký khởi động.",
+        path.display()
+    );
+    if let Err(e) = crate::reports::record(
+        state,
+        "model_load_failed",
+        crate::reports::ReportLevel::Important,
+        "Lyra chưa nạp được model ngôn ngữ",
+        &body,
+        "boot",
+    )
+    .await
+    {
+        tracing::warn!("Không ghi được báo cáo model_load_failed: {e}");
+    }
+}
+
 /// Bật mọi dịch vụ nền và trả về handle để tắt sạch lúc thoát.
 ///
 /// Danh sách này là **nguồn sự thật duy nhất** cho câu hỏi "LIVA chạy những gì
@@ -505,7 +539,8 @@ pub fn spawn_background_services(
     {
         let state = state.clone();
         tasks.push(tokio::spawn(async move {
-            crate::load_configured_router_model(state, false).await;
+            crate::load_configured_router_model(state.clone(), false).await;
+            report_if_router_model_missing(&state).await;
         }));
     }
 

@@ -32,6 +32,8 @@ pub mod m3_sqlite_pragmas_concurrency_challenge;
 pub mod m4_concurrency_stress_challenger1;
 #[path = "../messaging_outbox_persistence.rs"]
 pub mod messaging_outbox_persistence;
+#[path = "../reports_tests.rs"]
+pub mod reports_tests;
 #[path = "../semantic_consolidation_tests.rs"]
 pub mod semantic_consolidation_tests;
 #[path = "../sqlite_backup_restore.rs"]

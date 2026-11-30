@@ -26,6 +26,7 @@ pub mod passive;
 mod paths;
 pub mod persistence_backup;
 pub mod preflight;
+pub mod reports;
 pub mod setup;
 pub mod skills;
 pub mod stt;
@@ -1090,6 +1091,9 @@ pub async fn handle_command(
     }
     if commands::integrations::owns(command) {
         return commands::integrations::handle(state, command, payload).await;
+    }
+    if commands::reports::owns(command) {
+        return commands::reports::handle(state, command, payload).await;
     }
     if commands::messaging::owns(command) {
         return commands::messaging::handle(state, command, payload).await;

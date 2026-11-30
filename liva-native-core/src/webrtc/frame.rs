@@ -4,9 +4,12 @@ pub const OP_AUTH_HANDSHAKE: u8 = 0x00;
 pub const OP_MIC_IN: u8 = 0x01;
 pub const OP_SPEAKER_OUT: u8 = 0x02;
 pub const OP_FLUSH: u8 = 0x03;
-/// Client báo đã phát xong gói `seq_id`. **Đặt chỗ trong giao thức** —
-/// server chưa đọc opcode này (nhánh mặc định nuốt im lặng). Giữ hằng số vì nó
-/// là một phần hợp đồng wire mà client có thể gửi; đừng tái dùng giá trị 0x04.
+/// Client báo đã phát xong gói `seq_id`. Hợp đồng (N23b): header `seq_id` = số
+/// gói của `OP_SPEAKER_OUT` vừa phát xong; payload = `[turn_epoch u32 LE]`, lấy
+/// từ 4 byte đầu payload của chính gói loa đó (`seq_id` đánh số lại từ 0 mỗi
+/// lượt nên thiếu epoch thì không phân biệt được lượt). Lõi có hàm phân tích
+/// `parse_ack_playing`; chỗ nhận khung từ client phải gọi
+/// `VoiceCoordinator::on_client_frame`. Đừng tái dùng giá trị 0x04.
 pub const OP_ACK_PLAYING: u8 = 0x04;
 /// Client gửi MỘT câu ứng viên để hỏi "đây có phải cụm đánh thức không?".
 /// Payload: f32 LE mono 16 kHz, y hệt `OP_MIC_IN`, nhưng là cả câu đã cắt sẵn
@@ -129,6 +132,47 @@ pub fn speaker_turn_epoch(frame: &VoiceFrame) -> Option<u32> {
         return None;
     }
     Some(u32::from_le_bytes(frame.payload[0..4].try_into().ok()?))
+}
+
+/// Đọc khung `OP_ACK_PLAYING` thành `(turn_epoch, seq_id)`. Sai opcode hoặc
+/// payload ngắn hơn 4 byte → `None` (ack không mang epoch bị bỏ, không đoán).
+pub fn parse_ack_playing(frame: &VoiceFrame) -> Option<(u32, u32)> {
+    if frame.op_code != OP_ACK_PLAYING || frame.payload.len() < 4 {
+        return None;
+    }
+    let epoch = u32::from_le_bytes(frame.payload[0..4].try_into().ok()?);
+    Some((epoch, frame.seq_id))
+}
+
+#[cfg(test)]
+mod ack_playing_tests {
+    use super::*;
+
+    #[test]
+    fn parse_ack_playing_doc_epoch_va_seq() {
+        let f = VoiceFrame {
+            op_code: OP_ACK_PLAYING,
+            seq_id: 4,
+            payload: Bytes::from(7u32.to_le_bytes().to_vec()),
+        };
+        assert_eq!(parse_ack_playing(&f), Some((7, 4)));
+    }
+
+    #[test]
+    fn parse_ack_playing_bo_khung_thieu_epoch_hoac_sai_opcode() {
+        let thieu = VoiceFrame {
+            op_code: OP_ACK_PLAYING,
+            seq_id: 1,
+            payload: Bytes::new(),
+        };
+        assert_eq!(parse_ack_playing(&thieu), None);
+        let sai = VoiceFrame {
+            op_code: OP_FLUSH,
+            seq_id: 1,
+            payload: Bytes::from(vec![0u8; 4]),
+        };
+        assert_eq!(parse_ack_playing(&sai), None);
+    }
 }
 
 #[cfg(test)]

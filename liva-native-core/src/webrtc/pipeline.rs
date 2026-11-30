@@ -1,4 +1,5 @@
 use crate::AppState;
+use crate::agent::graph::SpokenTracker;
 use crate::webrtc::frame::{OP_FLUSH, VoiceFrame, speaker_frames};
 use crate::webrtc::session::{SessionAec, VoiceSessionAudio};
 use std::sync::Arc;
@@ -168,6 +169,11 @@ pub enum PipelineEvent {
     Interrupted,
     SpeakText(String),
     ResetDsp,
+    /// Client báo đã phát xong gói `seq_id` của lượt `turn_epoch` (N23b).
+    AckPlaying {
+        turn_epoch: u32,
+        seq_id: u32,
+    },
     SttCompleted {
         session_id: u64,
         result: Result<Option<String>, String>,
@@ -208,6 +214,15 @@ impl WebRTCPipelineHandle {
         self.event_tx
             .try_send(PipelineEvent::SpeechSustained)
             .map_err(|e| format!("Failed to queue SpeechSustained: {}", e))
+    }
+
+    /// Client xác nhận đã phát xong gói `seq_id` của lượt `turn_epoch` (epoch
+    /// nằm trong payload `OP_SPEAKER_OUT`). Ack của lượt cũ bị actor bỏ, vì
+    /// `seq_id` đánh số lại từ 0 ở mỗi lượt (N23b).
+    pub fn on_ack_playing(&self, turn_epoch: u32, seq_id: u32) -> Result<(), String> {
+        self.event_tx
+            .try_send(PipelineEvent::AckPlaying { turn_epoch, seq_id })
+            .map_err(|e| format!("Failed to queue AckPlaying: {}", e))
     }
 
     pub fn on_audio_chunk(&self, chunk: Vec<f32>) -> Result<(), String> {
@@ -289,6 +304,27 @@ pub struct WebRTCActor {
     barge_in_hold: std::time::Duration,
     /// `SpeechStart` đang chờ `SpeechSustained`: mốc thời gian + chunk đã nhận.
     pending_barge_in: Option<PendingBargeIn>,
+
+    /// Bộ ghi mệnh đề đã gửi / đã được client xác nhận phát của lượt hiện tại
+    /// (N23b). Mỗi lượt một bộ mới; đồ thị và luồng TTS giữ bản sao riêng.
+    tracker: SpokenTracker,
+    /// Tác vụ canh việc đồ thị của lượt bị huỷ chạy nốt móc phục hồi (ghi tin
+    /// "đã nghe" vào checkpoint). Lượt sau đợi nó trước khi đọc checkpoint.
+    draining_llm: Option<JoinHandle<()>>,
+}
+
+/// Thời gian tối đa đồ thị của lượt bị huỷ được chạy nốt trước khi bị `abort`.
+/// Chọn tay, chưa đo: đồ thị tự thoát ở lần kiểm epoch kế tiếp. Chỉ áp dụng khi
+/// người dùng đã nghe >= 1 mệnh đề; ack đến trễ sau khi huỷ bị bỏ nên kết quả
+/// có xu hướng báo thiếu (an toàn) so với thực tế.
+const LLM_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Ghi mệnh đề vừa gửi các gói `[first_seq, next_seq)` vào `tracker` (N23b),
+/// `seq_id` cuối là `next_seq - 1`; không gửi gói nào thì `None`. Gọi SAU khi
+/// gửi hết gói của mệnh đề: mệnh đề bị huỷ giữa chừng thì không được ghi.
+pub fn record_sent_clause(tracker: &SpokenTracker, text: &str, first_seq: u32, next_seq: u32) {
+    let last = (next_seq != first_seq).then(|| next_seq.wrapping_sub(1));
+    tracker.record_clause(text, last);
 }
 
 /// Đoạn nói bắt đầu lúc trợ lý đang nói, chưa đủ dài để huỷ câu trả lời.
@@ -336,6 +372,8 @@ impl WebRTCActor {
             ms_stt_done: TurnMilestone::none(),
             barge_in_hold: crate::webrtc::vad::barge_in_min_duration(),
             pending_barge_in: None,
+            tracker: SpokenTracker::new(),
+            draining_llm: None,
         };
 
         (handle, actor)
@@ -344,6 +382,14 @@ impl WebRTCActor {
     /// Đặt ngưỡng ngắt lời (ghi đè giá trị từ biến môi trường).
     pub fn with_barge_in_hold(mut self, hold: std::time::Duration) -> Self {
         self.barge_in_hold = hold;
+        self
+    }
+
+    /// Chỉ dành cho test: đặt bộ ghi của lượt hiện tại (test không có STT/TTS
+    /// thật để điền nó qua đường production).
+    #[doc(hidden)]
+    pub fn with_tracker_for_test(mut self, tracker: SpokenTracker) -> Self {
+        self.tracker = tracker;
         self
     }
 
@@ -408,6 +454,11 @@ impl WebRTCActor {
                 }
                 PipelineEvent::ResetDsp => {
                     self.reset_turn_dsp();
+                }
+                PipelineEvent::AckPlaying { turn_epoch, seq_id } => {
+                    if turn_epoch == self.session_id as u32 {
+                        self.tracker.mark_played(seq_id);
+                    }
                 }
                 PipelineEvent::SttCompleted { session_id, result } => {
                     self.handle_stt_completed(session_id, result).await;
@@ -629,7 +680,8 @@ impl WebRTCActor {
         // Đường "nói thẳng một câu" KHÔNG có vad_end đứng trước → truyền
         // `None`: không phát mốc theo gốc lượt. Truyền gốc của một lượt cũ thì
         // đo được một con số vô nghĩa nhưng trông hợp lệ (bẫy 2 VC-4).
-        self.spawn_tts_receiver(session_id, text_rx, None);
+        self.tracker = SpokenTracker::new();
+        self.spawn_tts_receiver(session_id, text_rx, None, self.tracker.clone());
     }
 
     async fn handle_stt_completed(
@@ -691,12 +743,21 @@ impl WebRTCActor {
         let tool_event_tx = self.outgoing.text_event_tx.clone();
 
         let (llm_chunk_tx, llm_chunk_rx) = mpsc::channel::<String>(100);
+        self.tracker = SpokenTracker::new();
+        let tracker_graph = self.tracker.clone();
+        let tracker_tts = self.tracker.clone();
+        let draining = self.draining_llm.take();
 
         // Spawn LLM Task
         let state_llm = Arc::clone(&state_clone);
         let event_tx_llm = event_tx.clone();
         let active_session_id_llm_task = Arc::clone(&active_session_id_llm);
         let llm_handle = tokio::spawn(async move {
+            // Đợi đồ thị của lượt bị huỷ ghi xong tin "đã nghe" để lượt này
+            // đọc checkpoint đã có nó.
+            if let Some(d) = draining {
+                let _ = d.await;
+            }
             let checkpointer = Arc::new(crate::agent::memory::SqliteCheckpointer::new(
                 Arc::new(state_llm.db.clone()),
                 state_llm.crypto.clone(),
@@ -726,13 +787,14 @@ impl WebRTCActor {
             };
 
             // Build and run the graph
-            let mut graph = crate::agent::graph::build_pipeline_graph(
+            let mut graph = crate::agent::graph::build_pipeline_graph_with_tracker(
                 Arc::clone(&state_llm),
                 memory_scope,
                 llm_chunk_tx,
                 tool_event_tx,
                 session_id,
                 Arc::clone(&active_session_id_llm_task),
+                tracker_graph,
             );
             graph.set_checkpointer(Arc::clone(&checkpointer), thread_id.clone());
 
@@ -754,7 +816,7 @@ impl WebRTCActor {
 
         // Đường thoại thật: chỉ đo khi gốc lượt khớp epoch hiện tại.
         let turn_origin = self.turn_origin.filter(|(epoch, _)| *epoch == session_id);
-        self.spawn_tts_receiver(session_id, llm_chunk_rx, turn_origin);
+        self.spawn_tts_receiver(session_id, llm_chunk_rx, turn_origin, tracker_tts);
     }
 
     fn spawn_tts_receiver(
@@ -762,6 +824,7 @@ impl WebRTCActor {
         session_id: u64,
         mut text_rx: mpsc::Receiver<String>,
         turn_origin: Option<(u64, Instant)>,
+        tracker: SpokenTracker,
     ) {
         // Spawn TTS Task
         let state_tts = Arc::clone(&self.state_shared);
@@ -860,6 +923,7 @@ impl WebRTCActor {
                 }
 
                 // OP_SPEAKER_OUT payload: [turn_epoch u32 LE][sample_rate u32 LE][f32 LE PCM…]
+                let first_seq = seq_id;
                 for mut frame in speaker_frames(session_id as u32, sample_rate, &audio_samples) {
                     frame.seq_id = seq_id;
                     seq_id = seq_id.wrapping_add(1);
@@ -873,6 +937,8 @@ impl WebRTCActor {
                     // trên: timeline viseme đi trước audio và không phát ra tiếng.
                     ms_first_frame.fire("first_speaker_frame");
                 }
+                // Gửi hết gói của mệnh đề rồi mới ghi (N23b).
+                record_sent_clause(&tracker, chunk, first_seq, seq_id);
                 Ok(())
             };
 
@@ -955,8 +1021,26 @@ impl WebRTCActor {
         if let Some(h) = self.stt_handle.take() {
             h.abort();
         }
-        if let Some(h) = self.llm_handle.take() {
-            h.abort();
+        if let Some(mut h) = self.llm_handle.take() {
+            // Ack của lượt đã huỷ bị bỏ (epoch đã tăng) nên kết quả `heard_reply`
+            // lúc này là cuối cùng. Chưa có gì được nghe (k = 0) thì móc phục hồi
+            // không ghi gì: abort ngay, lượt sau không bị trễ.
+            if self.tracker.heard_reply().is_none() {
+                h.abort();
+            } else {
+                // Không `abort` ngay: abort giết đồ thị trước khi móc phục hồi
+                // kịp ghi tin "đã nghe". Đồ thị tự thoát ở lần kiểm epoch kế
+                // tiếp hoặc khi kênh TTS đóng; quá hạn thì mới abort. Đánh đổi:
+                // lượt sau có thể trễ tối đa `LLM_DRAIN_GRACE`, chỉ ở lượt k >= 1.
+                let drain = tokio::spawn(async move {
+                    if tokio::time::timeout(LLM_DRAIN_GRACE, &mut h).await.is_err() {
+                        h.abort();
+                    }
+                });
+                if let Some(old) = self.draining_llm.replace(drain) {
+                    old.abort();
+                }
+            }
         }
         if let Some(h) = self.tts_handle.take() {
             h.abort();

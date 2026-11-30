@@ -518,3 +518,109 @@ async fn test_full_e2e_voice_coordinator_barge_in_preemption() {
 
     coordinator.unsubscribe();
 }
+
+// ---------------------------------------------------------------------------
+// N23b: mệnh đề TTS đã gửi + ack của client → lịch sử chỉ giữ phần đã nghe
+// ---------------------------------------------------------------------------
+
+/// Mô phỏng phía phát: 3 mệnh đề, gói [0,2) [2,5) [5,9) (seq cuối 1, 4, 8) ghi
+/// bằng đúng `record_sent_clause` mà luồng TTS thật dùng. Client gửi các ack
+/// (qua handle như `VoiceCoordinator::ack_playing`), rồi người dùng ngắt lời
+/// (`on_vad_start` ở Idle → huỷ + `OP_FLUSH`, epoch 0 → 1). Sau đó chạy ĐỒ THỊ
+/// THẬT với tracker đó và epoch cũ (0) đã bị huỷ; trả về checkpoint đã lưu.
+/// Giới hạn: luồng TTS thật không chạy (cần model); phần nối actor ↔ graph
+/// trong `spawn_llm_and_tts` không được test này phủ.
+async fn ngat_loi_sau_acks(
+    acks: &[(u32, u32)],
+    thread: &str,
+) -> liva_native_core::agent::state::AgentState {
+    use liva_native_core::agent::graph::{
+        ConversationMemoryScope, SpokenTracker, build_pipeline_graph_with_tracker,
+    };
+    use liva_native_core::agent::memory::SqliteCheckpointer;
+    use liva_native_core::agent::state::AgentState;
+    use liva_native_core::webrtc::pipeline::record_sent_clause;
+
+    let state = build_test_app_state();
+    let (speaker_tx, _speaker_rx) = mpsc::channel::<VoiceFrame>(128);
+    let (control_tx, mut control_rx) = mpsc::channel::<VoiceFrame>(128);
+    let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+    let aec = Arc::new(std::sync::Mutex::new(None));
+
+    let tracker = SpokenTracker::new();
+    record_sent_clause(&tracker, "Ngày xưa có một cô bé,", 0, 2);
+    record_sent_clause(&tracker, "tên là Lọ Lem.", 2, 5);
+    record_sent_clause(&tracker, "Cô sống với dì ghẻ.", 5, 9);
+
+    let (handle, actor) = WebRTCActor::new(Arc::clone(&state), outbound, thread.to_string(), aec);
+    let actor = actor.with_tracker_for_test(tracker.clone());
+    let actor_task = tokio::spawn(actor.run());
+
+    for &(epoch, seq) in acks {
+        handle.on_ack_playing(epoch, seq).expect("queue ack");
+    }
+    handle.on_vad_start().expect("queue vad start");
+    // Hàng đợi sự kiện là FIFO: thấy OP_FLUSH nghĩa là mọi ack trước đó đã xử lý.
+    let flush = tokio::time::timeout(Duration::from_secs(2), control_rx.recv())
+        .await
+        .expect("flush in time")
+        .expect("control open");
+    assert_eq!(flush.op_code, OP_FLUSH);
+    assert_eq!(flush.seq_id, 1, "epoch 0 → 1");
+
+    let cp_db = db::DatabasePool::new_in_memory().expect("db");
+    let cp = Arc::new(SqliteCheckpointer::new(
+        Arc::new(cp_db),
+        EncryptionEngine::new("n23b-duplex-checkpoint-key-32-b"),
+    ));
+    let (tx, _rx) = mpsc::channel(16);
+    let graph = build_pipeline_graph_with_tracker(
+        state,
+        ConversationMemoryScope::new("test_user", "n23b_conv").unwrap(),
+        tx,
+        None,
+        0,
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        tracker,
+    )
+    .with_checkpointer(cp.clone(), thread);
+    let init = AgentState {
+        messages: vec![serde_json::json!({"role": "user", "content": "kể chuyện cổ tích"})],
+        current_node: "router".to_string(),
+        context: Default::default(),
+    };
+    let err = graph.run(init).await.unwrap_err();
+    assert!(err.contains("cancelled"), "lỗi gốc giữ nguyên: {err}");
+
+    // Actor giữ một bản `event_tx` của chính nó nên vòng `run` không tự thoát.
+    actor_task.abort();
+    cp.load_checkpoint(thread)
+        .await
+        .unwrap()
+        .expect("có checkpoint")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n23b_ngat_loi_sau_2_ack_thi_lich_su_co_dung_2_menh_de() {
+    // Ack gói 4 của lượt 0 ⇒ hai mệnh đề đầu (seq cuối 1 và 4). Ack của lượt
+    // khác (epoch 7) với seq lớn phải bị bỏ, không được kéo mệnh đề thứ ba vào.
+    let saved = ngat_loi_sau_acks(&[(0, 1), (7, 100), (0, 4)], "n23b-k2").await;
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.messages[1]["role"], "assistant");
+    assert_eq!(
+        saved.messages[1]["content"],
+        "Ngày xưa có một cô bé, tên là Lọ Lem."
+    );
+    assert_eq!(
+        saved.context[liva_native_core::agent::graph::INTERRUPTED_TURN_KEY]["clauses"],
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n23b_khong_ack_nao_thi_khong_them_tin_assistant() {
+    // Chỉ có ack của lượt khác ⇒ k = 0.
+    let saved = ngat_loi_sau_acks(&[(9, 100)], "n23b-k0").await;
+    assert_eq!(saved.messages.len(), 1);
+    assert!(!saved.messages.iter().any(|m| m["role"] == "assistant"));
+}

@@ -671,6 +671,25 @@ impl VoiceCoordinator {
         self.pipeline_handle.on_interrupted()
     }
 
+    /// Client xác nhận đã phát xong gói `seq_id` của lượt `turn_epoch` (N23b).
+    /// Không có lời gọi này thì không mệnh đề nào được tính là "đã nghe" và
+    /// lượt bị ngắt lời không thêm tin `assistant` vào lịch sử. CHƯA CÓ nơi nào
+    /// ở production gọi nó: chỗ nhận khung client (`lib.rs`/`engine.rs`, ngoài
+    /// phạm vi N23b) phải chuyển khung 0x04 vào `on_client_frame`.
+    pub fn ack_playing(&self, turn_epoch: u32, seq_id: u32) -> Result<(), String> {
+        self.pipeline_handle.on_ack_playing(turn_epoch, seq_id)
+    }
+
+    /// Điểm vào cho khung nhận từ client: hiện chỉ xử lý `OP_ACK_PLAYING`.
+    /// Trả `true` nếu là ack hợp lệ và đã xếp hàng; khung khác hoặc ack thiếu
+    /// epoch → `false` (người gọi tiếp tục đường cũ).
+    pub fn on_client_frame(&self, frame: &crate::webrtc::frame::VoiceFrame) -> bool {
+        match crate::webrtc::frame::parse_ack_playing(frame) {
+            Some((epoch, seq)) => self.ack_playing(epoch, seq).is_ok(),
+            None => false,
+        }
+    }
+
     /// Speak text using the TTS synthesis pipeline.
     pub fn speak_text(&self, text: String) -> Result<(), String> {
         self.pipeline_handle.speak_text(text)

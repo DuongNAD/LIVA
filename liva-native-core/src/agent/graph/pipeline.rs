@@ -89,6 +89,42 @@ pub fn finish_streamed_completion(
     Ok(text)
 }
 
+/// Áp `ExecPolicy` của tool mà LLM đã chọn và trả tên nút kế tiếp.
+///
+/// `Auto` → chạy qua `mcp_tool_exec`. `ProposeOnly` (ask) → ghi câu "hỏi" của
+/// sổ sự kiện gắn `turn_id`, đưa đề xuất vào hội thoại, KHÔNG chạy; lõi chưa có
+/// đường để người dùng chấp nhận/từ chối đề xuất tool nên câu hỏi được đóng
+/// bằng `expired` khi quá hạn. `Block` → không chạy.
+pub(crate) async fn ap_dung_chinh_sach_tool(
+    ss: &AppState,
+    turn_id: &str,
+    state: &mut AgentState,
+    call: crate::llm::tool_calling::ResolvedCall,
+) -> String {
+    match call.policy {
+        crate::llm::ExecPolicy::Auto => {
+            state.context.insert(
+                "mcp_call".to_string(),
+                json!({
+                    "server": call.server,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }),
+            );
+            "mcp_tool_exec".to_string()
+        }
+        crate::llm::ExecPolicy::ProposeOnly => {
+            crate::llm::tool_calling::record_ask_event(&ss.db, turn_id, &call).await;
+            state.messages.push(json!({
+                "role": "tool",
+                "content": call.proposal_text(),
+            }));
+            "chat_completion".to_string()
+        }
+        crate::llm::ExecPolicy::Block => "chat_completion".to_string(),
+    }
+}
+
 pub fn build_pipeline_graph(
     state_shared: Arc<AppState>,
     memory_scope: ConversationMemoryScope,
@@ -139,6 +175,20 @@ pub fn build_pipeline_graph_with_tracker(
                 .get("content")
                 .and_then(|c| c.as_str())
                 .unwrap_or("")
+                .to_string();
+
+            // Mã lượt cấp ngay từ router (luôn ghi đè: state có thể sống qua
+            // nhiều lượt) để sự kiện hỏi/quyết định của các nút trước
+            // `chat_completion` gắn đúng lượt; `chat_completion` dùng lại mã này.
+            state.context.insert(
+                "turn_id".to_string(),
+                json!(super::turn_record::next_turn_id()),
+            );
+            let turn_id_ctx = state
+                .context
+                .get("turn_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
                 .to_string();
 
             match route_intent(&text) {
@@ -225,29 +275,9 @@ pub fn build_pipeline_graph_with_tracker(
 
                     state.current_node =
                         match crate::llm::tool_calling::select_tool(&ss, &text).await {
-                            Some(call) => match call.policy {
-                                crate::llm::ExecPolicy::Auto => {
-                                    state.context.insert(
-                                        "mcp_call".to_string(),
-                                        json!({
-                                            "server": call.server,
-                                            "name": call.name,
-                                            "arguments": call.arguments,
-                                        }),
-                                    );
-                                    "mcp_tool_exec".to_string()
-                                }
-                                // Chỉ được đề xuất: đưa đề xuất vào hội thoại rồi để
-                                // LLM nói lại cho người dùng. KHÔNG chạy.
-                                crate::llm::ExecPolicy::ProposeOnly => {
-                                    state.messages.push(json!({
-                                        "role": "tool",
-                                        "content": call.proposal_text(),
-                                    }));
-                                    "chat_completion".to_string()
-                                }
-                                crate::llm::ExecPolicy::Block => "chat_completion".to_string(),
-                            },
+                            Some(call) => {
+                                ap_dung_chinh_sach_tool(&ss, &turn_id_ctx, &mut state, call).await
+                            }
                             None => "chat_completion".to_string(),
                         };
                 }
@@ -349,10 +379,14 @@ pub fn build_pipeline_graph_with_tracker(
                      Hãy hỏi lại họ muốn nhắn gì."
                 )
             } else {
-                let payload = match platform {
+                let mut payload = match platform {
                     Some(platform) => json!({ "to": to, "text": text, "platform": platform }),
                     None => json!({ "to": to, "text": text }),
                 };
+                // Gắn mã lượt để sổ sự kiện nối câu hỏi xác nhận về đúng lượt.
+                if let Some(turn_id) = state.context.get("turn_id").and_then(|v| v.as_str()) {
+                    payload["turnId"] = json!(turn_id);
+                }
                 match crate::commands::messaging::handle(ss, "message:draft", payload).await {
                     Ok(v) if v.get("needsConfirm").and_then(|b| b.as_bool()) == Some(true) => {
                         format!(
@@ -424,7 +458,12 @@ pub fn build_pipeline_graph_with_tracker(
         let memory_scope = memory_scope_chat.clone();
         async move {
             // Sổ lượt: mở ngay khi bắt đầu, đóng ở mọi lối ra bên dưới.
-            let turn_id = super::turn_record::next_turn_id();
+            // Lấy (và bỏ) mã lượt do router cấp: mỗi mã chỉ mở một dòng sổ lượt.
+            let turn_id = state
+                .context
+                .remove("turn_id")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(super::turn_record::next_turn_id);
             let turn_opened = super::turn_record::spawn_open(&ss.db, turn_id.clone());
 
             // Lớp 1 của F2: cắt cửa sổ TRƯỚC khi dựng prompt. compile_prompt
@@ -1111,5 +1150,132 @@ mod tests {
             !routed_vis.context.contains_key("do_kho"),
             "Vision intent không được gán do_kho"
         );
+    }
+
+    fn su_kien_theo_turn(state: &AppState, turn_id: &str) -> Vec<(String, String, Option<String>)> {
+        let conn = state.db.writer.get().unwrap();
+        conn.prepare("SELECT kind, tool, decision FROM turn_events WHERE turn_id = ?1 ORDER BY id")
+            .unwrap()
+            .query_map([turn_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn router_cap_turn_id_va_chat_completion_dung_lai_ma_do() {
+        let state_shared = state_khong_co_embedder();
+        let graph = make_test_graph(Arc::clone(&state_shared));
+        let mut state = AgentState::default();
+        // Mã cũ còn sót trong state phải bị router ghi đè.
+        state.context.insert("turn_id".to_string(), json!("cu"));
+        state
+            .messages
+            .push(json!({ "role": "user", "content": "Xin chào LIVA" }));
+        let routed = graph.run_single_node("router", state).await.unwrap();
+        let id = routed.context["turn_id"].as_str().unwrap();
+        assert_ne!(id, "cu");
+        assert!(!id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ap_dung_chinh_sach_propose_only_ghi_hoi_gan_turn_id() {
+        let ss = state_khong_co_embedder();
+        let mut state = AgentState::default();
+        let call = |policy| crate::llm::tool_calling::ResolvedCall {
+            server: "filesystem".into(),
+            name: "write_file".into(),
+            arguments: json!({ "path": "bi-mat.txt" }),
+            policy,
+        };
+
+        let next = ap_dung_chinh_sach_tool(
+            &ss,
+            "turn-ask",
+            &mut state,
+            call(crate::llm::ExecPolicy::ProposeOnly),
+        )
+        .await;
+        assert_eq!(next, "chat_completion");
+        assert_eq!(
+            su_kien_theo_turn(&ss, "turn-ask"),
+            vec![("ask".to_string(), "filesystem/write_file".to_string(), None)]
+        );
+        assert!(
+            state.messages.iter().any(|m| m["role"] == "tool"),
+            "đề xuất phải vào hội thoại"
+        );
+
+        // Auto/Block không sinh câu hỏi.
+        let next = ap_dung_chinh_sach_tool(
+            &ss,
+            "turn-auto",
+            &mut state,
+            call(crate::llm::ExecPolicy::Auto),
+        )
+        .await;
+        assert_eq!(next, "mcp_tool_exec");
+        let next = ap_dung_chinh_sach_tool(
+            &ss,
+            "turn-block",
+            &mut state,
+            call(crate::llm::ExecPolicy::Block),
+        )
+        .await;
+        assert_eq!(next, "chat_completion");
+        assert!(su_kien_theo_turn(&ss, "turn-auto").is_empty());
+        assert!(su_kien_theo_turn(&ss, "turn-block").is_empty());
+    }
+
+    #[tokio::test]
+    async fn message_draft_cua_agent_truyen_turn_id_roi_cancel_ghi_denied() {
+        let ss = state_khong_co_embedder();
+        crate::commands::messaging::handle(
+            Arc::clone(&ss),
+            "contacts:upsert",
+            json!({ "name": "Minh", "platform": "telegram", "handle": "12345" }),
+        )
+        .await
+        .expect("upsert danh bạ");
+        let graph = make_test_graph(Arc::clone(&ss));
+
+        let mut state = AgentState::default();
+        state.messages.push(json!({
+            "role": "user",
+            "content": "Nhắn tin cho Minh bảo tối nay đi ăn nhé"
+        }));
+        let routed = graph.run_single_node("router", state).await.unwrap();
+        assert_eq!(routed.current_node, "message_draft");
+        let turn_id = routed.context["turn_id"].as_str().unwrap().to_string();
+
+        graph
+            .run_single_node("message_draft", routed)
+            .await
+            .unwrap();
+        let rows = su_kien_theo_turn(&ss, &turn_id);
+        assert_eq!(rows.len(), 1, "draft của agent phải ghi câu hỏi: {rows:?}");
+        assert_eq!(rows[0].0, "ask");
+        assert_eq!(rows[0].1, "message/send");
+
+        let draft_id: String = {
+            let conn = ss.db.writer.get().unwrap();
+            conn.query_row(
+                "SELECT ask_id FROM turn_events WHERE turn_id = ?1",
+                [&turn_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let v = crate::commands::messaging::handle(
+            Arc::clone(&ss),
+            "message:cancel",
+            json!({ "draftId": draft_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["cancelled"], true);
+        let rows = su_kien_theo_turn(&ss, &turn_id);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].2.as_deref(), Some("denied"));
     }
 }

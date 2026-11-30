@@ -1688,11 +1688,11 @@ mod tests {
     fn turn_ledger_db_moi_co_bang_va_version_13() {
         let pool = DatabasePool::new_in_memory().expect("db");
         let conn = pool.writer.get().unwrap();
-        assert_eq!(SCHEMA_VERSION, 14);
+        assert_eq!(SCHEMA_VERSION, 15);
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 14);
+        assert_eq!(v, 15);
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_ledger'",
@@ -1740,7 +1740,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 14);
+            assert_eq!(v, 15);
             let (n, lat): (i64, i64) = conn
                 .query_row(
                     "SELECT count(*), max(latency_ms) FROM turn_telemetry",
@@ -1807,7 +1807,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 14);
+            assert_eq!(v, 15);
             let n: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM turn_ledger WHERE turn_id = 'giu-lai'",
@@ -1955,5 +1955,200 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{} phải hợp lệ: {e}", o.as_str()));
         }
+    }
+
+    // ---- N13e: turn_events ----
+    use super::turn_events::{AskDecision, expire_open_asks, record_ask, record_decision};
+
+    fn dem_su_kien(conn: &rusqlite::Connection, where_sql: &str) -> i64 {
+        conn.query_row(
+            &format!("SELECT count(*) FROM turn_events WHERE {where_sql}"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn turn_events_db_moi_co_bang() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_events'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn turn_events_nang_tu_v14_khong_mat_du_lieu() {
+        let path = std::env::temp_dir().join(format!(
+            "liva_turn_events_v14_{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let pool = DatabasePool::new(&path).expect("tao db");
+            let conn = pool.writer.get().unwrap();
+            open_turn(&conn, "t-cu", "chat", 1).unwrap();
+        }
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("DROP TABLE turn_events; PRAGMA user_version = 14;")
+                .unwrap();
+        }
+        {
+            let pool = DatabasePool::new(&path).expect("mo lai v14");
+            let conn = pool.writer.get().unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 15);
+            let n: i64 = conn
+                .query_row("SELECT count(*) FROM turn_ledger", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "dữ liệu cũ phải còn");
+            record_ask(&conn, "t-cu", "fs/write", 5, 50).expect("bảng mới dùng được");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn turn_events_cap_hoi_quyet_dinh_cung_ask_id_va_turn_id() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        let ask_id = record_ask(&conn, "turn-1", "fs/write", 100, 1_000).unwrap();
+        assert!(record_decision(&conn, &ask_id, AskDecision::Approved, 150).unwrap());
+        let rows: Vec<(String, String, Option<String>)> = conn
+            .prepare(
+                "SELECT turn_id, kind, decision FROM turn_events WHERE ask_id = ?1 ORDER BY id",
+            )
+            .unwrap()
+            .query_map([&ask_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("turn-1".to_string(), "ask".to_string(), None),
+                (
+                    "turn-1".to_string(),
+                    "decision".to_string(),
+                    Some("approved".to_string())
+                ),
+            ]
+        );
+        // Quyết định lần hai và ask_id lạ đều bị từ chối, không ghi thêm.
+        assert!(!record_decision(&conn, &ask_id, AskDecision::Denied, 160).unwrap());
+        assert!(!record_decision(&conn, "khong-co", AskDecision::Denied, 160).unwrap());
+        assert_eq!(dem_su_kien(&conn, "1=1"), 2);
+    }
+
+    #[test]
+    fn turn_events_check_tu_choi_gia_tri_la() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        let ins = |kind: &str, decision: Option<&str>| {
+            conn.execute(
+                "INSERT INTO turn_events (turn_id, ts, kind, tool, decision, ask_id, expires_at) \
+                 VALUES ('t', 1, ?1, 'x', ?2, 'a', 10)",
+                rusqlite::params![kind, decision],
+            )
+        };
+        assert!(ins("lạ", None).is_err(), "kind lạ phải bị CHECK chặn");
+        assert!(ins("decision", Some("maybe")).is_err(), "decision lạ");
+        assert!(
+            ins("ask", Some("approved")).is_err(),
+            "ask không có decision"
+        );
+        assert!(ins("decision", None).is_err(), "decision phải có giá trị");
+        assert!(ins("ask", None).is_ok());
+        // 'ask' bắt buộc có hạn riêng.
+        assert!(
+            conn.execute(
+                "INSERT INTO turn_events (turn_id, ts, kind, tool, decision, ask_id) \
+                 VALUES ('t', 1, 'ask', 'x', NULL, 'b')",
+                [],
+            )
+            .is_err(),
+            "ask thiếu expires_at phải bị CHECK chặn"
+        );
+    }
+
+    #[test]
+    fn turn_events_ask_id_do_ben_goi_dat_va_het_han_idempotent() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        super::turn_events::record_ask_with_id(
+            &conn,
+            "t1",
+            "message/send",
+            "draft-1",
+            100,
+            300_100,
+        )
+        .unwrap();
+        super::turn_events::record_ask_with_id(
+            &conn,
+            "t1",
+            "message/send",
+            "draft-1",
+            101,
+            300_101,
+        )
+        .unwrap();
+        assert_eq!(dem_su_kien(&conn, "ask_id = 'draft-1' AND kind = 'ask'"), 1);
+        assert_eq!(expire_open_asks(&conn, 300_100).unwrap(), 1);
+        assert_eq!(expire_open_asks(&conn, 300_100).unwrap(), 0);
+        assert!(!record_decision(&conn, "draft-1", AskDecision::Approved, 400_000).unwrap());
+    }
+
+    #[test]
+    fn turn_events_trung_ask_id_khac_turn_id_khong_ghi_de() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        super::turn_events::record_ask_with_id(&conn, "t1", "message/send", "d", 100, 900).unwrap();
+        // Khác turn_id: không ghi đè (và được `warn`), vẫn một dòng gắn lượt đầu.
+        super::turn_events::record_ask_with_id(&conn, "t2", "message/send", "d", 101, 900).unwrap();
+        assert_eq!(dem_su_kien(&conn, "ask_id = 'd'"), 1);
+        assert_eq!(dem_su_kien(&conn, "ask_id = 'd' AND turn_id = 't1'"), 1);
+    }
+
+    #[test]
+    fn turn_events_het_han_ghi_expired() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        // Mỗi câu hỏi có hạn riêng (không TTL chung).
+        let cu = record_ask(&conn, "t1", "fs/write", 1_000, 9_500).unwrap();
+        let xong = record_ask(&conn, "t3", "fs/write", 1_000, 2_000).unwrap();
+        record_decision(&conn, &xong, AskDecision::Denied, 1_500).unwrap();
+        let moi = record_ask(&conn, "t2", "fs/write", 9_000, 20_000).unwrap();
+        let n = expire_open_asks(&conn, 10_000).unwrap();
+        assert_eq!(n, 1, "chỉ câu hỏi quá hạn riêng mà chưa quyết bị hết hạn");
+        let d: String = conn
+            .query_row(
+                "SELECT decision FROM turn_events WHERE ask_id = ?1 AND kind = 'decision'",
+                [&cu],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(d, "expired");
+        assert_eq!(
+            dem_su_kien(&conn, &format!("ask_id = '{moi}' AND kind = 'decision'")),
+            0
+        );
+        let d3: String = conn
+            .query_row(
+                "SELECT decision FROM turn_events WHERE ask_id = ?1 AND kind = 'decision'",
+                [&xong],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(d3, "denied", "không ghi đè quyết định có sẵn");
     }
 }

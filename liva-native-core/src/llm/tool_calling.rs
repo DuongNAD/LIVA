@@ -1171,6 +1171,60 @@ pub async fn select_tool(
     }
 }
 
+/// Thời hạn (ms) của một đề xuất tool kiểu `ask`. Lõi chưa có đường để người
+/// dùng chấp nhận/từ chối đề xuất này, nên câu hỏi được đóng bằng `expired`
+/// khi quá hạn (xem `db::turn_events::expire_open_asks`).
+pub const PROPOSAL_ASK_TTL_MS: i64 = 300_000;
+
+/// Ghi sự kiện "hỏi" của lượt `turn_id` khi `call` có chính sách `ask`
+/// (`ProposeOnly`). Trả `ask_id` để sau đó gọi [`record_ask_decision`]; trả
+/// `None` nếu chính sách không phải `ask` hoặc ghi lỗi (chỉ `warn`, không làm
+/// hỏng lượt). Chỉ ghi tên tool, không ghi tham số.
+pub async fn record_ask_event(
+    db: &crate::db::DatabasePool,
+    turn_id: &str,
+    call: &ResolvedCall,
+) -> Option<String> {
+    if call.policy != ExecPolicy::ProposeOnly {
+        return None;
+    }
+    let turn_id = turn_id.to_string();
+    let tool = call.qualified();
+    let ts = crate::agent::graph::turn_record::now_ms();
+    let het_han = ts.saturating_add(PROPOSAL_ASK_TTL_MS);
+    match db
+        .spawn_writer(move |conn| {
+            crate::db::turn_events::record_ask(conn, &turn_id, &tool, ts, het_han)
+        })
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!("không ghi được sự kiện hỏi xác nhận: {e}");
+            None
+        }
+    }
+}
+
+/// Ghi sự kiện "quyết định" cho `ask_id` do [`record_ask_event`] trả về. Lỗi ghi
+/// chỉ `warn`.
+pub async fn record_ask_decision(
+    db: &crate::db::DatabasePool,
+    ask_id: &str,
+    decision: crate::db::turn_events::AskDecision,
+) {
+    let ask_id = ask_id.to_string();
+    let ts = crate::agent::graph::turn_record::now_ms();
+    if let Err(e) = db
+        .spawn_writer(move |conn| {
+            crate::db::turn_events::record_decision(conn, &ask_id, decision, ts).map(|_| ())
+        })
+        .await
+    {
+        tracing::warn!("không ghi được sự kiện quyết định xác nhận: {e}");
+    }
+}
+
 /// Cửa kiểm cho các lệnh IPC gọi tool **trực tiếp** (`mcp:call_tool`,
 /// `mcp_client:call_tool`).
 ///

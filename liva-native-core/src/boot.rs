@@ -245,6 +245,13 @@ pub fn build_app_state() -> Result<Boot, BootError> {
         Ok(n) => tracing::info!("turn_ledger: đã đóng {n} lượt mở dở từ lần chạy trước"),
         Err(e) => tracing::warn!("turn_ledger: không sửa được lượt mở dở: {e}"),
     }
+    // Đóng các câu hỏi xác nhận quá hạn từ lần chạy trước thành `expired`
+    // (mỗi câu hỏi có hạn riêng). Lỗi chỉ cảnh báo.
+    match db.with_writer(move |conn| db::turn_events::expire_open_asks(conn, now_ms)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("turn_events: đã đóng {n} câu hỏi quá hạn từ lần chạy trước"),
+        Err(e) => tracing::warn!("turn_events: không đóng được câu hỏi quá hạn: {e}"),
+    }
 
     // BỎ KHOÁ MẶC ĐỊNH: khoá thật từ env → khoá thiết bị DPAPI (sinh mới nếu
     // chưa có), rồi rekey facts về nó để cứu dữ liệu đang mã bằng khoá cũ.

@@ -44,3 +44,5 @@ pub mod storage_and_routing_performance_benchmarks;
 pub mod storage_wal_pool_integration_tests;
 #[path = "../subject_retention.rs"]
 pub mod subject_retention;
+#[path = "../turn_events_tests.rs"]
+pub mod turn_events_tests;

@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
-commit: f10f1ab2
+commit: cf9c5299
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -87,9 +87,11 @@ Test dùng bộ giả mô phỏng bộ đệm của `ParakeetVi` (`liva-native-c
 **Smart Turn v3.2** (`liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::evaluate_turn`) là bộ phân loại **âm thanh** dạng ONNX: nhận log-mel 80×800 của 8 giây cuối, trả xác suất người nói đã xong. `crates/liva-core-types/src/lib.rs#AdaptiveTurnDecision::from_probability` chia ba nhánh:
 
 - `p > 0.92` — `ImmediateCutoff`: kết thúc lượt ngay ở mốc dò.
-- `0.50 ≤ p ≤ 0.92` — `HesitationWait`; `p < 0.50` — `Incomplete`: chỉ phát sự kiện `voice:turn_arbitration`, chờ tiếp tới mốc kết thúc của VAD.
+- `0.50 ≤ p ≤ 0.92` — `HesitationWait`; `p < 0.50` — `Incomplete`: chỉ phát sự kiện `voice:turn_arbitration`, chờ tiếp tới mốc kết thúc của VAD (trừ khi bật `LIVA_TURN_EXTEND_ENABLED`, xem bên dưới).
 
-Trạng thái **[MỘT PHẦN]**: code bật mặc định (`LIVA_TURN_GATE_ENABLED`, rơi về `LIVA_TURN_SHADOW_ENABLED`, mặc định `true` — `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env`) nhưng cần file `models/smart_turn_v3.2_cpu.onnx`; thiếu file thì chỉ còn VAD. Hằng `liva-native-core/src/webrtc/turn_taking.rs#ActiveTurnGate::SLA_DEADLINE_MS` (225 ms) chỉ dùng để ghi cờ `sla_met` vào log; độ trễ suy luận thực tế của Smart Turn chưa đo.
+Trạng thái **[MỘT PHẦN]**: code bật mặc định (`LIVA_TURN_GATE_ENABLED`, rơi về `LIVA_TURN_SHADOW_ENABLED`, mặc định `true` — `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env`) nhưng cần file `models/smart_turn_v3.2_cpu.onnx`; thiếu file thì chỉ còn VAD. Hằng `liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS` (225 ms) chỉ dùng để ghi cờ `sla_met` vào log; độ trễ suy luận thực tế của Smart Turn chưa đo. `ActiveTurnGate` (đọc `LIVA_TURN_SPECULATIVE_MS`) là mã không ai gọi lúc chạy và đã bị gỡ ở R55 (`11da2489`); đường chạy thật là `VoiceCoordinator::ingest_mic_chunk` và `VoiceSessionAudio::evaluate_turn`.
+
+**Kéo dài lượt (R5-3, `cf9c5299`)** **[MỘT PHẦN]**. Mô hình mặc định chỉ rút ngắn lượt, không kéo dài. Cờ `LIVA_TURN_EXTEND_ENABLED` (`liva-native-core/src/webrtc/turn_taking.rs#turn_extend_enabled`, **tắt mặc định**) bật cơ chế giữ lượt: nếu lần hỏi Smart Turn gần nhất trả `p < 0.50` (`Incomplete`) thì khi VAD báo hết tiếng nói, `liva-native-core/src/webrtc/session.rs#TurnAudioBuffer::set_turn_extension` giữ lượt thêm tối đa `TURN_EXTEND_MAX_MS` = 3000 ms (tính từ lúc VAD báo hết lượt, tức sau 14 khung im lặng). Nói tiếp trong lúc giữ thì gộp vào cùng lượt và không phát `Started`; hết hạn thì chốt như cũ. Tắt mặc định vì chưa đo trên giọng thật: một phần câu tiếng Việt đã xong mà mô hình coi là chưa xong sẽ phải chờ tới trần thay vì 448 ms; trần 3000 ms lấy theo hai hệ tham chiếu, chưa đo. Test (`liva-native-core/tests/turn_extension_tests.rs`) phủ logic bộ đệm, không chạy giọng thật.
 
 **Prefill từ bản STT tạm (N25, `7413a786`)** **[MỘT PHẦN]**. Bản chép STT từng phần ở mốc 4 khung được gửi vào `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill`. Trước N25 hàm này chỉ lưu chuỗi vào một trường không ai đọc; nay nó hỏi `liva-native-core/src/webrtc/prefill_ahead.rs#decide` và, khi quyết định là bắt đầu, chạy `liva-native-core/src/llm/engine.rs#LlamaRouterManager::prefill_ahead_budgeted` trên luồng blocking: dựng prompt giống lượt thật (cùng `liva-native-core/src/llm/mod.rs#chat_messages_from_state` và `liva-native-core/src/webrtc/prefill_ahead.rs#voice_turn_messages`) rồi **chỉ prefill phần đuôi khác KV hiện có, không sinh token**; lượt thật dùng lại tiền tố chung qua cơ chế `common_len` sẵn có. Thiết kế cố ý bỏ phần sinh trước: bản tạm sai thì chỉ mất phần đuôi, không phải bỏ cả câu trả lời.
 

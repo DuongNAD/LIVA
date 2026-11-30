@@ -1,10 +1,12 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: f10f1ab2
+commit: cf9c5299
 status: living
 covers:
   - .env.example
+  - liva-native-core/src/logging.rs
+  - liva-native-core/src/webrtc/turn_taking.rs
   - liva-native-core/src/webrtc/prefill_ahead.rs
   - liva-native-core/src/paths.rs
   - liva-native-core/src/boot.rs
@@ -80,7 +82,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_SERVER_HOST` | `127.0.0.1` | Địa chỉ bind của bề mặt trên | `liva-native-core/src/openai_api.rs#configured_addr` |
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
-| `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info` | `liva-native-core/src/lib.rs#tracing_env_filter` |
+| `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info`. Từ R6-5 binary độc lập dùng cùng bộ lọc cho cả stderr lẫn file log cục bộ (xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) mục 6.1); không có biến riêng cho thư mục hay dung lượng log, hai giá trị đó là hằng số trong mã | `liva-native-core/src/lib.rs#tracing_env_filter` |
 | `LIVA_WS_ALLOWED_ORIGINS` | `""` | **[THIẾU]** Danh sách origin của gateway WebSocket cũ. Hàm đọc nó, `origin_allowed`, chỉ còn được test gọi | `liva-native-core/src/lib.rs#origin_allowed` |
 
 ### 3.4. LLM và định tuyến
@@ -179,10 +181,10 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_TURN_GATE_ENABLED` | giá trị của `LIVA_TURN_SHADOW_ENABLED` | Bật bộ phân loại Smart Turn: ở bước thăm dò im lặng, xác suất kết thúc lượt > 0.92 thì cắt lượt sớm không chờ VAD (`liva-native-core/src/webrtc/voice_coordinator.rs:328-385`) | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_TURN_SHADOW_ENABLED` | `true` | Tên cũ của biến trên; chỉ có tác dụng khi có file model | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_TURN_MODEL_PATH` | `models/smart_turn_v3.2_cpu.onnx` | Model Smart Turn | `liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path` |
-| `LIVA_TURN_SPECULATIVE_MS` | `140` | **[THIẾU]** Chỉ được đọc trong `ActiveTurnGate::new`, hàm này không có call-site ngoài file của nó | `liva-native-core/src/webrtc/turn_taking.rs#ActiveTurnGate::new` |
+| `LIVA_TURN_EXTEND_ENABLED` | `false` | R5-3 (`cf9c5299`): bật thì khi lần hỏi Smart Turn gần nhất trả `p < 0.50` và VAD báo hết tiếng nói, bộ đệm giữ lượt thêm tối đa `TURN_EXTEND_MAX_MS` = 3000 ms (nói tiếp thì gộp vào cùng lượt, hết hạn thì chốt). Nhận `1`/`true`/`yes`/`on` và `0`/`false`/`no`/`off`. Tắt mặc định vì chưa đo trên giọng thật: câu tiếng Việt đã xong bị coi là chưa xong sẽ chờ tới trần thay vì 448 ms. Chỉ có tác dụng khi Smart Turn chạy | `liva-native-core/src/webrtc/turn_taking.rs#turn_extend_enabled` |
 | `LIVA_AEC_ENABLED` | `true` trên Windows, `false` nơi khác | Khử tiếng vọng của chính LIVA khi người dùng nói chen | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 
-Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong mã, không chỉnh bằng biến môi trường (`liva-native-core/src/webrtc/turn_taking.rs#ActiveTurnGate::SLA_DEADLINE_MS`).
+Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong mã, không chỉnh bằng biến môi trường (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`), và chỉ dùng để ghi cờ `sla_met`. Biến `LIVA_TURN_SPECULATIVE_MS` (mặc định 140) từng được `ActiveTurnGate` đọc; struct đó không có lời gọi lúc chạy nên đã bị gỡ ở R55 (`11da2489`) và biến này không còn được mã nào đọc.
 
 ### 3.9. Wake-word
 
@@ -266,7 +268,7 @@ cargo run -p liva-tools -- doctor
 ## 6. Hạn chế đã biết
 
 - `.env.example` không được nạp tự động; nó dễ lệch với mã. Danh mục ở mục 3 được dựng từ mã và là nguồn đối chiếu.
-- `LIVA_WS_ALLOWED_ORIGINS`, `LIVA_TURN_SPECULATIVE_MS` và `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa chúng.
+- `LIVA_WS_ALLOWED_ORIGINS` và `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa chúng.
 - `LIVA_TOKIO_*` không áp dụng cho vỏ desktop.
 
 ## Liên quan

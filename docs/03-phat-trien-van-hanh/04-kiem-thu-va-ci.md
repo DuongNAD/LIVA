@@ -1,11 +1,13 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-11-30
-commit: ada0cf7b
+commit: cf9c5299
 status: living
 covers:
   - .github/workflows/test.yml
   - .github/workflows/release.yml
+  - scripts/check-dll-deps.mjs
+  - scripts/dll-allowlist.json
   - liva-native-core/tests/harness.rs
   - liva-native-core/Cargo.toml
   - crates/liva-cua/Cargo.toml
@@ -20,7 +22,7 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 ## 1. Cách tổ chức kiểm thử
 
-**Kiểm thử đơn vị** nằm cùng file mã nguồn trong khối `#[cfg(test)]`, ví dụ bộ test lượt nói trong `liva-native-core/src/webrtc/turn_taking.rs#tests` và test của cây tiền tố `FactTrie` (`crates/liva-storage/src/lib.rs#FactTrie::search`) trong khối `#[cfg(test)]` cuối cùng file. Hàng đợi ưu tiên của actor LLM (`crates/liva-llm/src/actor.rs#PriorityQueue::push`) không có test trong file; nó được kiểm ở `crates/liva-llm/tests/actor_tests.rs`.
+**Kiểm thử đơn vị** nằm cùng file mã nguồn trong khối `#[cfg(test)]`, ví dụ test hằng ngân sách trễ của cổng hết lượt trong `liva-native-core/src/webrtc/turn_taking.rs#tests` (từ R55, `11da2489`, khối này chỉ còn một test vì `ActiveTurnGate` và các test của nó đã bị gỡ) và test của cây tiền tố `FactTrie` (`crates/liva-storage/src/lib.rs#FactTrie::search`) trong khối `#[cfg(test)]` cuối cùng file. Hàng đợi ưu tiên của actor LLM (`crates/liva-llm/src/actor.rs#PriorityQueue::push`) không có test trong file; nó được kiểm ở `crates/liva-llm/tests/actor_tests.rs`.
 
 **Kiểm thử tích hợp** — mỗi crate tổ chức khác nhau:
 
@@ -100,9 +102,11 @@ Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng
 1. `npm run check:installer` và `npm run test:installer`.
 2. `cargo build --release -j 2` trong `liva-native-core` (bản CPU, không bật `cuda`).
 3. `node scripts/e2e-gateway-ci.mjs --release` trên binary release.
-4. `npx tauri build` trong `liva-desktop`, kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
+4. `npx tauri build` trong `liva-desktop`.
+5. Từ R6-1 (`fac346da`): `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe` và `target/release/liva-desktop.exe` (cả DLL nằm cạnh chúng) rồi so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Danh sách cố ý không có `vcruntime140.dll`, `msvcp140.dll` và `webview2loader.dll` (máy sạch không có sẵn, bộ cài không đóng kèm). **Chưa có bằng chứng:** bước này chưa chạy trên CI Windows, danh sách DLL hệ thống dựng từ tên phổ biến và chưa đối chiếu với binary thật, nên lần chạy đầu có thể đỏ vì thiếu DLL hệ thống hoặc vì binary thật import VC++ runtime (khi đó phải bật `crt-static` hoặc cho bộ cài đóng kèm redist, người điều phối quyết). Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`. Test của script: `node --test scripts/check-dll-deps.test.mjs`.
+6. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
-Nguồn: `.github/workflows/release.yml:38-108`.
+Nguồn: `.github/workflows/release.yml:38-120`.
 
 ## 5. Hiện trạng đo được
 

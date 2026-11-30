@@ -1,9 +1,10 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
 updated: 2026-11-30
-commit: ada0cf7b
+commit: cf9c5299
 status: living
 covers:
+  - liva-native-core/src/logging.rs
   - package.json
   - scripts/models.mjs
   - data/models-manifest.json
@@ -117,6 +118,8 @@ Lần build đầu rất lâu vì llama.cpp được biên dịch từ mã ngu�
 ### 6.1. Log của lõi Rust
 
 Lõi và vỏ Tauri dùng `tracing` + `tracing-subscriber`. Bộ lọc đọc từ `RUST_LOG`; để trống hoặc sai cú pháp thì dùng `info` (`liva-native-core/src/lib.rs#tracing_env_filter`). Lõi standalone ghi log ra stderr để không lẫn với IPC trên stdout.
+
+**Log file cục bộ (R6-5, `64caa8c0`, `d39257ec`).** Binary độc lập `liva-native-core` còn ghi cùng nội dung (không mã màu ANSI, cùng bộ lọc `RUST_LOG`) ra file xoay vòng trong `<data_dir>/logs/` (`liva-native-core/src/logging.rs#log_dir`; `data_dir` xem [cấu hình](./01-cau-hinh-va-bien-moi-truong.md)): `liva.log` là file hiện tại, `liva.1.log` … cũ dần, mỗi file tối đa 2 MiB (`MAX_LOG_FILE_BYTES`), tối đa 5 file (`MAX_LOG_FILES`); hai con số này là giá trị tạm, chưa đo. Mặc định chỉ mức `info` trở lên, và mức `info` trở lên không được chứa lời người dùng, nội dung trả lời hay khoá (test `liva-native-core/tests/log_privacy_tests.rs`). Không có đường tự gửi log đi: muốn đính kèm khi báo lỗi thì mở thư mục và gửi tay. Cửa sổ dashboard gọi lệnh `diagnostics:log_info` để lấy đường dẫn thư mục và tên, dung lượng từng file (không đọc nội dung). Giới hạn: vỏ Tauri vẫn khởi tạo `tracing` riêng (`liva-desktop/src-tauri/src/lib.rs`) và chưa ghi file này; chưa có giao diện nào gọi `diagnostics:log_info`.
 
 Từ R21 (`ada0cf7b`), mỗi lần nạp model (nạp lần đầu và tráo model) lõi ghi một dòng `info` "llama.cpp: thông tin hệ thống sau khi nạp model" với các trường `llama_system_info` (chuỗi của `llama_print_system_info`, gộp thành một dòng: cờ ISA như AVX2, AVX512), `n_threads`, `n_threads_batch`, `n_batch`, `n_ubatch` (`liva-native-core/src/llm/engine.rs#log_load_system_info`). Dùng dòng này để biết bản llama.cpp đang chạy có những tập lệnh CPU nào. `n_threads_batch` hiện luôn bằng `n_threads` (code ghi cùng một giá trị cho cả hai).
 

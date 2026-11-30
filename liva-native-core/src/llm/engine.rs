@@ -332,11 +332,11 @@ fn normalize_system_info(raw: &str) -> String {
 }
 
 /// Ghi một dòng `info` sau khi nạp model: thông tin hệ thống llama.cpp cùng số luồng và cỡ batch.
-fn log_load_system_info(context: &LlamaContext<'_>, n_threads: i32) {
+fn log_load_system_info(context: &LlamaContext<'_>, n_threads: i32, n_threads_batch: i32) {
     tracing::info!(
         llama_system_info = %llama_system_info(),
         n_threads,
-        n_threads_batch = n_threads,
+        n_threads_batch,
         n_batch = context.n_batch(),
         n_ubatch = context.n_ubatch(),
         "llama.cpp: thông tin hệ thống sau khi nạp model"
@@ -793,6 +793,34 @@ pub fn default_llm_threads(logical_cpus: usize) -> i32 {
     ((logical_cpus / 2) as i32).clamp(4, 8)
 }
 
+/// Số luồng prefill (`n_threads_batch`): `LIVA_LLM_THREADS_BATCH` nếu đặt một số dương;
+/// không đặt (hoặc rỗng) thì bằng `n_threads`, giữ hành vi cũ. Giá trị không hợp lệ
+/// cũng về `n_threads`, kèm một dòng `warn`.
+pub fn llm_thread_batch_count(n_threads: i32) -> i32 {
+    let raw = std::env::var("LIVA_LLM_THREADS_BATCH").ok();
+    let (value, valid) = llm_thread_batch_count_from(raw.as_deref(), n_threads);
+    if !valid {
+        tracing::warn!(
+            value = raw.as_deref().unwrap_or_default(),
+            fallback = value,
+            "LIVA_LLM_THREADS_BATCH không hợp lệ (cần số nguyên dương), dùng số luồng sinh"
+        );
+    }
+    value
+}
+
+/// Phần thuần của [`llm_thread_batch_count`]. Trả `(giá trị, hợp lệ)`; không đặt hoặc
+/// rỗng được coi là hợp lệ (dùng `n_threads`).
+pub fn llm_thread_batch_count_from(env_value: Option<&str>, n_threads: i32) -> (i32, bool) {
+    let Some(raw) = env_value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (n_threads, true);
+    };
+    match raw.parse::<i32>() {
+        Ok(n) if n > 0 => (n, true),
+        _ => (n_threads, false),
+    }
+}
+
 /// Kiểm tra prompt có lọt `n_ctx` không, chừa chỗ cho phần trả lời.
 ///
 /// Tách riêng khỏi `generate_completion` để test được mà không cần nạp model:
@@ -1185,6 +1213,7 @@ impl LlamaRouterManager {
         // 4. Load weights and setup context in blocking thread pool
         let new_model_path_buf = new_model_path.to_path_buf();
         let threads = llm_thread_count();
+        let threads_batch = llm_thread_batch_count(threads);
 
         let result = tokio::task::spawn_blocking(move || -> Result<(LlamaEngine, bool), String> {
             let mut model_params = LlamaModelParams::default();
@@ -1233,12 +1262,12 @@ impl LlamaRouterManager {
                 .with_type_k(KvCacheType::Q8_0)
                 .with_type_v(KvCacheType::Q8_0)
                 .with_n_threads(threads)
-                .with_n_threads_batch(threads);
+                .with_n_threads_batch(threads_batch);
 
             let context = model
                 .new_context(backend, ctx_params)
                 .map_err(|e| format!("Failed to create llama context: {:?}", e))?;
-            log_load_system_info(&context, threads);
+            log_load_system_info(&context, threads, threads_batch);
 
             // Safely transmute LlamaContext to have 'static lifetime
             let context_static =
@@ -1382,6 +1411,7 @@ impl LlamaRouterManager {
         // 4. Load weights and setup context
         let new_model_path_buf = new_model_path.to_path_buf();
         let threads = llm_thread_count();
+        let threads_batch = llm_thread_batch_count(threads);
 
         let mut model_params = LlamaModelParams::default();
         model_params = model_params.with_n_gpu_layers(target_n_gpu_layers);
@@ -1420,12 +1450,12 @@ impl LlamaRouterManager {
             .with_type_k(KvCacheType::Q8_0)
             .with_type_v(KvCacheType::Q8_0)
             .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+            .with_n_threads_batch(threads_batch);
 
         let context = model
             .new_context(backend, ctx_params)
             .map_err(|e| format!("Failed to create llama context: {:?}", e))?;
-        log_load_system_info(&context, threads);
+        log_load_system_info(&context, threads, threads_batch);
 
         let context_static =
             unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
@@ -2928,6 +2958,24 @@ mod tests {
             assert_eq!(llm_thread_count_from(Some(bad), 20), 8, "{bad:?}");
         }
         assert_eq!(llm_thread_count_from(None, 20), 8);
+    }
+
+    #[test]
+    fn llm_threads_batch_env_parsing() {
+        // Không đặt hoặc rỗng: giữ số luồng sinh, không coi là lỗi.
+        assert_eq!(llm_thread_batch_count_from(None, 8), (8, true));
+        assert_eq!(llm_thread_batch_count_from(Some("  "), 8), (8, true));
+        // Giá trị dương thắng, kể cả có khoảng trắng.
+        assert_eq!(llm_thread_batch_count_from(Some("12"), 8), (12, true));
+        assert_eq!(llm_thread_batch_count_from(Some(" 4 "), 8), (4, true));
+        // Rác, 0, âm: về số luồng sinh và báo không hợp lệ.
+        for bad in ["abc", "0", "-3", "1.5"] {
+            assert_eq!(
+                llm_thread_batch_count_from(Some(bad), 8),
+                (8, false),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

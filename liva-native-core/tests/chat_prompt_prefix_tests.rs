@@ -43,14 +43,20 @@ fn luot_n_cong_1_giu_tien_to_du_khac_ky_uc() {
     ];
     let (prompt_n1, _) = build(turn_n1, Some("ký ức B hoàn toàn khác"), None);
 
-    // Phần dùng lại được của lượt N: mọi thứ trước khối ký ức của lượt N.
-    let cut = prompt_n.find("<recalled_memory>").unwrap();
-    let shared = &prompt_n[..cut];
+    // Phần chung dài nhất (theo ký tự) của hai chuỗi phải kéo tới hết câu
+    // người dùng của lượt N, không chỉ tới hết persona.
+    let common: usize = prompt_n
+        .chars()
+        .zip(prompt_n1.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let shared = &prompt_n[..common];
+    let user_end = prompt_n.find("câu hỏi một").unwrap() + "câu hỏi một".len();
     assert!(shared.contains("PERSONA"));
-    // Bên trong lượt N, khối ký ức nằm ngay sau dấu mở lượt user.
     assert!(
-        prompt_n1.starts_with(shared),
-        "N+1 phải mở đầu bằng persona + lịch sử của N"
+        common >= user_end,
+        "phần chung chỉ tới byte {common}, cần tới hết câu người dùng ({user_end}): {shared:?}"
     );
     assert!(prompt_n1.contains("câu hỏi một"));
     assert!(
@@ -61,12 +67,14 @@ fn luot_n_cong_1_giu_tien_to_du_khac_ky_uc() {
 }
 
 #[test]
-fn khoi_ky_uc_nam_truoc_cau_nguoi_dung_cuoi() {
+fn khoi_ky_uc_nam_sau_cau_nguoi_dung_cuoi() {
     let (prompt, _) = build(vec![msg("user", "hỏi gì đó")], Some("nhớ rằng X"), None);
     let open = prompt.find("<recalled_memory>").unwrap();
     let close = prompt.find(RECALLED_MEMORY_CLOSE).unwrap();
     let question = prompt.find("hỏi gì đó").unwrap();
-    assert!(open < close && close < question);
+    assert!(question < open && open < close);
+    // Khối vẫn nằm trong cùng tin người dùng, trước dấu đóng lượt.
+    assert!(close < prompt.find("<end_of_turn>").unwrap());
     assert!(prompt.contains("dùng nếu hữu ích"));
 }
 

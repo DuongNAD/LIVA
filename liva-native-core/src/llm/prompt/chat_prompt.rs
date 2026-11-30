@@ -4,7 +4,7 @@
 //! Thiết kế A (`docs/04-ke-hoach/02-de-xuat-harness-va-prompt.md` §3.3): phần
 //! đứng trước lịch sử (persona, và lược đồ tool nếu bật) phải ổn định giữa các
 //! lượt để KV-cache dùng lại được; ký ức đổi theo từng câu hỏi nên đi vào lượt
-//! người dùng MỚI NHẤT, trong một khối có thẻ bao.
+//! người dùng MỚI NHẤT, SAU câu hỏi, trong một khối có thẻ bao.
 
 use super::dynamic_prompt::{PromptSelection, PromptSlice, SlicePriority};
 use super::{ChatMessage, persona};
@@ -52,9 +52,11 @@ pub fn recalled_memory_block(memories: &str) -> String {
     )
 }
 
-/// Nội dung lượt người dùng cuối khi có ký ức: khối ký ức rồi tới câu gốc.
+/// Nội dung lượt người dùng cuối khi có ký ức: câu gốc rồi tới khối ký ức.
+/// Khối nằm SAU câu để khi lượt này thành lịch sử (ghi câu gốc), tiền tố KV
+/// vẫn trùng tới hết câu người dùng.
 pub fn user_turn_with_memory(memories: &str, user_text: &str) -> String {
-    format!("{}\n\n{user_text}", recalled_memory_block(memories))
+    format!("{user_text}\n\n{}", recalled_memory_block(memories))
 }
 
 /// Kết quả dựng: các lát + lựa chọn cho bộ dựng ngân sách.

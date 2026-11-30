@@ -83,7 +83,6 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
 | `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info`. Từ R6-5 binary độc lập dùng cùng bộ lọc cho cả stderr lẫn file log cục bộ (xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) mục 6.1); không có biến riêng cho thư mục hay dung lượng log, hai giá trị đó là hằng số trong mã | `liva-native-core/src/lib.rs#tracing_env_filter` |
-| `LIVA_WS_ALLOWED_ORIGINS` | `""` | **[THIẾU]** Danh sách origin của gateway WebSocket cũ. Hàm đọc nó, `origin_allowed`, chỉ còn được test gọi | `liva-native-core/src/lib.rs#origin_allowed` |
 
 ### 3.4. LLM và định tuyến
 
@@ -268,7 +267,8 @@ cargo run -p liva-tools -- doctor
 ## 6. Hạn chế đã biết
 
 - `.env.example` không được nạp tự động; nó dễ lệch với mã. Danh mục ở mục 3 được dựng từ mã và là nguồn đối chiếu.
-- `LIVA_WS_ALLOWED_ORIGINS` và `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa chúng.
+- `LIVA_WS_ALLOWED_ORIGINS` đã gỡ ở N4a cùng hàm đọc nó; không còn mã nào đọc biến này.
+- `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa nó.
 - `LIVA_TOKIO_*` không áp dụng cho vỏ desktop.
 
 ## Liên quan

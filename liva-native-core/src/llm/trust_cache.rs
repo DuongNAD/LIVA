@@ -213,15 +213,36 @@ fn find_existing_db_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Khoá tuần tự hoá các test chạm cache bộ nhớ toàn cục của tiến trình.
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_cache_tests() -> MutexGuard<'static, ()> {
+        CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn test_memory_cache_hit_and_invalidation() {
+        let _guard = lock_cache_tests();
         clear_memory_cache();
         let path = PathBuf::from("mock/model.gguf");
         let hash = "abcdef1234567890".to_string();
 
         insert_memory_cache(path.clone(), 1000, 500, hash.clone());
-        assert_eq!(memory_cache_count(), 1);
+        // Cố ý KHÔNG khẳng định memory_cache_count() == 1: test ở module khác (vd. wake.rs,
+        // qua verify_trusted_file) có thể chèn mục vào cache toàn cục mà không giữ khoá này,
+        // nên phép đếm toàn cục có thể sai ngẫu nhiên. Thay bằng khẳng định chỉ phụ thuộc
+        // vào khoá của chính test: chèn lại cùng path với hash khác thì cập nhật tại chỗ
+        // (lookup trả hash mới, không nhân đôi mục), path chưa chèn thì trả None.
+        let new_hash = "fedcba0987654321".to_string();
+        insert_memory_cache(path.clone(), 1000, 500, new_hash.clone());
+        assert_eq!(lookup_memory_cache(&path, 1000, 500), Some(new_hash));
+        insert_memory_cache(path.clone(), 1000, 500, hash.clone());
+        assert_eq!(
+            lookup_memory_cache(&PathBuf::from("never/inserted.gguf"), 1000, 500),
+            None
+        );
 
         // Exact match
         assert_eq!(lookup_memory_cache(&path, 1000, 500), Some(hash.clone()));
@@ -300,7 +321,12 @@ mod tests {
     #[test]
     fn test_check_or_verify_artifact_file_lifecycle() {
         use std::io::Write;
+        let _guard = lock_cache_tests();
         clear_memory_cache();
+
+        // Lưu ý: tầng SQLite (find_existing_db_path) không làm đổi kết quả các bước dưới,
+        // vì đường dẫn temp là duy nhất mỗi lần chạy (bước 1 luôn miss SQLite), bước 2 trúng
+        // tầng bộ nhớ trước khi tới SQLite, và bước 3 đổi kích thước/mtime nên miss ở cả hai tầng.
 
         let temp_dir = std::env::temp_dir().join(format!(
             "liva_test_trust_{}",

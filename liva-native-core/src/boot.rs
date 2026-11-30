@@ -564,6 +564,13 @@ pub fn spawn_background_services(
         }));
     }
 
+    // 3c. U29: vòng lặp chủ động. MẶC ĐỊNH TẮT (`LIVA_PROACTIVE`), tick đầu đến
+    //     sau một khoảng nên không chặn khởi động; dừng bằng `abort()` cùng các
+    //     task khác khi lõi tắt.
+    if let Some(handle) = crate::proactive::spawn(state.clone()) {
+        tasks.push(handle);
+    }
+
     // 4. Hạ lớp GPU khi có game chạy: trả VRAM lại cho game, khôi phục khi
     //    thoát. Chỉ nạp lại khi trạng thái game ĐỔI (nạp lại rất đắt).
     {

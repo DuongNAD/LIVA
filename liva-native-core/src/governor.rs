@@ -461,6 +461,65 @@ pub fn gpu_vram_bytes() -> Option<(u64, u64)> {
     Some((mem.total, mem.used))
 }
 
+/// Ảnh chụp tải của máy tại một thời điểm, cho vòng lặp chủ động (U29).
+///
+/// Khác [`Governor::game_mode_active`]: không đổi priority tiến trình. CPU cố ý
+/// KHÔNG đọc ở đây (`cpu_percent` luôn `None`): `cpu_sample` dùng chung một mẫu
+/// toàn cục, đọc thêm từ vòng nền sẽ rút ngắn cửa sổ đo của governor chính và
+/// ra số nhiễu. Vòng chủ động chỉ dựa vào toàn màn hình, ép bật và GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadReading {
+    pub fullscreen: bool,
+    /// CPU của tiến trình khác (`None` = không đo được).
+    pub cpu_percent: Option<u8>,
+    pub cpu_threshold: u8,
+    /// GPU của tiến trình khác (`None` = không đo được).
+    pub gpu_percent: Option<u8>,
+    pub gpu_threshold: u8,
+    /// `LIVA_GAME_MODE=on` ép coi là quá tải.
+    pub forced: bool,
+}
+
+impl LoadReading {
+    /// Tải vượt ngưỡng: ép bật, toàn màn hình, CPU hoặc GPU ngoài ≥ ngưỡng
+    /// (ngưỡng 0 tắt nhánh đó; không đo được thì không tính là vượt).
+    pub fn exceeded(&self) -> bool {
+        self.forced
+            || self.fullscreen
+            || (self.cpu_threshold > 0 && self.cpu_percent.is_some_and(|p| p >= self.cpu_threshold))
+            || (self.gpu_threshold > 0 && self.gpu_percent.is_some_and(|p| p >= self.gpu_threshold))
+    }
+}
+
+/// Đọc tải hiện tại theo cùng ngưỡng và chế độ (`LIVA_GAME_MODE`) với governor.
+pub fn load_reading_now() -> LoadReading {
+    let mode = GovernorMode::from_env();
+    let cpu_threshold = busy_cpu_threshold();
+    let gpu_threshold = busy_gpu_threshold();
+    if mode == GovernorMode::Off {
+        return LoadReading {
+            fullscreen: false,
+            cpu_percent: None,
+            cpu_threshold,
+            gpu_percent: None,
+            gpu_threshold,
+            forced: false,
+        };
+    }
+    LoadReading {
+        fullscreen: mode == GovernorMode::Auto && foreground_is_fullscreen(),
+        cpu_percent: None,
+        cpu_threshold,
+        gpu_percent: if gpu_threshold > 0 {
+            system_gpu_percent()
+        } else {
+            None
+        },
+        gpu_threshold,
+        forced: mode == GovernorMode::ForcedOn,
+    }
+}
+
 impl Governor {
     pub fn from_env() -> Self {
         Self {

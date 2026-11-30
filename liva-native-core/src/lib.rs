@@ -26,6 +26,7 @@ pub mod passive;
 mod paths;
 pub mod persistence_backup;
 pub mod preflight;
+pub mod proactive;
 pub mod reports;
 pub mod setup;
 pub mod skills;

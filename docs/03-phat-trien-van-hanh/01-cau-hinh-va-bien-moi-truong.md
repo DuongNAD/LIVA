@@ -1,10 +1,11 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: 158545ea
+commit: 186fb7f0
 status: living
 covers:
   - .env.example
+  - liva-native-core/src/webrtc/prefill_ahead.rs
   - liva-native-core/src/paths.rs
   - liva-native-core/src/boot.rs
   - liva-native-core/src/lib.rs
@@ -163,9 +164,10 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VAD_START_FRAMES` | `3` | Số khung có tiếng để mở lượt | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_END_FRAMES` | `14` | Số khung im lặng để đóng lượt (~448 ms với khung 32 ms) | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_PROBE_FRAMES` | `6` | Khung im lặng trước khi thăm dò kết thúc lượt | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
-| `LIVA_VAD_SPECULATIVE_FRAMES` | `4` | Khung im lặng trước khi prefill sớm | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_SPECULATIVE_FRAMES` | `4` | Khung im lặng trước khi chạy STT tạm (bản tạm là đầu vào của prefill trước, N25, xem `LIVA_SPECULATIVE_PREFILL`) | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_SILENCE_PROBE_ENABLED` | `true` | Bật thăm dò im lặng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
-| `LIVA_SPECULATIVE_PREFILL_ENABLED` | `true` | Bật prefill sớm | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_SPECULATIVE_PREFILL_ENABLED` | `true` | Bật mốc chạy STT tạm ở `LIVA_VAD_SPECULATIVE_FRAMES` (tắt thì mốc là `None`). **Không** phải công tắc prefill LLM: việc đó do `LIVA_SPECULATIVE_PREFILL` ở hàng dưới | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_SPECULATIVE_PREFILL` | tắt (chỉ `1`, `true`, `on`, `yes` — sau khi cắt khoảng trắng, không phân biệt hoa thường — mới bật; mọi giá trị khác, kể cả rỗng, là tắt) | N25: bật prefill LLM trước từ bản STT tạm (chỉ prefill, không sinh token). Tắt mặc định vì chưa có số đo trên máy thật cho thấy p50 `stt_done` → `first_token` không tăng; bật sau khi đo. Cần `LIVA_SPECULATIVE_PREFILL_ENABLED` bật (mặc định) thì mới có bản tạm | `liva-native-core/src/webrtc/prefill_ahead.rs#enabled` |
 | `LIVA_VAD_ENERGY_THRESHOLD` | `0.001` | Ngưỡng năng lượng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_HIGH_CONFIDENCE_THRESHOLD` | `0.85` | Ngưỡng tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_FAST_START` | `true` | Mở lượt nhanh khi tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |

@@ -1,7 +1,7 @@
 ---
 title: "Đề xuất cho harness LLM và system prompt"
 updated: 2026-11-30
-commit: 158545ea
+commit: 186fb7f0
 status: living
 covers:
   - liva-native-core/src/llm/prompt/persona.rs
@@ -153,6 +153,8 @@ Thứ tự làm, việc rủi ro thấp trước:
 
 **Cập nhật theo HEAD `158545ea` (30/11/2026):** thiết kế A điểm 1–4 đã có ở cả hai đường (N10b `607aee20`, N10d `488392ea`, N10c `ccb523e7`) và đã đo đường chat trên model thật (mục 3.3); kỹ thuật 2 (N16, `16719925`) đã có cho lúc khởi động; cặp sự kiện hỏi/quyết định của thiết kế D đã có (N13e, `f5a00a85`); lời gọi phụ của tiến hoá và thị giác đã chụp/khôi phục KV (N27e, `bfad2ad0`, kỹ thuật 6). Các phần này vẫn ghi **[MỘT PHẦN]** ở chỗ của chúng khi còn điều kiện chưa chạy.
 
+**Cập nhật theo HEAD `186fb7f0` (30/11/2026):** thiết kế D có thêm nhãn lý do huỷ trong `err_kind` của lượt `aborted` ở đường thoại (N13f, `d00da2c2`; đường chữ chưa); trần độ dài kết quả công cụ (N26, `c367280e`: 1 500 ký tự lúc chèn, 300 ký tự cho kết quả cũ lúc `trim_messages` cắt bậc; hai trần chưa đo) và prefill trước từ bản STT tạm (N25, `7413a786`: chỉ prefill, không sinh; tắt mặc định, chưa đo) — hai việc này thuộc đề xuất R1-4 và R1-3 của [đối chiếu harness bên ngoài](./03-doi-chieu-harness-ben-ngoai.md). Điều kiện nghiệm thu từng việc và phần còn thiếu nằm ở hàng tương ứng của [lộ trình](./01-lo-trinh.md), không chép lại ở đây.
+
 Nhãn **[THIẾU]** cho các thiết kế chưa được đánh dấu khác: chưa có dòng code nào. Ghi ngày 30/11/2026, đối chiếu với code ở `0f369d95` (mục 3.1–3.2 và 3.8 giữ nguyên văn lúc viết, chỉ đổi chỗ có ghi commit). Hiện trạng tương ứng (có trích dẫn) nằm ở mục 10 "Hạn chế đã biết" của [tài liệu harness](../01-kien-truc/05-harness-va-system-prompt.md), các mục 5 và 8–14.
 
 ### 3.1 Nguồn
@@ -222,7 +224,7 @@ Nghiệm thu: unit test dựng chuỗi grammar cho 1, 3 và 11 công cụ; chạ
 
 ### 3.6 Thiết kế D — sổ sự kiện theo lượt
 
-**Trạng thái: [MỘT PHẦN] — đã hiện thực N13a (`4f914ff8`), N13b (`b27d1198`) cho đường thoại và N13c (`7fad0203`) cho đường chat, Telegram, OpenAI; cặp sự kiện hỏi/quyết định đã làm ở N13e (`f5a00a85`: bảng `turn_events`, `liva-native-core/src/db/turn_events.rs`, ghi khi `ExecPolicy` trả `ask`, gắn mã lượt, chỉ lưu tên công cụ; test `liva-native-core/tests/turn_events_tests.rs`); phần còn lại (nhãn lý do huỷ trong `err_kind`, tách ngắt lời bằng giọng với đổi phiên) ở N13 (đuôi) trong [lộ trình](./01-lo-trinh.md).** N13c: `liva-native-core/src/lib.rs#handle_chat_completion_scoped` nhận `entry_path` và mở/đóng một dòng qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`, đóng bằng `liva-native-core/src/agent/graph/turn_record.rs#chat_close` kèm `reused_prefix_tokens` và `outcome = 'max_tokens'`; test `liva-native-core/tests/chat_turn_ledger_tests.rs`. Phần "Đã có" và "Chưa có" dưới đây là bản của N13b, đọc cùng đoạn này. Đã có: bảng `turn_ledger` qua migration 13 (`liva-native-core/src/db.rs#MIGRATIONS`), `liva-native-core/src/db/turn_ledger.rs#repair_open_turns` đóng lượt dở thành `interrupted` lúc khởi động (giả định một tiến trình chủ trên một file DB), đường thoại mở và đóng một dòng cho mỗi lượt (`liva-native-core/src/agent/graph/turn_record.rs`). Lệch so với thiết kế: bảng riêng, `turn_telemetry` không đổi (đúng hướng đã chọn ở dưới). Chưa có: đường `chat`, `telegram`, `openai`; các cột số token dùng lại, lát bị cắt và phần đã nói đều để trống; cặp sự kiện hỏi/quyết định.
+**Trạng thái: [MỘT PHẦN] — đã hiện thực N13a (`4f914ff8`), N13b (`b27d1198`) cho đường thoại và N13c (`7fad0203`) cho đường chat, Telegram, OpenAI; cặp sự kiện hỏi/quyết định đã làm ở N13e (`f5a00a85`: bảng `turn_events`, `liva-native-core/src/db/turn_events.rs`, ghi khi `ExecPolicy` trả `ask`, gắn mã lượt, chỉ lưu tên công cụ; test `liva-native-core/tests/turn_events_tests.rs`); nhãn lý do huỷ trong `err_kind` đã làm ở đường thoại (N13f, `d00da2c2`: `aborted` giữ nhãn thuộc `liva-native-core/src/db/turn_ledger.rs#ABORT_ERR_KINDS`, nên `err_kind` khác rỗng không còn đồng nghĩa với lỗi); phần còn lại (đường chữ vẫn trống, tách ngắt lời bằng giọng với đổi phiên chưa có bằng chứng, các cột số token dùng lại và lát bị cắt của đường thoại vẫn trống) ở N13 (đuôi) trong [lộ trình](./01-lo-trinh.md).** N13c: `liva-native-core/src/lib.rs#handle_chat_completion_scoped` nhận `entry_path` và mở/đóng một dòng qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`, đóng bằng `liva-native-core/src/agent/graph/turn_record.rs#chat_close` kèm `reused_prefix_tokens` và `outcome = 'max_tokens'`; test `liva-native-core/tests/chat_turn_ledger_tests.rs`. Phần "Đã có" và "Chưa có" dưới đây là bản của N13b, đọc cùng đoạn này. Đã có: bảng `turn_ledger` qua migration 13 (`liva-native-core/src/db.rs#MIGRATIONS`), `liva-native-core/src/db/turn_ledger.rs#repair_open_turns` đóng lượt dở thành `interrupted` lúc khởi động (giả định một tiến trình chủ trên một file DB), đường thoại mở và đóng một dòng cho mỗi lượt (`liva-native-core/src/agent/graph/turn_record.rs`). Lệch so với thiết kế: bảng riêng, `turn_telemetry` không đổi (đúng hướng đã chọn ở dưới). Chưa có: đường `chat`, `telegram`, `openai`; các cột số token dùng lại, lát bị cắt và phần đã nói đều để trống; cặp sự kiện hỏi/quyết định.
 
 Theo bất biến "bao lượt" của `dsh`: mọi sự kiện của một lượt nằm giữa sự kiện mở và đóng lượt.
 
@@ -272,7 +274,7 @@ Trạng thái ngày 30/11/2026 (HEAD `750d3e1d`), theo thứ tự đã đề xu�
 1. Thiết kế E trước: nó chặn một đường làm lõi chết với Qwen3-VL, và rủi ro thấp. **Đã làm ở N14 (`3e4a3ba1`)**; còn kiểm trên Qwen3-VL thật.
 2. Số đo (A.5 và mục 3.8, kỹ thuật 4). **Đã làm ở N10a (`63ff5a79`)**; còn thêm `n_ctx` và `dropped_slice_ids` vào log, và chạy đo trước/sau trên máy có model.
 3. Thiết kế A (đường thoại là đường chính), rồi sửa tráo model hỏng (mục 3.8, kỹ thuật 1). **Thiết kế A điểm 1–4 đã làm ở N10b/N10d (đường chat) và N10c (đường thoại)**, còn log `n_ctx` và `dropped_slice_ids` (N10); đường lui của tráo model đã làm ở N15 (`9d4ba960`), warm-up sau tráo chưa.
-4. Thiết kế B, rồi D (D dùng lý do kết thúc lượt của B). **B đã làm ở N11 (`92850962`); D đã làm tới N13c (`7fad0203`) và cặp sự kiện hỏi/quyết định ở N13e (`f5a00a85`)**, còn nhãn lý do huỷ.
+4. Thiết kế B, rồi D (D dùng lý do kết thúc lượt của B). **B đã làm ở N11 (`92850962`); D đã làm tới N13c (`7fad0203`) và cặp sự kiện hỏi/quyết định ở N13e (`f5a00a85`)**, nhãn lý do huỷ ở đường thoại ở N13f (`d00da2c2`); còn đường chữ và tách ngắt lời bằng giọng.
 5. Lưu KV persona ra đĩa và cắt lịch sử theo bậc (mục 3.8, kỹ thuật 2 và 3). Cắt theo bậc ở `trim_messages` đã làm ở N17 (`fd23ca0c`); lưu KV ra đĩa đã làm cho lúc khởi động ở N16 (`16719925`), chưa nối sau tráo model.
 6. Thiết kế C khi có kế hoạch bật `LIVA_TOOL_CALLING` mặc định. **Đã làm trước ở N12 (`41b48ca4`)** vì chi phí thấp; việc bật mặc định vẫn là U12.
 7. Prefill theo khúc, huỷ được giữa chừng (mục 3.8, kỹ thuật 5). **Đã làm ở N18 (`fbf6c96d`)**; phần "lời gọi phụ không đè KV" cho tiến hoá và thị giác (kỹ thuật 6) đã làm bằng chụp/khôi phục KV ở N27e (`bfad2ad0`), chưa kiểm bằng lượt chat thật.

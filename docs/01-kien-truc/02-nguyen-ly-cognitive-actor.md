@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
-commit: 158545ea
+commit: 186fb7f0
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -11,6 +11,7 @@ covers:
   - liva-native-core/src/webrtc/voice_coordinator.rs
   - liva-native-core/src/webrtc/turn_shadow.rs
   - liva-native-core/src/webrtc/pipeline.rs
+  - liva-native-core/src/webrtc/prefill_ahead.rs
   - liva-native-core/src/cognitive/policy.rs
 ---
 
@@ -37,7 +38,7 @@ Tài liệu này mô tả một lượt hội thoại đi qua lõi như thế n�
 
 Trần token sinh (N14, `3e4a3ba1`): trước khi sinh, bước 4 đặt `request_max_tokens` từ trường `max_tokens` của payload (chỉ API OpenAI điền trường này) và xoá nó sau lượt; kết quả trả thêm `stop_reason` (`liva-native-core/src/llm/engine.rs#StopReason`). Trần thực tế còn tính với `LIVA_LLM_MAX_TOKENS` và phần ngữ cảnh còn lại (`liva-native-core/src/llm/engine.rs#max_new_tokens`; chi tiết ở [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Đường thoại không có `max_tokens` của request nên chỉ chịu hai ràng buộc còn lại.
 
-Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`; `aborted` không mang nhãn lý do, xem [harness](./05-harness-va-system-prompt.md) mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). Nút `router` cấp mã lượt (`turn_id`) và `chat_completion` dùng lại mã đó (N13e, `f5a00a85`), để cặp sự kiện hỏi/quyết định khi `ExecPolicy` trả `ask` gắn đúng lượt (bảng `turn_events`). Đường thoại lúc bị ngắt: nếu người dùng đã nghe ≥ 1 mệnh đề thì checkpoint có tin `assistant` gồm đúng các mệnh đề đó (N23, `7532132d`; `SpokenTracker` nối vào đường phát ở N23b, `4b3a10ed`), nhưng điều kiện "đã nghe" cần khung `OP_ACK_PLAYING` từ client mà chưa có đường production nào đưa vào lõi (harness mục 10 điểm 17). Ngắt lời khi trợ lý đang nói chỉ có hiệu lực sau khi đoạn nói đủ ngưỡng thời lượng (N24, `ca15e598`, harness mục 10 điểm 16). **[MỘT PHẦN]**
+Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`). Từ N13f (`d00da2c2`) lượt `aborted` của đường thoại mang nhãn lý do huỷ trong `err_kind`, thuộc tập đóng `liva-native-core/src/db/turn_ledger.rs#ABORT_ERR_KINDS` (`session_cancelled`, `user_cancelled`, `cancelled_before_generation`), nên `err_kind` khác rỗng không còn đồng nghĩa với lỗi; đường văn bản vẫn đóng `aborted` với `err_kind` trống (harness mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). Nút `router` cấp mã lượt (`turn_id`) và `chat_completion` dùng lại mã đó (N13e, `f5a00a85`), để cặp sự kiện hỏi/quyết định khi `ExecPolicy` trả `ask` gắn đúng lượt (bảng `turn_events`). Đường thoại lúc bị ngắt: nếu người dùng đã nghe ≥ 1 mệnh đề thì checkpoint có tin `assistant` gồm đúng các mệnh đề đó (N23, `7532132d`; `SpokenTracker` nối vào đường phát ở N23b, `4b3a10ed`), nhưng điều kiện "đã nghe" cần khung `OP_ACK_PLAYING` từ client mà chưa có đường production nào đưa vào lõi (harness mục 10 điểm 17). Ngắt lời khi trợ lý đang nói chỉ có hiệu lực sau khi đoạn nói đủ ngưỡng thời lượng (N24, `ca15e598`, harness mục 10 điểm 16). **[MỘT PHẦN]**
 
 ## 2. Actor LLM và engine dùng chung
 
@@ -71,7 +72,7 @@ VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms). Ba mốc đếm theo
 | `LIVA_VAD_PROBE_FRAMES` | 6 khung (~192 ms) | Hỏi bộ phân loại Smart Turn |
 | `LIVA_VAD_END_FRAMES` | 14 khung (~448 ms) | VAD tự kết thúc lượt nếu chưa bị cắt sớm |
 
-Mốc 4 và 6 khung còn có công tắc `LIVA_SPECULATIVE_PREFILL_ENABLED` / `LIVA_SILENCE_PROBE_ENABLED` (mặc định bật; tắt thì mốc tương ứng là `None`).
+Mốc 4 và 6 khung còn có công tắc `LIVA_SPECULATIVE_PREFILL_ENABLED` / `LIVA_SILENCE_PROBE_ENABLED` (mặc định bật; tắt thì mốc tương ứng là `None`). Công tắc thứ nhất chỉ quyết định việc **chạy STT tạm** ở mốc 4 khung; việc prefill LLM từ bản tạm đó do một biến khác bật, `LIVA_SPECULATIVE_PREFILL` (tắt mặc định, xem phần "Prefill từ bản STT tạm" bên dưới).
 
 **Cổng từ đánh thức `WakeGate`** **[MỘT PHẦN]**. `liva-native-core/src/wake.rs#WakeGate::from_env` nằm giữa lúc VAD kết thúc lượt và `on_vad_end` trong `liva-native-core/src/webrtc/voice_coordinator.rs`: khi cổng chưa mở thì ở chế độ `asr_prefix`/`hybrid` lượt được chép STT một lần (`transcribe_for_wake`) và đối chiếu cụm đánh thức, còn ở `trained_model` cổng chỉ mở qua classifier chạy theo dòng âm thanh (`check_streaming`); không khớp thì lượt bị bỏ, không tới LLM. Tắt mặc định (`LIVA_WAKE_MODE=off`, mọi lượt đi tiếp); `asr_prefix`, `trained_model` hoặc `hybrid` mới bật cổng. Cụm mặc định là "hey liva" (`LIVA_WAKE_PHRASES` ghi đè được), cổng mở `LIVA_WAKE_WINDOW_SECS` mặc định 45 s sau khớp; chế độ dùng model cần file classifier (mặc định `wake_liva_en_v3.onnx`).
 
@@ -82,11 +83,19 @@ Mốc 4 và 6 khung còn có công tắc `LIVA_SPECULATIVE_PREFILL_ENABLED` / `L
 
 Trạng thái **[MỘT PHẦN]**: code bật mặc định (`LIVA_TURN_GATE_ENABLED`, rơi về `LIVA_TURN_SHADOW_ENABLED`, mặc định `true` — `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env`) nhưng cần file `models/smart_turn_v3.2_cpu.onnx`; thiếu file thì chỉ còn VAD. Hằng `liva-native-core/src/webrtc/turn_taking.rs#ActiveTurnGate::SLA_DEADLINE_MS` (225 ms) chỉ dùng để ghi cờ `sla_met` vào log; độ trễ suy luận thực tế của Smart Turn chưa đo.
 
-**Prefill suy đoán** **[THIẾU]**. Bản chép STT từng phần ở mốc 4 khung được gửi vào `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill`, nhưng hàm này chỉ lưu chuỗi vào một trường và trường đó bị xoá ở `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::cancel_active_operations`; không có gì được nạp trước vào KV cache của LLM.
+**Prefill từ bản STT tạm (N25, `7413a786`)** **[MỘT PHẦN]**. Bản chép STT từng phần ở mốc 4 khung được gửi vào `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill`. Trước N25 hàm này chỉ lưu chuỗi vào một trường không ai đọc; nay nó hỏi `liva-native-core/src/webrtc/prefill_ahead.rs#decide` và, khi quyết định là bắt đầu, chạy `liva-native-core/src/llm/engine.rs#LlamaRouterManager::prefill_ahead_budgeted` trên luồng blocking: dựng prompt giống lượt thật (cùng `liva-native-core/src/llm/mod.rs#chat_messages_from_state` và `liva-native-core/src/webrtc/prefill_ahead.rs#voice_turn_messages`) rồi **chỉ prefill phần đuôi khác KV hiện có, không sinh token**; lượt thật dùng lại tiền tố chung qua cơ chế `common_len` sẵn có. Thiết kế cố ý bỏ phần sinh trước: bản tạm sai thì chỉ mất phần đuôi, không phải bỏ cả câu trả lời.
+
+- Điều kiện bắt đầu (`decide`): bật bằng `LIVA_SPECULATIVE_PREFILL` (`1`/`true`/`on`/`yes`), pipeline đang `VadStart`, lượt cũ không còn ghi checkpoint, bản tạm dài ≥ `MIN_PARTIAL_CHARS` = 8 ký tự sau khi chuẩn hoá khoảng trắng và khác bản đã prefill.
+- Huỷ: bản tạm mới huỷ lần cũ; cờ huỷ cũng bật ở các chỗ huỷ thao tác đang chạy (tiếng nói mới ở `handle_vad_start`, `handle_interrupted`, `handle_speak_text`) và khi bản STT cuối về (mọi nhánh). Cờ được hỏi trước mỗi khúc `n_ubatch` (`liva-native-core/src/llm/engine.rs#prefill_tail_with`) nên dừng chậm nhất sau một khúc; KV giữ phần đã decode xong.
+- Không tranh khoá: prefill trước chỉ `try_lock` engine, chờ tối đa `AHEAD_LOCK_WAIT` = 400 ms rồi bỏ (log `skip_engine_busy`), và không giữ `GeneratingGuard`.
+- Quan sát được: log `prefill_ahead` (`ahead_prefilled_tokens`, `ahead_prompt_tokens`, `ahead_ms`, `ahead_cancelled`), log so bản tạm với bản cuối (`ahead_partial_is_prefix`, `ahead_shared_chars`) và, ở lượt sinh kế tiếp, `ahead_reused_tokens` (số token dùng lại nhờ prefill trước; dấu vết cũ hơn `AHEAD_MARK_MAX_AGE` = 30 s bị bỏ).
+- **Chưa đo.** Tắt mặc định vì prefill trước tranh CPU với STT cuối trên máy không GPU, và chưa có số đo trên máy thật cho thấy p50 `stt_done` → `first_token` không tăng (comment đầu `prefill_ahead.rs`). Test hiện có (`liva-native-core/tests/speculative_prefill_tests.rs`) chỉ phủ phần quyết định thuần, bộ lập lịch huỷ và các hàm tính số token dùng lại, không chạy model. Số token prefill sau `stt_done` giảm bao nhiêu, và một lượt thoại thật có chạy đúng chuỗi sự kiện hay không, đều chưa có bằng chứng.
 
 ## 5. Chính sách chạy công cụ
 
 Cổng thật trên mọi lời gọi công cụ tới `mcp_tool_exec` là `ExecPolicy` (`auto` / `ask` / `block`) trong `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool`: cấu hình người dùng thắng, rồi tới `LIVA_MCP_AUTOEXEC`, còn lại chỉ vài công cụ native trong `liva-native-core/src/llm/tool_calling.rs#NATIVE_AUTOEXEC` được tự chạy, mọi công cụ khác mặc định là `ask` (chỉ đề xuất). `liva-native-core/src/llm/tool_calling.rs#execute_call` từ chối công cụ không phải `auto`. **[OK]** cho nhánh từ khóa (`liva-native-core/src/agent/graph/intent.rs#route_intent`), là nhánh chạy mặc định. Nhánh để LLM tự chọn công cụ từ lược đồ (`liva-native-core/src/llm/tool_calling.rs#select_tool`) là **[MỘT PHẦN]**: tắt mặc định, bật bằng `LIVA_TOOL_CALLING=1` (`liva-native-core/src/llm/tool_calling.rs#enabled`); server MCP ngoài chỉ vào catalog qua `LIVA_TOOL_CALLING_SERVERS`.
+
+Trần độ dài kết quả công cụ (N26, `c367280e`): mọi nhánh đẩy kết quả vào hội thoại (`ap_dung_chinh_sach_tool` khi `ask`, `mcp_tool_exec`, `tool_exec` và nhánh nhà thông minh trong `liva-native-core/src/agent/graph/pipeline.rs`) cắt qua `liva-native-core/src/llm/prompt/chat_prompt.rs#cap_tool_result` còn tối đa `MAX_TOOL_RESULT_CHARS` = 1 500 ký tự, nối dấu `TOOL_RESULT_TRUNCATED_MARK`. Kết quả **cũ** (trước tin `user` cuối) chỉ bị rút xuống `TRIMMED_TOOL_RESULT_CHARS` = 300 ký tự đúng lúc `liva-native-core/src/agent/state.rs#trim_messages` cắt bậc, để giữa hai lần cắt đầu lịch sử đứng yên và tiền tố KV giữ được. Hai trần này do code chọn tay, chưa đo độ dài kết quả công cụ thật (chú thích ngay trên hằng số).
 
 Gửi tin nhắn đi theo hai pha: nút `message_draft` của đồ thị chỉ gọi `message:draft`; việc gửi chỉ xảy ra khi UI phát `message:confirm`. **[OK]**
 
@@ -97,7 +106,7 @@ Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-28
 - Hai đường văn bản và giọng nói tách rời nên hành vi lệch nhau: chat văn bản không đi qua `StateGraph`, không chạy công cụ MCP mà chỉ đưa lược đồ của chúng vào prompt.
 - Actor `liva-llm` và hàng đợi ưu tiên của nó là code chạy được nhưng chưa nối dây (mục 2).
 - `.env.example` ghi Smart Turn ở "shadow mode" và đặt `LIVA_TURN_SHADOW_ENABLED=0`, trong khi code mặc định bật và dùng kết quả để cắt lượt (mục 4) — code là nguồn sự thật.
-- Prefill suy đoán và `RiskTier` mới có phần khung (mục 4, 5).
+- Prefill từ bản STT tạm đã nối dây nhưng tắt mặc định và chưa đo trên máy thật (mục 4); `RiskTier` mới có phần khung (mục 5).
 
 ## Liên quan
 

@@ -303,6 +303,101 @@ fn reusable_prefix_len<T: PartialEq>(last: &[T], prompt: &[T]) -> usize {
     common_prefix_len(last, prompt).min(prompt.len().saturating_sub(1))
 }
 
+/// Chuỗi lỗi khi lượt sinh bị huỷ (`turn_record::classify_error` khớp "requested by user").
+const ERR_LLM_CANCELLED: &str = "LLM generation cancelled: requested by user";
+
+/// Cỡ khúc prefill thực dùng: `n_ubatch`, về `n_batch` nếu bằng 0 hoặc lớn hơn `n_batch`.
+/// Luôn >= 1.
+fn effective_ubatch(n_ubatch: usize, n_batch: usize) -> usize {
+    let n_batch = n_batch.max(1);
+    if n_ubatch == 0 || n_ubatch > n_batch {
+        n_batch
+    } else {
+        n_ubatch
+    }
+}
+
+/// Chia đoạn token tuyệt đối `start..start + len` thành các khúc liên tiếp, mỗi khúc
+/// tối đa `ubatch` token (`ubatch = 0` coi như 1 để không lặp vô hạn). Đuôi rỗng → không khúc.
+fn prefill_chunks(start: usize, len: usize, ubatch: usize) -> Vec<std::ops::Range<usize>> {
+    let step = ubatch.max(1);
+    let end = start + len;
+    let mut chunks = Vec::with_capacity(len.div_ceil(step));
+    let mut s = start;
+    while s < end {
+        let e = (s + step).min(end);
+        chunks.push(s..e);
+        s = e;
+    }
+    chunks
+}
+
+/// Chỉ token cuối của khúc cuối cần logits.
+fn chunk_wants_logits(
+    chunk_idx: usize,
+    chunk_count: usize,
+    pos_in_chunk: usize,
+    chunk_len: usize,
+) -> bool {
+    chunk_idx + 1 == chunk_count && pos_in_chunk + 1 == chunk_len
+}
+
+/// Độ dài `last_tokens` hợp lệ sau khi dừng trước khúc `done` (đã decode xong `done` khúc):
+/// là điểm cuối khúc `done - 1`, hoặc `common_len` nếu chưa khúc nào xong.
+fn prefilled_len_after(common_len: usize, chunks: &[std::ops::Range<usize>], done: usize) -> usize {
+    match done.checked_sub(1).and_then(|i| chunks.get(i)) {
+        Some(r) => r.end,
+        None => common_len,
+    }
+}
+
+/// Prefill `tokens[common_len..]` theo khúc, giữ `last_tokens` khớp phần KV đã decode.
+/// Trả chỉ số logits (trong batch của khúc cuối) của token cuối, hoặc -1 nếu đuôi rỗng.
+/// Lỗi huỷ dùng cùng chuỗi với vòng sinh; lỗi decode ở khúc k xoá KV từ đầu khúc k.
+fn prefill_tail(
+    context: &mut LlamaContext,
+    last_tokens: &mut Vec<LlamaToken>,
+    tokens: &[LlamaToken],
+    common_len: usize,
+    decode_err: &str,
+) -> Result<i32, String> {
+    let ubatch = effective_ubatch(context.n_ubatch() as usize, context.n_batch() as usize);
+    let chunks = prefill_chunks(common_len, tokens.len().saturating_sub(common_len), ubatch);
+    last_tokens.truncate(common_len);
+    let mut last_idx = -1;
+    for (k, range) in chunks.iter().enumerate() {
+        if is_cancel_requested() {
+            tracing::info!("Prefill cancelled after {k}/{} chunks", chunks.len());
+            debug_assert_eq!(
+                last_tokens.len(),
+                prefilled_len_after(common_len, &chunks, k)
+            );
+            return Err(ERR_LLM_CANCELLED.to_string());
+        }
+        let chunk = &tokens[range.clone()];
+        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(chunk.len(), 1);
+        for (i, token) in chunk.iter().enumerate() {
+            let pos = (range.start + i) as i32;
+            batch
+                .add(
+                    *token,
+                    pos,
+                    &[0],
+                    chunk_wants_logits(k, chunks.len(), i, chunk.len()),
+                )
+                .map_err(|e| format!("Failed to add token: {:?}", e))?;
+        }
+        if let Err(e) = context.decode(&mut batch) {
+            let _ = context.clear_kv_cache_seq(Some(0), Some(range.start as u32), None);
+            last_tokens.truncate(range.start);
+            return Err(format!("{decode_err}: {:?}", e));
+        }
+        last_tokens.extend_from_slice(chunk);
+        last_idx = chunk.len() as i32 - 1;
+    }
+    Ok(last_idx)
+}
+
 /// Một dòng log mỗi lượt sinh, có trường tên để `grep`.
 fn log_llm_turn(o: &CompletionOutput) {
     tracing::info!(
@@ -1302,16 +1397,14 @@ impl LlamaRouterManager {
 
         engine.context.clear_kv_cache();
         self.last_tokens.clear();
-        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tokens.len(), 1);
-        for (pos, token) in tokens.iter().enumerate() {
-            batch
-                .add(*token, pos as i32, &[0], pos + 1 == tokens.len())
-                .map_err(|e| format!("Failed to add token: {:?}", e))?;
-        }
-        engine
-            .context
-            .decode(&mut batch)
-            .map_err(|e| format!("Decode failed: {:?}", e))?;
+        self.warm_up_token_count = 0;
+        prefill_tail(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &tokens,
+            0,
+            "Decode failed",
+        )?;
         self.last_tokens = tokens;
         self.warm_up_token_count = self.last_tokens.len();
         Ok(self.last_tokens.len())
@@ -1361,24 +1454,15 @@ impl LlamaRouterManager {
             &prompt_tokens,
         );
 
-        let n_past = common_len as i32;
-        let tail_tokens = &prompt_tokens[common_len..];
-
-        // 3. Prefill phần đuôi trong 1 batch duy nhất, chỉ bật tính logits ở token cuối cùng.
-        let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tail_tokens.len(), 1);
-        for (i, token) in tail_tokens.iter().enumerate() {
-            let pos = n_past + i as i32;
-            let is_last = i == tail_tokens.len() - 1;
-            batch
-                .add(*token, pos, &[0], is_last)
-                .map_err(|e| format!("Failed to add token to decision batch: {:?}", e))?;
-        }
-        engine
-            .context
-            .decode(&mut batch)
-            .map_err(|e| format!("Decision prefill decode failed: {:?}", e))?;
-
-        let last_batch_idx = (tail_tokens.len() - 1) as i32;
+        // 3. Prefill phần đuôi theo khúc, chỉ bật tính logits ở token cuối cùng.
+        // Theo khúc `n_ubatch`; chỉ số logits là của token cuối trong khúc cuối.
+        let last_batch_idx = prefill_tail(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &prompt_tokens,
+            common_len,
+            "Decision prefill decode failed",
+        )?;
         self.last_tokens = prompt_tokens;
 
         // 4. Đọc trực tiếp hàng logits của token cuối cùng trong batch và gom theo các nhãn lựa chọn.
@@ -1514,21 +1598,14 @@ impl LlamaRouterManager {
         // `timings()`: bộ đếm đó cộng dồn cả decode từng token và phải reset
         // thủ công, dễ lẫn giữa các lượt). `decode` đồng bộ nên số đo là thật.
         let prefill_started = std::time::Instant::now();
-        if !tail_tokens.is_empty() {
-            let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tail_tokens.len(), 1);
-            for (i, token) in tail_tokens.iter().enumerate() {
-                let pos = n_past + i as i32;
-                let is_last = i == tail_tokens.len() - 1;
-                batch
-                    .add(*token, pos, &[0], is_last)
-                    .map_err(|e| format!("Failed to add token: {:?}", e))?;
-            }
-            engine
-                .context
-                .decode(&mut batch)
-                .map_err(|e| format!("Decode failed: {:?}", e))?;
-            n_past += tail_tokens.len() as i32;
-        }
+        prefill_tail(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &prompt_tokens,
+            common_len,
+            "Decode failed",
+        )?;
+        n_past += tail_tokens.len() as i32;
         let prefill_ms = Some(prefill_started.elapsed().as_millis() as u64);
 
         self.last_tokens = prompt_tokens;
@@ -1733,21 +1810,14 @@ impl LlamaRouterManager {
 
         // 3. Prefill tail tokens (đo `prefill_ms` bằng `Instant`, như bản thường)
         let prefill_started = std::time::Instant::now();
-        if !tail_tokens.is_empty() {
-            let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(tail_tokens.len(), 1);
-            for (i, token) in tail_tokens.iter().enumerate() {
-                let pos = n_past + i as i32;
-                let is_last = i == tail_tokens.len() - 1;
-                batch
-                    .add(*token, pos, &[0], is_last)
-                    .map_err(|e| format!("Failed to add token: {:?}", e))?;
-            }
-            engine
-                .context
-                .decode(&mut batch)
-                .map_err(|e| format!("Decode failed: {:?}", e))?;
-            n_past += tail_tokens.len() as i32;
-        }
+        prefill_tail(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &prompt_tokens,
+            common_len,
+            "Decode failed",
+        )?;
+        n_past += tail_tokens.len() as i32;
         let prefill_ms = Some(prefill_started.elapsed().as_millis() as u64);
 
         self.last_tokens = prompt_tokens;
@@ -2153,6 +2223,68 @@ mod tests {
         assert_eq!(reusable_prefix_len(&t(&[1, 2]), &t(&[1, 2, 5, 6])), 2);
         // Lệch giữa chừng.
         assert_eq!(reusable_prefix_len(&t(&[1, 2, 7]), &t(&[1, 2, 3])), 2);
+    }
+
+    #[test]
+    fn prefill_chunks_cac_truong_hop_bien() {
+        // đuôi rỗng
+        assert!(prefill_chunks(5, 0, 512).is_empty());
+        // nhỏ hơn một khúc
+        assert_eq!(prefill_chunks(0, 10, 512), vec![0..10]);
+        // đúng bội số
+        assert_eq!(prefill_chunks(0, 1024, 512), vec![0..512, 512..1024]);
+        // lẻ, bắt đầu sau tiền tố dùng lại
+        assert_eq!(
+            prefill_chunks(100, 1100, 512),
+            vec![100..612, 612..1124, 1124..1200]
+        );
+        // ubatch = 0 không lặp vô hạn
+        assert_eq!(prefill_chunks(0, 3, 0), vec![0..1, 1..2, 2..3]);
+    }
+
+    #[test]
+    fn prefill_chunks_phu_kin_khong_chong_lan() {
+        for (start, len, ub) in [(0, 2239, 512), (7, 1, 1), (3, 64, 64), (0, 65, 64)] {
+            let chunks = prefill_chunks(start, len, ub);
+            assert_eq!(chunks.first().map(|r| r.start), Some(start));
+            assert_eq!(chunks.last().map(|r| r.end), Some(start + len));
+            for w in chunks.windows(2) {
+                assert_eq!(w[0].end, w[1].start);
+            }
+            assert!(chunks.iter().all(|r| r.len() <= ub && !r.is_empty()));
+        }
+    }
+
+    #[test]
+    fn effective_ubatch_kep_ve_n_batch() {
+        assert_eq!(effective_ubatch(512, 2048), 512);
+        assert_eq!(effective_ubatch(0, 2048), 2048);
+        assert_eq!(effective_ubatch(4096, 2048), 2048);
+        assert_eq!(effective_ubatch(2048, 2048), 2048);
+        assert_eq!(effective_ubatch(0, 0), 1);
+    }
+
+    #[test]
+    fn chi_token_cuoi_cua_khuc_cuoi_co_logits() {
+        let chunks = prefill_chunks(0, 10, 4); // 4 + 4 + 2
+        let n = chunks.len();
+        let flagged: Vec<(usize, usize)> = chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(k, r)| (0..r.len()).map(move |i| (k, i)))
+            .filter(|&(k, i)| chunk_wants_logits(k, n, i, chunks[k].len()))
+            .collect();
+        assert_eq!(flagged, vec![(2, 1)]);
+    }
+
+    #[test]
+    fn last_tokens_sau_khi_huy_giua_chung() {
+        let chunks = prefill_chunks(100, 1100, 512);
+        assert_eq!(prefilled_len_after(100, &chunks, 0), 100);
+        assert_eq!(prefilled_len_after(100, &chunks, 1), 612);
+        assert_eq!(prefilled_len_after(100, &chunks, 2), 1124);
+        assert_eq!(prefilled_len_after(100, &chunks, 3), 1200);
+        assert_eq!(prefilled_len_after(0, &[], 0), 0);
     }
 
     fn fake_params() -> SwapLoadParams {

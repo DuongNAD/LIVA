@@ -1,6 +1,7 @@
 import { ref, type Ref, shallowRef, onUnmounted } from 'vue';
 import { logger } from '../utils/logger';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   OP_SPEAKER_OUT,
   OP_FLUSH,
@@ -59,6 +60,57 @@ export interface UseWidgetTransportOptions {
   onVisemeBinary?: (payload: Uint8Array) => void;
 }
 
+/**
+ * Một mảnh của `native_ipc_call_stream` cho `chat:completion`, đúng hình
+ * `IpcTokenChunkRef` mà lõi tuần tự hoá (`liva-native-core/src/lib.rs`).
+ * Mảnh cuối có `done: true` và chữ rỗng; lõi chỉ gửi nó khi lượt thành công.
+ */
+export interface IpcStreamChunk {
+  id?: string;
+  status?: string;
+  data?: {
+    token?: string;
+    textChunk?: string;
+    done?: boolean;
+    isThought?: boolean;
+  };
+}
+
+/**
+ * Trong Tauri, kết quả của một lệnh widget được đổi thành đúng tên sự kiện mà
+ * gateway WebSocket cũ (xoá ở `f041c087`) từng đẩy, để các nhánh sẵn có của
+ * `WidgetApp.vue#handleGatewayMessage` nhận được mà không phải viết lại:
+ * thành công là `<lệnh>_response` (hai lệnh có tên riêng dưới đây), lỗi là
+ * `<lệnh>_error` với `{ command, error }`.
+ */
+const RESPONSE_EVENT_ALIASES: Readonly<Record<string, string>> = {
+  get_config: 'config_data',
+  get_user_profile: 'user_profile',
+};
+
+export const responseEventFor = (command: string): string =>
+  RESPONSE_EVENT_ALIASES[command] ?? `${command}_response`;
+
+export const errorEventFor = (command: string): string => `${command}_error`;
+
+/**
+ * Payload thật của `chat:completion`: danh sách tin nhắn kiểu OpenAI. Lõi không
+ * đọc `text` hay `session_id` (phạm vi bộ nhớ của lệnh IPC cố định), và tự lấy
+ * ngữ cảnh dài hạn từ bộ nhớ; widget chỉ gửi lượt hiện tại, không gửi lịch sử.
+ */
+export const buildChatCompletionPayload = (text: string) => ({
+  messages: [{ role: 'user', content: text }],
+  stream: true,
+});
+
+/**
+ * Cùng mốc với `useGateway.ts#TAURI_STREAM_SAFETY_TIMEOUT_MS`: nếu `invoke`
+ * không bao giờ trả về thì sau 5 phút huỷ nghe để không rò listener.
+ */
+export const WIDGET_STREAM_SAFETY_TIMEOUT_MS = 300_000;
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 function createVoiceChannel(): Channel<VoiceIpcEvent> {
   if (typeof window !== 'undefined' && !(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
@@ -80,11 +132,120 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
   let isConnecting = false;
   let isClosed = false;
 
+  /** Huỷ nghe của các luồng chat đang mở, gọi khi đóng transport. */
+  const activeStreamStops = new Set<() => void>();
+
   const generateMsgId = () => {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
       return crypto.randomUUID();
     }
     return `msg-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+  };
+
+  const callBackend = (command: string, args: Record<string, unknown>): Promise<unknown> =>
+    options.platform?.invokeBackend
+      ? options.platform.invokeBackend(command, args)
+      : invoke(command, args);
+
+  /** Đẩy một sự kiện kiểu gateway cũ vào `onJsonMessage`, trừ khi transport đã đóng. */
+  const emitEvent = (event: string, payload: unknown = {}) => {
+    if (isClosed) return;
+    options.onJsonMessage({ event, payload } as GatewayMessage);
+  };
+
+  /**
+   * Một lượt chat gõ chữ trong Tauri: `chat:completion` qua
+   * `native_ipc_call_stream`, mỗi mảnh nghe ở `ipc-stream:<reqId>`.
+   *
+   * Thứ tự sự kiện giống gateway cũ để dùng lại các nhánh của widget:
+   * `ai_thinking_start` → (mảnh chữ đầu tiên) `ai_stream_start` →
+   * `ai_stream_chunk`… → `ai_spoken_response { text }` → `ai_thinking_end`.
+   *
+   * Giá trị trả về của `invoke` là nguồn sự thật cho câu trả lời cuối: vỏ chuyển
+   * mảnh lên cửa sổ bằng một task riêng (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`),
+   * nên mảnh có thể tới sau khi `invoke` đã trả về. Mảnh tới muộn bị bỏ, vì
+   * `ai_spoken_response` đã ghi đè bong bóng bằng chữ đầy đủ. Lỗi thì lõi không
+   * gửi mảnh `done`, nên lỗi được hiện thành câu trả lời `⚠️ <lỗi>`.
+   */
+  const streamChatTurn = async (text: string) => {
+    const reqId = `widget_${generateMsgId()}`;
+    let settled = false;
+    let started = false;
+    let streamedText = '';
+    let unlisten: UnlistenFn | null = null;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const stopListening = () => {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+      activeStreamStops.delete(stopListening);
+    };
+    activeStreamStops.add(stopListening);
+
+    emitEvent('ai_thinking_start');
+
+    try {
+      const off = await listen<IpcStreamChunk>(`ipc-stream:${reqId}`, (tauriEvent) => {
+        if (settled) return;
+        const chunk = tauriEvent.payload?.data;
+        const piece = chunk?.textChunk ?? chunk?.token ?? '';
+        if (!piece) return; // mảnh `done` mang chữ rỗng
+        const isThought = chunk?.isThought === true;
+        if (!started) {
+          started = true;
+          emitEvent('ai_stream_start');
+        }
+        if (!isThought) streamedText += piece;
+        emitEvent('ai_stream_chunk', { textChunk: piece, isThought });
+      });
+      unlisten = off;
+    } catch (err) {
+      // Không nghe được thì vẫn gọi lệnh: câu trả lời cuối vẫn tới qua `invoke`.
+      logger.warn('[WidgetTransport]', 'Failed to listen for chat stream:', err);
+    }
+
+    // Transport đóng trong lúc chờ `listen` (widget unmount): bỏ lượt này.
+    if (isClosed) {
+      stopListening();
+      return;
+    }
+
+    if (unlisten) {
+      safetyTimer = setTimeout(() => {
+        safetyTimer = null;
+        logger.warn(
+          '[WidgetTransport]',
+          `Chat stream ${reqId} still open after ${WIDGET_STREAM_SAFETY_TIMEOUT_MS}ms; unlistening`
+        );
+        stopListening();
+      }, WIDGET_STREAM_SAFETY_TIMEOUT_MS);
+    }
+
+    try {
+      const res = await callBackend('native_ipc_call_stream', {
+        command: 'chat:completion',
+        payload: buildChatCompletionPayload(text),
+        reqId,
+      });
+      settled = true;
+      stopListening();
+      const finalText = (res as { text?: unknown } | null)?.text;
+      emitEvent('ai_spoken_response', {
+        text: typeof finalText === 'string' ? finalText : streamedText,
+      });
+    } catch (err) {
+      settled = true;
+      stopListening();
+      logger.warn('[WidgetTransport]', 'chat:completion failed:', err);
+      emitEvent('ai_spoken_response', { text: `⚠️ ${errorText(err)}` });
+    }
+    emitEvent('ai_thinking_end');
   };
 
   const sendMsg = (event: string, payload: Record<string, unknown> = {}) => {
@@ -107,34 +268,20 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
         return;
       }
 
-      let command = event;
-      let callPayload = payload;
       if (event === 'user_voice_command') {
-        command = 'chat:completion';
-        callPayload = {
-          text: payload.text ?? '',
-          session_id: (payload.session_id as string) ?? 'default',
-          ...payload,
-        };
+        void streamChatTurn(String(payload.text ?? ''));
+        return;
       }
 
-      if (options.platform?.invokeBackend) {
-        options.platform
-          .invokeBackend('native_ipc_call', {
-            command,
-            payload: callPayload,
-          })
-          .catch((err) => {
-            logger.warn('[WidgetTransport]', `Failed to send IPC message ${command}:`, err);
-          });
-      } else {
-        invoke('native_ipc_call', {
-          command,
-          payload: callPayload,
-        }).catch((err) => {
-          logger.warn('[WidgetTransport]', `Failed to send IPC message ${command}:`, err);
-        });
-      }
+      // Hai đối số của `then`: lỗi trong nhánh xử lý kết quả không được biến
+      // thành một sự kiện `<lệnh>_error` giả.
+      callBackend('native_ipc_call', { command: event, payload }).then(
+        (res) => emitEvent(responseEventFor(event), res),
+        (err) => {
+          logger.warn('[WidgetTransport]', `Failed to send IPC message ${event}:`, err);
+          emitEvent(errorEventFor(event), { command: event, error: errorText(err) });
+        }
+      );
       return;
     }
 
@@ -365,6 +512,7 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
 
   const closeTransport = () => {
     isClosed = true;
+    for (const stop of [...activeStreamStops]) stop();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

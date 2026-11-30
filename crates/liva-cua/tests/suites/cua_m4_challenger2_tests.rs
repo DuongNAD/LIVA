@@ -12,6 +12,7 @@
 //! 3. Audit Recorder Non-Async Thread Clean Exit:
 //!    - Drop of recorder cleanly closes channel and worker exits.
 
+use crate::test_config;
 use liva_cua::audit::{CuaAuditConfig, CuaAuditRecorder};
 use liva_cua::kill_switch::{KillSwitchConfig, KillSwitchController};
 use liva_cua::mock::MockCuaDriver;
@@ -116,7 +117,7 @@ async fn test_cua_engine_shutdown_sla_and_action_rejection() {
 
     let config = CuaConfig {
         kill_switch_enabled: true,
-        ..Default::default()
+        ..test_config()
     };
     let engine = CuaEngine::new_with_driver(config, mock);
 

@@ -1,5 +1,6 @@
 //! Tests for Emergency Halt (< 50ms SLA), kill-switch controller, and reset mechanics.
 
+use crate::test_config;
 use liva_cua::kill_switch::*;
 use liva_cua::mock::MockCuaDriver;
 use liva_cua::types::*;
@@ -24,7 +25,7 @@ async fn test_emergency_halt_latency_and_action_blocking() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     let start = Instant::now();
     engine.trigger_emergency_halt().unwrap();
@@ -71,7 +72,7 @@ async fn test_emergency_halt_reset() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock.clone());
+    let engine = CuaEngine::new_with_driver(test_config(), mock.clone());
 
     engine.trigger_emergency_halt().unwrap();
     assert!(engine.get_status().await.is_halted);
@@ -186,10 +187,7 @@ async fn test_mid_flight_typing_cancellation_latency() {
     // 10ms per char -> 135 chars = 1350ms duration
     mock.set_typing_delay(Duration::from_millis(10));
 
-    let engine = Arc::new(CuaEngine::new_with_driver(
-        CuaConfig::default(),
-        mock.clone(),
-    ));
+    let engine = Arc::new(CuaEngine::new_with_driver(test_config(), mock.clone()));
     let engine_clone = Arc::clone(&engine);
 
     let long_text = "The quick brown fox jumps over the lazy dog. ".repeat(3);
@@ -348,7 +346,7 @@ async fn test_foreground_click_resting_cursor_no_false_positive() {
 
     let config = CuaConfig {
         kill_switch_enabled: true,
-        ..Default::default()
+        ..test_config()
     };
 
     let engine = CuaEngine::new_with_driver(config, mock);

@@ -1,5 +1,6 @@
 //! State guards tests: MinimizedWindowGuard, ExactPidWindowTargetGuard, and UWP delegation.
 
+use crate::test_config;
 use liva_cua::guards::{ExactPidWindowTargetGuard, MinimizedWindowGuard};
 use liva_cua::mock::MockCuaDriver;
 use liva_cua::types::*;
@@ -31,7 +32,7 @@ async fn test_minimized_sentinel_refusal() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     let action = CuaAction::Click {
         target_hwnd: 0x1234,
@@ -67,7 +68,7 @@ async fn test_degenerate_bounds_refusal() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     let action = CuaAction::Click {
         target_hwnd: 0x5678,
@@ -106,7 +107,7 @@ async fn test_exact_pid_guard_rejection() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     let action = CuaAction::Click {
         target_hwnd: 0x9999,

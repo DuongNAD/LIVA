@@ -7,7 +7,9 @@
 //! 3. Synthetic Pointer & NoActivate Safety (NoActivateGuard style application, restoration, bit preservation, cross-process limits)
 //! 4. Target PID Mismatch & Minimized Element Refusal (error codes, guarded vs unguarded, sentinel/degenerate bounds)
 
+use crate::test_config;
 use liva_cua::guards::{ExactPidWindowTargetGuard, MinimizedWindowGuard};
+#[cfg(windows)]
 use liva_cua::input::pointer::NoActivateGuard;
 use liva_cua::input::uipi::*;
 use liva_cua::mock::MockCuaDriver;
@@ -37,7 +39,7 @@ async fn test_challenger2_emergency_halt_latency_and_state_transition() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     // Initial status: not halted
     let status_before = engine.get_status().await;
@@ -113,7 +115,7 @@ async fn test_challenger2_emergency_halt_reset_and_restoration() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock.clone());
+    let engine = CuaEngine::new_with_driver(test_config(), mock.clone());
 
     // Halt
     engine.trigger_emergency_halt().unwrap();
@@ -165,7 +167,7 @@ async fn test_challenger2_emergency_halt_concurrent_storm() {
         uwp_app_pid: None,
     });
 
-    let engine = Arc::new(CuaEngine::new_with_driver(CuaConfig::default(), mock));
+    let engine = Arc::new(CuaEngine::new_with_driver(test_config(), mock));
 
     // Spawn 50 tasks concurrently trying to execute actions
     let mut handles = Vec::new();
@@ -332,7 +334,7 @@ async fn test_challenger2_uipi_elevation_matrix() {
         .unwrap()
         .insert(0xDDDD, 0x4000);
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     // 1. Medium -> Low (allowed)
     let res_low = engine
@@ -700,7 +702,7 @@ async fn test_challenger2_guarded_vs_unguarded_pid_behavior() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     let action = CuaAction::Click {
         target_hwnd: 0x5555,

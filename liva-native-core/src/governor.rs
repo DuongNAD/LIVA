@@ -35,12 +35,17 @@
 //! nạp `nvml.dll` ĐỘNG lúc chạy — máy không có NVIDIA thì init fail một lần và
 //! nhánh này tắt, hai nhánh kia không ảnh hưởng.
 //!
-//! Cùng cái bẫy với CPU: **phải trừ phần GPU của chính LIVA**, không thì đặt
-//! `LIVA_LLM_N_GPU_LAYERS > 0` là mỗi lượt suy luận LLM lại tự kích hoạt chế
-//! độ tiết kiệm. Khác CPU ở chỗ Windows/WDDM thường KHÔNG cho đọc tải theo
-//! tiến trình qua NVML — khi không biết phần của mình mà LIVA có thể đang dùng
-//! GPU, ta **bỏ tín hiệu** (trả `None`) thay vì đoán: thà mất một nhánh phát
-//! hiện còn hơn tự bóp cổ chính mình. Xem [`external_gpu_percent`].
+//! Cùng cái bẫy với CPU: **phải trừ phần GPU của chính LIVA**, không thì mỗi
+//! lượt suy luận LLM lại tự kích hoạt chế độ tiết kiệm. Khác CPU ở chỗ
+//! Windows/WDDM thường KHÔNG cho đọc tải theo tiến trình qua NVML — khi không
+//! biết phần của mình mà LIVA có thể đang dùng GPU, ta **bỏ tín hiệu** (trả
+//! `None`) thay vì đoán: thà mất một nhánh phát hiện còn hơn tự bóp cổ chính
+//! mình. Xem [`external_gpu_percent`].
+//!
+//! "LIVA có thể đang dùng GPU" đọc từ số layer THẬT của model đang nạp
+//! (`llm::engine::get_active_metadata`, xem [`liva_dang_dung_gpu`]), không phải
+//! biến `LIVA_LLM_N_GPU_LAYERS`: biến đó chỉ là giá trị khởi tạo, còn khi chưa
+//! đặt thì boot tự chọn theo VRAM trống và số layer đổi lúc vào/ra chế độ game.
 //!
 //! Env:
 //! - `LIVA_GAME_MODE`       = auto | on | off   (default auto)
@@ -368,10 +373,10 @@ pub fn busy_gpu_threshold() -> u8 {
 ///
 /// - biết phần của mình (`own = Some`) → trừ thẳng;
 /// - KHÔNG biết phần của mình mà LIVA có thể đang dùng GPU
-///   (`liva_dung_gpu = true`, tức `LIVA_LLM_N_GPU_LAYERS > 0`) → **bỏ tín
-///   hiệu**. Dùng số thô ở đây là tái tạo đúng vòng phản hồi ngược đã sửa ở
-///   nhánh CPU: LLM suy luận → GPU vọt → tự hạ priority → chậm đúng việc
-///   người dùng chờ;
+///   (`liva_dung_gpu = true`, xem [`liva_dang_dung_gpu`] — đọc số layer THẬT
+///   của model đang nạp) → **bỏ tín hiệu**. Dùng số thô ở đây là tái tạo đúng
+///   vòng phản hồi ngược đã sửa ở nhánh CPU: LLM suy luận → GPU vọt → tự hạ
+///   priority → chậm đúng việc người dùng chờ;
 /// - không biết phần của mình nhưng LIVA chắc chắn không dùng GPU → số thô
 ///   chính là tải ngoài.
 pub fn external_gpu_percent(overall: u8, own: Option<u8>, liva_dung_gpu: bool) -> Option<u8> {
@@ -385,6 +390,30 @@ pub fn external_gpu_percent(overall: u8, own: Option<u8>, liva_dung_gpu: bool) -
 /// NVML khởi tạo MỘT lần: init là lời gọi đắt (nạp nvml.dll), còn fail thì fail
 /// mãi trong đời tiến trình — thử lại mỗi 2 giây chỉ tốn công.
 static NVML: std::sync::OnceLock<Option<nvml_wrapper::Nvml>> = std::sync::OnceLock::new();
+
+/// LIVA có đang chạy LLM trên GPU không — tách thuần để test được mà không cần
+/// driver hay biến môi trường thật.
+///
+/// - Đã nạp model (`model_loaded`) → tin **số layer THẬT**: `n_gpu_layers > 0`.
+///   Số này phản ánh cả khi boot tự chọn theo VRAM trống lúc `LIVA_LLM_N_GPU_LAYERS`
+///   chưa đặt, và cả khi đổi số layer lúc vào/ra chế độ game.
+/// - Chưa nạp model → rơi về cách cũ: đọc biến môi trường `env`, parse lỗi hoặc
+///   không có thì `false`.
+///
+/// Cửa sổ trước khi `update_active_metadata` chạy: trong lúc nạp model lần đầu,
+/// metadata vẫn là giá trị cũ (hoặc chưa có model) nên hàm rơi về biến môi
+/// trường. Nếu `env` chưa đặt mà boot sẽ chọn 99 layer thì có một khoảng ngắn
+/// trả `false`, khi đó tải GPU do việc nạp sinh ra bị tính là tải ngoài — đây là
+/// giới hạn của nguồn sự thật (metadata chỉ cập nhật sau khi nạp xong), không
+/// phải lỗi của hàm.
+pub fn liva_dang_dung_gpu(model_loaded: bool, n_gpu_layers: u32, env: Option<&str>) -> bool {
+    if model_loaded {
+        n_gpu_layers > 0
+    } else {
+        env.and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|n| n > 0)
+    }
+}
 
 /// Tải GPU của tiến trình **khác** LIVA, phần trăm. `None` khi: không có
 /// NVIDIA/driver, hoặc không tách được phần của LIVA trong lúc LIVA có thể
@@ -408,11 +437,11 @@ pub fn system_gpu_percent() -> Option<u8> {
             .unwrap_or(0)
     });
 
-    let liva_dung_gpu = std::env::var("LIVA_LLM_N_GPU_LAYERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        > 0;
+    // Số layer thật của model đang nạp thắng biến môi trường: khi model đã nạp,
+    // `LIVA_LLM_N_GPU_LAYERS` chỉ là giá trị khởi tạo và có thể chưa được đặt.
+    let meta = crate::llm::engine::get_active_metadata();
+    let env = std::env::var("LIVA_LLM_N_GPU_LAYERS").ok();
+    let liva_dung_gpu = liva_dang_dung_gpu(meta.model_loaded, meta.n_gpu_layers, env.as_deref());
 
     external_gpu_percent(overall, own, liva_dung_gpu)
 }
@@ -653,6 +682,36 @@ mod tests {
         assert!(gov.last_check.is_poisoned());
         // Khong duoc panic khi goi game_mode_active du mutex da bi poison
         let _ = gov.game_mode_active();
+    }
+
+    /// Model ĐÃ nạp: tin số layer THẬT, không tin biến môi trường nữa.
+    ///
+    /// Ca (a) là lỗi đang sửa: boot tự chọn 99 layer theo VRAM trống trong khi
+    /// `LIVA_LLM_N_GPU_LAYERS` chưa đặt — biến thiếu KHÔNG có nghĩa là "LIVA
+    /// không dùng GPU".
+    #[test]
+    fn liva_dang_dung_gpu_khi_da_nap_model() {
+        // (a) đã nạp, 99 layer, biến không có -> true
+        assert!(liva_dang_dung_gpu(true, 99, None));
+
+        // (b) đã nạp, 0 layer, biến "99" -> false (số thật thắng biến)
+        assert!(!liva_dang_dung_gpu(true, 0, Some("99")));
+
+        // Biến "abc" cũng không cứu được số thật = 0
+        assert!(!liva_dang_dung_gpu(true, 0, Some("abc")));
+    }
+
+    /// Chưa nạp model: rơi về cách cũ — đọc biến môi trường.
+    #[test]
+    fn liva_dang_dung_gpu_khi_chua_nap_model() {
+        // Chưa nạp, biến "99" -> true
+        assert!(liva_dang_dung_gpu(false, 0, Some("99")));
+        // Chưa nạp, không có biến -> false
+        assert!(!liva_dang_dung_gpu(false, 0, None));
+        // Chưa nạp, biến rác -> false
+        assert!(!liva_dang_dung_gpu(false, 0, Some("abc")));
+        // Chưa nạp, biến "0" -> false
+        assert!(!liva_dang_dung_gpu(false, 0, Some("0")));
     }
 }
 
@@ -912,8 +971,12 @@ mod governor_cpu_tests {
     fn nvml_tra_so_hop_le_hoac_degrade_sach() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::env::var("LIVA_LLM_N_GPU_LAYERS").ok();
-        // Ép nhánh "LIVA không dùng GPU" để trên máy WDDM (own = NotSupported)
-        // vẫn nhận được số thô thay vì None.
+        // Xoá biến môi trường để nếu metadata CHƯA có model nạp thì nhánh
+        // "LIVA không dùng GPU" được chọn, và trên máy WDDM (own = NotSupported)
+        // vẫn nhận được số thô thay vì None. Lưu ý: khi metadata đã có
+        // `model_loaded = true`, `system_gpu_percent` đọc số layer THẬT nên việc
+        // xoá biến KHÔNG còn ép được nhánh đó nữa — test vẫn đậu vì nhánh None
+        // chỉ in eprintln.
         unsafe { std::env::remove_var("LIVA_LLM_N_GPU_LAYERS") };
 
         match super::system_gpu_percent() {

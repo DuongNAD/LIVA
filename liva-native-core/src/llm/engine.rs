@@ -306,6 +306,43 @@ fn reusable_prefix_len<T: PartialEq>(last: &[T], prompt: &[T]) -> usize {
 /// Chuỗi lỗi khi lượt sinh bị huỷ (`turn_record::classify_error` khớp "requested by user").
 const ERR_LLM_CANCELLED: &str = "LLM generation cancelled: requested by user";
 
+// `llama_print_system_info` nằm trong `llama.h`; crate `llama-cpp-2` 0.1.156 không có bọc
+// an toàn và không re-export `llama_cpp_sys_2`, còn `llama-cpp-sys-2` đã link sẵn symbol.
+unsafe extern "C" {
+    fn llama_print_system_info() -> *const std::ffi::c_char;
+}
+
+/// Chuỗi thông tin hệ thống của llama.cpp (cờ ISA: AVX2, AVX512, …), rỗng nếu không lấy được.
+fn llama_system_info() -> String {
+    // SAFETY: hàm không nhận tham số; trả con trỏ tới chuỗi C tĩnh, kết thúc NUL, sống suốt
+    // tiến trình (llama.cpp giữ trong `static std::string`). Chỉ đọc, không giải phóng.
+    let raw = unsafe {
+        let ptr = llama_print_system_info();
+        if ptr.is_null() {
+            return String::new();
+        }
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    };
+    normalize_system_info(&raw)
+}
+
+/// Gộp khoảng trắng/xuống dòng của chuỗi hệ thống thành một dòng gọn để ghi log.
+fn normalize_system_info(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Ghi một dòng `info` sau khi nạp model: thông tin hệ thống llama.cpp cùng số luồng và cỡ batch.
+fn log_load_system_info(context: &LlamaContext<'_>, n_threads: i32, n_threads_batch: i32) {
+    tracing::info!(
+        llama_system_info = %llama_system_info(),
+        n_threads,
+        n_threads_batch,
+        n_batch = context.n_batch(),
+        n_ubatch = context.n_ubatch(),
+        "llama.cpp: thông tin hệ thống sau khi nạp model"
+    );
+}
+
 /// Cỡ khúc prefill thực dùng: `n_ubatch`, về `n_batch` nếu bằng 0 hoặc lớn hơn `n_batch`.
 /// Luôn >= 1.
 fn effective_ubatch(n_ubatch: usize, n_batch: usize) -> usize {
@@ -354,19 +391,40 @@ fn prefilled_len_after(common_len: usize, chunks: &[std::ops::Range<usize>], don
 /// Prefill `tokens[common_len..]` theo khúc, giữ `last_tokens` khớp phần KV đã decode.
 /// Trả chỉ số logits (trong batch của khúc cuối) của token cuối, hoặc -1 nếu đuôi rỗng.
 /// Lỗi huỷ dùng cùng chuỗi với vòng sinh; lỗi decode ở khúc k xoá KV từ đầu khúc k.
-fn prefill_tail(
+pub fn prefill_tail(
     context: &mut LlamaContext,
     last_tokens: &mut Vec<LlamaToken>,
     tokens: &[LlamaToken],
     common_len: usize,
     decode_err: &str,
 ) -> Result<i32, String> {
+    prefill_tail_with(
+        context,
+        last_tokens,
+        tokens,
+        common_len,
+        decode_err,
+        &is_cancel_requested,
+    )
+}
+
+/// Như [`prefill_tail`] nhưng cờ huỷ do người gọi cấp (N25: prefill trước có cờ
+/// riêng, không dùng vé của lượt thật). Cờ được hỏi trước MỖI khúc `n_ubatch`
+/// nên dừng chậm nhất sau một khúc.
+pub fn prefill_tail_with(
+    context: &mut LlamaContext,
+    last_tokens: &mut Vec<LlamaToken>,
+    tokens: &[LlamaToken],
+    common_len: usize,
+    decode_err: &str,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<i32, String> {
     let ubatch = effective_ubatch(context.n_ubatch() as usize, context.n_batch() as usize);
     let chunks = prefill_chunks(common_len, tokens.len().saturating_sub(common_len), ubatch);
     last_tokens.truncate(common_len);
     let mut last_idx = -1;
     for (k, range) in chunks.iter().enumerate() {
-        if is_cancel_requested() {
+        if should_cancel() {
             tracing::info!("Prefill cancelled after {k}/{} chunks", chunks.len());
             debug_assert_eq!(
                 last_tokens.len(),
@@ -388,14 +446,72 @@ fn prefill_tail(
                 .map_err(|e| format!("Failed to add token: {:?}", e))?;
         }
         if let Err(e) = context.decode(&mut batch) {
-            let _ = context.clear_kv_cache_seq(Some(0), Some(range.start as u32), None);
-            last_tokens.truncate(range.start);
+            if context.clear_kv_cache_seq(Some(0), Some(range.start as u32), None) == Ok(true) {
+                last_tokens.truncate(range.start);
+            } else {
+                // R4-4: không cắt được → xoá hết để `last_tokens` khớp KV thật.
+                context.clear_kv_cache();
+                last_tokens.clear();
+            }
             return Err(format!("{decode_err}: {:?}", e));
         }
         last_tokens.extend_from_slice(chunk);
         last_idx = chunk.len() as i32 - 1;
     }
     Ok(last_idx)
+}
+
+/// N25: dấu vết các lần prefill trước của cùng một lượt nghe còn nằm trong KV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AheadMark {
+    /// Số token KV đã được dùng lại TRƯỚC lần prefill trước ĐẦU TIÊN của lượt nghe
+    /// (không nhờ prefill trước).
+    pub baseline_reused: usize,
+    /// Độ dài `last_tokens` khi lần prefill trước gần nhất kết thúc (hoặc bị huỷ).
+    pub end_len: usize,
+    /// Lúc ghi dấu vết lần gần nhất; quá cũ thì coi là của lượt khác.
+    pub at: std::time::Instant,
+}
+
+/// Dấu vết cũ hơn mức này không còn được gán cho lượt sinh kế tiếp.
+pub const AHEAD_MARK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ghép dấu vết lần prefill trước mới vào dấu vết còn hiệu lực: giữ
+/// `baseline_reused` của lần đầu (lần sau đã tính cả phần lần đầu để lại), chỉ
+/// cập nhật `end_len`. Dấu vết quá cũ thì bắt đầu lại.
+pub fn merge_ahead_mark(
+    prev: Option<AheadMark>,
+    baseline_reused: usize,
+    end_len: usize,
+    now: std::time::Instant,
+) -> AheadMark {
+    let baseline_reused = match prev {
+        Some(p) if now.saturating_duration_since(p.at) <= AHEAD_MARK_MAX_AGE => p.baseline_reused,
+        _ => baseline_reused,
+    };
+    AheadMark {
+        baseline_reused,
+        end_len,
+        at: now,
+    }
+}
+
+/// Báo cáo một lần prefill trước.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillAheadReport {
+    pub prompt_tokens: usize,
+    /// Số token thực sự decode lần này (không tính phần KV có sẵn).
+    pub prefilled_tokens: usize,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+}
+
+/// Số token lượt thật dùng lại NHỜ prefill trước: phần tiền tố chung thực tế,
+/// kẹp bởi chỗ prefill trước kết thúc, trừ phần vốn đã dùng lại được.
+pub fn ahead_reuse_gain(mark: AheadMark, real_common: usize) -> usize {
+    real_common
+        .min(mark.end_len)
+        .saturating_sub(mark.baseline_reused)
 }
 
 /// Một dòng log mỗi lượt sinh, có trường tên để `grep`.
@@ -409,6 +525,34 @@ fn log_llm_turn(o: &CompletionOutput) {
         stop_reason = ?o.stop_reason,
         "llm turn"
     );
+}
+
+/// Token hoá tiền tố persona đúng như warm-up (`compile_prompt` +
+/// `AddBos::Always`): dựng một prompt thật với câu người dùng là một dấu mốc, rồi
+/// cắt ngay trước dấu mốc — phần còn lại đúng là thứ mọi prompt sau này đều mở
+/// đầu bằng. Dùng chung cho `warm_up_prefix` và công cụ đo `kv_snapshot_probe`.
+pub fn persona_prefix_tokens(
+    model: &LlamaModel,
+    system_prompt: &str,
+) -> Result<Vec<LlamaToken>, String> {
+    const MOC: &str = "\u{E000}";
+    let compiled = super::prompt::compile_prompt(&[
+        super::ChatMessage {
+            role: "system".to_string(),
+            content: system_prompt.to_string(),
+        },
+        super::ChatMessage {
+            role: "user".to_string(),
+            content: MOC.to_string(),
+        },
+    ])?;
+    let prefix = compiled
+        .split(MOC)
+        .next()
+        .ok_or("warm-up: không dựng được tiền tố prompt")?;
+    model
+        .str_to_token(prefix, AddBos::Always)
+        .map_err(|e| format!("StringToTokenError: {:?}", e))
 }
 
 /// Tham số nạp model dùng cho tráo/đường lui.
@@ -465,6 +609,121 @@ fn swap_with_fallback<E>(
     }
 }
 
+/// N27: Thao tác chụp/khôi phục KV của chuỗi chính; trait để test guard không cần model.
+pub trait KvSeqOps {
+    /// Kiểu bản chụp (với llama.cpp là bộ đệm bytes của `state_seq_get`).
+    type Snap;
+    /// Chụp KV chuỗi 0; trả bản chụp và số byte.
+    fn kv_snapshot(&mut self) -> Result<(Self::Snap, usize), String>;
+    /// Nạp lại bản chụp vào chuỗi 0 (đã xoá KV trước).
+    fn kv_restore(&mut self, snap: &Self::Snap) -> Result<(), String>;
+    /// Xoá toàn bộ KV.
+    fn kv_clear(&mut self);
+}
+
+impl KvSeqOps for LlamaContext<'static> {
+    type Snap = llama_cpp_2::context::session::SeqState;
+    fn kv_snapshot(&mut self) -> Result<(Self::Snap, usize), String> {
+        let snap = self
+            .state_seq_get(
+                0,
+                llama_cpp_2::context::session::LlamaStateSeqFlags::empty(),
+            )
+            .map_err(|e| format!("state_seq_get: {e:?}"))?;
+        let n = snap.byte_len();
+        Ok((snap, n))
+    }
+    fn kv_restore(&mut self, snap: &Self::Snap) -> Result<(), String> {
+        self.clear_kv_cache();
+        self.state_seq_set(snap, 0)
+            .map_err(|e| format!("state_seq_set: {e:?}"))
+    }
+    fn kv_clear(&mut self) {
+        self.clear_kv_cache();
+    }
+}
+
+/// N27: Bản chụp KV chuỗi chính cùng `last_tokens` và `warm_up_token_count` tại lúc chụp.
+pub struct KvSaved<S> {
+    pub snap: S,
+    pub tokens: Vec<LlamaToken>,
+    pub warm_up_token_count: usize,
+    pub bytes: usize,
+}
+
+/// `LIVA_KV_SNAPSHOT=0` (hoặc `false`/`off`) tắt chụp KV; mặc định bật.
+pub fn kv_snapshot_enabled_from(env_value: Option<&str>) -> bool {
+    !matches!(
+        env_value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+pub fn kv_snapshot_enabled() -> bool {
+    kv_snapshot_enabled_from(std::env::var("LIVA_KV_SNAPSHOT").ok().as_deref())
+}
+
+/// Quyết định có chụp không: bật, không vocab-only, và KV chính đang có token để giữ.
+pub fn should_snapshot(enabled: bool, vocab_only: bool, last_tokens_len: usize) -> bool {
+    enabled && !vocab_only && last_tokens_len > 0
+}
+
+/// Chụp KV; lỗi chụp chỉ `warn` và trả `None` (lời gọi phụ vẫn chạy như cũ).
+pub fn take_kv_snapshot<C: KvSeqOps>(
+    ctx: &mut C,
+    last_tokens: &[LlamaToken],
+    warm_up_token_count: usize,
+) -> Option<KvSaved<C::Snap>> {
+    let t0 = std::time::Instant::now();
+    match ctx.kv_snapshot() {
+        Ok((snap, bytes)) => {
+            tracing::info!(
+                "KV snapshot: chụp {bytes} byte ({} token) trong {:.2} ms",
+                last_tokens.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(KvSaved {
+                snap,
+                tokens: last_tokens.to_vec(),
+                warm_up_token_count,
+                bytes,
+            })
+        }
+        Err(e) => {
+            tracing::warn!("KV snapshot: không chụp được ({e}); bỏ qua chụp");
+            None
+        }
+    }
+}
+
+/// Đưa KV về bản chụp. Lỗi → xoá KV, `last_tokens` rỗng, `warm_up_token_count` = 0
+/// (lượt sau prefill lại): `last_tokens` không bao giờ khác nội dung KV thật.
+pub fn restore_kv_snapshot<C: KvSeqOps>(
+    ctx: &mut C,
+    saved: KvSaved<C::Snap>,
+    last_tokens: &mut Vec<LlamaToken>,
+    warm_up_token_count: &mut usize,
+) {
+    let t0 = std::time::Instant::now();
+    match ctx.kv_restore(&saved.snap) {
+        Ok(()) => {
+            tracing::info!(
+                "KV snapshot: khôi phục {} byte trong {:.2} ms",
+                saved.bytes,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            *last_tokens = saved.tokens;
+            *warm_up_token_count = saved.warm_up_token_count;
+        }
+        Err(e) => {
+            tracing::warn!("KV snapshot: khôi phục lỗi ({e}); xoá KV, lượt sau prefill lại");
+            ctx.kv_clear();
+            last_tokens.clear();
+            *warm_up_token_count = 0;
+        }
+    }
+}
+
 pub struct LlamaRouterManager {
     pub engine: Option<LlamaEngine>,
     pub n_ctx: usize,
@@ -490,6 +749,9 @@ pub struct LlamaRouterManager {
     /// API). Người gọi đặt trường này trong lúc giữ khoá, và
     /// `generate_completion` lấy ra bằng `take()` ngay đầu lượt sinh.
     pub request_max_tokens: Option<usize>,
+    /// N25: dấu vết prefill trước; lượt sinh kế tiếp lấy ra (`take`) để log số
+    /// token dùng lại nhờ nó.
+    pub ahead_mark: Option<AheadMark>,
 }
 
 unsafe impl Send for LlamaRouterManager {}
@@ -534,6 +796,34 @@ pub fn llm_thread_count_from(env_value: Option<&str>, logical_cpus: usize) -> i3
 /// đồng bộ của ggml, nên trần là 8 kể cả trên máy nhiều lõi hơn.
 pub fn default_llm_threads(logical_cpus: usize) -> i32 {
     ((logical_cpus / 2) as i32).clamp(4, 8)
+}
+
+/// Số luồng prefill (`n_threads_batch`): `LIVA_LLM_THREADS_BATCH` nếu đặt một số dương;
+/// không đặt (hoặc rỗng) thì bằng `n_threads`, giữ hành vi cũ. Giá trị không hợp lệ
+/// cũng về `n_threads`, kèm một dòng `warn`.
+pub fn llm_thread_batch_count(n_threads: i32) -> i32 {
+    let raw = std::env::var("LIVA_LLM_THREADS_BATCH").ok();
+    let (value, valid) = llm_thread_batch_count_from(raw.as_deref(), n_threads);
+    if !valid {
+        tracing::warn!(
+            value = raw.as_deref().unwrap_or_default(),
+            fallback = value,
+            "LIVA_LLM_THREADS_BATCH không hợp lệ (cần số nguyên dương), dùng số luồng sinh"
+        );
+    }
+    value
+}
+
+/// Phần thuần của [`llm_thread_batch_count`]. Trả `(giá trị, hợp lệ)`; không đặt hoặc
+/// rỗng được coi là hợp lệ (dùng `n_threads`).
+pub fn llm_thread_batch_count_from(env_value: Option<&str>, n_threads: i32) -> (i32, bool) {
+    let Some(raw) = env_value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (n_threads, true);
+    };
+    match raw.parse::<i32>() {
+        Ok(n) if n > 0 => (n, true),
+        _ => (n_threads, false),
+    }
 }
 
 /// Kiểm tra prompt có lọt `n_ctx` không, chừa chỗ cho phần trả lời.
@@ -714,6 +1004,44 @@ impl<'a> CompletionStream<'a> {
     }
 }
 
+/// R4-4: Lõi thuần của `reuse_kv_prefix`. `kv(Some(p))` cắt KV chuỗi 0 từ vị trí `p`
+/// và trả `true` nếu cắt được; `kv(None)` xoá toàn bộ KV chuỗi 0. Model có bộ nhớ không
+/// cắt được giữa chừng (lai attention + hồi quy) trả `false` → xoá hết, `last_tokens`
+/// rỗng, `warm_up_token_count = 0`, trả 0 (prefill lại toàn bộ): không bao giờ để
+/// `last_tokens` khác KV thật.
+fn reuse_prefix_with<T: PartialEq>(
+    last_tokens: &mut Vec<T>,
+    warm_up_token_count: &mut usize,
+    prompt_tokens: &[T],
+    kv: &mut dyn FnMut(Option<usize>) -> bool,
+) -> usize {
+    let mut common_len = reusable_prefix_len(last_tokens, prompt_tokens);
+    if common_len > 0 {
+        if common_len < last_tokens.len() {
+            if kv(Some(common_len)) {
+                last_tokens.truncate(common_len);
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "reuse_kv_prefix: bộ nhớ model không cắt được giữa chừng, \
+                         xoá toàn bộ KV và prefill lại từ đầu"
+                    );
+                });
+                kv(None);
+                last_tokens.clear();
+                common_len = 0;
+            }
+        }
+    } else {
+        kv(None);
+        last_tokens.clear();
+    }
+    // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
+    *warm_up_token_count = (*warm_up_token_count).min(common_len);
+    common_len
+}
+
 pub fn prune_kv_cache(
     context: &mut LlamaContext,
     n_past: &mut i32,
@@ -746,7 +1074,13 @@ pub fn prune_kv_cache(
     };
 
     // Discard sequence entries
-    let _ = context.clear_kv_cache_seq(Some(0), Some(s as u32), Some((s + k) as u32));
+    // R4-4: `seq_rm` trả false/lỗi (bộ nhớ không cắt được giữa chừng) thì KV không đổi;
+    // giữ nguyên `n_past`/`last_tokens` cho khớp KV thật và không dời. Không xoá hết
+    // ở đây vì đang giữa lượt sinh: về 0 sẽ làm hỏng phần đang sinh.
+    if context.clear_kv_cache_seq(Some(0), Some(s as u32), Some((s + k) as u32)) != Ok(true) {
+        tracing::warn!("prune_kv_cache: bộ nhớ model không cắt được đoạn giữa, bỏ qua");
+        return;
+    }
     // Shift remaining token sequence indices
     let _ = context.kv_cache_seq_add(0, Some((s + k) as u32), Some(*n_past as u32), -k);
     *n_past -= k;
@@ -765,19 +1099,18 @@ impl LlamaRouterManager {
         warm_up_token_count: &mut usize,
         prompt_tokens: &[LlamaToken],
     ) -> usize {
-        let common_len = reusable_prefix_len(last_tokens, prompt_tokens);
-        if common_len > 0 {
-            if common_len < last_tokens.len() {
-                let _ = context.clear_kv_cache_seq(Some(0), Some(common_len as u32), None);
-                last_tokens.truncate(common_len);
-            }
-        } else {
-            context.clear_kv_cache();
-            last_tokens.clear();
-        }
-        // N14: tiền tố warm-up chỉ còn hợp lệ trong phần KV được dùng lại.
-        *warm_up_token_count = (*warm_up_token_count).min(common_len);
-        common_len
+        reuse_prefix_with(
+            last_tokens,
+            warm_up_token_count,
+            prompt_tokens,
+            &mut |from| match from {
+                Some(p) => context.clear_kv_cache_seq(Some(0), Some(p as u32), None) == Ok(true),
+                None => {
+                    context.clear_kv_cache();
+                    true
+                }
+            },
+        )
     }
 
     pub fn new(n_ctx: usize, n_gpu_layers: u32) -> Result<Self, String> {
@@ -795,6 +1128,99 @@ impl LlamaRouterManager {
             can_shift_kv: false,
             warm_up_token_count: 0,
             request_max_tokens: None,
+            ahead_mark: None,
+        })
+    }
+
+    /// N25: ghi log số token lượt thật dùng lại nhờ prefill trước (nếu có dấu vết).
+    fn log_ahead_gain(mark: Option<AheadMark>, common_len: usize) {
+        // Dấu vết quá cũ là của lượt khác: bỏ, không log.
+        if let Some(mark) = mark.filter(|m| m.at.elapsed() <= AHEAD_MARK_MAX_AGE) {
+            tracing::info!(
+                ahead_reused_tokens = ahead_reuse_gain(mark, common_len),
+                ahead_end_len = mark.end_len,
+                reused_prefix_tokens = common_len,
+                "prefill_ahead: lượt thật dùng lại KV"
+            );
+        }
+    }
+
+    /// N25: prefill trước — dựng prompt như `generate_budgeted_completion` rồi CHỈ
+    /// prefill phần đuôi khác KV hiện có (không sinh token). `should_cancel` được
+    /// hỏi trước mỗi khúc `n_ubatch`; bị huỷ thì KV giữ phần đã decode xong (hợp lệ,
+    /// lượt thật dùng lại phần chung). Không giữ `GeneratingGuard`, không đổi model.
+    /// Người gọi giữ khoá engine ngắn nhất có thể (`try_lock`).
+    pub fn prefill_ahead_budgeted(
+        &mut self,
+        messages: &[super::prompt::ChatMessage],
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<PrefillAheadReport, String> {
+        use super::prompt::dynamic_prompt::{ContextTokenBudget, DynamicPromptAssembler};
+
+        if self.vocab_only {
+            return Err("Cannot prefill on a vocab-only model".to_string());
+        }
+        let engine = self.engine.as_mut().ok_or(ERR_NO_MODEL)?;
+        let budget = ContextTokenBudget::new(self.n_ctx, RESERVE_FOR_COMPLETION)
+            .map_err(|error| error.to_string())?;
+        let (slices, selection) = DynamicPromptAssembler::select_chat_messages(messages)
+            .map_err(|error| error.to_string())?;
+        let compiled = DynamicPromptAssembler::compile_exact_budgeted_prompt(
+            &slices,
+            &selection,
+            &budget,
+            super::prompt::compile_prompt,
+            |prompt| {
+                engine
+                    .model
+                    .str_to_token(prompt, AddBos::Always)
+                    .map(|tokens| tokens.len())
+                    .map_err(|_| "Token measurement failed".to_string())
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let prompt_tokens = engine
+            .model
+            .str_to_token(&compiled.prompt, AddBos::Always)
+            .map_err(|e| format!("StringToTokenError: {:?}", e))?;
+        check_prompt_fits(prompt_tokens.len(), self.n_ctx)?;
+        if should_cancel() {
+            return Err(ERR_LLM_CANCELLED.to_string());
+        }
+
+        let common_len = Self::reuse_kv_prefix(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &mut self.warm_up_token_count,
+            &prompt_tokens,
+        );
+        let started = std::time::Instant::now();
+        let result = prefill_tail_with(
+            &mut engine.context,
+            &mut self.last_tokens,
+            &prompt_tokens,
+            common_len,
+            "Decode failed",
+            should_cancel,
+        );
+        // `last_tokens` luôn khớp phần KV đã decode xong, kể cả khi bị huỷ giữa chừng.
+        let end_len = self.last_tokens.len();
+        self.ahead_mark = Some(merge_ahead_mark(
+            self.ahead_mark.take(),
+            common_len,
+            end_len,
+            std::time::Instant::now(),
+        ));
+        let cancelled = match result {
+            Ok(_) => false,
+            Err(e) if e == ERR_LLM_CANCELLED => true,
+            Err(e) => return Err(e),
+        };
+        Ok(PrefillAheadReport {
+            prompt_tokens: prompt_tokens.len(),
+            prefilled_tokens: end_len.saturating_sub(common_len),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cancelled,
         })
     }
 
@@ -835,6 +1261,7 @@ impl LlamaRouterManager {
         // 4. Load weights and setup context in blocking thread pool
         let new_model_path_buf = new_model_path.to_path_buf();
         let threads = llm_thread_count();
+        let threads_batch = llm_thread_batch_count(threads);
 
         let result = tokio::task::spawn_blocking(move || -> Result<(LlamaEngine, bool), String> {
             let mut model_params = LlamaModelParams::default();
@@ -883,11 +1310,12 @@ impl LlamaRouterManager {
                 .with_type_k(KvCacheType::Q8_0)
                 .with_type_v(KvCacheType::Q8_0)
                 .with_n_threads(threads)
-                .with_n_threads_batch(threads);
+                .with_n_threads_batch(threads_batch);
 
             let context = model
                 .new_context(backend, ctx_params)
                 .map_err(|e| format!("Failed to create llama context: {:?}", e))?;
+            log_load_system_info(&context, threads, threads_batch);
 
             // Safely transmute LlamaContext to have 'static lifetime
             let context_static =
@@ -1031,6 +1459,7 @@ impl LlamaRouterManager {
         // 4. Load weights and setup context
         let new_model_path_buf = new_model_path.to_path_buf();
         let threads = llm_thread_count();
+        let threads_batch = llm_thread_batch_count(threads);
 
         let mut model_params = LlamaModelParams::default();
         model_params = model_params.with_n_gpu_layers(target_n_gpu_layers);
@@ -1069,11 +1498,12 @@ impl LlamaRouterManager {
             .with_type_k(KvCacheType::Q8_0)
             .with_type_v(KvCacheType::Q8_0)
             .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+            .with_n_threads_batch(threads_batch);
 
         let context = model
             .new_context(backend, ctx_params)
             .map_err(|e| format!("Failed to create llama context: {:?}", e))?;
+        log_load_system_info(&context, threads, threads_batch);
 
         let context_static =
             unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
@@ -1355,6 +1785,53 @@ impl LlamaRouterManager {
         self.generate_completion_dual_channel(&compiled.prompt, temperature, top_p, token_callback)
     }
 
+    /// N27: Chạy lời gọi phụ `f` (làm đổi KV chuỗi chính) rồi đưa KV, `last_tokens`
+    /// và `warm_up_token_count` về như trước khi gọi, kể cả khi `f` trả lỗi hay panic.
+    /// Không chụp khi `LIVA_KV_SNAPSHOT=0`, model vocab-only hoặc KV chính đang rỗng.
+    /// Model/`n_ctx` đổi giữa chừng (không xảy ra khi giữ khoá) → bỏ bản chụp, xoá KV.
+    pub fn with_kv_snapshot<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = if should_snapshot(
+            kv_snapshot_enabled(),
+            self.vocab_only,
+            self.last_tokens.len(),
+        ) {
+            let warm = self.warm_up_token_count;
+            let tokens = self.last_tokens.clone();
+            self.engine
+                .as_mut()
+                .and_then(|e| take_kv_snapshot(&mut e.context, &tokens, warm))
+        } else {
+            None
+        };
+        let Some(saved) = saved else {
+            return f(self);
+        };
+        let model_path = self.current_model_path.clone();
+        let n_ctx = self.n_ctx;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        let same_model = self.current_model_path == model_path && self.n_ctx == n_ctx;
+        match self.engine.as_mut() {
+            Some(engine) if same_model => restore_kv_snapshot(
+                &mut engine.context,
+                saved,
+                &mut self.last_tokens,
+                &mut self.warm_up_token_count,
+            ),
+            other => {
+                tracing::warn!("KV snapshot: model đã đổi hoặc không còn engine; bỏ bản chụp");
+                if let Some(engine) = other {
+                    engine.context.clear_kv_cache();
+                }
+                self.last_tokens.clear();
+                self.warm_up_token_count = 0;
+            }
+        }
+        match result {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
     /// Prefill sẵn phần mở đầu chung của mọi lượt — `system_prompt` cộng phần
     /// khung trước câu của người dùng — vào KV cache, không sinh token nào.
     ///
@@ -1371,29 +1848,55 @@ impl LlamaRouterManager {
         }
         let engine = self.engine.as_mut().ok_or(ERR_NO_MODEL)?;
 
-        // Dựng một prompt thật với câu người dùng là một dấu mốc, rồi cắt ngay
-        // trước dấu mốc: phần còn lại đúng là thứ mọi prompt sau này đều mở đầu bằng.
-        const MOC: &str = "\u{E000}";
-        let compiled = super::prompt::compile_prompt(&[
-            super::ChatMessage {
-                role: "system".to_string(),
-                content: system_prompt.to_string(),
-            },
-            super::ChatMessage {
-                role: "user".to_string(),
-                content: MOC.to_string(),
-            },
-        ])?;
-        let prefix = compiled
-            .split(MOC)
-            .next()
-            .ok_or("warm-up: không dựng được tiền tố prompt")?;
-
-        let tokens = engine
-            .model
-            .str_to_token(prefix, AddBos::Always)
-            .map_err(|e| format!("StringToTokenError: {:?}", e))?;
+        let tokens = persona_prefix_tokens(&engine.model, system_prompt)?;
         check_prompt_fits(tokens.len(), self.n_ctx)?;
+
+        // N16: thử nạp KV persona từ đĩa trước khi prefill.
+        let cache_key = if super::kv_cache_file::enabled() {
+            super::kv_cache_file::key_for_model(&self.current_model_path, &tokens, self.n_ctx)
+                .map(|k| k.digest())
+        } else {
+            None
+        };
+        let cache_dir = super::kv_cache_file::cache_dir();
+        if let Some(key) = &cache_key {
+            let path = super::kv_cache_file::cache_path_in(&cache_dir, key);
+            if path.is_file() {
+                engine.context.clear_kv_cache();
+                self.last_tokens.clear();
+                self.warm_up_token_count = 0;
+                let loaded = engine
+                    .context
+                    .state_seq_load_file(&path, 0, tokens.len())
+                    .map(|(t, _)| t);
+                let decision = match &loaded {
+                    Ok(t) => super::kv_cache_file::decide_loaded(&tokens, t),
+                    Err(_) => super::kv_cache_file::LoadDecision::Discard,
+                };
+                match decision {
+                    super::kv_cache_file::LoadDecision::Use(n) => {
+                        tracing::info!("KV persona: nạp {n} token từ file {path:?}");
+                        self.last_tokens = tokens;
+                        self.warm_up_token_count = n;
+                        return Ok(n);
+                    }
+                    super::kv_cache_file::LoadDecision::Discard => {
+                        match &loaded {
+                            Ok(_) => tracing::warn!(
+                                "KV persona: dãy token trong file không trùng tiền tố persona, bỏ file {path:?}"
+                            ),
+                            Err(e) => tracing::warn!(
+                                "KV persona: không nạp được file {path:?}: {e}; bỏ file"
+                            ),
+                        }
+                        if let Err(e) = std::fs::remove_file(&path) {
+                            tracing::warn!("KV persona: không xoá được file {path:?}: {e}");
+                        }
+                        engine.context.clear_kv_cache();
+                    }
+                }
+            }
+        }
 
         engine.context.clear_kv_cache();
         self.last_tokens.clear();
@@ -1407,6 +1910,32 @@ impl LlamaRouterManager {
         )?;
         self.last_tokens = tokens;
         self.warm_up_token_count = self.last_tokens.len();
+
+        // N16: lưu KV vừa prefill; lỗi chỉ cảnh báo.
+        if let Some(key) = &cache_key {
+            let path = super::kv_cache_file::cache_path_in(&cache_dir, key);
+            let tmp = super::kv_cache_file::temp_path_in(&cache_dir, key);
+            let saved = std::fs::create_dir_all(&cache_dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    engine
+                        .context
+                        .state_seq_save_file(&tmp, 0, &self.last_tokens)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|bytes| {
+                    std::fs::rename(&tmp, &path)
+                        .map(|()| bytes)
+                        .map_err(|e| e.to_string())
+                });
+            match saved {
+                Ok(bytes) => tracing::info!("KV persona: đã lưu {bytes} byte vào {path:?}"),
+                Err(e) => {
+                    tracing::warn!("KV persona: không lưu được file {path:?}: {e}");
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
         Ok(self.last_tokens.len())
     }
 
@@ -1590,6 +2119,7 @@ impl LlamaRouterManager {
             &prompt_tokens,
         );
 
+        Self::log_ahead_gain(self.ahead_mark.take(), common_len);
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
@@ -1805,6 +2335,7 @@ impl LlamaRouterManager {
             &prompt_tokens,
         );
 
+        Self::log_ahead_gain(self.ahead_mark.take(), common_len);
         let mut n_past = common_len as i32;
         let tail_tokens = &prompt_tokens[common_len..];
 
@@ -2226,6 +2757,63 @@ mod tests {
     }
 
     #[test]
+    fn reuse_prefix_cat_duoc_giu_hanh_vi_cu() {
+        let mut calls: Vec<Option<usize>> = Vec::new();
+        let mut last = vec![1u32, 2, 3, 4];
+        let mut warm = 4usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[1, 2, 9], &mut |f| {
+            calls.push(f);
+            true
+        });
+        assert_eq!(n, 2);
+        assert_eq!(last, vec![1, 2]);
+        assert_eq!(warm, 2);
+        assert_eq!(calls, vec![Some(2)]);
+    }
+
+    #[test]
+    fn reuse_prefix_cat_that_bai_xoa_het_va_tra_0() {
+        let mut calls: Vec<Option<usize>> = Vec::new();
+        let mut last = vec![1u32, 2, 3, 4];
+        let mut warm = 3usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[1, 2, 9], &mut |f| {
+            calls.push(f);
+            f.is_none()
+        });
+        assert_eq!(n, 0);
+        assert!(last.is_empty());
+        assert_eq!(warm, 0);
+        assert_eq!(calls, vec![Some(2), None]);
+    }
+
+    #[test]
+    fn reuse_prefix_chung_bang_0_xoa_het() {
+        let mut calls: Vec<Option<usize>> = Vec::new();
+        let mut last = vec![1u32, 2];
+        let mut warm = 2usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[9, 8], &mut |f| {
+            calls.push(f);
+            true
+        });
+        assert_eq!(n, 0);
+        assert!(last.is_empty());
+        assert_eq!(warm, 0);
+        assert_eq!(calls, vec![None]);
+    }
+
+    #[test]
+    fn reuse_prefix_khong_can_cat_thi_khong_goi_kv() {
+        let mut last = vec![1u32, 2];
+        let mut warm = 2usize;
+        let n = reuse_prefix_with(&mut last, &mut warm, &[1, 2, 5], &mut |_| {
+            panic!("không được gọi")
+        });
+        assert_eq!(n, 2);
+        assert_eq!(last, vec![1, 2]);
+        assert_eq!(warm, 2);
+    }
+
+    #[test]
     fn prefill_chunks_cac_truong_hop_bien() {
         // đuôi rỗng
         assert!(prefill_chunks(5, 0, 512).is_empty());
@@ -2262,6 +2850,23 @@ mod tests {
         assert_eq!(effective_ubatch(4096, 2048), 2048);
         assert_eq!(effective_ubatch(2048, 2048), 2048);
         assert_eq!(effective_ubatch(0, 0), 1);
+    }
+
+    #[test]
+    fn normalize_system_info_gop_khoang_trang() {
+        let raw = "system_info: n_threads = 8\n CPU : SSE3 = 1 | AVX2 = 1 | \n";
+        assert_eq!(
+            normalize_system_info(raw),
+            "system_info: n_threads = 8 CPU : SSE3 = 1 | AVX2 = 1 |"
+        );
+        assert_eq!(normalize_system_info(""), "");
+    }
+
+    #[test]
+    fn llama_system_info_lay_duoc_chuoi_mot_dong() {
+        let info = llama_system_info();
+        assert!(!info.is_empty());
+        assert!(!info.contains('\n'));
     }
 
     #[test]
@@ -2458,6 +3063,24 @@ mod tests {
             assert_eq!(llm_thread_count_from(Some(bad), 20), 8, "{bad:?}");
         }
         assert_eq!(llm_thread_count_from(None, 20), 8);
+    }
+
+    #[test]
+    fn llm_threads_batch_env_parsing() {
+        // Không đặt hoặc rỗng: giữ số luồng sinh, không coi là lỗi.
+        assert_eq!(llm_thread_batch_count_from(None, 8), (8, true));
+        assert_eq!(llm_thread_batch_count_from(Some("  "), 8), (8, true));
+        // Giá trị dương thắng, kể cả có khoảng trắng.
+        assert_eq!(llm_thread_batch_count_from(Some("12"), 8), (12, true));
+        assert_eq!(llm_thread_batch_count_from(Some(" 4 "), 8), (4, true));
+        // Rác, 0, âm: về số luồng sinh và báo không hợp lệ.
+        for bad in ["abc", "0", "-3", "1.5"] {
+            assert_eq!(
+                llm_thread_batch_count_from(Some(bad), 8),
+                (8, false),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -135,6 +135,8 @@ pub enum TurnAudioAction {
         audio: Vec<f32>,
     },
     SpeculativePrefill {
+        /// Số khung im lặng liên tiếp thật tại lúc bắn (mỗi khung 32 ms).
+        silence_frames: usize,
         audio: Vec<f32>,
     },
 }
@@ -146,6 +148,12 @@ pub struct TurnAudioBuffer {
     active: Option<Vec<f32>>,
     pre_roll_capacity: usize,
     speculative_triggered: bool,
+    /// R5-3: số mẫu chờ thêm tối đa khi giữ lượt; 0 = tắt (hành vi cũ).
+    extend_limit_samples: usize,
+    /// Lần hỏi Smart Turn gần nhất trả "chưa xong".
+    incomplete_hint: bool,
+    /// Đang giữ lượt sau `SpeechEnd`: số mẫu đã chờ thêm.
+    held_samples: Option<usize>,
 }
 
 impl TurnAudioBuffer {
@@ -158,24 +166,72 @@ impl TurnAudioBuffer {
             active: None,
             pre_roll_capacity,
             speculative_triggered: false,
+            extend_limit_samples: 0,
+            incomplete_hint: false,
+            held_samples: None,
         }
+    }
+
+    /// R5-3: bật giữ lượt khi Smart Turn nói "chưa xong". `max_ms = 0` hoặc
+    /// `enabled = false` là tắt, hành vi y như trước.
+    pub fn set_turn_extension(&mut self, enabled: bool, max_ms: u64) {
+        self.extend_limit_samples = if enabled { (max_ms as usize) * 16 } else { 0 };
+        if self.extend_limit_samples == 0 {
+            self.incomplete_hint = false;
+        }
+    }
+
+    /// Ghi kết quả lần hỏi Smart Turn gần nhất (`true` = "chưa xong"). Mỗi lần
+    /// hỏi ghi đè lần trước; không có mô hình thì gọi với `false`.
+    pub fn note_turn_incomplete(&mut self, incomplete: bool) {
+        self.incomplete_hint = incomplete && self.extend_limit_samples > 0;
+    }
+
+    /// Lượt đang được giữ chờ người nói tiếp (chỉ dùng cho test/telemetry).
+    pub fn is_holding(&self) -> bool {
+        self.held_samples.is_some()
     }
 
     pub fn ingest(&mut self, chunk: &[f32], events: &[VadEvent]) -> Vec<TurnAudioAction> {
         let mut actions = Vec::new();
         let mut chunk_attached = false;
+        let mut hold_started_now = false;
 
         for event in events {
             match event {
+                // Nói tiếp trong lúc giữ lượt: gộp vào cùng lượt, không phát
+                // `Started` (sẽ huỷ thao tác đang chạy của lượt này, N25).
+                VadEvent::SpeechStart if self.held_samples.is_some() => {
+                    self.held_samples = None;
+                    self.incomplete_hint = false;
+                    self.speculative_triggered = false;
+                }
+                VadEvent::SpeechEnd
+                    if self.active.is_some()
+                        && self.held_samples.is_none()
+                        && self.incomplete_hint
+                        && self.extend_limit_samples > 0 =>
+                {
+                    if !chunk_attached && let Some(active) = self.active.as_mut() {
+                        active.extend_from_slice(chunk);
+                        chunk_attached = true;
+                    }
+                    self.held_samples = Some(0);
+                    self.incomplete_hint = false;
+                    hold_started_now = true;
+                }
                 VadEvent::SpeechStart if self.active.is_none() => {
                     self.active = Some(self.pre_roll.drain(..).collect());
                     self.speculative_triggered = false;
                     actions.push(TurnAudioAction::Started);
                 }
-                VadEvent::SpeculativeProbe { .. }
+                VadEvent::SpeculativeProbe {
+                    consecutive_silence_frames,
+                }
                 | VadEvent::SilenceProbe {
-                    consecutive_silence_frames: 4,
+                    consecutive_silence_frames: consecutive_silence_frames @ 4,
                 } if self.active.is_some() && !self.speculative_triggered => {
+                    let silence_frames = *consecutive_silence_frames;
                     self.speculative_triggered = true;
                     if !chunk_attached && let Some(active) = self.active.as_mut() {
                         active.extend_from_slice(chunk);
@@ -185,6 +241,7 @@ impl TurnAudioBuffer {
                         && active.len() >= Self::MIN_TURN_SAMPLES
                     {
                         actions.push(TurnAudioAction::SpeculativePrefill {
+                            silence_frames,
                             audio: active.clone(),
                         });
                     }
@@ -207,6 +264,8 @@ impl TurnAudioBuffer {
                 }
                 VadEvent::SpeechEnd if self.active.is_some() => {
                     self.speculative_triggered = false;
+                    self.held_samples = None;
+                    self.incomplete_hint = false;
                     if !chunk_attached && let Some(active) = self.active.as_mut() {
                         active.extend_from_slice(chunk);
                         chunk_attached = true;
@@ -223,10 +282,35 @@ impl TurnAudioBuffer {
             }
         }
 
+        // Đang giữ lượt: đếm thời gian chờ theo số mẫu; hết hạn thì chốt như cũ.
+        if !hold_started_now && let Some(waited) = self.held_samples {
+            let waited = waited + chunk.len();
+            if let Some(active) = self.active.as_mut()
+                && !chunk_attached
+            {
+                active.extend_from_slice(chunk);
+                chunk_attached = true;
+            }
+            if waited >= self.extend_limit_samples {
+                self.held_samples = None;
+                self.speculative_triggered = false;
+                if let Some(turn_data) = self.active.take() {
+                    if turn_data.len() >= Self::MIN_TURN_SAMPLES {
+                        actions.push(TurnAudioAction::Ended(turn_data));
+                    } else if !turn_data.is_empty() {
+                        self.push_pre_roll(&turn_data);
+                    }
+                }
+            } else {
+                self.held_samples = Some(waited);
+            }
+        }
+
         if !chunk_attached && let Some(active) = self.active.as_mut() {
             active.extend_from_slice(chunk);
             chunk_attached = true;
             if active.len() >= Self::MAX_TURN_SAMPLES {
+                self.held_samples = None;
                 let speech = self.active.take().unwrap_or_default();
                 if speech.len() >= Self::MIN_TURN_SAMPLES {
                     actions.push(TurnAudioAction::Ended(speech));
@@ -281,9 +365,11 @@ impl TurnAudioBuffer {
     }
 
     /// Immediately force the current turn to end and extract accumulated speech audio.
-    /// Used by Stage 1 Fast Cutoff when Smart Turn confirms turn completion at ~200ms.
+    /// Used by Stage 1 Fast Cutoff when Smart Turn confirms turn completion at the probe frame (~192ms).
     pub fn force_end(&mut self) -> Option<Vec<f32>> {
         self.speculative_triggered = false;
+        self.held_samples = None;
+        self.incomplete_hint = false;
         if let Some(turn_data) = self.active.take() {
             if turn_data.len() >= Self::MIN_TURN_SAMPLES {
                 Some(turn_data)
@@ -728,7 +814,7 @@ mod tests {
         let mid = buffer.ingest(&vec![2.0; 800], &[]);
         assert!(mid.is_empty());
 
-        // At frame 4 (~128-140ms silence mark), SpeculativeProbe fires
+        // At frame 4 (128 ms silence mark), SpeculativeProbe fires
         let spec = buffer.ingest(
             &vec![0.0; 160],
             &[VadEvent::SpeculativeProbe {
@@ -736,9 +822,14 @@ mod tests {
             }],
         );
         assert_eq!(spec.len(), 1);
-        let TurnAudioAction::SpeculativePrefill { ref audio } = spec[0] else {
+        let TurnAudioAction::SpeculativePrefill {
+            silence_frames,
+            ref audio,
+        } = spec[0]
+        else {
             panic!("Expected SpeculativePrefill action at frame 4");
         };
+        assert_eq!(silence_frames, 4);
         // 800 + 800 + 160 = 1760 samples
         assert_eq!(audio.len(), 1760);
         assert!(

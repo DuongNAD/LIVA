@@ -42,6 +42,8 @@ const enUS = {
   nav_memory: 'Memory Space',
   nav_bi: 'BI Analytics',
   nav_vault: 'Knowledge Vault',
+  dev_title: 'Under development',
+  dev_desc: 'This screen is not wired to the core yet, so it shows no data. Nothing here is real until the core exposes the matching commands.',
   nav_sys_settings: 'Settings',
   
   // Dashboard App
@@ -173,6 +175,11 @@ const enUS = {
   sk_enabled_only: 'Enabled only',
   sk_disabled_only: 'Disabled only',
   sk_empty: 'No skills found matching your criteria.',
+  sk_store_title: 'Skill store',
+  sk_store_loading: 'Loading skill store...',
+  sk_store_empty: 'The skill store is empty (no skills synced yet).',
+  sk_store_error: 'Cannot read the skill store: {error}',
+  sk_store_retry: 'Retry',
   sk_toggle_on: 'Enabled — Click to disable',
   sk_toggle_off: 'Disabled — Click to enable',
   sk_cat_core: 'Core System',
@@ -365,6 +372,8 @@ const viVN = {
   nav_memory: 'Không gian Trí nhớ',
   nav_bi: 'Phân tích BI',
   nav_vault: 'Kho Tri thức PKM',
+  dev_title: 'Đang phát triển',
+  dev_desc: 'Màn này chưa nối với lõi nên không hiển thị số liệu. Chưa có gì ở đây là dữ liệu thật cho tới khi lõi có lệnh tương ứng.',
   nav_sys_settings: 'Cài đặt',
 
   // Dashboard App
@@ -494,6 +503,11 @@ const viVN = {
   sk_enabled_only: 'Chỉ bật',
   sk_disabled_only: 'Chỉ tắt',
   sk_empty: 'Không tìm thấy kỹ năng nào phù hợp.',
+  sk_store_title: 'Kho kỹ năng',
+  sk_store_loading: 'Đang tải kho kỹ năng...',
+  sk_store_empty: 'Kho kỹ năng đang trống (chưa đồng bộ kỹ năng nào).',
+  sk_store_error: 'Không đọc được kho kỹ năng: {error}',
+  sk_store_retry: 'Thử lại',
   sk_toggle_on: 'Đang bật — Click để tắt',
   sk_toggle_off: 'Đang tắt — Click để bật',
   sk_cat_core: 'Hệ thống cốt lõi',

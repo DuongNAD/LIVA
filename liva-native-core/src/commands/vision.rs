@@ -198,13 +198,16 @@ async fn ask(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.as_bytes())
                     .map_err(|e| format!("Invalid base64 image: {}", e))?;
-                llm_manager.answer_with_image(
-                    &question,
-                    crate::llm::engine::VisionImage::Encoded(&bytes),
-                    temperature,
-                    top_p,
-                    |_| true,
-                )
+                // N27: lượt thị giác xoá KV chuỗi chính; chụp trước, khôi phục sau.
+                llm_manager.with_kv_snapshot(|m| {
+                    m.answer_with_image(
+                        &question,
+                        crate::llm::engine::VisionImage::Encoded(&bytes),
+                        temperature,
+                        top_p,
+                        |_| true,
+                    )
+                })
             } else {
                 // Context-aware capture with SIMD Diff ROI & 720p co-scale fallback.
                 let (width, height, rgb, patch_opt) =
@@ -218,17 +221,19 @@ async fn ask(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
                         patch.area_ratio * 100.0
                     );
                 }
-                llm_manager.answer_with_image(
-                    &question,
-                    crate::llm::engine::VisionImage::Rgb {
-                        width,
-                        height,
-                        data: &rgb,
-                    },
-                    temperature,
-                    top_p,
-                    |_| true,
-                )
+                llm_manager.with_kv_snapshot(|m| {
+                    m.answer_with_image(
+                        &question,
+                        crate::llm::engine::VisionImage::Rgb {
+                            width,
+                            height,
+                            data: &rgb,
+                        },
+                        temperature,
+                        top_p,
+                        |_| true,
+                    )
+                })
             }
         })
         .await

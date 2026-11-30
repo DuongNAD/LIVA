@@ -73,6 +73,18 @@ jobs:
       run: npx tauri build
       working-directory: liva-desktop
 
+    # R6-1: liệt kê DLL mà binary release cần và chặn DLL ngoài scripts/dll-allowlist.json
+    - name: Check DLL dependencies (release binaries)
+      shell: pwsh
+      run: |
+        $bad = 0
+        foreach ($f in 'target/release/liva-native-core.exe', 'target/release/liva-desktop.exe') {
+          if (-not (Test-Path $f)) { throw "Không thấy $f để kiểm phụ thuộc DLL" }
+          node scripts/check-dll-deps.mjs $f
+          if ($LASTEXITCODE -ne 0) { $bad = 1 }
+        }
+        if ($bad -ne 0) { throw "Có DLL ngoài danh sách cho phép (scripts/dll-allowlist.json)" }
+
     # Verify installer bundle and calculate SHA-256 checksums
     - name: Verify NSIS installer and generate checksums
       shell: pwsh

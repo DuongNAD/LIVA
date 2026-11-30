@@ -7,7 +7,11 @@ use crate::db::reports as store;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const OWNED: &[&str] = &["reports:list", "reports:mark_read"];
+const OWNED: &[&str] = &[
+    "reports:list",
+    "reports:mark_read",
+    "reports:refresh_learning",
+];
 const DEFAULT_LIMIT: u64 = 50;
 const MAX_LIMIT: u64 = 200;
 
@@ -19,6 +23,11 @@ pub async fn handle(state: Arc<AppState>, command: &str, payload: Value) -> Resu
     match command {
         "reports:list" => list(state, payload).await,
         "reports:mark_read" => mark_read(state, payload).await,
+        // Đọc Sirius/Vega (chỉ công cụ đọc) rồi ghi báo cáo; lỗi từng nguồn nằm
+        // trong `errors` của kết quả chứ không làm lệnh thất bại.
+        "reports:refresh_learning" => Ok(crate::reports::learning_hub::refresh(&state)
+            .await
+            .to_json()),
         _ => Err(format!("Unknown command: {command}")),
     }
 }

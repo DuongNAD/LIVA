@@ -4,6 +4,7 @@ pub mod csr_graph;
 mod deletion;
 pub mod fts_vietnamese;
 pub mod reports;
+pub mod turn_events;
 pub mod turn_ledger;
 
 pub use crate::cognitive::audit_chain::{AuditBlock, Blake3AuditChain};
@@ -627,7 +628,7 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1082,6 +1083,29 @@ const MIGRATIONS: &[(i64, &str)] = &[
          CREATE INDEX IF NOT EXISTS idx_lyra_reports_created ON lyra_reports(created_at);
          CREATE INDEX IF NOT EXISTS idx_lyra_reports_unread ON lyra_reports(created_at)
              WHERE read_at IS NULL;",
+    ),
+    // Sự kiện theo lượt: cặp hỏi/quyết định khi ExecPolicy trả `ask`. Chỉ lưu
+    // tên tool, không lưu tham số hay nội dung người dùng. Mỗi `ask_id` có tối
+    // đa một dòng 'ask' và một dòng 'decision'. Dòng 'ask' mang `expires_at`
+    // (ms) riêng của loại câu hỏi đó; quá hạn thì được đóng thành 'expired'.
+    (
+        15,
+        "CREATE TABLE IF NOT EXISTS turn_events (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             turn_id TEXT NOT NULL,
+             ts INTEGER NOT NULL,
+             kind TEXT NOT NULL CHECK (kind IN ('ask','decision')),
+             tool TEXT NOT NULL,
+             decision TEXT CHECK (decision IS NULL OR decision IN
+                 ('approved','denied','expired')),
+             ask_id TEXT NOT NULL,
+             expires_at INTEGER,
+             CHECK ((kind = 'ask' AND decision IS NULL AND expires_at IS NOT NULL)
+                 OR (kind = 'decision' AND decision IS NOT NULL))
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_events_ask_kind
+             ON turn_events(ask_id, kind);
+         CREATE INDEX IF NOT EXISTS idx_turn_events_turn ON turn_events(turn_id, ts);",
     ),
 ];
 

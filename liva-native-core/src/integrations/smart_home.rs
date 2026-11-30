@@ -75,11 +75,13 @@ pub fn execute(raw_args: Value) -> Result<String, String> {
     // cả tiếng Việt ("bật đèn"), người dùng nhận báo thành công GIẢ dù không có
     // gì xảy ra. Báo đúng trạng thái; nối phần cứng thật (Home Assistant/MQTT…)
     // vào ĐÚNG chỗ này khi có tích hợp.
-    tracing::info!(
+    // Tên thiết bị/hành động lấy từ lời người dùng: chỉ ghi ở mức debug.
+    tracing::debug!(
         "[SmartHomeSkill] Nhận lệnh device='{}', action='{}' — CHƯA có tích hợp thiết bị thật",
         device_str,
         action_str
     );
+    tracing::info!("[SmartHomeSkill] Nhận lệnh — CHƯA có tích hợp thiết bị thật");
     Ok(format!(
         "Chưa điều khiển được thiết bị thật: LIVA đã hiểu lệnh '{}' cho '{}', nhưng hiện CHƯA \
          kết nối tích hợp nhà thông minh nào nên không có thiết bị nào được thay đổi.",

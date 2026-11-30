@@ -6,8 +6,17 @@ use std::sync::{Arc, Mutex};
 pub enum VadEvent {
     SpeechStart,
     SpeechEnd,
-    SilenceProbe { consecutive_silence_frames: usize },
-    SpeculativeProbe { consecutive_silence_frames: usize },
+    SilenceProbe {
+        consecutive_silence_frames: usize,
+    },
+    SpeculativeProbe {
+        consecutive_silence_frames: usize,
+    },
+    /// Đoạn nói hiện tại đã đủ `VadConfig::sustained_speech_frames` khung có
+    /// tiếng nói (cộng dồn, xác suất >= `threshold`). Phát đúng một lần mỗi đoạn.
+    SpeechSustained {
+        speech_frames: usize,
+    },
     None,
 }
 
@@ -79,6 +88,9 @@ pub struct VadConfig {
     pub fast_start_enabled: bool,
     pub zcr_min: f32,
     pub zcr_max: f32,
+    /// Số khung có tiếng nói cộng dồn trong một đoạn nói để phát
+    /// `VadEvent::SpeechSustained` (N24). `None` = không phát.
+    pub sustained_speech_frames: Option<usize>,
 }
 
 impl Default for VadConfig {
@@ -96,6 +108,7 @@ impl Default for VadConfig {
             fast_start_enabled: true,
             zcr_min: 0.01,
             zcr_max: 0.50,
+            sustained_speech_frames: None,
         }
     }
 }
@@ -116,6 +129,7 @@ impl VadConfig {
             fast_start_enabled: true,
             zcr_min: 0.01,
             zcr_max: 0.50,
+            sustained_speech_frames: None,
         }
     }
 
@@ -134,11 +148,12 @@ impl VadConfig {
             fast_start_enabled: true,
             zcr_min: 0.01,
             zcr_max: 0.50,
+            sustained_speech_frames: None,
         }
     }
 
     /// Product config: `Default` values overridable via env, with Two-Stage Gate:
-    /// silence probe at frame 6 (~192ms) and Stage 3 timeout at frame 14 (~448ms).
+    /// silence probe at frame 6 (~192ms) and silence timeout at frame 14 (~448ms).
     pub fn from_env() -> Self {
         let base = Self::default();
         let get_usize = |key: &str, d: usize| {
@@ -199,8 +214,47 @@ impl VadConfig {
             fast_start_enabled: get_bool("LIVA_VAD_FAST_START", base.fast_start_enabled),
             zcr_min: get_f32("LIVA_VAD_ZCR_MIN", base.zcr_min),
             zcr_max: get_f32("LIVA_VAD_ZCR_MAX", base.zcr_max),
+            sustained_speech_frames: barge_in_sustained_frames(frame_size, 16000),
         }
     }
+}
+
+/// Ngưỡng thời lượng TIẾNG NÓI THẬT (ms) của một đoạn nói lúc trợ lý đang nói
+/// (`TtsSpeaking`) trước khi coi là ngắt lời. Đo bằng tổng thời lượng các khung
+/// VAD có xác suất >= `VadConfig::threshold` (cộng dồn), KHÔNG tính im lặng
+/// debounce cuối đoạn. Đoạn kết thúc trước ngưỡng thì TTS chạy tiếp.
+/// CHƯA ĐO trên Lyra — giá trị khởi điểm, chốt sau khi đo (N24). `0` = tắt
+/// ngưỡng (hành vi cũ: ngắt ngay).
+///
+/// Đánh đổi: lời ngắt rất ngắn ("dừng", ~0,2 s) dưới ngưỡng sẽ bị bỏ, không
+/// thành lượt mới. Giữ mặc định vừa phải; hạ bằng `LIVA_VAD_BARGE_IN_MIN_MS`
+/// nếu cần bắt lời ngắn, đổi lại dễ bị tiếng động ngắt nhầm.
+pub const DEFAULT_BARGE_IN_MIN_MS: u64 = 300;
+
+/// Đổi ngưỡng ms sang số khung VAD (làm tròn lên, tối thiểu 1); `None` nếu tắt.
+pub fn barge_in_sustained_frames(frame_size: usize, sample_rate: usize) -> Option<usize> {
+    let ms = barge_in_min_duration().as_millis() as usize;
+    if ms == 0 || frame_size == 0 || sample_rate == 0 {
+        return None;
+    }
+    let frame_ms_x1000 = frame_size * 1_000_000 / sample_rate; // µs
+    Some(((ms * 1000).div_ceil(frame_ms_x1000.max(1))).max(1))
+}
+
+/// Đọc `LIVA_VAD_BARGE_IN_MIN_MS`; giá trị không hợp lệ thì dùng mặc định.
+pub fn barge_in_min_duration() -> std::time::Duration {
+    let ms = match std::env::var("LIVA_VAD_BARGE_IN_MIN_MS") {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
+            tracing::warn!(
+                value = %v,
+                default_ms = DEFAULT_BARGE_IN_MIN_MS,
+                "LIVA_VAD_BARGE_IN_MIN_MS không hợp lệ; dùng mặc định"
+            );
+            DEFAULT_BARGE_IN_MIN_MS
+        }),
+        Err(_) => DEFAULT_BARGE_IN_MIN_MS,
+    };
+    std::time::Duration::from_millis(ms)
 }
 
 /// Resolve the Silero VAD model path shared by the server and verify bins.
@@ -243,6 +297,9 @@ pub struct VadEngine {
     consecutive_speech_frames: usize,
     consecutive_silence_frames: usize,
     is_speaking: bool,
+    /// Số khung có tiếng nói cộng dồn từ `SpeechStart` của đoạn hiện tại.
+    segment_speech_frames: usize,
+    sustained_emitted: bool,
 
     // Real-time telemetry metrics
     last_stage0: Option<Stage0Metrics>,
@@ -283,6 +340,8 @@ impl VadEngine {
             consecutive_speech_frames: 0,
             consecutive_silence_frames: 0,
             is_speaking: false,
+            segment_speech_frames: 0,
+            sustained_emitted: false,
             last_stage0: None,
             last_confidence: 0.0,
         })
@@ -298,6 +357,8 @@ impl VadEngine {
             consecutive_speech_frames: 0,
             consecutive_silence_frames: 0,
             is_speaking: false,
+            segment_speech_frames: 0,
+            sustained_emitted: false,
             last_stage0: None,
             last_confidence: 0.0,
         }
@@ -310,6 +371,8 @@ impl VadEngine {
         self.consecutive_speech_frames = 0;
         self.consecutive_silence_frames = 0;
         self.is_speaking = false;
+        self.segment_speech_frames = 0;
+        self.sustained_emitted = false;
         self.last_stage0 = None;
         self.last_confidence = 0.0;
     }
@@ -461,7 +524,21 @@ impl VadEngine {
 
                 if is_high_confidence || is_energy_boosted || meets_debounce {
                     self.is_speaking = true;
+                    self.segment_speech_frames = self.consecutive_speech_frames;
+                    self.sustained_emitted = false;
                     return Some(VadEvent::SpeechStart);
+                }
+            } else {
+                // Đang trong đoạn nói: cộng dồn khung có tiếng (N24).
+                self.segment_speech_frames += 1;
+                if let Some(need) = self.config.sustained_speech_frames
+                    && !self.sustained_emitted
+                    && self.segment_speech_frames >= need
+                {
+                    self.sustained_emitted = true;
+                    return Some(VadEvent::SpeechSustained {
+                        speech_frames: self.segment_speech_frames,
+                    });
                 }
             }
         } else {
@@ -498,6 +575,8 @@ impl VadEngine {
     /// Used when Stage 1 Fast Cutoff triggers SpeechEnd early.
     pub fn force_speech_end(&mut self) {
         self.is_speaking = false;
+        self.segment_speech_frames = 0;
+        self.sustained_emitted = false;
         self.consecutive_silence_frames = 0;
         self.consecutive_speech_frames = 0;
     }
@@ -556,6 +635,51 @@ mod tests {
             "Sine ZCR in expected range"
         );
         assert!(m_sine.is_active);
+    }
+
+    #[test]
+    fn sustained_frames_round_up_from_ms() {
+        // Chỉ kiểm tra phép đổi; ms lấy từ mặc định khi biến môi trường không đặt.
+        if std::env::var("LIVA_VAD_BARGE_IN_MIN_MS").is_ok() {
+            return;
+        }
+        // 300 ms / 32 ms (512 mẫu @16 kHz) = 9,375 -> 10 khung.
+        assert_eq!(barge_in_sustained_frames(512, 16000), Some(10));
+        // 300 ms / 10 ms (160 mẫu) = 30 khung.
+        assert_eq!(barge_in_sustained_frames(160, 16000), Some(30));
+    }
+
+    #[test]
+    fn speech_sustained_counts_only_speech_frames_not_trailing_silence() {
+        let model_path = resolve_model_path("models/nemotron-asr");
+        if !model_path.exists() {
+            eprintln!("skip: Silero VAD model not present");
+            return;
+        }
+        let config = VadConfig {
+            sustained_speech_frames: Some(4),
+            speech_end_threshold: 45,
+            ..VadConfig::default()
+        };
+        let mut engine = VadEngine::new(&model_path, config).expect("load Silero VAD model");
+
+        // Khung đầu (p=0,9) mở đoạn; 2 khung nữa vẫn dưới 4.
+        assert_eq!(
+            engine.test_update_state_machine_with_confidence(true, 0.9, 0.01),
+            Some(VadEvent::SpeechStart)
+        );
+        assert_eq!(engine.test_update_state_machine(true), None);
+        assert_eq!(engine.test_update_state_machine(true), None);
+        // Im lặng (debounce) không được cộng dồn.
+        for _ in 0..20 {
+            assert_eq!(engine.test_update_state_machine(false), None);
+        }
+        // Khung có tiếng thứ 4 -> sustained, đúng một lần.
+        assert_eq!(
+            engine.test_update_state_machine(true),
+            Some(VadEvent::SpeechSustained { speech_frames: 4 })
+        );
+        assert_eq!(engine.test_update_state_machine(true), None);
     }
 
     #[test]
@@ -891,7 +1015,7 @@ mod tests {
             assert!(engine.is_speaking());
         }
 
-        // Frame 4: SpeculativeProbe (~128-140ms mark)
+        // Frame 4: SpeculativeProbe (128 ms mark)
         let ev4 = engine.test_update_state_machine(false);
         assert_eq!(
             ev4,

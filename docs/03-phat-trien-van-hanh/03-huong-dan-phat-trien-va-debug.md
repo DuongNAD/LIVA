@@ -1,9 +1,10 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: cf9c5299
 status: living
 covers:
+  - liva-native-core/src/logging.rs
   - package.json
   - scripts/models.mjs
   - data/models-manifest.json
@@ -86,7 +87,7 @@ npm run build:ui
 cargo run -p liva-native-core --bin liva-native-core -j 2
 ```
 
-Phải ghi `--bin` vì gói `liva-native-core` có ba binary (`liva-native-core`, `ttft_bench`, `wer_bench`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:125-135`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`).
+Phải ghi `--bin` vì gói `liva-native-core` có bốn binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `wer_bench`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-141`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`).
 
 ## 4. Kiểm tra máy
 
@@ -118,6 +119,10 @@ Lần build đầu rất lâu vì llama.cpp được biên dịch từ mã ngu�
 
 Lõi và vỏ Tauri dùng `tracing` + `tracing-subscriber`. Bộ lọc đọc từ `RUST_LOG`; để trống hoặc sai cú pháp thì dùng `info` (`liva-native-core/src/lib.rs#tracing_env_filter`). Lõi standalone ghi log ra stderr để không lẫn với IPC trên stdout.
 
+**Log file cục bộ (R6-5, `64caa8c0`, `d39257ec`).** Binary độc lập `liva-native-core` còn ghi cùng nội dung (không mã màu ANSI, cùng bộ lọc `RUST_LOG`) ra file xoay vòng trong `<data_dir>/logs/` (`liva-native-core/src/logging.rs#log_dir`; `data_dir` xem [cấu hình](./01-cau-hinh-va-bien-moi-truong.md)): `liva.log` là file hiện tại, `liva.1.log` … cũ dần, mỗi file tối đa 2 MiB (`MAX_LOG_FILE_BYTES`), tối đa 5 file (`MAX_LOG_FILES`); hai con số này là giá trị tạm, chưa đo. Mặc định chỉ mức `info` trở lên, và mức `info` trở lên không được chứa lời người dùng, nội dung trả lời hay khoá (test `liva-native-core/tests/log_privacy_tests.rs`). Không có đường tự gửi log đi: muốn đính kèm khi báo lỗi thì mở thư mục và gửi tay. Cửa sổ dashboard gọi lệnh `diagnostics:log_info` để lấy đường dẫn thư mục và tên, dung lượng từng file (không đọc nội dung). Giới hạn: vỏ Tauri vẫn khởi tạo `tracing` riêng (`liva-desktop/src-tauri/src/lib.rs`) và chưa ghi file này; chưa có giao diện nào gọi `diagnostics:log_info`.
+
+Từ R21 (`ada0cf7b`), mỗi lần nạp model (nạp lần đầu và tráo model) lõi ghi một dòng `info` "llama.cpp: thông tin hệ thống sau khi nạp model" với các trường `llama_system_info` (chuỗi của `llama_print_system_info`, gộp thành một dòng: cờ ISA như AVX2, AVX512), `n_threads`, `n_threads_batch`, `n_batch`, `n_ubatch` (`liva-native-core/src/llm/engine.rs#log_load_system_info`). Dùng dòng này để biết bản llama.cpp đang chạy có những tập lệnh CPU nào. `n_threads_batch` hiện luôn bằng `n_threads` (code ghi cùng một giá trị cho cả hai).
+
 ```powershell
 $env:RUST_LOG = "info,liva_native_core=debug,liva_storage=debug,liva_llm=debug,liva_cua=debug"
 cargo run -p liva-native-core --bin liva-native-core 2> core.log
@@ -134,7 +139,7 @@ cargo run -p liva-native-core --bin liva-native-core 2> core.log
 ## 7. Hạn chế đã biết
 
 - **[THIẾU]** `npm run test:e2e` gọi `scripts/e2e-test-suite.mjs`, script này vẫn quay số tới gateway WebSocket đã bị xoá ở `f041c08` (`scripts/e2e-test-suite.mjs:94`). Kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`, chạy `scripts/e2e-gateway-ci.mjs` qua stdin.
-- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có ba `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:125-135`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
+- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có bốn `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-141`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
 - **[MỘT PHẦN]** `npm run dev` và `scripts/start_all.ps1` chỉ chạy được trên Windows (PowerShell, `npm.cmd`, `Get-NetTCPConnection`). Trên hệ điều hành khác phải chạy liva-ui và `tauri dev` bằng tay như mục 3.2.
 
 ## Liên quan

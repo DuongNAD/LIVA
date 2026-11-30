@@ -533,7 +533,8 @@ fn spawn_reader(
                         continue;
                     }
                     let Ok(value) = serde_json::from_str::<Value>(text) else {
-                        warn!(server = %name, "bỏ qua dòng stdout không phải JSON: {}", truncate(text));
+                        warn!(server = %name, chars = text.chars().count(), "bỏ qua dòng stdout không phải JSON");
+                        tracing::debug!(server = %name, "dòng stdout bị bỏ qua: {}", truncate(text));
                         continue;
                     };
                     if value.get("method").is_some() {

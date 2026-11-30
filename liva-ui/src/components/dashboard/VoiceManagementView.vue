@@ -23,7 +23,6 @@ const language = ref("vi-VN");
 const sampleRate = ref(16000);
 const trainingEnabled = ref(false);
 const statusMessage = ref("");
-const isBusy = ref(false);
 const testingVoice = ref("");
 
 const voice = computed(() => gateway.configData.value?.voice || {});
@@ -105,21 +104,8 @@ const refreshProfiles = () => {
   gateway.sendMsg("get_voice_status");
 };
 
-const startTraining = () => {
-  isBusy.value = true;
-  gateway.sendMsg("start_voice_training", {
-    profile: activeProfile.value,
-    language: language.value,
-    sampleRate: sampleRate.value,
-  });
-  statusMessage.value = "⏳ Đã gửi yêu cầu bắt đầu training.";
-  isBusy.value = false;
-};
-
-const stopTraining = () => {
-  gateway.sendMsg("stop_voice_training");
-  statusMessage.value = "⏹️ Đã gửi yêu cầu dừng training.";
-};
+// N9: đã gỡ nút Start/Stop training — lõi không có lệnh `start_voice_training`
+// / `stop_voice_training` (không nằm trong DASHBOARD_COMMANDS).
 
 const selectProfile = (id: string) => {
   activeProfile.value = id;
@@ -235,10 +221,7 @@ onActivated(() => { syncFromGateway(); refreshProfiles(); refreshVieneu(); });
 
     <div class="card section">
       <div class="section-subtitle">Training Control</div>
-      <div class="actions">
-        <button class="btn btn-primary" @click="startTraining" :disabled="isBusy">▶️ Start training</button>
-        <button class="btn btn-danger" @click="stopTraining">⏹️ Stop training</button>
-      </div>
+      <p class="hint" data-testid="training-unavailable">Huấn luyện giọng đang phát triển: lõi chưa có lệnh huấn luyện nên giao diện không gửi yêu cầu nào.</p>
     </div>
 
     <div class="card section">

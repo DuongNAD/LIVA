@@ -2,6 +2,8 @@
 
 #[path = "../audio_buffer_vad_adversarial_stress.rs"]
 pub mod audio_buffer_vad_adversarial_stress;
+#[path = "../barge_in_threshold_tests.rs"]
+pub mod barge_in_threshold_tests;
 #[path = "../debounce_residue_adversarial_stress.rs"]
 pub mod debounce_residue_adversarial_stress;
 #[path = "../duplex_bargein_stress.rs"]
@@ -18,12 +20,18 @@ pub mod m2_voice_duplex_adversarial_challenge;
 pub mod parakeet_streaming_challenge;
 #[path = "../sla_voice_avatar_benchmark.rs"]
 pub mod sla_voice_avatar_benchmark;
+#[path = "../speculative_prefill_tests.rs"]
+pub mod speculative_prefill_tests;
+#[path = "../stop_command_tests.rs"]
+pub mod stop_command_tests;
 #[path = "../stt_adversarial_stress.rs"]
 pub mod stt_adversarial_stress;
 #[path = "../stt_latency_bench.rs"]
 pub mod stt_latency_bench;
 #[path = "../task_cancellation_aec_adversarial_stress.rs"]
 pub mod task_cancellation_aec_adversarial_stress;
+#[path = "../turn_extension_tests.rs"]
+pub mod turn_extension_tests;
 #[path = "../turn_telemetry_tests.rs"]
 pub mod turn_telemetry_tests;
 #[path = "../vad_adversarial_stress.rs"]

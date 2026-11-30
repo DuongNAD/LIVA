@@ -1,4 +1,5 @@
 use crate::AppState;
+use crate::agent::graph::SpokenTracker;
 use crate::webrtc::frame::{OP_FLUSH, VoiceFrame, speaker_frames};
 use crate::webrtc::session::{SessionAec, VoiceSessionAudio};
 use std::sync::Arc;
@@ -160,13 +161,25 @@ pub enum PipelineState {
 #[derive(Debug)]
 pub enum PipelineEvent {
     VadStart,
+    /// Đoạn nói đã đủ số khung có tiếng nói (ngưỡng ngắt lời, N24).
+    SpeechSustained,
     VadEnd(Vec<f32>),           // Raw audio samples
     AudioChunk(Vec<f32>),       // Streaming audio chunk during speech
-    SpeculativePrefill(String), // Speculative prompt prefill at 140ms silence mark
+    SpeculativePrefill(String), // Speculative prompt prefill at the speculative silence mark (default 4 frames = 128 ms)
     Interrupted,
     SpeakText(String),
     ResetDsp,
+    /// Client báo đã phát xong gói `seq_id` của lượt `turn_epoch` (N23b).
+    AckPlaying {
+        turn_epoch: u32,
+        seq_id: u32,
+    },
     SttCompleted {
+        session_id: u64,
+        result: Result<Option<String>, String>,
+    },
+    /// R5-2: bản chép của đoạn ngắn đã kết thúc lúc `TtsSpeaking`.
+    StopCheckCompleted {
         session_id: u64,
         result: Result<Option<String>, String>,
     },
@@ -198,6 +211,23 @@ impl WebRTCPipelineHandle {
         self.event_tx
             .try_send(PipelineEvent::VadStart)
             .map_err(|e| format!("Failed to queue VadStart: {}", e))
+    }
+
+    /// Đoạn nói đã đủ thời lượng tiếng nói (N24): nếu `VadStart` đang chờ ở
+    /// `TtsSpeaking` thì giờ mới thành ngắt lời.
+    pub fn on_speech_sustained(&self) -> Result<(), String> {
+        self.event_tx
+            .try_send(PipelineEvent::SpeechSustained)
+            .map_err(|e| format!("Failed to queue SpeechSustained: {}", e))
+    }
+
+    /// Client xác nhận đã phát xong gói `seq_id` của lượt `turn_epoch` (epoch
+    /// nằm trong payload `OP_SPEAKER_OUT`). Ack của lượt cũ bị actor bỏ, vì
+    /// `seq_id` đánh số lại từ 0 ở mỗi lượt (N23b).
+    pub fn on_ack_playing(&self, turn_epoch: u32, seq_id: u32) -> Result<(), String> {
+        self.event_tx
+            .try_send(PipelineEvent::AckPlaying { turn_epoch, seq_id })
+            .map_err(|e| format!("Failed to queue AckPlaying: {}", e))
     }
 
     pub fn on_audio_chunk(&self, chunk: Vec<f32>) -> Result<(), String> {
@@ -265,12 +295,59 @@ pub struct WebRTCActor {
     session_aec: SessionAec,
     voice_session: Option<VoiceSessionAudio>,
     speculative_prompt: Option<String>,
+    /// N25: cờ huỷ + bản tạm của prefill trước đang chạy.
+    ahead: super::prefill_ahead::AheadScheduler,
 
     /// Gốc thời gian của lượt đang đo: `(turn_epoch, Instant)` lúc vào
     /// `handle_vad_end`. `None` khi chưa có lượt nào kể từ mở kết nối.
     turn_origin: Option<(u64, Instant)>,
     /// Mốc `stt_done` của lượt đang đo — phát đúng một lần.
     ms_stt_done: TurnMilestone,
+
+    /// Ngưỡng thời lượng tiếng nói (ms) trước khi `SpeechStart` lúc `TtsSpeaking`
+    /// thành ngắt lời (N24). `ZERO` = tắt ngưỡng. Actor chỉ dùng làm cờ bật/tắt
+    /// và để ghi log; việc đếm khung có tiếng nằm ở `VadEngine`
+    /// (`VadEvent::SpeechSustained`).
+    barge_in_hold: std::time::Duration,
+    /// `SpeechStart` đang chờ `SpeechSustained`: mốc thời gian + chunk đã nhận.
+    pending_barge_in: Option<PendingBargeIn>,
+    /// R5-2: STT cho đoạn ngắn lúc `TtsSpeaking`. `None` = dùng `AppState::stt`
+    /// (`try_lock`, không chờ); test gắn bản giả qua `with_stop_stt_for_test`.
+    stop_stt: Option<StopStt>,
+
+    /// Bộ ghi mệnh đề đã gửi / đã được client xác nhận phát của lượt hiện tại
+    /// (N23b). Mỗi lượt một bộ mới; đồ thị và luồng TTS giữ bản sao riêng.
+    tracker: SpokenTracker,
+    /// Tác vụ canh việc đồ thị của lượt bị huỷ chạy nốt móc phục hồi (ghi tin
+    /// "đã nghe" vào checkpoint). Lượt sau đợi nó trước khi đọc checkpoint.
+    draining_llm: Option<JoinHandle<()>>,
+}
+
+/// STT đồng bộ cho đoạn ngắn (R5-2): mẫu → bản chép.
+pub type StopStt = Arc<dyn Fn(&[f32]) -> Result<Option<String>, String> + Send + Sync>;
+
+/// Prefill trước chờ khoá engine tối đa chừng này (≈ một khúc `n_ubatch` của lần
+/// prefill trước đang bị huỷ); lượt thật giữ khoá thì bỏ, không giành.
+const AHEAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Thời gian tối đa đồ thị của lượt bị huỷ được chạy nốt trước khi bị `abort`.
+/// Chọn tay, chưa đo: đồ thị tự thoát ở lần kiểm epoch kế tiếp. Chỉ áp dụng khi
+/// người dùng đã nghe >= 1 mệnh đề; ack đến trễ sau khi huỷ bị bỏ nên kết quả
+/// có xu hướng báo thiếu (an toàn) so với thực tế.
+const LLM_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Ghi mệnh đề vừa gửi các gói `[first_seq, next_seq)` vào `tracker` (N23b),
+/// `seq_id` cuối là `next_seq - 1`; không gửi gói nào thì `None`. Gọi SAU khi
+/// gửi hết gói của mệnh đề: mệnh đề bị huỷ giữa chừng thì không được ghi.
+pub fn record_sent_clause(tracker: &SpokenTracker, text: &str, first_seq: u32, next_seq: u32) {
+    let last = (next_seq != first_seq).then(|| next_seq.wrapping_sub(1));
+    tracker.record_clause(text, last);
+}
+
+/// Đoạn nói bắt đầu lúc trợ lý đang nói, chưa đủ dài để huỷ câu trả lời.
+struct PendingBargeIn {
+    /// Lúc actor nhận `VadStart` (để đo độ trễ tới `OP_FLUSH`).
+    started: Instant,
+    chunks: Vec<Vec<f32>>,
 }
 
 impl WebRTCActor {
@@ -307,11 +384,50 @@ impl WebRTCActor {
             session_aec,
             voice_session: None,
             speculative_prompt: None,
+            ahead: Default::default(),
             turn_origin: None,
             ms_stt_done: TurnMilestone::none(),
+            barge_in_hold: crate::webrtc::vad::barge_in_min_duration(),
+            pending_barge_in: None,
+            stop_stt: None,
+            tracker: SpokenTracker::new(),
+            draining_llm: None,
         };
 
         (handle, actor)
+    }
+
+    /// Đặt ngưỡng ngắt lời (ghi đè giá trị từ biến môi trường).
+    pub fn with_barge_in_hold(mut self, hold: std::time::Duration) -> Self {
+        self.barge_in_hold = hold;
+        self
+    }
+
+    /// Chỉ dành cho test: thay STT của đoạn ngắn (R5-2) bằng bản giả.
+    #[doc(hidden)]
+    pub fn with_stop_stt_for_test(mut self, stt: StopStt) -> Self {
+        self.stop_stt = Some(stt);
+        self
+    }
+
+    /// Chỉ dành cho test: đặt bộ ghi của lượt hiện tại (test không có STT/TTS
+    /// thật để điền nó qua đường production).
+    #[doc(hidden)]
+    pub fn with_tracker_for_test(mut self, tracker: SpokenTracker) -> Self {
+        self.tracker = tracker;
+        self
+    }
+
+    /// Chỉ dành cho test: đặt sẵn trạng thái (không có đường công khai nào đưa
+    /// actor tới `TtsSpeaking` mà không có STT/LLM/TTS thật).
+    ///
+    /// Lưu ý: hàm `pub` + `#[doc(hidden)]` vì test tích hợp nằm ngoài crate nên
+    /// không dùng được `cfg(test)`; không dùng trong code production.
+    #[doc(hidden)]
+    pub fn with_state_for_test(mut self, state: PipelineState) -> Self {
+        self.state = state;
+        let _ = self.state_tx.send(state);
+        self
     }
 
     /// Attach connection-scoped DSP processors (VAD, GTCRN denoiser, AEC) to enable
@@ -343,6 +459,9 @@ impl WebRTCActor {
                 PipelineEvent::VadStart => {
                     self.handle_vad_start().await;
                 }
+                PipelineEvent::SpeechSustained => {
+                    self.handle_speech_sustained().await;
+                }
                 PipelineEvent::AudioChunk(chunk) => {
                     self.handle_audio_chunk(chunk).await;
                 }
@@ -361,8 +480,16 @@ impl WebRTCActor {
                 PipelineEvent::ResetDsp => {
                     self.reset_turn_dsp();
                 }
+                PipelineEvent::AckPlaying { turn_epoch, seq_id } => {
+                    if turn_epoch == self.session_id as u32 {
+                        self.tracker.mark_played(seq_id);
+                    }
+                }
                 PipelineEvent::SttCompleted { session_id, result } => {
                     self.handle_stt_completed(session_id, result).await;
+                }
+                PipelineEvent::StopCheckCompleted { session_id, result } => {
+                    self.handle_stop_check_completed(session_id, result).await;
                 }
                 PipelineEvent::TtsSpeaking { session_id } => {
                     self.handle_tts_speaking(session_id).await;
@@ -387,8 +514,56 @@ impl WebRTCActor {
     }
 
     async fn handle_vad_start(&mut self) {
+        // Mốc này là lúc actor nhận sự kiện, không phải lúc VAD phát hiện:
+        // các số `*_us` không tính độ trễ hàng đợi `try_send` lẫn độ trễ VAD.
+        // Đánh đổi: đoạn nói ngắn hơn ngưỡng lúc đang nói (vd "dừng") bị bỏ.
+        let t_start = Instant::now();
+        if self.state == PipelineState::TtsSpeaking && !self.barge_in_hold.is_zero() {
+            // Đang nói: chưa huỷ, chờ đoạn nói qua ngưỡng (N24).
+            if self.pending_barge_in.is_none() {
+                info!(
+                    hold_ms = self.barge_in_hold.as_millis() as u64,
+                    "🎙️ [VAD] Speech START while TTS speaking; waiting for barge-in threshold."
+                );
+                self.pending_barge_in = Some(PendingBargeIn {
+                    started: t_start,
+                    chunks: Vec::new(),
+                });
+            }
+            return;
+        }
+        self.begin_speech(t_start).await;
+    }
+
+    /// VAD báo đoạn nói đã đủ thời lượng tiếng nói thật: coi là ngắt lời.
+    /// Không có `VadStart` đang chờ (Idle/đã huỷ) thì bỏ qua.
+    async fn handle_speech_sustained(&mut self) {
+        if let Some(pending) = self.pending_barge_in.take() {
+            self.begin_speech(pending.started).await;
+            for buffered in pending.chunks {
+                self.feed_stt_chunk(buffered);
+            }
+        }
+    }
+
+    /// Huỷ lượt cũ và vào `VadStart`. `t_start` là lúc nhận `SpeechStart`.
+    /// Log tách `threshold_wait_us` (chờ ngưỡng) và `cancel_flush_us`
+    /// (thời gian `cancel_active_operations`, gồm `OP_FLUSH`).
+    async fn begin_speech(&mut self, t_start: Instant) {
         info!("🎙️ [VAD] Speech START detected.");
+        let from_state = self.state;
+        let t_cancel = Instant::now();
+        let threshold_wait_us = t_cancel.duration_since(t_start).as_micros() as u64;
+        self.ahead.cancel();
         self.cancel_active_operations().await;
+        info!(
+            threshold_wait_us,
+            cancel_flush_us = t_cancel.elapsed().as_micros() as u64,
+            speech_start_to_flush_us = t_start.elapsed().as_micros() as u64,
+            from_state = ?from_state,
+            turn_epoch = self.session_id,
+            "Barge-in flush latency"
+        );
         if let Ok(mut stt) = self.state_shared.stt.try_lock() {
             stt.reset_stream();
         }
@@ -396,26 +571,40 @@ impl WebRTCActor {
     }
 
     async fn handle_audio_chunk(&mut self, chunk: Vec<f32>) {
-        if chunk.is_empty() || self.state != PipelineState::VadStart {
+        if chunk.is_empty() {
             return;
         }
+        if let Some(mut pending) = self.pending_barge_in.take() {
+            if self.state == PipelineState::TtsSpeaking {
+                // Chưa đủ khung có tiếng: giữ chunk, chờ `SpeechSustained`.
+                pending.chunks.push(chunk);
+                self.pending_barge_in = Some(pending);
+                return;
+            }
+            // TTS đã tự hết trong lúc chờ: đây là lượt nói thật.
+            self.begin_speech(pending.started).await;
+            for buffered in pending.chunks {
+                self.feed_stt_chunk(buffered);
+            }
+        }
+        if self.state != PipelineState::VadStart {
+            return;
+        }
+        self.feed_stt_chunk(chunk);
+    }
 
+    fn feed_stt_chunk(&self, chunk: Vec<f32>) {
         let session_id = self.session_id;
         let state_shared = Arc::clone(&self.state_shared);
         let active_session_id_stt = Arc::clone(&self.active_session_id);
 
         tokio::task::spawn_blocking(move || {
-            if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-                return;
-            }
-            let mut manager = match state_shared.stt.try_lock() {
-                Ok(m) => m,
-                Err(_) => return,
-            };
-            if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-                return;
-            }
-            let _ = manager.feed_chunk(&chunk, false);
+            feed_live_stt(
+                &state_shared.stt,
+                &active_session_id_stt,
+                session_id,
+                &chunk,
+            );
         });
     }
 
@@ -424,10 +613,89 @@ impl WebRTCActor {
             return;
         }
         info!(
-            "🔮 [SpeculativePrefill] Received early prompt (140ms mark): '{}'",
-            prompt
+            chars = prompt.chars().count(),
+            "🔮 [SpeculativePrefill] Received early prompt (partial STT)"
         );
+        // N25: prefill trước (không sinh). Tắt mặc định — xem `prefill_ahead`.
+        let decision = super::prefill_ahead::decide(
+            super::prefill_ahead::enabled(),
+            self.state == PipelineState::VadStart,
+            self.draining_llm.is_some(),
+            &prompt,
+            self.ahead.last_started(),
+        );
+        if decision == super::prefill_ahead::AheadDecision::Start {
+            // Bản tạm mới: huỷ lần cũ (dừng trong một khúc `n_ubatch`), làm lại.
+            let cancel = self.ahead.begin(&prompt);
+            self.spawn_prefill_ahead(prompt.clone(), cancel);
+        }
         self.speculative_prompt = Some(prompt);
+    }
+
+    /// Prefill trước trên luồng blocking. Không bao giờ chờ khoá engine
+    /// (`try_lock`) và chỉ giữ nó tới khi cờ huỷ bật + tối đa một khúc `n_ubatch`.
+    fn spawn_prefill_ahead(&self, partial: String, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        let session_id = self.session_id;
+        let state_shared = Arc::clone(&self.state_shared);
+        let active = Arc::clone(&self.active_session_id);
+        let conversation_id = if self.conversation_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            self.conversation_id.clone()
+        };
+        tokio::spawn(async move {
+            let checkpointer = crate::agent::memory::SqliteCheckpointer::new(
+                Arc::new(state_shared.db.clone()),
+                state_shared.crypto.clone(),
+            );
+            let loaded = match checkpointer.load_checkpoint(&conversation_id).await {
+                Ok(Some(st)) => Some(st.messages),
+                _ => None,
+            };
+            let messages = super::prefill_ahead::voice_turn_messages(loaded, &partial);
+            let chat_messages = crate::llm::chat_messages_from_state(&messages);
+            let _ = tokio::task::spawn_blocking(move || {
+                let should_cancel = || {
+                    cancel.load(std::sync::atomic::Ordering::SeqCst)
+                        || active.load(std::sync::atomic::Ordering::SeqCst) != session_id
+                };
+                if should_cancel() {
+                    return;
+                }
+                let Ok(router) = state_shared.llm.require_router() else {
+                    return;
+                };
+                // Lần prefill trước bị huỷ có thể còn giữ khoá tới hết khúc đang
+                // decode: chờ có giới hạn (thăm dò `try_lock`, không chặn), vẫn kiểm
+                // cờ huỷ khi chờ. Lượt thật cũng giữ khoá thì hết hạn là bỏ.
+                let deadline = std::time::Instant::now() + AHEAD_LOCK_WAIT;
+                let mut llm = loop {
+                    if let Ok(g) = router.try_lock() {
+                        break g;
+                    }
+                    if should_cancel() {
+                        return;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        info!(prefill_ahead = "skip_engine_busy", "prefill_ahead");
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                match llm.prefill_ahead_budgeted(&chat_messages, &should_cancel) {
+                    Ok(r) => info!(
+                        turn_epoch = session_id,
+                        ahead_prefilled_tokens = r.prefilled_tokens,
+                        ahead_prompt_tokens = r.prompt_tokens,
+                        ahead_ms = r.elapsed_ms,
+                        ahead_cancelled = r.cancelled,
+                        "prefill_ahead"
+                    ),
+                    Err(e) => info!(prefill_ahead = "abort", error = %e, "prefill_ahead"),
+                }
+            })
+            .await;
+        });
     }
 
     async fn handle_vad_end(&mut self, audio_data: Vec<f32>) {
@@ -438,7 +706,21 @@ impl WebRTCActor {
         let turn_t0 = Instant::now();
         if audio_data.is_empty() {
             tracing::warn!("[WebRTCActor] Received empty audio_data in handle_vad_end, ignoring");
+            self.pending_barge_in = None;
             return;
+        }
+        if let Some(pending) = self.pending_barge_in.take() {
+            if self.state == PipelineState::TtsSpeaking {
+                // Đoạn nói kết thúc mà chưa đủ khung có tiếng (không có
+                // `SpeechSustained`): tiếng động ngắn, TTS chạy tiếp.
+                info!(
+                    since_start_ms = pending.started.elapsed().as_millis() as u64,
+                    hold_ms = self.barge_in_hold.as_millis() as u64,
+                    "🎙️ [VAD] Speech shorter than barge-in threshold; TTS continues."
+                );
+                self.spawn_stop_check(audio_data);
+                return;
+            }
         }
         info!("🎙️ [VAD] Speech END detected. Processing audio...");
         let session_id = self.cancel_active_operations().await;
@@ -466,7 +748,7 @@ impl WebRTCActor {
                 if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("STT cancelled post-lock".to_string());
                 }
-                manager.feed_audio(&audio_data, true)
+                manager.feed_full_utterance(&audio_data, true)
             })
             .await
             .map_err(|e| format!("STT task panicked: {}", e))
@@ -480,8 +762,73 @@ impl WebRTCActor {
         self.stt_handle = Some(handle);
     }
 
+    /// R5-2: một lần STT trên đoạn ngắn đã kết thúc lúc `TtsSpeaking` để biết có
+    /// phải lệnh dừng không. Chỉ gọi từ nhánh "đoạn ngắn kết thúc"; không chạy
+    /// lúc rảnh, không chạy trên khúc đang nói. STT bận (đang có lượt thật) thì bỏ.
+    fn spawn_stop_check(&self, audio: Vec<f32>) {
+        if audio.len() > super::stop_command::STOP_CHECK_MAX_SAMPLES {
+            return;
+        }
+        let session_id = self.session_id;
+        let event_tx = self.event_tx.clone();
+        let injected = self.stop_stt.clone();
+        let state_shared = Arc::clone(&self.state_shared);
+        let active = Arc::clone(&self.active_session_id);
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                if active.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                    return Err("stop-check cancelled".to_string());
+                }
+                if let Some(f) = injected {
+                    return f(&audio);
+                }
+                let Ok(mut manager) = state_shared.stt.try_lock() else {
+                    return Err("stop-check skipped: STT busy".to_string());
+                };
+                let r = manager.feed_full_utterance(&audio, true);
+                manager.reset_stream();
+                r
+            })
+            .await
+            .map_err(|e| format!("stop-check task panicked: {}", e))
+            .and_then(|r| r);
+            let _ = event_tx
+                .send(PipelineEvent::StopCheckCompleted { session_id, result })
+                .await;
+        });
+    }
+
+    async fn handle_stop_check_completed(
+        &mut self,
+        session_id: u64,
+        result: Result<Option<String>, String>,
+    ) {
+        use super::stop_command::{StopCheck, classify, echoes_spoken};
+        if session_id != self.session_id || self.state != PipelineState::TtsSpeaking {
+            return;
+        }
+        let Ok(Some(text)) = result else {
+            return;
+        };
+        if classify(&text) != StopCheck::Command {
+            return;
+        }
+        let (clauses, _) = self.tracker.snapshot();
+        let spoken: Vec<&str> = clauses.iter().map(|c| c.text.as_str()).collect();
+        if echoes_spoken(&text, &spoken) {
+            info!("[StopCommand] Transcript matches the clause being spoken; ignoring as echo.");
+            return;
+        }
+        info!(
+            chars = text.chars().count(),
+            "🛑 [StopCommand] Short stop command while TTS speaking; interrupting."
+        );
+        self.handle_interrupted().await;
+    }
+
     async fn handle_interrupted(&mut self) {
         info!("🎙️ [Pipeline] Interruption requested.");
+        self.ahead.cancel();
         self.cancel_active_operations().await;
         self.reset_turn_dsp();
         self.transition_to(PipelineState::Interrupted);
@@ -489,6 +836,7 @@ impl WebRTCActor {
     }
 
     async fn handle_speak_text(&mut self, text: String) {
+        self.ahead.cancel();
         self.cancel_active_operations().await;
         self.transition_to(PipelineState::LlmGenerating);
 
@@ -502,7 +850,8 @@ impl WebRTCActor {
         // Đường "nói thẳng một câu" KHÔNG có vad_end đứng trước → truyền
         // `None`: không phát mốc theo gốc lượt. Truyền gốc của một lượt cũ thì
         // đo được một con số vô nghĩa nhưng trông hợp lệ (bẫy 2 VC-4).
-        self.spawn_tts_receiver(session_id, text_rx, None);
+        self.tracker = SpokenTracker::new();
+        self.spawn_tts_receiver(session_id, text_rx, None, self.tracker.clone());
     }
 
     async fn handle_stt_completed(
@@ -518,13 +867,27 @@ impl WebRTCActor {
             return;
         }
 
+        // N25: bản cuối đã tới — lượt thật sắp cần khoá engine, prefill trước
+        // dừng trong một khúc `n_ubatch` (mọi nhánh, kể cả STT rỗng/lỗi).
+        let ahead_partial = self.ahead.last_started().map(str::to_string);
+        self.ahead.cancel();
+        if let (Some(p), Ok(Some(f))) = (&ahead_partial, &result) {
+            let m = super::prefill_ahead::compare_partial_final(p, f);
+            info!(
+                turn_epoch = session_id,
+                ahead_partial_is_prefix = m.partial_is_prefix,
+                ahead_shared_chars = m.shared_chars,
+                "prefill_ahead: so bản tạm với bản cuối"
+            );
+        }
+
         // Mốc `stt_done` — thời gian giải mã STT tính từ gốc lượt. Chỉ tới được
         // đây khi STT thuộc đúng lượt đang đo (phép kiểm epoch ở trên).
         self.ms_stt_done.fire("stt_done");
 
         match result {
             Ok(Some(text)) if !text.trim().is_empty() => {
-                info!("🎙️ [Pipeline] Transcribed: '{}'", text);
+                info!(chars = text.chars().count(), "🎙️ [Pipeline] Transcribed");
                 self.transition_to(PipelineState::LlmGenerating);
                 self.spawn_llm_and_tts(text).await;
             }
@@ -564,12 +927,21 @@ impl WebRTCActor {
         let tool_event_tx = self.outgoing.text_event_tx.clone();
 
         let (llm_chunk_tx, llm_chunk_rx) = mpsc::channel::<String>(100);
+        self.tracker = SpokenTracker::new();
+        let tracker_graph = self.tracker.clone();
+        let tracker_tts = self.tracker.clone();
+        let draining = self.draining_llm.take();
 
         // Spawn LLM Task
         let state_llm = Arc::clone(&state_clone);
         let event_tx_llm = event_tx.clone();
         let active_session_id_llm_task = Arc::clone(&active_session_id_llm);
         let llm_handle = tokio::spawn(async move {
+            // Đợi đồ thị của lượt bị huỷ ghi xong tin "đã nghe" để lượt này
+            // đọc checkpoint đã có nó.
+            if let Some(d) = draining {
+                let _ = d.await;
+            }
             let checkpointer = Arc::new(crate::agent::memory::SqliteCheckpointer::new(
                 Arc::new(state_llm.db.clone()),
                 state_llm.crypto.clone(),
@@ -582,30 +954,30 @@ impl WebRTCActor {
             let loaded = checkpointer.load_checkpoint(&thread_id).await;
             let state = match loaded {
                 Ok(Some(mut st)) => {
-                    st.messages
-                        .push(serde_json::json!({"role": "user", "content": text}));
-                    crate::agent::state::trim_messages(&mut st.messages);
+                    // Cùng hàm dựng tin với prefill trước (N25).
+                    st.messages = super::prefill_ahead::voice_turn_messages(
+                        Some(std::mem::take(&mut st.messages)),
+                        &text,
+                    );
                     st.current_node = "router".to_string();
                     st
                 }
                 _ => crate::agent::state::AgentState {
-                    messages: vec![
-                        serde_json::json!({"role": "system", "content": crate::llm::persona::PERSONA_LIVA}),
-                        serde_json::json!({"role": "user", "content": text}),
-                    ],
+                    messages: super::prefill_ahead::voice_turn_messages(None, &text),
                     current_node: "router".to_string(),
                     context: std::collections::HashMap::new(),
                 },
             };
 
             // Build and run the graph
-            let mut graph = crate::agent::graph::build_pipeline_graph(
+            let mut graph = crate::agent::graph::build_pipeline_graph_with_tracker(
                 Arc::clone(&state_llm),
                 memory_scope,
                 llm_chunk_tx,
                 tool_event_tx,
                 session_id,
                 Arc::clone(&active_session_id_llm_task),
+                tracker_graph,
             );
             graph.set_checkpointer(Arc::clone(&checkpointer), thread_id.clone());
 
@@ -627,7 +999,7 @@ impl WebRTCActor {
 
         // Đường thoại thật: chỉ đo khi gốc lượt khớp epoch hiện tại.
         let turn_origin = self.turn_origin.filter(|(epoch, _)| *epoch == session_id);
-        self.spawn_tts_receiver(session_id, llm_chunk_rx, turn_origin);
+        self.spawn_tts_receiver(session_id, llm_chunk_rx, turn_origin, tracker_tts);
     }
 
     fn spawn_tts_receiver(
@@ -635,6 +1007,7 @@ impl WebRTCActor {
         session_id: u64,
         mut text_rx: mpsc::Receiver<String>,
         turn_origin: Option<(u64, Instant)>,
+        tracker: SpokenTracker,
     ) {
         // Spawn TTS Task
         let state_tts = Arc::clone(&self.state_shared);
@@ -717,7 +1090,8 @@ impl WebRTCActor {
                     "TTS clause synthesized for voice stream"
                 );
 
-                // Feed the AEC (opt-in, off by default) the same audio we're
+                // Feed the AEC (default on for Windows, off elsewhere; see
+                // `DEFAULT_AEC_ENABLED` in session.rs) the same audio we're
                 // about to play, so it can cancel LIVA's own voice back out
                 // of the mic during barge-in — see webrtc::aec module docs.
                 let mut aec_guard = session_aec
@@ -733,6 +1107,7 @@ impl WebRTCActor {
                 }
 
                 // OP_SPEAKER_OUT payload: [turn_epoch u32 LE][sample_rate u32 LE][f32 LE PCM…]
+                let first_seq = seq_id;
                 for mut frame in speaker_frames(session_id as u32, sample_rate, &audio_samples) {
                     frame.seq_id = seq_id;
                     seq_id = seq_id.wrapping_add(1);
@@ -746,6 +1121,8 @@ impl WebRTCActor {
                     // trên: timeline viseme đi trước audio và không phát ra tiếng.
                     ms_first_frame.fire("first_speaker_frame");
                 }
+                // Gửi hết gói của mệnh đề rồi mới ghi (N23b).
+                record_sent_clause(&tracker, chunk, first_seq, seq_id);
                 Ok(())
             };
 
@@ -820,6 +1197,7 @@ impl WebRTCActor {
     /// epoch sau khi huỷ (bẫy 1 VC-4: đọc epoch trước khi huỷ = lệch epoch).
     async fn cancel_active_operations(&mut self) -> u64 {
         self.speculative_prompt = None;
+        self.pending_barge_in = None;
         self.session_id += 1;
         self.active_session_id
             .store(self.session_id, std::sync::atomic::Ordering::SeqCst);
@@ -827,8 +1205,26 @@ impl WebRTCActor {
         if let Some(h) = self.stt_handle.take() {
             h.abort();
         }
-        if let Some(h) = self.llm_handle.take() {
-            h.abort();
+        if let Some(mut h) = self.llm_handle.take() {
+            // Ack của lượt đã huỷ bị bỏ (epoch đã tăng) nên kết quả `heard_reply`
+            // lúc này là cuối cùng. Chưa có gì được nghe (k = 0) thì móc phục hồi
+            // không ghi gì: abort ngay, lượt sau không bị trễ.
+            if self.tracker.heard_reply().is_none() {
+                h.abort();
+            } else {
+                // Không `abort` ngay: abort giết đồ thị trước khi móc phục hồi
+                // kịp ghi tin "đã nghe". Đồ thị tự thoát ở lần kiểm epoch kế
+                // tiếp hoặc khi kênh TTS đóng; quá hạn thì mới abort. Đánh đổi:
+                // lượt sau có thể trễ tối đa `LLM_DRAIN_GRACE`, chỉ ở lượt k >= 1.
+                let drain = tokio::spawn(async move {
+                    if tokio::time::timeout(LLM_DRAIN_GRACE, &mut h).await.is_err() {
+                        h.abort();
+                    }
+                });
+                if let Some(old) = self.draining_llm.replace(drain) {
+                    old.abort();
+                }
+            }
         }
         if let Some(h) = self.tts_handle.take() {
             h.abort();
@@ -858,6 +1254,52 @@ impl Drop for WebRTCActor {
         if let Some(h) = self.tts_handle.take() {
             h.abort();
         }
+    }
+}
+
+/// Thân đồng bộ của `WebRTCActor::feed_stt_chunk` (chạy trong `spawn_blocking`).
+/// Không chờ khoá STT; bỏ khúc nếu lượt đã đổi. Trả `true` nếu có chạy suy luận.
+fn feed_live_stt(
+    stt: &tokio::sync::Mutex<crate::stt::SttManager>,
+    active_session_id: &std::sync::atomic::AtomicU64,
+    session_id: u64,
+    chunk: &[f32],
+) -> bool {
+    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+        return false;
+    }
+    let Ok(mut manager) = stt.try_lock() else {
+        return false;
+    };
+    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+        return false;
+    }
+    manager.feed_live_chunk(chunk)
+}
+
+#[cfg(test)]
+mod live_stt_tests {
+    use super::*;
+    use crate::stt::test_support::manager_with_double;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn parakeet_live_chunks_run_no_inference_on_default_voice_path() {
+        let (stt, (calls, _)) = manager_with_double();
+        let stt = tokio::sync::Mutex::new(stt);
+        let active = AtomicU64::new(7);
+        for _ in 0..20 {
+            assert!(!feed_live_stt(&stt, &active, 7, &[0.1; 512]));
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn stale_session_chunk_is_dropped() {
+        let (stt, _) = manager_with_double();
+        let stt = tokio::sync::Mutex::new(stt);
+        let active = AtomicU64::new(8);
+        assert!(!feed_live_stt(&stt, &active, 7, &[0.1; 512]));
     }
 }
 

@@ -4,6 +4,8 @@
 pub mod ai_router_integration_tests;
 #[path = "../budgeted_completion_entry_tests.rs"]
 pub mod budgeted_completion_entry_tests;
+#[path = "../chat_prompt_prefix_tests.rs"]
+pub mod chat_prompt_prefix_tests;
 #[path = "../chat_turn_ledger_tests.rs"]
 pub mod chat_turn_ledger_tests;
 #[path = "../completion_stream_tests.rs"]
@@ -18,6 +20,10 @@ pub mod dynamic_prompt_assembly_tests;
 pub mod dynamic_prompt_regression_tests;
 #[path = "../empirical_m2_challenger_tests.rs"]
 pub mod empirical_m2_challenger_tests;
+#[path = "../kv_cache_file_tests.rs"]
+pub mod kv_cache_file_tests;
+#[path = "../kv_snapshot_tests.rs"]
+pub mod kv_snapshot_tests;
 #[cfg(feature = "experimental")]
 #[path = "../llm_code_agent_tests.rs"]
 pub mod llm_code_agent_tests;
@@ -43,3 +49,5 @@ pub mod router_expert_autoswap_tests;
 pub mod scoped_tool_registry_tests;
 #[path = "../skills_commands.rs"]
 pub mod skills_commands;
+#[path = "../tool_result_cap_tests.rs"]
+pub mod tool_result_cap_tests;

@@ -74,8 +74,10 @@ const WIDGET_COMMANDS: &[&str] = &[
 ];
 
 const DASHBOARD_COMMANDS: &[&str] = &[
+    "diagnostics:log_info",
     "reports:list",
     "reports:mark_read",
+    "reports:refresh_learning",
     "ping",
     "echo",
     "status",
@@ -212,12 +214,25 @@ mod tests {
 
     #[test]
     fn reports_chi_mo_cho_dashboard() {
-        for cmd in ["reports:list", "reports:mark_read"] {
+        for cmd in [
+            "reports:list",
+            "reports:mark_read",
+            "reports:refresh_learning",
+        ] {
             assert!(authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok());
             assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());
             assert!(authorize_command(CommandPrincipal::TauriSetup, cmd).is_err());
             assert!(authorize_command(CommandPrincipal::Telegram, cmd).is_err());
         }
+    }
+
+    #[test]
+    fn xuat_log_chi_mo_cho_dashboard() {
+        let cmd = "diagnostics:log_info";
+        assert!(authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok());
+        assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());
+        assert!(authorize_command(CommandPrincipal::TauriSetup, cmd).is_err());
+        assert!(authorize_command(CommandPrincipal::Telegram, cmd).is_err());
     }
 
     #[test]

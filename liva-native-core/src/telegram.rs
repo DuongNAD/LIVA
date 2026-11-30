@@ -346,7 +346,10 @@ async fn handle_message(
         if text.starts_with('/') {
             return Ok(());
         }
-        info!("💬 [Telegram] Received text message: {}", text);
+        info!(
+            chars = text.chars().count(),
+            "💬 [Telegram] Received text message"
+        );
         route_input_to_agent(
             &manager,
             msg.chat.id,

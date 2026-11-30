@@ -14,6 +14,8 @@ pub mod crypto_boot_e2e;
 pub mod duong_dan_ban_cai;
 #[path = "../hipporag_m1_adversarial_benchmark.rs"]
 pub mod hipporag_m1_adversarial_benchmark;
+#[path = "../learning_hub_tests.rs"]
+pub mod learning_hub_tests;
 #[path = "../m1_active_recall_concurrency_challenge.rs"]
 pub mod m1_active_recall_concurrency_challenge;
 #[path = "../m1_csr_graph_adversarial_challenge.rs"]
@@ -36,6 +38,8 @@ pub mod messaging_outbox_persistence;
 pub mod reports_tests;
 #[path = "../semantic_consolidation_tests.rs"]
 pub mod semantic_consolidation_tests;
+#[path = "../smart_drive_tests.rs"]
+pub mod smart_drive_tests;
 #[path = "../sqlite_backup_restore.rs"]
 pub mod sqlite_backup_restore;
 #[path = "../storage_and_routing_performance_benchmarks.rs"]
@@ -44,3 +48,7 @@ pub mod storage_and_routing_performance_benchmarks;
 pub mod storage_wal_pool_integration_tests;
 #[path = "../subject_retention.rs"]
 pub mod subject_retention;
+#[path = "../turn_events_tests.rs"]
+pub mod turn_events_tests;
+#[path = "../turn_record_labels_tests.rs"]
+pub mod turn_record_labels_tests;

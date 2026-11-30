@@ -245,6 +245,13 @@ pub fn build_app_state() -> Result<Boot, BootError> {
         Ok(n) => tracing::info!("turn_ledger: đã đóng {n} lượt mở dở từ lần chạy trước"),
         Err(e) => tracing::warn!("turn_ledger: không sửa được lượt mở dở: {e}"),
     }
+    // Đóng các câu hỏi xác nhận quá hạn từ lần chạy trước thành `expired`
+    // (mỗi câu hỏi có hạn riêng). Lỗi chỉ cảnh báo.
+    match db.with_writer(move |conn| db::turn_events::expire_open_asks(conn, now_ms)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("turn_events: đã đóng {n} câu hỏi quá hạn từ lần chạy trước"),
+        Err(e) => tracing::warn!("turn_events: không đóng được câu hỏi quá hạn: {e}"),
+    }
 
     // BỎ KHOÁ MẶC ĐỊNH: khoá thật từ env → khoá thiết bị DPAPI (sinh mới nếu
     // chưa có), rồi rekey facts về nó để cứu dữ liệu đang mã bằng khoá cũ.
@@ -286,10 +293,14 @@ pub fn build_app_state() -> Result<Boot, BootError> {
     };
     let stt_model_dir = env_path("LIVA_STT_MODEL_DIR", "models/nemotron-asr");
     let tts_model_path = env_path("LIVA_TTS_MODEL_PATH", "models/kokoro-v1.0.onnx");
-    let tts_voice_path = env_path(
-        "LIVA_TTS_VOICE_PATH",
-        "node_modules/kokoro-js/voices/af_heart.bin",
-    );
+    let tts_voice_path_buf = crate::paths::tts_voice_path();
+    if !tts_voice_path_buf.exists() {
+        tracing::warn!(
+            "Thiếu voice embedding Kokoro: đặt file giọng tại {} (hoặc đặt LIVA_TTS_VOICE_PATH). Kokoro sẽ không dùng được.",
+            tts_voice_path_buf.display()
+        );
+    }
+    let tts_voice_path = tts_voice_path_buf.to_string_lossy().into_owned();
 
     let stt_manager = stt::SttManager::new(&stt_model_dir);
     let shared_sink = sink.map(Arc::new);
@@ -542,6 +553,22 @@ pub fn spawn_background_services(
             crate::load_configured_router_model(state.clone(), false).await;
             report_if_router_model_missing(&state).await;
         }));
+    }
+
+    // 3b. N28: đọc Sirius/Vega (chỉ công cụ đọc) một lần, chạy nền, không chặn
+    //     khởi động. Không đặt SIRIUS_HUB/VEGA_HUB thì chỉ log `info` rồi thôi.
+    {
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            crate::reports::learning_hub::run_on_boot(state).await;
+        }));
+    }
+
+    // 3c. U29: vòng lặp chủ động. MẶC ĐỊNH TẮT (`LIVA_PROACTIVE`), tick đầu đến
+    //     sau một khoảng nên không chặn khởi động; dừng bằng `abort()` cùng các
+    //     task khác khi lõi tắt.
+    if let Some(handle) = crate::proactive::spawn(state.clone()) {
+        tasks.push(handle);
     }
 
     // 4. Hạ lớp GPU khi có game chạy: trả VRAM lại cho game, khôi phục khi

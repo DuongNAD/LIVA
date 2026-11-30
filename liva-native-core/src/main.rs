@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{error, info};
-use tracing_subscriber::FmtSubscriber;
+use tracing_subscriber::prelude::*;
 
 /// Tải model từ dòng lệnh (`--setup-models`). Cùng lý do đặt ở binary như
 /// trước đây của `preflight`; phần logic dùng chung với vỏ Tauri nằm ở
@@ -95,10 +95,15 @@ async fn async_main() {
     // với vỏ Tauri). Trước đây chỗ này là `.with_max_level(Level::INFO)` cứng,
     // nên `RUST_LOG` bị bỏ qua và mọi `debug!` trong crate là code chết. Mặc
     // định vẫn là `info` — không đổi hành vi của ai đang chạy.
-    let subscriber = FmtSubscriber::builder()
-        .with_env_filter(liva_native_core::tracing_env_filter())
-        .with_writer(std::io::stderr)
-        .finish();
+    // R6-5: đồng thời ghi file xoay vòng cục bộ (không ANSI), cùng bộ lọc.
+    let subscriber = tracing_subscriber::registry()
+        .with(liva_native_core::tracing_env_filter())
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(liva_native_core::logging::RotatingLog::default_location()),
+        );
     // Chưa có logger ở đây nên không dùng `die`; nếu cái này hỏng thì đằng nào
     // cũng không log được gì — panic là hợp lý duy nhất còn lại.
     tracing::subscriber::set_global_default(subscriber)

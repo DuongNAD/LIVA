@@ -835,6 +835,12 @@ impl ExecPolicy {
     pub fn default_for_tool(server: &str, name: &str) -> Self {
         if server == NATIVE_SERVER && NATIVE_AUTOEXEC.contains(&name) {
             Self::Auto
+        } else if server == crate::smart_drive::SERVER && name == crate::smart_drive::TOOL_FIND_FILE
+        {
+            // N29: `find_file` chỉ gọi `ssd_search` (chỉ đọc, danh sách trắng ở
+            // `smart_drive::READ_ONLY_TOOLS`), nên tự chạy được. `ssd_clean` và
+            // `ssd_auto_organize` KHÔNG có ở đây: chúng phá huỷ, phải hỏi.
+            Self::Auto
         } else {
             Self::ProposeOnly
         }
@@ -1045,6 +1051,17 @@ pub async fn build_catalog_with_disabled(
         }
     }
 
+    // N29: `find_file` (SmartDrive, chỉ đọc) chỉ xuất hiện khi server SmartDrive có
+    // trong cấu hình MCP. Không spawn tiến trình nào ở bước dựng catalog.
+    if crate::smart_drive::configured_server().is_some()
+        && !disabled.contains(crate::smart_drive::TOOL_FIND_FILE)
+    {
+        catalog.add_server(
+            crate::smart_drive::SERVER,
+            &[crate::smart_drive::find_file_tool()],
+        );
+    }
+
     for ten in external_servers() {
         match crate::mcp::client::global_registry().list_tools(&ten).await {
             Ok(list) => {
@@ -1115,7 +1132,11 @@ pub async fn select_tool(
             let mut llm = router.blocking_lock();
             // Grammar + greedy (nhiệt độ 0): đây là quyết định phân loại, không phải
             // sáng tác. Grammar hỏng thì engine tự rơi về đường không grammar.
-            llm.generate_completion_grammar(&prompt, &grammar, |_| true)
+            //
+            // N27: prompt chọn tool dùng chung tiền tố persona (N12) nên persona vẫn nằm
+            // trong KV, nhưng phần lịch sử chat phía sau nó bị cắt và thay bằng đuôi chọn
+            // tool; chụp KV chính trước, khôi phục sau để lượt chat kế không prefill lại.
+            llm.with_kv_snapshot(|m| m.generate_completion_grammar(&prompt, &grammar, |_| true))
         })
         .await
         .ok()?;
@@ -1168,6 +1189,60 @@ pub async fn select_tool(
                 policy,
             })
         }
+    }
+}
+
+/// Thời hạn (ms) của một đề xuất tool kiểu `ask`. Lõi chưa có đường để người
+/// dùng chấp nhận/từ chối đề xuất này, nên câu hỏi được đóng bằng `expired`
+/// khi quá hạn (xem `db::turn_events::expire_open_asks`).
+pub const PROPOSAL_ASK_TTL_MS: i64 = 300_000;
+
+/// Ghi sự kiện "hỏi" của lượt `turn_id` khi `call` có chính sách `ask`
+/// (`ProposeOnly`). Trả `ask_id` để sau đó gọi [`record_ask_decision`]; trả
+/// `None` nếu chính sách không phải `ask` hoặc ghi lỗi (chỉ `warn`, không làm
+/// hỏng lượt). Chỉ ghi tên tool, không ghi tham số.
+pub async fn record_ask_event(
+    db: &crate::db::DatabasePool,
+    turn_id: &str,
+    call: &ResolvedCall,
+) -> Option<String> {
+    if call.policy != ExecPolicy::ProposeOnly {
+        return None;
+    }
+    let turn_id = turn_id.to_string();
+    let tool = call.qualified();
+    let ts = crate::agent::graph::turn_record::now_ms();
+    let het_han = ts.saturating_add(PROPOSAL_ASK_TTL_MS);
+    match db
+        .spawn_writer(move |conn| {
+            crate::db::turn_events::record_ask(conn, &turn_id, &tool, ts, het_han)
+        })
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!("không ghi được sự kiện hỏi xác nhận: {e}");
+            None
+        }
+    }
+}
+
+/// Ghi sự kiện "quyết định" cho `ask_id` do [`record_ask_event`] trả về. Lỗi ghi
+/// chỉ `warn`.
+pub async fn record_ask_decision(
+    db: &crate::db::DatabasePool,
+    ask_id: &str,
+    decision: crate::db::turn_events::AskDecision,
+) {
+    let ask_id = ask_id.to_string();
+    let ts = crate::agent::graph::turn_record::now_ms();
+    if let Err(e) = db
+        .spawn_writer(move |conn| {
+            crate::db::turn_events::record_decision(conn, &ask_id, decision, ts).map(|_| ())
+        })
+        .await
+    {
+        tracing::warn!("không ghi được sự kiện quyết định xác nhận: {e}");
     }
 }
 
@@ -1232,6 +1307,11 @@ pub async fn execute_call(
     let execution = async {
         if call.server == NATIVE_SERVER {
             state.mcp_server.call_tool(req).await
+        } else if call.server == crate::smart_drive::SERVER {
+            if call.name != crate::smart_drive::TOOL_FIND_FILE {
+                return Err(format!("{} không tồn tại", call.qualified()));
+            }
+            Ok(crate::smart_drive::run_find_file(&call.arguments).await)
         } else {
             crate::mcp::client::global_registry()
                 .call_tool(&call.server, req)
@@ -2230,5 +2310,32 @@ mod tests {
         assert!(catalog.find(NATIVE_SERVER, "control_volume").is_none());
         // control_smarthome là Ask nên vẫn có mặt trong catalog để đề xuất HITL
         assert!(catalog.find(NATIVE_SERVER, "control_smarthome").is_some());
+    }
+
+    /// N29: chỉ `find_file` (gọi `ssd_search`, chỉ đọc) tự chạy; mọi tool khác của
+    /// SmartDrive (`ssd_clean`, `ssd_auto_organize`, kể cả tên lạ) mặc định phải hỏi.
+    #[test]
+    fn smart_drive_chi_find_file_tu_chay_con_lai_phai_hoi() {
+        use crate::smart_drive::{SERVER, TOOL_FIND_FILE};
+        assert_eq!(
+            ExecPolicy::default_for_tool(SERVER, TOOL_FIND_FILE),
+            ExecPolicy::Auto
+        );
+        for ten in ["ssd_clean", "ssd_auto_organize", "ssd_search", "khac"] {
+            assert_eq!(
+                ExecPolicy::default_for_tool(SERVER, ten),
+                ExecPolicy::ProposeOnly,
+                "{ten} không được tự chạy"
+            );
+            // Cùng tên tool nhưng ở server ngoài (cấu hình MCP) cũng phải hỏi.
+            assert_eq!(
+                ExecPolicy::default_for_tool("smartdrive", ten),
+                ExecPolicy::ProposeOnly
+            );
+        }
+        assert_eq!(
+            ExecPolicy::default_for_tool("smartdrive", TOOL_FIND_FILE),
+            ExecPolicy::ProposeOnly
+        );
     }
 }

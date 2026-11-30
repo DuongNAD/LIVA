@@ -4,6 +4,7 @@ pub mod embedder;
 pub mod embedding;
 pub mod engine;
 pub mod expert_governor;
+pub mod kv_cache_file;
 pub mod output_filter;
 pub mod prompt;
 pub mod sampler;
@@ -13,6 +14,39 @@ pub mod sidecar;
 pub mod tool_calling;
 pub mod tool_insurance;
 pub mod trust_cache;
+
+/// Dựng danh sách tin cho prompt của đường thoại từ `messages` của trạng thái
+/// (đã cắt cửa sổ). Dùng chung cho node `chat_completion` và prefill trước từ
+/// bản STT tạm (N25) để hai bên ra CÙNG tiền tố token. Không có tin `system`
+/// (checkpoint cũ) thì chèn persona. Chưa gồm ký ức RAG: ký ức nằm sau câu
+/// người dùng (thiết kế A) nên không đổi tiền tố.
+pub fn chat_messages_from_state(messages: &[serde_json::Value]) -> Vec<ChatMessage> {
+    let mut chat_messages: Vec<ChatMessage> = messages
+        .iter()
+        .map(|msg| ChatMessage {
+            role: msg
+                .get("role")
+                .and_then(|r| r.as_str())
+                .unwrap_or("user")
+                .to_string(),
+            content: msg
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect();
+    if !chat_messages.iter().any(|m| m.role == "system") {
+        chat_messages.insert(
+            0,
+            ChatMessage {
+                role: "system".to_string(),
+                content: persona::PERSONA_LIVA.to_string(),
+            },
+        );
+    }
+    chat_messages
+}
 
 pub use decision::{
     DecisionDistribution, DecisionOption, ScoredDecisionOption, compile_decision_prompt,

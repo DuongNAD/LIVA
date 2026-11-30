@@ -11,6 +11,7 @@
 import { computed, ref, onActivated, onDeactivated } from "vue";
 import { useGateway } from "../../composables/useGateway";
 import { useI18n } from "../../composables/useI18n";
+import { useSkillStore } from "./skills/useSkillStore";
 
 export type SkillPolicy = "auto" | "ask" | "block";
 export type SkillActionKind = "read" | "write";
@@ -65,7 +66,7 @@ const inferActionKind = (name: string, raw?: SkillActionKind): SkillActionKind =
 };
 
 const gateway = useGateway();
-const { t, currentLang } = useI18n();
+const { t } = useI18n();
 const searchQuery = ref("");
 const filterMode = ref<"all" | "enabled" | "disabled" | "auto" | "ask">("all");
 const collapsedCategories = ref<Set<string>>(new Set());
@@ -254,7 +255,10 @@ const onAllSkillsCheckComplete = () => {
   checkingSkills.value.clear();
 };
 
+const store = useSkillStore();
+
 onActivated(() => {
+  void store.load();
   gateway.sendMsg("get_skills_list");
   gateway.onSkillCheckResult(onSkillCheckResult);
   gateway.onAllSkillsCheckComplete(onAllSkillsCheckComplete);
@@ -265,52 +269,8 @@ onDeactivated(() => {
   gateway.offAllSkillsCheckComplete();
 });
 
-const checkSkill = (name: string) => {
-  checkingSkill.value = name;
-  checkingSkills.value.add(name);
-  delete checkResults.value[name];
-
-  const skill = skills.value.find(s => s.name === name);
-  setTimeout(() => {
-    checkResults.value[name] = {
-      success: skill ? skill.status !== "error" : true,
-      message: skill && skill.status === "error" ? "Lỗi cấu hình skill" : "Skill khả dụng & cú pháp hợp lệ",
-      details: skill ? `${skill.name} (${skill.category} · ${skill.policy.toUpperCase()})` : name,
-      time: Date.now(),
-    };
-    checkingSkills.value.delete(name);
-    if (checkingSkill.value === name) {
-      checkingSkill.value = null;
-    }
-  }, 400);
-};
-
-const checkAllSkills = () => {
-  if (isCheckingAll.value) return;
-  isCheckingAll.value = true;
-
-  filteredSkills.value.forEach(s => {
-    if (s.enabled) {
-      delete checkResults.value[s.name];
-      checkingSkills.value.add(s.name);
-    }
-  });
-
-  setTimeout(() => {
-    filteredSkills.value.forEach(s => {
-      if (s.enabled) {
-        checkResults.value[s.name] = {
-          success: s.status !== "error",
-          message: s.status === "error" ? "Lỗi cấu hình skill" : "Skill khả dụng & cú pháp hợp lệ",
-          details: `${s.name} (${s.category} · ${s.policy.toUpperCase()})`,
-          time: Date.now(),
-        };
-      }
-    });
-    isCheckingAll.value = false;
-    checkingSkills.value.clear();
-  }, 600);
-};
+// N9: đã gỡ nút "Kiểm tra" skill — lõi không có lệnh kiểm skill (`check_skill`),
+// bản cũ chỉ chờ setTimeout rồi tự báo "khả dụng" từ trường status.
 
 // Set 3-tier policy for a single skill
 const setSkillPolicy = (name: string, policy: SkillPolicy) => {
@@ -397,10 +357,6 @@ const toolDisplayName = (name: string): string => {
           <p class="page-desc">{{ t('sk_desc').replace('{total}', totalSkills.toString()) }}</p>
         </div>
         <div class="header-actions">
-          <button class="btn btn-secondary btn-sm" @click="checkAllSkills" :disabled="isCheckingAll">
-            <span v-if="isCheckingAll" class="spinner"></span>
-            <span v-else>🔍 {{ currentLang === 'vi-VN' ? 'Kiểm tra tất cả' : 'Check All' }}</span>
-          </button>
           <button class="btn btn-secondary btn-sm" @click="enableAll" :title="t('sk_enable_all')">
             {{ t('sk_enable_all') }}
           </button>
@@ -483,6 +439,23 @@ const toolDisplayName = (name: string): string => {
       </div>
     </div>
 
+    <!-- Kho kỹ năng (skills:list) -->
+    <section class="skill-store" data-test="skill-store">
+      <h3>{{ t('sk_store_title') }}</h3>
+      <p v-if="store.loading.value" data-test="store-loading">{{ t('sk_store_loading') }}</p>
+      <div v-else-if="store.error.value" class="skill-store-error" data-test="store-error">
+        <span>{{ t('sk_store_error').replace('{error}', store.error.value) }}</span>
+        <button class="btn" @click="store.load()">{{ t('sk_store_retry') }}</button>
+      </div>
+      <p v-else-if="store.storeSkills.value.length === 0" data-test="store-empty">{{ t('sk_store_empty') }}</p>
+      <ul v-else class="skill-store-list">
+        <li v-for="s in store.storeSkills.value" :key="s.skillId" data-test="store-item">
+          <strong>{{ s.name }}</strong>
+          <span class="page-desc">{{ s.description }}</span>
+        </li>
+      </ul>
+    </section>
+
     <!-- Per-Integration Accordion Groups -->
     <div class="skills-container">
       <div
@@ -557,17 +530,6 @@ const toolDisplayName = (name: string): string => {
             </div>
 
             <div class="skill-actions">
-              <button
-                type="button"
-                class="btn-check-skill"
-                @click.stop="checkSkill(skill.name)"
-                :disabled="!skill.enabled || checkingSkill === skill.name || checkingSkills.has(skill.name)"
-                title="Kiểm tra chi tiết kĩ năng"
-              >
-                <span v-if="checkingSkill === skill.name || checkingSkills.has(skill.name)" class="check-spinner"></span>
-                <span v-else>🔍</span>
-              </button>
-
               <!-- 3-Tier Segmented Control: Auto | Ask | Block -->
               <div class="policy-segment" role="group" :aria-label="`Permission policy for ${skill.name}`">
                 <button
@@ -778,6 +740,9 @@ const toolDisplayName = (name: string): string => {
 
 /* Per-Integration Accordion */
 .skills-container { padding-bottom: var(--space-xl); }
+.skill-store { margin-bottom: var(--space-lg); }
+.skill-store-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.skill-store-error { color: var(--status-error, #e5484d); display: flex; gap: 8px; align-items: center; }
 
 .integration-accordion {
   margin-bottom: var(--space-md);

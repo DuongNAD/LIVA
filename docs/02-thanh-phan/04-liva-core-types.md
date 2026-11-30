@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-core-types"
 updated: 2026-11-30
-commit: 445e30ca
-stale-ok: 750d3e1d
+commit: cf9c5299
 status: living
 covers:
   - crates/liva-core-types/Cargo.toml
@@ -23,7 +22,7 @@ Phụ thuộc (`crates/liva-core-types/Cargo.toml`): `serde`, `serde_json`, `sch
 
 | Crate | Khai báo phụ thuộc | Dùng trong mã nguồn |
 |---|---|---|
-| `liva-native-core` | có | có — `authorization/`, `mcp/protocol.rs`, `webrtc/turn_shadow.rs`, `webrtc/turn_taking.rs`, `integrations/weather.rs`, `llm/`, `agent/session_actor.rs` |
+| `liva-native-core` | có | có — `authorization/`, `mcp/protocol.rs`, `webrtc/turn_shadow.rs` (`webrtc/turn_taking.rs` hết dùng từ R55, `11da2489`, khi `ActiveTurnGate` bị gỡ), `integrations/weather.rs`, `llm/`, `agent/session_actor.rs` |
 | `liva-tools` | có (`crates/liva-tools/Cargo.toml`) | không — 0 tham chiếu `liva_core_types` trong `crates/liva-tools/src` |
 | `liva-desktop/src-tauri` | không | dùng gián tiếp `CommandPrincipal` qua re-export của `liva-native-core` |
 
@@ -33,7 +32,7 @@ Crate không sinh kiểu TypeScript (không có `ts-rs`, `specta` hay tương đ
 
 ### 2.1 Phân quyền lệnh — **[OK]** cho vỏ Tauri
 
-`CommandPrincipal` có sáu giá trị: `Telegram`, `TauriSetup`, `TauriWidget`, `TauriDashboard`, `Test`, `LocalCli`. `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` xếp mức 1 (Telegram) tới 5 (`Test`, `LocalCli`); `crates/liva-core-types/src/lib.rs#CommandPrincipal::satisfies` so sánh mức. `liva-native-core/src/authorization/mod.rs#authorize_command` dùng kiểu này để so lệnh với danh sách cho phép của từng principal (`LocalCli`/`Test` được mọi lệnh). Binary stdin không qua bước kiểm quyền — xem [liva-native-core](./01-liva-native-core.md) mục 1.
+`CommandPrincipal` có sáu giá trị: `Telegram`, `TauriSetup`, `TauriWidget`, `TauriDashboard`, `Test`, `LocalCli`. `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` xếp mức 1 (Telegram) tới 5 (`Test`, `LocalCli`); `crates/liva-core-types/src/lib.rs#CommandPrincipal::satisfies` so sánh mức. `liva-native-core/src/authorization/mod.rs#authorize_command` dùng kiểu này để so lệnh với danh sách cho phép của từng principal (`LocalCli`/`Test` được mọi lệnh). Từ R6-5 (`64caa8c0`) lệnh `diagnostics:log_info` chỉ nằm trong `DASHBOARD_COMMANDS` (widget, setup, Telegram bị từ chối; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`). Binary stdin không qua bước kiểm quyền — xem [liva-native-core](./01-liva-native-core.md) mục 1.
 
 ### 2.2 Hợp đồng công cụ MCP — **[OK]**
 
@@ -67,7 +66,7 @@ Lược đồ JSON lấy từ chú thích doc của trường. `liva-native-core
 | `0.50 ≤ p ≤ 0.92` | `HesitationWait` | Nới cửa sổ chờ tới ~450 ms |
 | `p < 0.50` | `Incomplete` | Tiếp tục thu âm |
 
-Các mốc ~200 ms và ~450 ms chỉ nằm trong chú thích; giá trị thật do cấu hình VAD quyết định. `liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::evaluate_turn` sinh quyết định từ model Smart Turn; `liva-native-core/src/webrtc/voice_coordinator.rs` rẽ nhánh theo ba biến thể.
+Các mốc ~200 ms và ~450 ms chỉ nằm trong chú thích; giá trị thật do cấu hình VAD quyết định. Ở runtime chỉ `ImmediateCutoff` rút ngắn lượt; `HesitationWait` và `Incomplete` chỉ được ghi log và phát `voice:turn_arbitration`, lượt vẫn kết thúc khi VAD đếm đủ khung im lặng — trừ `Incomplete` khi bật `LIVA_TURN_EXTEND_ENABLED` (R5-3, `cf9c5299`, tắt mặc định), lúc đó bộ đệm giữ lượt thêm tối đa 3000 ms. `liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::evaluate_turn` sinh quyết định từ model Smart Turn; `liva-native-core/src/webrtc/voice_coordinator.rs` rẽ nhánh theo ba biến thể.
 
 ## 3. Kiểu cho actor phiên hội thoại — **[THIẾU]**
 

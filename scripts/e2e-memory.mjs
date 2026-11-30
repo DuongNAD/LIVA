@@ -56,7 +56,10 @@ const lay = (ten) => {
 
 // Khoá cố định như e2e-gateway-ci: lõi và phép kiểm tất định phải dùng CÙNG khoá
 // (nội dung ký ức được mã hoá v2 trong DB).
-const KHOA = process.env.LIVA_ENCRYPTION_KEY || '00000000000000000000000000000000'
+// KHÔNG dùng khoá toàn 0: lõi coi nó là khoá cứu (DEFAULT_ENCRYPTION_KEY) nên đòi
+// kho khoá DPAPI, mà DPAPI chỉ có trên Windows → macOS/Linux dừng ngay lúc khởi động.
+// Script này dùng DB trên đĩa nên cần một khoá thử 32 ký tự khác khoá cứu.
+const KHOA = process.env.LIVA_ENCRYPTION_KEY || 'liva-e2e-test-key-0123456789abcd'
 process.env.LIVA_ENCRYPTION_KEY = KHOA
 
 const EXE = process.platform === 'win32' ? 'liva-native-core.exe' : 'liva-native-core'

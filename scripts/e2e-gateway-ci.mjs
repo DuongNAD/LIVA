@@ -257,11 +257,64 @@ const vis = await goi('vision:ask', { question: 'What is in this image?', image:
 ghi('vision:ask có hồi âm, không treo', vis.status === 'ok' || vis.status === 'error',
   `${Date.now() - tv} ms — ${vis.status === 'ok' ? 'ok' : loi(vis)}`)
 
+// 7b. llm:embed với model embedding thật (multilingual-e5-small, 384 chiều).
+//     Cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: env
+//     LIVA_EMBEDDING_MODEL_DIR (nếu không rỗng), rồi models/embedding, ../ và ../../
+//     tính từ cwd của lõi (= ROOT). Payload `{input: "chuỗi"}` → `data` là MỘT
+//     vector (mảng số); `{input: [..]}` → mảng các vector. Lõi chuẩn hoá L2.
+const thuMucEmbed = (() => {
+  const env = (process.env.LIVA_EMBEDDING_MODEL_DIR || '').trim()
+  if (env) return path.resolve(ROOT, env)
+  for (const c of ['models/embedding', '../models/embedding', '../../models/embedding']) {
+    const p = path.resolve(ROOT, c)
+    if (fs.existsSync(p)) return p
+  }
+  return path.resolve(ROOT, 'models/embedding')
+})()
+const coEmbed =
+  fs.existsSync(path.join(thuMucEmbed, 'model.onnx')) &&
+  fs.existsSync(path.join(thuMucEmbed, 'tokenizer.json'))
+if (coEmbed) {
+  const EMB_DIM = 384
+  const hopLe = (v) =>
+    Array.isArray(v) && v.length === EMB_DIM && v.every((x) => typeof x === 'number' && Number.isFinite(x))
+  const cosine = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0) // vector đã chuẩn hoá L2
+  // Embedder nạp nền lúc khởi động: thử lại tới 60 s nếu chưa sẵn sàng.
+  let e1 = { status: 'timeout' }
+  const te = Date.now()
+  do {
+    e1 = await goi('llm:embed', { input: 'Hôm nay trời đẹp, tôi muốn đi dạo.' }, 60000)
+    if (e1.status === 'ok') break
+    await new Promise((r) => setTimeout(r, 2000))
+  } while (Date.now() - te < 60000)
+  const v1 = e1?.data
+  ghi('llm:embed trả ok với vector 384 số hữu hạn', e1.status === 'ok' && hopLe(v1),
+    e1.status === 'ok' ? `len=${Array.isArray(v1) ? v1.length : typeof v1}` : loi(e1))
+  if (hopLe(v1)) {
+    const norm = Math.sqrt(v1.reduce((s, x) => s + x * x, 0))
+    ghi('llm:embed chuẩn L2 ≈ 1', Math.abs(norm - 1) < 0.01, `norm=${norm.toFixed(5)}`)
+    const lay2 = async (s) => (await goi('llm:embed', { input: s }, 60000))?.data
+    const a = await lay2('Thời tiết hôm nay rất đẹp, nắng ấm và trời trong xanh.')
+    const b = await lay2('Hôm nay trời nắng đẹp, thời tiết thật dễ chịu.')
+    const c = await lay2('Cách cài đặt trình điều khiển cạc đồ hoạ trên Linux.')
+    if (hopLe(a) && hopLe(b) && hopLe(c)) {
+      const gan = cosine(a, b)
+      const xa = cosine(a, c)
+      ghi('llm:embed: hai câu gần nghĩa có cosine lớn hơn hai câu khác nghĩa', gan > xa,
+        `gần=${gan.toFixed(4)} xa=${xa.toFixed(4)}`)
+    } else {
+      ghi('llm:embed: hai câu gần nghĩa có cosine lớn hơn hai câu khác nghĩa', false, 'vector không hợp lệ')
+    }
+  }
+} else {
+  console.log(`⏭️  bỏ qua: thiếu model embedding (cần model.onnx + tokenizer.json trong ${thuMucEmbed})`)
+}
+
 // 8. Không panic nào trong suốt phiên.
 const panic = stderr.split('\n').filter((l) => /panicked at|Cannot block the current thread/.test(l))
 ghi('stderr không có panic', panic.length === 0, panic[0] ?? '')
 
 const truot = ket.filter((x) => !x.dat).length
-console.log(`\n${ket.length - truot}/${ket.length} đạt${coModel ? ' (có model)' : ' (không có model)'}`)
+console.log(`\n${ket.length - truot}/${ket.length} đạt${coModel ? ' (có model chat)' : ' (không có model chat)'}${coEmbed ? ', có model embedding' : ', bỏ qua embedding'}`)
 tat()
 process.exit(truot > 0 ? 1 : 0)

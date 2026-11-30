@@ -133,6 +133,10 @@ name = "ttft_bench"
 path = "src/bin/ttft_bench.rs"
 
 [[bin]]
+name = "kv_snapshot_probe"
+path = "src/bin/kv_snapshot_probe.rs"
+
+[[bin]]
 name = "wer_bench"
 path = "src/bin/wer_bench.rs"
 

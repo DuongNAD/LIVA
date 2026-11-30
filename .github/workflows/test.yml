@@ -200,6 +200,9 @@ jobs:
     - name: Run Native Core Tests
       run: cargo test -p liva-native-core -j 2 -- --test-threads 2
 
+    - name: Run CUA Tests
+      run: cargo test -p liva-cua -j 2 -- --test-threads 2
+
     - name: Test Tauri Desktop Integration
       run: cargo test -p liva-desktop -j 2 -- --test-threads 2
 

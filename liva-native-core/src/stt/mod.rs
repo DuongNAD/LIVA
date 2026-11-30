@@ -250,6 +250,15 @@ impl SttManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn install_parakeet_for_test(&mut self, pk: Box<dyn ParakeetRecognizer>) {
+        self.use_parakeet_vi = true;
+        self.language = "vi".to_string();
+        self.parakeet = Some(pk);
+        self.parakeet_fallback_reason = None;
+        self.last_used = Instant::now();
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_parakeet_loaded_for_test(&mut self) {
         self.parakeet = Some(Box::new(LoadedParakeetTestDouble));
         self.parakeet_fallback_reason = None;
@@ -352,6 +361,36 @@ impl SttManager {
         }))
     }
 
+    /// Khúc mic trực tiếp trong lúc người dùng đang nói; kết quả không ai đọc.
+    /// Với Parakeet (chạy cả câu lúc `VadEnd`) thì bỏ qua hẳn: mỗi khúc sẽ chạy
+    /// ONNX trên cửa sổ trượt rồi vứt kết quả, lại nối mẫu vào bộ đệm mà lượt
+    /// cuối đằng nào cũng nhận lại toàn bộ câu. Trả `true` nếu có chạy suy luận
+    /// (đường Nemotron streaming giữ nguyên).
+    pub fn feed_live_chunk(&mut self, pcm_chunk: &[f32]) -> bool {
+        if self.should_use_parakeet() {
+            return false;
+        }
+        let _ = self.feed_chunk(pcm_chunk, false);
+        true
+    }
+
+    /// Nhận dạng theo kiểu "cả câu tới lúc này" (bản thăm dò hoặc bản cuối của
+    /// đường thoại). Xoá bộ đệm Parakeet trước: nếu không, bản thăm dò
+    /// (`is_last = false`) để câu lại trong bộ đệm và bản cuối nối thêm lần nữa.
+    /// `feed_audio` thường (khúc nối thêm, như IPC `voice:stt_chunk`) giữ nguyên.
+    pub fn feed_full_utterance(
+        &mut self,
+        audio: &[f32],
+        is_last: bool,
+    ) -> Result<Option<String>, String> {
+        if self.should_use_parakeet() {
+            if let Some(pk) = self.parakeet.as_mut() {
+                pk.reset_stream();
+            }
+        }
+        self.feed_audio(audio, is_last)
+    }
+
     pub fn feed_audio(&mut self, audio: &[f32], is_last: bool) -> Result<Option<String>, String> {
         self.feed_audio_inner(audio, is_last, true)
     }
@@ -377,17 +416,20 @@ impl SttManager {
             self.is_streaming = true;
         }
 
-        if self.engine.is_none() {
+        // Parakeet đã nạp thì không cần Nemotron (chỉ nạp khi thật sự rơi xuống).
+        let parakeet_ready =
+            allow_parakeet && self.should_use_parakeet() && self.parakeet.is_some();
+        if self.engine.is_none() && !parakeet_ready {
             self.init()?;
         }
 
         // Parakeet-CTC path for Vietnamese: streaming chunk or whole-utterance decoding
         if allow_parakeet && self.should_use_parakeet() && self.ensure_parakeet_loaded() {
-            let res = self
+            let pk = self
                 .parakeet
                 .as_mut()
-                .ok_or_else(|| "STT Parakeet engine not ready".to_string())?
-                .feed_chunk(audio, is_last)?;
+                .ok_or_else(|| "STT Parakeet engine not ready".to_string())?;
+            let res = pk.feed_chunk(audio, is_last)?;
             if is_last {
                 self.reset_stream();
             }
@@ -549,5 +591,132 @@ mod tests {
         let unloaded = stt.check_idle_unload(std::time::Duration::from_secs(300));
         assert!(!unloaded, "Khong duoc unload giua chung khi dang streaming");
         assert!(stt.is_parakeet_loaded());
+    }
+
+    use super::test_support::{BufferedParakeetDouble, Probe, manager_with_double};
+
+    fn utterance(n: usize) -> Vec<f32> {
+        (0..n).map(|i| (i % 1000) as f32 / 1000.0).collect()
+    }
+
+    /// Một lượt như đường thoại mặc định: khúc mic, bản thăm dò, bản cuối.
+    fn run_turn(total: usize) -> (Option<Vec<f32>>, usize, Vec<f32>) {
+        let (mut stt, (calls, captured)): (SttManager, Probe) = manager_with_double();
+        let full = utterance(total);
+        for c in full[..total / 2].chunks(512) {
+            stt.feed_live_chunk(c);
+        }
+        stt.feed_full_utterance(&full[..total / 2], false).unwrap();
+        stt.feed_full_utterance(&full, true).unwrap();
+        let cap = captured.lock().unwrap().clone();
+        let n = *calls.lock().unwrap();
+        (cap, n, full)
+    }
+
+    #[test]
+    fn parakeet_final_buffer_is_exactly_full_utterance_under_cap() {
+        let (cap, _, full) = run_turn(16_000 * 6);
+        assert_eq!(cap.expect("phai co lan cuoi"), full);
+    }
+
+    #[test]
+    fn parakeet_final_buffer_keeps_tail_of_utterance_over_cap() {
+        let max = parakeet::STREAMING_BUFFER_MAX_SAMPLES;
+        let (cap, _, full) = run_turn(max + 16_000);
+        // Vượt trần thì chính Parakeet cắt đầu; phần còn lại phải là đuôi câu,
+        // không bị lẫn khúc mic/bản thăm dò.
+        assert_eq!(
+            cap.expect("phai co lan cuoi"),
+            full[full.len() - max..].to_vec()
+        );
+    }
+
+    #[test]
+    fn parakeet_live_chunks_do_not_run_inference() {
+        let (mut stt, (calls, _)): (SttManager, Probe) = manager_with_double();
+        for c in utterance(16_000).chunks(512) {
+            assert!(!stt.feed_live_chunk(c));
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn parakeet_only_speculative_probe_runs_non_final() {
+        let (_, n, _) = run_turn(16_000 * 3);
+        assert_eq!(
+            n, 1,
+            "chi ban tham do (ket qua duoc dung) chay is_last=false"
+        );
+    }
+
+    #[test]
+    fn feed_audio_still_appends_chunks_for_ipc_path() {
+        // Đường IPC: các khúc nối thêm rồi `stt_stop` (feed_audio(&[], true)).
+        let (mut stt, (_, captured)): (SttManager, Probe) = manager_with_double();
+        let full = utterance(16_000 * 2);
+        for c in full.chunks(4_000) {
+            stt.feed_audio(c, false).unwrap();
+        }
+        stt.feed_audio(&[], true).unwrap();
+        assert_eq!(captured.lock().unwrap().clone().expect("co lan cuoi"), full);
+    }
+
+    #[test]
+    fn parakeet_double_is_default_constructible() {
+        let d = BufferedParakeetDouble::default();
+        assert_eq!(*d.feed_false_calls.lock().unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Bộ giả mô phỏng bộ đệm của `ParakeetVi`: nối mẫu, trần cắt phần đầu.
+    #[derive(Default)]
+    pub(crate) struct BufferedParakeetDouble {
+        buffer: Vec<f32>,
+        pub feed_false_calls: Arc<Mutex<usize>>,
+        pub captured_final: Arc<Mutex<Option<Vec<f32>>>>,
+    }
+
+    impl ParakeetRecognizer for BufferedParakeetDouble {
+        fn transcribe(&mut self, _samples: &[f32]) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn feed_chunk(
+            &mut self,
+            chunk: &[f32],
+            is_last: bool,
+        ) -> Result<Option<StreamingTranscript>, String> {
+            self.buffer.extend_from_slice(chunk);
+            let max = parakeet::STREAMING_BUFFER_MAX_SAMPLES;
+            if self.buffer.len() > max {
+                let excess = self.buffer.len() - max;
+                self.buffer.drain(0..excess);
+            }
+            if is_last {
+                *self.captured_final.lock().unwrap() = Some(self.buffer.clone());
+            } else {
+                *self.feed_false_calls.lock().unwrap() += 1;
+            }
+            Ok(None)
+        }
+
+        fn reset_stream(&mut self) {
+            self.buffer.clear();
+        }
+    }
+
+    pub(crate) type Probe = (Arc<Mutex<usize>>, Arc<Mutex<Option<Vec<f32>>>>);
+
+    pub(crate) fn manager_with_double() -> (SttManager, Probe) {
+        let d = BufferedParakeetDouble::default();
+        let probe = (d.feed_false_calls.clone(), d.captured_final.clone());
+        let mut stt = SttManager::new("models/khong-ton-tai");
+        stt.install_parakeet_for_test(Box::new(d));
+        (stt, probe)
     }
 }

@@ -2,11 +2,13 @@
 //! ánh xạ kết quả của node `chat_completion` sang `TurnClose`, và hai hàm ghi
 //! bất đồng bộ (mở/đóng lượt). Lỗi ghi chỉ cảnh báo, không làm hỏng lượt.
 //!
-//! `dropped_slices` và `partial_reply` luôn để trống: chưa mã hoá/cắt phần trả
-//! lời dở. `reused_prefix_tokens` chỉ có ở đường chữ (`chat_close`).
+//! `dropped_slices` luôn để trống. `partial_reply` chỉ có giá trị khi nút
+//! `chat_completion` bị huỷ sau khi người dùng đã nghe >= 1 mệnh đề
+//! ([`build_close_with_partial`], đã cắt độ dài và mã hoá); đường chữ
+//! (`chat_close`) vẫn để trống. `reused_prefix_tokens` chỉ có ở đường chữ.
 
 use crate::db::DatabasePool as Database;
-use crate::db::turn_ledger::{TurnClose, TurnOutcome, close_turn, open_turn};
+use crate::db::turn_ledger::{ABORT_ERR_KINDS, TurnClose, TurnOutcome, close_turn, open_turn};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -72,17 +74,22 @@ pub fn classify_error(err: &str) -> &'static str {
 }
 
 /// Hàm thuần: kết quả của lượt → (lý do kết thúc, `err_kind`).
-/// Thành công → `Completed`; huỷ vì phiên đổi/ngắt lời → `Aborted`; còn lại →
-/// `Error` kèm nhãn.
+/// Thành công → `Completed`; huỷ → `Aborted` kèm nhãn lý do huỷ
+/// (`session_cancelled` = đổi phiên, `user_cancelled` = ngắt lời/huỷ do người
+/// dùng, `cancelled_before_generation` = huỷ trước khi sinh); còn lại → `Error`
+/// kèm nhãn lỗi. `err_kind` khác rỗng không còn nghĩa là lỗi: xem `outcome`.
 pub fn map_turn_result(result: &Result<TurnTokens, String>) -> (TurnOutcome, Option<String>) {
     match result {
         Ok(_) => (TurnOutcome::Completed, None),
-        Err(e) => match classify_error(e) {
-            "session_cancelled" | "user_cancelled" | "cancelled_before_generation" => {
-                (TurnOutcome::Aborted, None)
-            }
-            kind => (TurnOutcome::Error, Some(kind.to_string())),
-        },
+        Err(e) => {
+            let kind = classify_error(e);
+            let outcome = if ABORT_ERR_KINDS.contains(&kind) {
+                TurnOutcome::Aborted
+            } else {
+                TurnOutcome::Error
+            };
+            (outcome, Some(kind.to_string()))
+        }
     }
 }
 
@@ -102,12 +109,29 @@ pub fn build_close(
         outcome,
         model_id: (!model_id.is_empty()).then(|| model_id.to_string()),
         prompt_tokens,
+        // Chưa có nguồn: kết quả của node thoại (`TurnTokens`) chỉ mang số token
+        // prompt/completion, chưa mang `reused_prefix_tokens` của `CompletionOutput`.
         reused_prefix_tokens: None,
         completion_tokens,
+        // Chưa có nguồn: bộ dựng prompt chưa trả danh sách lát bị bỏ về nơi gọi.
         dropped_slices: None,
         partial_reply: None,
         err_kind,
     }
+}
+
+/// Như [`build_close`] nhưng kèm phần trả lời dở ĐÃ cắt độ dài và mã hoá
+/// (`heard_reply::partial_reply_for_ledger`). Người gọi không được truyền
+/// plaintext vào đây.
+pub fn build_close_with_partial(
+    result: &Result<TurnTokens, String>,
+    model_id: &str,
+    ended_at_ms: i64,
+    partial_reply_encrypted: Option<String>,
+) -> TurnClose {
+    let mut close = build_close(result, model_id, ended_at_ms);
+    close.partial_reply = partial_reply_encrypted;
+    close
 }
 
 /// Mở lượt qua writer bất đồng bộ. Trả handle để lần đóng chờ, giữ đúng thứ tự.
@@ -231,23 +255,96 @@ mod tests {
     }
 
     #[test]
+    fn build_close_with_partial_giu_ban_ma_va_ket_qua_huy() {
+        let crypto = crate::crypto::EncryptionEngine::new("n23-close-partial-test-key-32-by");
+        let enc = crate::agent::graph::heard_reply::partial_reply_for_ledger(&crypto, "xin chào");
+        let err: Result<TurnTokens, String> = Err("LLM stream aborted: session cancelled".into());
+        let c = build_close_with_partial(&err, "m", 5, enc);
+        let v = c.partial_reply.expect("có partial_reply");
+        assert!(v.starts_with("v2:"), "phải là bản mã");
+        assert_eq!(c.outcome, TurnOutcome::Aborted);
+        assert!(build_close(&err, "m", 5).partial_reply.is_none());
+    }
+
+    #[test]
     fn success_is_completed() {
         assert_eq!(map_turn_result(&ok()), (TurnOutcome::Completed, None));
     }
 
     #[test]
-    fn cancellations_are_aborted() {
-        for e in [
-            "LLM stream aborted: session cancelled",
-            "LLM cancelled before lock",
-            "LLM cancelled post-lock",
-            "LLM generation cancelled: requested by user",
+    fn cancellations_are_aborted_with_reason_label() {
+        // Đổi phiên, ngắt lời/huỷ do người dùng, huỷ trước khi sinh: ba nhãn khác nhau.
+        for (e, kind) in [
+            ("LLM stream aborted: session cancelled", "session_cancelled"),
+            (
+                "LLM stream aborted: session cancelled before vision capture",
+                "session_cancelled",
+            ),
+            (
+                "LLM generation cancelled: requested by user",
+                "user_cancelled",
+            ),
+            (
+                "Vision generation cancelled: requested by user",
+                "user_cancelled",
+            ),
+            ("LLM cancelled before lock", "cancelled_before_generation"),
+            ("LLM cancelled post-lock", "cancelled_before_generation"),
         ] {
             assert_eq!(
                 map_turn_result(&Err(e.to_string())),
-                (TurnOutcome::Aborted, None),
+                (TurnOutcome::Aborted, Some(kind.to_string())),
                 "{e}"
             );
+            assert!(ABORT_ERR_KINDS.contains(&kind));
+        }
+    }
+
+    #[test]
+    fn abort_kinds_are_distinct_and_cover_the_closed_set() {
+        let kinds: std::collections::BTreeSet<_> = [
+            "LLM stream aborted: session cancelled",
+            "LLM generation cancelled: requested by user",
+            "LLM cancelled before lock",
+        ]
+        .iter()
+        .filter_map(|e| map_turn_result(&Err(e.to_string())).1)
+        .collect();
+        assert_eq!(kinds.len(), ABORT_ERR_KINDS.len());
+        // Lỗi thật không mang nhãn huỷ.
+        let (outcome, kind) = map_turn_result(&Err("decode failed".into()));
+        assert_eq!(outcome, TurnOutcome::Error);
+        assert!(!ABORT_ERR_KINDS.contains(&kind.unwrap().as_str()));
+    }
+
+    #[tokio::test]
+    async fn aborted_turn_keeps_err_kind_in_ledger() {
+        let db = Database::new_in_memory().expect("db");
+        for (e, kind) in [
+            ("LLM stream aborted: session cancelled", "session_cancelled"),
+            (
+                "LLM generation cancelled: requested by user",
+                "user_cancelled",
+            ),
+            ("LLM cancelled before lock", "cancelled_before_generation"),
+        ] {
+            let id = next_turn_id();
+            let opened = spawn_open(&db, id.clone());
+            let close = build_close(&Err(e.to_string()), "m", now_ms());
+            spawn_close(&db, id.clone(), opened, close)
+                .await
+                .expect("close task");
+            let row: (String, Option<String>) = db
+                .spawn_writer(move |conn| {
+                    conn.query_row(
+                        "SELECT outcome, err_kind FROM turn_ledger WHERE turn_id = ?1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                })
+                .await
+                .expect("query");
+            assert_eq!(row, ("aborted".to_string(), Some(kind.to_string())), "{e}");
         }
     }
 

@@ -22,6 +22,7 @@
 //! ai tưởng đó là trùng lặp vô tình.
 
 use crate::AppState;
+use crate::db::turn_events::{self, AskDecision};
 use crate::messaging::{contacts, outbox};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -170,6 +171,10 @@ async fn draft(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
                     outbox::stage(conn, &crypto, nen, &display_name, &handle, &text)
                 })
                 .await?;
+            // Gắn mã lượt nếu bên gọi (agent) truyền `turnId`; `ask_id` = `draft_id`.
+            if let Some(turn_id) = payload.get("turnId").and_then(Value::as_str) {
+                ghi_hoi(&state, turn_id, &d.draft_id).await;
+            }
             Ok(json!({
                 "needsConfirm": true,
                 "draft": d,
@@ -190,8 +195,12 @@ async fn confirm(state: Arc<AppState>, payload: Value) -> Result<Value, String> 
         .execute(move |conn| outbox::take(conn, &crypto, &id_cho_db))
         .await?;
     let d = match result {
-        outbox::TakeResult::Taken(draft) => draft,
+        outbox::TakeResult::Taken(draft) => {
+            ghi_quyet_dinh(&state, &id, AskDecision::Approved).await;
+            draft
+        }
         outbox::TakeResult::Expired => {
+            ghi_quyet_dinh(&state, &id, AskDecision::Expired).await;
             return Err(format!(
                 "Bản nháp '{id}' đã quá hạn {} giây và đã được xóa. \
                  Nói lại yêu cầu để tạo bản mới.",
@@ -199,6 +208,8 @@ async fn confirm(state: Arc<AppState>, payload: Value) -> Result<Value, String> 
             ));
         }
         outbox::TakeResult::Missing => {
+            // Bản nháp đã bị thay (vượt MAX_PENDING) hoặc dọn: câu hỏi còn mở thì đóng.
+            ghi_quyet_dinh(&state, &id, AskDecision::Expired).await;
             return Err(format!(
                 "Bản nháp '{id}' không tồn tại hoặc đã được gửi/hủy. \
                  Không gửi lại để tránh trùng."
@@ -218,12 +229,59 @@ async fn confirm(state: Arc<AppState>, payload: Value) -> Result<Value, String> 
 
 async fn cancel(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
     let id = chuoi_bat_buoc(&payload, "draftId")?;
+    let id_cho_db = id.clone();
     let cancelled = state
         .db
         .writer_actor
-        .execute(move |conn| outbox::cancel(conn, &id))
+        .execute(move |conn| outbox::cancel(conn, &id_cho_db))
         .await?;
+    // Hủy được → `denied`. Bản nháp đã mất (quá hạn hoặc bị thay trước khi hủy) →
+    // câu hỏi còn mở được đóng `expired`; id lạ thì `record_decision` là no-op.
+    let quyet_dinh = if cancelled {
+        AskDecision::Denied
+    } else {
+        AskDecision::Expired
+    };
+    ghi_quyet_dinh(&state, &id, quyet_dinh).await;
     Ok(json!({ "cancelled": cancelled }))
+}
+
+/// Ghi sự kiện "hỏi" cho bản nháp; lỗi ghi chỉ `warn`.
+async fn ghi_hoi(state: &AppState, turn_id: &str, draft_id: &str) {
+    let (turn_id, draft_id) = (turn_id.to_string(), draft_id.to_string());
+    let ts = crate::agent::graph::turn_record::now_ms();
+    // Hạn của câu hỏi này = TTL của outbox (không dùng chung với loại câu hỏi khác).
+    let het_han = ts.saturating_add((outbox::TTL_SECS as i64).saturating_mul(1000));
+    let kq = state
+        .db
+        .writer_actor
+        .execute(move |conn| {
+            turn_events::record_ask_with_id(conn, &turn_id, "message/send", &draft_id, ts, het_han)
+                .map_err(|e| e.to_string())
+        })
+        .await;
+    if let Err(e) = kq {
+        tracing::warn!("không ghi được sự kiện hỏi xác nhận tin nhắn: {e}");
+    }
+}
+
+/// Ghi sự kiện "quyết định" cho bản nháp `draft_id` (không có câu hỏi tương ứng
+/// thì no-op); lỗi ghi chỉ `warn`.
+async fn ghi_quyet_dinh(state: &AppState, draft_id: &str, quyet_dinh: AskDecision) {
+    let draft_id = draft_id.to_string();
+    let ts = crate::agent::graph::turn_record::now_ms();
+    let kq = state
+        .db
+        .writer_actor
+        .execute(move |conn| {
+            turn_events::record_decision(conn, &draft_id, quyet_dinh, ts)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await;
+    if let Err(e) = kq {
+        tracing::warn!("không ghi được sự kiện quyết định xác nhận tin nhắn: {e}");
+    }
 }
 
 async fn pending(state: Arc<AppState>) -> Result<Value, String> {
@@ -263,6 +321,176 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- N13e: sổ sự kiện hỏi/quyết định qua draft → confirm/cancel/hết hạn ----
+
+    async fn state_co_danh_ba() -> Arc<AppState> {
+        let state = crate::agent::graph::state_khong_co_embedder();
+        handle(
+            Arc::clone(&state),
+            "contacts:upsert",
+            json!({ "name": "Minh", "platform": "telegram", "handle": "12345" }),
+        )
+        .await
+        .expect("upsert danh bạ");
+        state
+    }
+
+    async fn soan(state: &Arc<AppState>, turn_id: Option<&str>) -> String {
+        let mut payload = json!({ "to": "Minh", "text": "tối nay đi ăn nhé" });
+        if let Some(t) = turn_id {
+            payload["turnId"] = json!(t);
+        }
+        let v = handle(Arc::clone(state), "message:draft", payload)
+            .await
+            .expect("draft");
+        v["draft"]["draft_id"]
+            .as_str()
+            .expect("draft_id")
+            .to_string()
+    }
+
+    /// (turn_id, kind, decision) của mọi dòng ứng với `ask_id`, theo thứ tự ghi.
+    fn su_kien(state: &AppState, ask_id: &str) -> Vec<(String, String, Option<String>)> {
+        let conn = state.db.writer.get().unwrap();
+        conn.prepare(
+            "SELECT turn_id, kind, decision FROM turn_events WHERE ask_id = ?1 ORDER BY id",
+        )
+        .unwrap()
+        .query_map([ask_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    fn cu_the(turn: &str, kind: &str, d: Option<&str>) -> (String, String, Option<String>) {
+        (turn.to_string(), kind.to_string(), d.map(str::to_string))
+    }
+
+    fn lui_ban_nhap(state: &AppState, draft_id: &str) {
+        let conn = state.db.writer.get().unwrap();
+        conn.execute(
+            "UPDATE message_outbox SET created_at = created_at - ?1 WHERE draft_id = ?2",
+            rusqlite::params![outbox::TTL_SECS as i64 + 1, draft_id],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn draft_roi_cancel_ghi_denied_cung_turn_id() {
+        let state = state_co_danh_ba().await;
+        let id = soan(&state, Some("turn-A")).await;
+        assert_eq!(su_kien(&state, &id), vec![cu_the("turn-A", "ask", None)]);
+        let v = handle(
+            Arc::clone(&state),
+            "message:cancel",
+            json!({ "draftId": id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["cancelled"], true);
+        assert_eq!(
+            su_kien(&state, &id),
+            vec![
+                cu_the("turn-A", "ask", None),
+                cu_the("turn-A", "decision", Some("denied"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_roi_confirm_ghi_approved() {
+        // Không để lọt ra mạng: thiếu token thì `send` lỗi trước khi gọi Telegram.
+        unsafe {
+            std::env::remove_var("TELEGRAM_BOT_TOKEN");
+        }
+        let state = state_co_danh_ba().await;
+        let id = soan(&state, Some("turn-B")).await;
+        let kq = handle(
+            Arc::clone(&state),
+            "message:confirm",
+            json!({ "draftId": id }),
+        )
+        .await;
+        assert!(
+            kq.is_err(),
+            "không có token nên gửi phải lỗi, không ra mạng"
+        );
+        assert_eq!(
+            su_kien(&state, &id),
+            vec![
+                cu_the("turn-B", "ask", None),
+                cu_the("turn-B", "decision", Some("approved"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_het_han_roi_confirm_hoac_cancel_ghi_expired() {
+        let state = state_co_danh_ba().await;
+
+        let id1 = soan(&state, Some("turn-C")).await;
+        lui_ban_nhap(&state, &id1);
+        let kq = handle(
+            Arc::clone(&state),
+            "message:confirm",
+            json!({ "draftId": id1 }),
+        )
+        .await;
+        assert!(kq.unwrap_err().contains("quá hạn"));
+        assert_eq!(
+            su_kien(&state, &id1)[1],
+            cu_the("turn-C", "decision", Some("expired"))
+        );
+
+        // Hủy sau khi bản nháp đã quá hạn: `cancel` trả false nhưng câu hỏi vẫn đóng.
+        let id2 = soan(&state, Some("turn-D")).await;
+        lui_ban_nhap(&state, &id2);
+        let v = handle(
+            Arc::clone(&state),
+            "message:cancel",
+            json!({ "draftId": id2 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["cancelled"], false);
+        assert_eq!(
+            su_kien(&state, &id2),
+            vec![
+                cu_the("turn-D", "ask", None),
+                cu_the("turn-D", "decision", Some("expired"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn het_han_duoc_dong_khi_ghi_cau_hoi_moi_khong_can_pending() {
+        let state = state_co_danh_ba().await;
+        let cu = soan(&state, Some("turn-E")).await;
+        {
+            // Hạn riêng của câu hỏi đã qua; không ai gọi `message:pending`.
+            let conn = state.db.writer.get().unwrap();
+            conn.execute(
+                "UPDATE turn_events SET expires_at = 1 WHERE ask_id = ?1",
+                [&cu],
+            )
+            .unwrap();
+        }
+        let moi = soan(&state, Some("turn-F")).await;
+        assert_eq!(
+            su_kien(&state, &cu)[1],
+            cu_the("turn-E", "decision", Some("expired"))
+        );
+        // Câu hỏi mới chưa tới hạn riêng của nó thì còn mở.
+        assert_eq!(su_kien(&state, &moi), vec![cu_the("turn-F", "ask", None)]);
+    }
+
+    #[tokio::test]
+    async fn draft_khong_co_turn_id_thi_khong_ghi_su_kien() {
+        let state = state_co_danh_ba().await;
+        let id = soan(&state, None).await;
+        assert!(su_kien(&state, &id).is_empty());
     }
 
     #[test]

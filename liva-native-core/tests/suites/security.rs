@@ -26,6 +26,8 @@ pub mod eval_normalizer_adversarial_challenge;
 pub mod integration_tests;
 #[path = "../liva_eval_tests.rs"]
 pub mod liva_eval_tests;
+#[path = "../log_privacy_tests.rs"]
+pub mod log_privacy_tests;
 #[path = "../m2_redaction_adversarial_challenge.rs"]
 pub mod m2_redaction_adversarial_challenge;
 #[path = "../m3_adversarial_vault_search_challenge.rs"]

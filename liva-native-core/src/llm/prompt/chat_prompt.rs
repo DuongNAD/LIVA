@@ -78,7 +78,15 @@ pub fn recalled_memory_block(memories: &str) -> String {
             "[Memory] Ký ức {chars} ký tự vượt trần {MAX_RECALLED_MEMORY_CHARS}, đã cắt bớt"
         );
     }
-    let capped = truncate_chars(&safe, MAX_RECALLED_MEMORY_CHARS);
+    let mut capped = truncate_chars(&safe, MAX_RECALLED_MEMORY_CHARS);
+    if capped.len() < safe.len() {
+        // Có cắt: lùi về ranh giới dòng (mục) gần nhất để không cắt giữa một sự thật.
+        // Nếu phần giữ lại không có dòng nào (một mục dài duy nhất) thì giữ cắt cứng.
+        let at_boundary = safe[capped.len()..].starts_with('\n');
+        if !at_boundary && let Some(pos) = capped.rfind('\n') {
+            capped = &capped[..pos];
+        }
+    }
     format!(
         "{RECALLED_MEMORY_OPEN}\n{}\n{RECALLED_MEMORY_CLOSE}",
         crate::agent::graph::memory_system_message(capped)
@@ -214,5 +222,14 @@ mod tests {
         assert_eq!(truncate_chars(s, 2), "ệệ");
         assert_eq!(truncate_chars(s, 10), s);
         assert_eq!(truncate_chars(s, 0), "");
+    }
+
+    #[test]
+    fn khoi_ky_uc_cat_o_ranh_gioi_muc_khong_cat_giua_su_that() {
+        let head = "- [Tri thức] A quan_he B";
+        let long = "€".repeat(MAX_RECALLED_MEMORY_CHARS);
+        let block = recalled_memory_block(&format!("{head}\n{head}\n- {long}"));
+        assert!(block.contains(head));
+        assert!(!block.contains('€'), "mục dài phải bị bỏ nguyên mục");
     }
 }

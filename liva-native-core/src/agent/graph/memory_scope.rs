@@ -201,6 +201,21 @@ pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) 
     format!("\n[HippoRAG Knowledge Graph]\n{}", lines.join("\n"))
 }
 
+/// Ghép phần RAG và phần đồ thị thành một chuỗi ký ức. Phần đồ thị (sự thật ngắn,
+/// quan trọng cho suy luận nhiều bước) đứng TRƯỚC: trần ký tự của khối ký ức cắt từ
+/// đuôi, nên đoạn RAG dài chỉ làm mất chính nó, không làm mất sự thật đồ thị (U13c).
+/// Không có đồ thị → trả nguyên phần RAG như cũ.
+pub fn combine_memory_parts(rag_text: &str, graph_context: &str) -> String {
+    let graph = graph_context.trim();
+    if graph.is_empty() {
+        return rag_text.to_string();
+    }
+    if rag_text.is_empty() {
+        return graph.to_string();
+    }
+    format!("{graph}\n{rag_text}")
+}
+
 pub async fn recall_context(state: &Arc<AppState>, query: &str) -> Option<String> {
     let scope = ConversationMemoryScope::new("local", "default")
         .expect("default memory scope must be valid");
@@ -274,21 +289,13 @@ pub async fn recall_context_scoped(
             return None;
         }
 
-        let mut memories = hits
+        let rag_text = hits
             .iter()
             .map(|hit| format!("- {}", hit.content.trim()))
             .collect::<Vec<_>>()
             .join("\n");
 
-        if !graph_context.is_empty() {
-            if memories.is_empty() {
-                memories = graph_context.trim_start().to_string();
-            } else {
-                memories.push_str(&graph_context);
-            }
-        }
-
-        Some(memories)
+        Some(combine_memory_parts(&rag_text, &graph_context))
     })
     .await
     .ok()
@@ -407,6 +414,40 @@ mod tests {
         let query = format!("{nfd} làm ở đâu?");
         let block = graph_context_block(&do_thi_ba_canh(), &query);
         assert!(block.contains("Zeta Labs"), "{block}");
+    }
+
+    #[test]
+    fn rag_dai_vuot_tran_van_giu_du_ba_su_that_do_thi() {
+        use super::combine_memory_parts;
+        use crate::llm::prompt::chat_prompt::{MAX_RECALLED_MEMORY_CHARS, recalled_memory_block};
+        let graph = graph_context_block(&do_thi_ba_canh(), CAU_HOI_PHIEN_4);
+        let rag = (0..3)
+            .map(|i| {
+                format!(
+                    "- {i} {}",
+                    "đoạn dài ".repeat(MAX_RECALLED_MEMORY_CHARS / 8)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rag.chars().count() > MAX_RECALLED_MEMORY_CHARS);
+        let block = recalled_memory_block(&combine_memory_parts(&rag, &graph));
+        for fact in [
+            "Trâm works_at Zeta Labs",
+            "Zeta Labs located_in Đà Lạt",
+            "Bánh tráng nướng part_of Đà Lạt",
+        ] {
+            assert!(block.contains(fact), "thiếu {fact} trong:\n{block}");
+        }
+    }
+
+    #[test]
+    fn khong_co_do_thi_thi_giu_nguyen_phan_rag() {
+        use super::combine_memory_parts;
+        assert_eq!(combine_memory_parts("- a\n- b", ""), "- a\n- b");
+        assert_eq!(combine_memory_parts("- a", "\n  \n"), "- a");
+        let only_graph = combine_memory_parts("", "\n[G]\n- x");
+        assert_eq!(only_graph, "[G]\n- x");
     }
 
     #[test]

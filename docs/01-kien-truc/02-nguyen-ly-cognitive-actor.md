@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
-commit: 365943cf
+commit: ada0cf7b
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -73,6 +73,14 @@ VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms). Ba mốc đếm theo
 | `LIVA_VAD_END_FRAMES` | 14 khung (~448 ms) | VAD tự kết thúc lượt nếu chưa bị cắt sớm |
 
 Mốc 4 và 6 khung còn có công tắc `LIVA_SPECULATIVE_PREFILL_ENABLED` / `LIVA_SILENCE_PROBE_ENABLED` (mặc định bật; tắt thì mốc tương ứng là `None`). Công tắc thứ nhất chỉ quyết định việc **chạy STT tạm** ở mốc 4 khung; việc prefill LLM từ bản tạm đó do một biến khác bật, `LIVA_SPECULATIVE_PREFILL` (tắt mặc định, xem phần "Prefill từ bản STT tạm" bên dưới).
+
+**Nạp âm thanh vào STT trên đường thoại (R31, `e1aac80a`)** **[OK]**. Có ba lối vào `SttManager`, và với Parakeet (mặc định cho tiếng Việt) chúng khác nhau:
+
+- Khúc mic trực tiếp trong lúc người dùng nói đi qua `liva-native-core/src/webrtc/pipeline.rs#feed_live_stt` (thân đồng bộ của `WebRTCActor::feed_stt_chunk`, không chờ khoá STT, bỏ khúc nếu lượt đã đổi) rồi `liva-native-core/src/stt/mod.rs#SttManager::feed_live_chunk`. Với Parakeet hàm này **không chạy suy luận** và trả `false`, vì kết quả của khúc không ai đọc; với Nemotron streaming vẫn chạy như cũ.
+- Bản tạm ở mốc `LIVA_VAD_SPECULATIVE_FRAMES` (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ingest_mic_chunk`, `is_last = false`) và bản cuối khi hết lượt (`liva-native-core/src/webrtc/pipeline.rs`, `is_last = true`) đều gọi `liva-native-core/src/stt/mod.rs#SttManager::feed_full_utterance`: hàm xoá bộ đệm Parakeet trước khi nạp cả câu, để bản tạm không để câu lại trong bộ đệm cho bản cuối nối thêm lần nữa. Theo mô tả của commit và comment trong code, đó là hành vi trước R31 (đọc từ diff, đợt tài liệu này không chạy lại bản cũ).
+- Đường IPC `voice:stt_chunk` vẫn gọi `SttManager::feed_audio`, nối các khúc rồi `stt_stop`; có test khoá hành vi đó (`liva-native-core/src/stt/mod.rs#feed_audio_still_appends_chunks_for_ipc_path`).
+
+Test dùng bộ giả mô phỏng bộ đệm của `ParakeetVi` (`liva-native-core/src/stt/mod.rs#parakeet_final_buffer_is_exactly_full_utterance_under_cap`, `#parakeet_final_buffer_keeps_tail_of_utterance_over_cap` cho trường hợp vượt trần `STREAMING_BUFFER_MAX_SAMPLES`, `#parakeet_only_speculative_probe_runs_non_final`) và `liva-native-core/src/webrtc/pipeline.rs#parakeet_live_chunks_run_no_inference_on_default_voice_path`. **Chưa đo:** lượng CPU tiết kiệm trên máy thật, và `wer_bench --engine parakeet --limit 100` (điều kiện (3) của R3-1 trong [nghiên cứu ASR/TTS](../04-ke-hoach/06-nghien-cuu-asr-tts-tieng-viet.md)) chưa chạy lại.
 
 **Cổng từ đánh thức `WakeGate`** **[MỘT PHẦN]**. `liva-native-core/src/wake.rs#WakeGate::from_env` nằm giữa lúc VAD kết thúc lượt và `on_vad_end` trong `liva-native-core/src/webrtc/voice_coordinator.rs`: khi cổng chưa mở thì ở chế độ `asr_prefix`/`hybrid` lượt được chép STT một lần (`transcribe_for_wake`) và đối chiếu cụm đánh thức, còn ở `trained_model` cổng chỉ mở qua classifier chạy theo dòng âm thanh (`check_streaming`); không khớp thì lượt bị bỏ, không tới LLM. Tắt mặc định (`LIVA_WAKE_MODE=off`, mọi lượt đi tiếp); `asr_prefix`, `trained_model` hoặc `hybrid` mới bật cổng. Cụm mặc định là "hey liva" (`LIVA_WAKE_PHRASES` ghi đè được), cổng mở `LIVA_WAKE_WINDOW_SECS` mặc định 45 s sau khớp; chế độ dùng model cần file classifier (mặc định `wake_liva_en_v3.onnx`).
 

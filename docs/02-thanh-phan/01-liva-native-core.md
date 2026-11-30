@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-11-30
-commit: 365943cf
+commit: ada0cf7b
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -32,7 +32,7 @@ Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào kh�
 
 ## 2. Trạng thái dùng chung `AppState`
 
-Định nghĩa ở `liva-native-core/src/lib.rs:78-103`; mọi trường được dựng trong `build_app_state`.
+Định nghĩa ở `liva-native-core/src/lib.rs:81-106`; mọi trường được dựng trong `build_app_state`.
 
 | Trường | Kiểu | Ghi chú |
 |---|---|---|
@@ -60,7 +60,7 @@ Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 7. **MCP, vision, embedder, thành phần thoại** (`liva-native-core/src/webrtc/session.rs#VoiceRuntimeComponents::from_env`), rồi **CUA**. Đường dẫn voice embedding Kokoro (`LIVA_TTS_VOICE_PATH`) từ U7t (`ba1f183f`) mặc định là `models/af_heart.bin` dưới gốc tài nguyên (`liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/paths.rs#DEFAULT_TTS_VOICE_REL`), không còn trỏ vào `node_modules`; thiếu file thì `build_app_state` ghi cảnh báo và Kokoro không dùng được. Chưa có lệnh nào tải file này về `models/`.
 8. Dựng `AppState`. `ActiveRecallManager::new()` tạo trie rỗng; trie chỉ được nạp lười từ SQLite khi có lượt chat và tính năng đang bật (`liva-native-core/src/active_recall.rs#ActiveRecallManager::refresh_from_db`).
 
-Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); từ N16 (`16719925`) warm-up nạp KV persona từ file `data/kv_cache/` nếu có và lưu lại nếu chưa (tắt bằng `LIVA_KV_CACHE_FILE=0`, xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 8); từ N28 (`158545ea`) một tác vụ chạy một lần đọc Sirius/Vega vào sổ báo cáo (`liva-native-core/src/learning_hub.rs#run_on_boot`, tắt khi không đặt `SIRIUS_HUB`/`VEGA_HUB`); sau lần tự nạp đó, nếu provider là local mà engine vẫn trống thì ghi một báo cáo `important` vào sổ Lyra (`liva-native-core/src/boot.rs#report_if_router_model_missing`, `kind = model_load_failed`, tiêu đề không chứa đường dẫn, đường dẫn nằm trong `body` mã hoá); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
+Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); từ N16 (`16719925`) warm-up nạp KV persona từ file `data/kv_cache/` nếu có và lưu lại nếu chưa (tắt bằng `LIVA_KV_CACHE_FILE=0`, xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 8); từ N28 (`158545ea`) một tác vụ chạy một lần đọc Sirius/Vega vào sổ báo cáo (`liva-native-core/src/learning_hub.rs#run_on_boot`, tắt khi không đặt `SIRIUS_HUB`/`VEGA_HUB`); sau lần tự nạp đó, nếu provider là local mà engine vẫn trống thì ghi một báo cáo `important` vào sổ Lyra (`liva-native-core/src/boot.rs#report_if_router_model_missing`, `kind = model_load_failed`, tiêu đề không chứa đường dẫn, đường dẫn nằm trong `body` mã hoá); từ U29 (`604bf4e2`) vòng lặp chủ động (`liva-native-core/src/proactive.rs#spawn`, bước 3c, **tắt mặc định**: chỉ chạy khi `LIVA_PROACTIVE=1`; mỗi `LIVA_PROACTIVE_TICK_SECS` giây, tối thiểu 10, mặc định 600, tick đầu đến sau một khoảng; ngân sách `LIVA_PROACTIVE_MAX_PER_HOUR` = 6 và `LIVA_PROACTIVE_MAX_PER_DAY` = 48 tick chạy thật; governor báo tải vượt ngưỡng thì bỏ tick mà không tốn ngân sách; **[MỘT PHẦN]**, một tình huống duy nhất: có báo cáo `urgent` chưa đọc thì ghi một báo cáo `important` `proactive_reminder`, một lần cho mỗi sự kiện; chưa có log của một lần chạy thật); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
 
 ## 4. Định tuyến lệnh
 
@@ -99,7 +99,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 | Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
 | Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`); thiếu file model thì lượt thoại chỉ dùng VAD | **[OK]** |
 | Prefill từ bản STT tạm (N25) | `liva-native-core/src/webrtc/prefill_ahead.rs` (quyết định thuần, bộ lập lịch huỷ) và `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill` | `LIVA_SPECULATIVE_PREFILL` (tắt mặc định); bản tạm lấy từ mốc `LIVA_VAD_SPECULATIVE_FRAMES`. Chưa đo trên máy thật; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4 | **[MỘT PHẦN]** |
-| Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH` | **[OK]** |
+| Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH`. Từ R31 (`e1aac80a`) khúc mic trực tiếp không còn chạy suy luận Parakeet và bản tạm/bản cuối xoá bộ đệm trước khi nạp cả câu (`liva-native-core/src/stt/mod.rs#SttManager::feed_live_chunk`, `#SttManager::feed_full_utterance`; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4); chưa đo CPU tiết kiệm | **[OK]** |
 | Tổng hợp | Piper, dự phòng Kokoro; VieNeu bật bằng `LIVA_TTS_VIENEU` hoặc cấu hình (`liva-native-core/src/tts/mod.rs#vieneu_settings`); kèm luồng viseme cho avatar | `LIVA_TTS_MODEL_PATH`, `LIVA_VIENEU_MODEL_DIR` | Piper/Kokoro **[OK]**, VieNeu **[MỘT PHẦN]** |
 
 ## 7. Bảo vệ và cách ly

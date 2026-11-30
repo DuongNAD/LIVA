@@ -2,6 +2,7 @@
 title: "Đề xuất cho harness LLM và system prompt"
 updated: 2026-11-30
 commit: 186fb7f0
+stale-ok: ada0cf7b
 status: living
 covers:
   - liva-native-core/src/llm/prompt/persona.rs
@@ -284,5 +285,10 @@ Trạng thái ngày 30/11/2026 (HEAD `750d3e1d`), theo thứ tự đã đề xu�
 - [Harness LLM và system prompt](../01-kien-truc/05-harness-va-system-prompt.md) — hiện trạng mà các đề xuất này nhắm tới
 - [Lộ trình và việc còn mở](./01-lo-trinh.md)
 - [Đối chiếu harness Lyra với harness mã nguồn mở và tài liệu công khai](./03-doi-chieu-harness-ben-ngoai.md): cơ chế đáng mượn và đề xuất R1-1 đến R1-5
+- [Nghiên cứu: giảm độ trễ prefill của llama.cpp trên CPU Windows](./05-nghien-cuu-prefill-cpu-windows.md): đề xuất R2-1 đến R2-7, bổ sung cho kỹ thuật prefill ở mục 3.8
+- [Nghiên cứu: ASR và TTS tiếng Việt chạy cục bộ](./06-nghien-cuu-asr-tts-tieng-viet.md): đề xuất R3-1 đến R3-7
+- [Nghiên cứu: LLM nhỏ cho tiếng Việt trên CPU](./07-nghien-cuu-llm-nho-tieng-viet.md): đề xuất R4-1 đến R4-6, về chọn router và expert
+- [Nghiên cứu: nhận biết hết lượt và ngắt lời cho tiếng Việt](./08-nghien-cuu-luot-noi-tieng-viet.md): đề xuất R5-1 đến R5-6, bổ sung cho thiết kế B và D
+- [Nghiên cứu: phát hành bản Beta trên Windows](./09-nghien-cuu-phat-hanh-beta-windows.md): đề xuất R6-1 đến R6-10
 - [Crate liva-llm](../02-thanh-phan/03-liva-llm.md)
 - [Mô hình AI và tài nguyên](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)

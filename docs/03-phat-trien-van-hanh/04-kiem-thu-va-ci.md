@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-11-30
-commit: 186fb7f0
+commit: ada0cf7b
 status: living
 covers:
   - .github/workflows/test.yml
@@ -33,6 +33,8 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
+
+**Nghiệm thu đầu-cuối tầng L3 (U13)** (chạy tay, **không** nằm trong CI vì cần model) — `scripts/e2e-memory-l3.mjs` (từ `8a8ad5fc`) nói ba sự thật ở ba lượt riêng (mỗi lượt một tiến trình lõi, hoặc chung một tiến trình khi đặt `PHIEN_CHUNG_TIEN_TRINH=1`), đợi vòng hợp nhất nền ghi cạnh L3 vào DB (hạn `HAN_HOP_NHAT_MS`, mặc định 150 000 ms), rồi hỏi một câu ở lượt thứ tư cần nối cả ba. Phép kiểm cứng kiểm lượt đã kể và cạnh trong DB; phép kiểm mềm kiểm nội dung câu trả lời và in rõ ĐẠT / CHƯA ĐẠT cho điều kiện U13. Chạy: `node scripts/e2e-memory-l3.mjs --bin target/debug/liva-native-core` với `LIVA_ENCRYPTION_KEY` là khoá thử 32 ký tự. Giới hạn do chính script ghi: qua stdin cả ba sự thật nằm cùng một scope hội thoại, nên RAG vector cũng có thể tự trả lời được; phép thử chứng minh "nối được ba sự thật qua bộ nhớ", chưa tách riêng phần đóng góp của PPR. Kết quả đã đo: hàng U13 ở §4.1 của [lộ trình](../04-ke-hoach/01-lo-trinh.md).
 
 **Kiểm thử giao diện** — Vitest trong `liva-ui` (`npm run test`, `npm run test:coverage`).
 

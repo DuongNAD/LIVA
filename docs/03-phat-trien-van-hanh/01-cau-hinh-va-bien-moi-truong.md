@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: 365943cf
+commit: ada0cf7b
 status: living
 covers:
   - .env.example
@@ -226,6 +226,10 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 | `LIVA_SMARTDRIVE_MCP_SERVER` | `smartdrive` | N29: tên server SmartDrive-OS trong `mcp_config.json`. Server có mặt và không `disabled` thì công cụ chỉ đọc `find_file` (gọi `ssd_search`) vào catalog; không có thì công cụ không xuất hiện. Chỉ có tác dụng khi `LIVA_TOOL_CALLING=1`. Chưa chạy với SmartDrive-OS thật | `liva-native-core/src/smart_drive.rs#configured_server` |
 | `LIVA_REPORT_QUIET_HOURS` | `22-7` | Giờ yên lặng `bắt_đầu-kết_thúc`, giờ địa phương, mỗi số 0–23, có thể vắt qua nửa đêm; trong khoảng này chỉ `urgent` được đẩy. Hai số bằng nhau nghĩa là không có giờ yên lặng. Sai định dạng thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#parse_quiet_hours` |
 | `LIVA_REPORT_PUSH_PER_HOUR` | `6` | Số tin đẩy tối đa trong 60 phút gần nhất, áp cho cả `urgent`. Không phải số nguyên dương thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#should_push` |
+| `LIVA_PROACTIVE` | tắt | **[MỘT PHẦN]** U29 (`604bf4e2`): `1`/`true`/`on`/`yes` bật vòng lặp chủ động. Chỉ một tình huống: có báo cáo `urgent` chưa đọc thì ghi một báo cáo `important` `proactive_reminder`, một lần cho mỗi sự kiện; không sinh LLM, không phát âm thanh; báo cáo `important` vẫn theo chính sách đẩy Telegram ở các biến `LIVA_REPORT_*`. Chưa có log của một lần chạy thật khi bật | `liva-native-core/src/proactive.rs#ProactiveConfig::from_values` |
+| `LIVA_PROACTIVE_TICK_SECS` | `600` | Khoảng giữa hai tick, giây; nhỏ hơn 10 thì lấy 10, không phải số nguyên thì ghi cảnh báo và dùng mặc định. Tick đầu đến sau một khoảng, không chạy ngay lúc khởi động | `liva-native-core/src/proactive.rs#ProactiveConfig::from_values` |
+| `LIVA_PROACTIVE_MAX_PER_HOUR` | `6` | Số tick chạy thật tối đa trong 60 phút; `0` là không tick nào. Tick bị governor bỏ vì tải vượt ngưỡng không tốn ngân sách | `liva-native-core/src/proactive.rs#TickBudget::check` |
+| `LIVA_PROACTIVE_MAX_PER_DAY` | `48` | Số tick chạy thật tối đa trong 24 giờ | `liva-native-core/src/proactive.rs#TickBudget::check` |
 | `LIVA_TELEGRAM_DOWNLOAD_TIMEOUT_SECS` | `30` | Timeout tải file voice từ Telegram | `liva-native-core/src/telegram.rs:415` |
 | `LIVA_TELEGRAM_FFMPEG_TIMEOUT_SECS` | `30` | Timeout chuyển mã bằng `ffmpeg` | `liva-native-core/src/telegram.rs:462` |
 | `LIVA_MESSENGER_CDP_PORT` | `9222` | **[MỘT PHẦN]** Cổng CDP của trình duyệt Messenger; chỉ có khi build với feature `messenger` | `liva-native-core/src/integrations/messenger.rs#cong` |

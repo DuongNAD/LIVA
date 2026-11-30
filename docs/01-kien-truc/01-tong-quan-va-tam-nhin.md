@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-11-30
-commit: 158545ea
+commit: ada0cf7b
 status: living
 covers:
   - Cargo.toml
@@ -44,7 +44,7 @@ Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri ph�
 
 ## 3. Ba bề mặt chạy của lõi
 
-Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_state` và cùng danh sách dịch vụ nền `liva-native-core/src/boot.rs#spawn_background_services`. Từ N28 (`158545ea`) danh sách này có thêm một tác vụ chạy nền một lần lúc khởi động: `liva-native-core/src/learning_hub.rs#run_on_boot` đọc Sirius (hạn chót) và Vega (thẻ cần ôn) qua MCP, chỉ bằng hai công cụ chỉ đọc (`sirius_deadlines`, `vega_due`), rồi ghi vào sổ báo cáo; không đặt `SIRIUS_HUB`/`VEGA_HUB` thì tắt. Chưa chạy với dữ liệu thật; `sirius_today` và tóm tắt buổi sáng chưa làm (N28 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md)). Lúc `build_app_state`, các câu hỏi xác nhận quá hạn từ lần chạy trước được đóng thành `expired` trong `turn_events`.
+Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_state` và cùng danh sách dịch vụ nền `liva-native-core/src/boot.rs#spawn_background_services`. Từ N28 (`158545ea`) danh sách này có thêm một tác vụ chạy nền một lần lúc khởi động: `liva-native-core/src/learning_hub.rs#run_on_boot` đọc Sirius (hạn chót) và Vega (thẻ cần ôn) qua MCP, chỉ bằng hai công cụ chỉ đọc (`sirius_deadlines`, `vega_due`), rồi ghi vào sổ báo cáo; không đặt `SIRIUS_HUB`/`VEGA_HUB` thì tắt. Chưa chạy với dữ liệu thật; `sirius_today` và tóm tắt buổi sáng chưa làm (N28 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md)). Từ U29 (`604bf4e2`) danh sách còn có `liva-native-core/src/proactive.rs#spawn` (bước 3c của `spawn_background_services`): vòng lặp chủ động **tắt mặc định**, chỉ chạy khi đặt `LIVA_PROACTIVE=1` (mục 6, Governor). **[MỘT PHẦN]**: chỉ có một tình huống (có báo cáo `urgent` chưa đọc thì ghi một báo cáo `important` dạng nhắc, một lần cho mỗi sự kiện), không sinh LLM, không phát âm thanh (báo cáo `important` đi qua `liva-native-core/src/reports.rs#record_with`, nên vẫn theo chính sách đẩy tiêu đề qua Telegram của N22); chưa có log của một lần chạy thật khi bật (U29 ở lộ trình). Lúc `build_app_state`, các câu hỏi xác nhận quá hạn từ lần chạy trước được đóng thành `expired` trong `turn_events`.
 
 | Bề mặt | Cách giao tiếp | Trạng thái |
 |---|---|---|
@@ -60,7 +60,8 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 |---|---|
 | `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-121`) |
 | `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:122`) |
-| `cuda`, `vulkan`, `openblas` | Chọn backend tăng tốc cho llama.cpp; mặc định là CPU (`liva-native-core/Cargo.toml:123-125`) |
+| `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:123-124`) |
+| `openblas` | **Feature rỗng**, không phải backend: `openblas = []` (`liva-native-core/Cargo.toml:125`), không bật gì của `llama-cpp-2` và grep `openblas` trong `liva-native-core/src`: 0 kết quả (30/11/2026); `--features openblas` cho ra đúng bản CPU mặc định. Việc gỡ hoặc ghi chú feature này là R2-2 ở [nghiên cứu prefill CPU](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md) |
 
 ## 5. Ranh giới an toàn như đang có
 
@@ -80,7 +81,7 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; tài liệu này không đặt trần tài nguyên. Những gì code thực sự làm:
 
 - **Số lớp GPU lúc khởi động.** Không đặt `LIVA_LLM_N_GPU_LAYERS` thì lõi đọc VRAM trống qua NVML: đủ chỗ cho model + projector cộng dự phòng 2 GiB (`liva-native-core/src/boot.rs#DU_PHONG_VRAM`) thì đẩy toàn bộ lớp lên GPU (99), không thì chạy CPU (0) (`liva-native-core/src/boot.rs#gpu_layers_mac_dinh`). **[OK]**
-- **Governor.** Mỗi 5 giây kiểm tra cửa sổ toàn màn hình hoặc tải CPU/GPU đạt ngưỡng (mặc định 80%, `liva-native-core/src/governor.rs#DEFAULT_BUSY_CPU_PERCENT`). Khi chưa tách được phần GPU của chính LIVA, nhánh GPU bỏ tín hiệu nếu LIVA có thể đang dùng GPU. "Đang dùng GPU" lấy từ số lớp THẬT của model đã nạp (`n_gpu_layers > 0`); chỉ khi chưa nạp model mới rơi về biến `LIVA_LLM_N_GPU_LAYERS` (`liva-native-core/src/governor.rs#liva_dang_dung_gpu`). Trong lúc nạp model lần đầu, metadata chưa cập nhật nên có một khoảng ngắn hàm có thể trả `false`. Khi bận thì hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` (`liva-native-core/src/governor.rs#Governor::game_mode_active`). **[OK]** trên Windows.
+- **Governor.** Mỗi 5 giây kiểm tra cửa sổ toàn màn hình hoặc tải CPU/GPU đạt ngưỡng (mặc định 80%, `liva-native-core/src/governor.rs#DEFAULT_BUSY_CPU_PERCENT`). Khi chưa tách được phần GPU của chính LIVA, nhánh GPU bỏ tín hiệu nếu LIVA có thể đang dùng GPU. "Đang dùng GPU" lấy từ số lớp THẬT của model đã nạp (`n_gpu_layers > 0`); chỉ khi chưa nạp model mới rơi về biến `LIVA_LLM_N_GPU_LAYERS` (`liva-native-core/src/governor.rs#liva_dang_dung_gpu`). Trong lúc nạp model lần đầu, metadata chưa cập nhật nên có một khoảng ngắn hàm có thể trả `false`. Khi bận thì hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` (`liva-native-core/src/governor.rs#Governor::game_mode_active`). **[OK]** trên Windows. Từ U29 còn một cách đọc tải không đổi priority tiến trình: `liva-native-core/src/governor.rs#load_reading_now` trả một `LoadReading` (`liva-native-core/src/governor.rs#LoadReading::exceeded`; gồm toàn màn hình, ép bật `LIVA_GAME_MODE=on`, GPU ngoài LIVA; CPU cố ý không đọc để khỏi rút ngắn cửa sổ đo của governor chính); chỉ vòng lặp chủ động dùng, và `LoadReading::exceeded` đúng thì tick bị bỏ mà không tốn ngân sách (`liva-native-core/src/proactive.rs#tick_once`).
 - **Giảm lớp GPU khi chơi game.** Chỉ khi số lớp GPU đã giải quyết lúc khởi động > 0 (đặt tay bằng `LIVA_LLM_N_GPU_LAYERS`, hoặc tự dò theo VRAM trống khi không đặt biến) và `LIVA_GAME_N_GPU_LAYERS` (mặc định 0) khác giá trị đó: nạp lại model với ít lớp hơn khi có cửa sổ toàn màn hình. **[MỘT PHẦN]**
 - **Giải phóng model thoại rảnh.** TTS/STT không dùng quá `LIVA_MODEL_IDLE_TIMEOUT_SECS` (mặc định 300 s) thì bị gỡ khỏi RAM, nạp lại khi cần (`liva-native-core/src/boot.rs#check_voice_idle_unload`). **[OK]**
 - **`VisualGovernor`.** Đếm phiên thị giác và báo `should_unload` sau 15 s không dùng (`liva-native-core/src/governor.rs#VisualGovernor::should_unload_vlm`), nhưng chỉ được đọc trong lệnh trạng thái; thị giác dùng chung model LLM (Qwen3-VL + projector) nên không có VLM riêng để gỡ. **[THIẾU]**

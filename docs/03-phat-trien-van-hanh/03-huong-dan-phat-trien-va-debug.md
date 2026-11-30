@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
 updated: 2026-11-30
-commit: 158545ea
+commit: ada0cf7b
 status: living
 covers:
   - package.json
@@ -117,6 +117,8 @@ Lần build đầu rất lâu vì llama.cpp được biên dịch từ mã ngu�
 ### 6.1. Log của lõi Rust
 
 Lõi và vỏ Tauri dùng `tracing` + `tracing-subscriber`. Bộ lọc đọc từ `RUST_LOG`; để trống hoặc sai cú pháp thì dùng `info` (`liva-native-core/src/lib.rs#tracing_env_filter`). Lõi standalone ghi log ra stderr để không lẫn với IPC trên stdout.
+
+Từ R21 (`ada0cf7b`), mỗi lần nạp model (nạp lần đầu và tráo model) lõi ghi một dòng `info` "llama.cpp: thông tin hệ thống sau khi nạp model" với các trường `llama_system_info` (chuỗi của `llama_print_system_info`, gộp thành một dòng: cờ ISA như AVX2, AVX512), `n_threads`, `n_threads_batch`, `n_batch`, `n_ubatch` (`liva-native-core/src/llm/engine.rs#log_load_system_info`). Dùng dòng này để biết bản llama.cpp đang chạy có những tập lệnh CPU nào. `n_threads_batch` hiện luôn bằng `n_threads` (code ghi cùng một giá trị cho cả hai).
 
 ```powershell
 $env:RUST_LOG = "info,liva_native_core=debug,liva_storage=debug,liva_llm=debug,liva_cua=debug"

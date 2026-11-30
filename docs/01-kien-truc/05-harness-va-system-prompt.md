@@ -1,7 +1,7 @@
 ---
 title: "Harness LLM và system prompt của trợ lý"
 updated: 2026-11-30
-commit: 365943cf
+commit: ada0cf7b
 status: living
 covers:
   - liva-native-core/src/webrtc/prefill_ahead.rs
@@ -94,7 +94,7 @@ Ba nhánh công cụ đều đẩy kết quả vào hội thoại dưới role `
 
 ## 4. Truy hồi ký ức
 
-`liva-native-core/src/agent/graph/memory_scope.rs#recall_context_scoped`: bỏ qua nếu câu rỗng hoặc chưa có model embedding (`state.embedder`); khi đó trả `None` và lượt chạy như chưa có RAG. Còn lại: `embed_query` → `db::search_hybrid_vectors` với `top_k` = `LIVA_RAG_TOP_K` (mặc định 3, hợp lệ 1–20), lọc theo `ConversationMemoryScope::recall_filter` (owner `local`, category là conversation) → cộng thêm tri thức đồ thị từ `CsrGraph` (PageRank cá nhân hoá, tối đa 3 nút) → nối thành một chuỗi. Các ký ức được gia cố (`reinforce_memories`) mỗi lần được truy hồi. Chuỗi được bọc bởi `memory_system_message` rồi bởi thẻ `<recalled_memory>…</recalled_memory>` và, từ N10b/N10d/N10c, đưa vào **tin `user` mới nhất, sau câu của người dùng** (không còn là tin `system`): `liva-native-core/src/llm/prompt/chat_prompt.rs#user_turn_with_memory` dựng nội dung "câu gốc, hai dòng trống, khối ký ức".
+`liva-native-core/src/agent/graph/memory_scope.rs#recall_context_scoped`: bỏ qua nếu câu rỗng hoặc chưa có model embedding (`state.embedder`); khi đó trả `None` và lượt chạy như chưa có RAG. Còn lại: `embed_query` → `db::search_hybrid_vectors` với `top_k` = `LIVA_RAG_TOP_K` (mặc định 3, hợp lệ 1–20), lọc theo `ConversationMemoryScope::recall_filter` (owner `local`, category là conversation) → cộng thêm tri thức đồ thị từ `CsrGraph` (từ U13b, `liva-native-core/src/agent/graph/memory_scope.rs#graph_context_block`: PageRank cá nhân hoá 4 vòng, giữ 8 nút, khối liệt kê cạnh có quan hệ dạng `Trâm works_at Zeta Labs` chứ không chỉ tên nút; chi tiết ở [bộ nhớ đa tầng](./03-kien-truc-bo-nho-da-tang.md) mục 5) → nối thành một chuỗi; khối đồ thị đứng sau các đoạn ký ức và cùng chịu trần 1 500 ký tự của khối ký ức (`liva-native-core/src/llm/prompt/chat_prompt.rs#MAX_RECALLED_MEMORY_CHARS`). Các ký ức được gia cố (`reinforce_memories`) mỗi lần được truy hồi. Chuỗi được bọc bởi `memory_system_message` rồi bởi thẻ `<recalled_memory>…</recalled_memory>` và, từ N10b/N10d/N10c, đưa vào **tin `user` mới nhất, sau câu của người dùng** (không còn là tin `system`): `liva-native-core/src/llm/prompt/chat_prompt.rs#user_turn_with_memory` dựng nội dung "câu gốc, hai dòng trống, khối ký ức".
 
 - Đường thoại: `liva-native-core/src/llm/prompt/chat_prompt.rs#inject_memory_into_latest_user` gắn khối vào bản sao tin dùng để dựng prompt (`liva-native-core/src/agent/graph/pipeline.rs`, nút `chat_completion`); checkpoint, lịch sử và lưu lượt vào bộ nhớ dùng câu gốc.
 - Đường chat gõ chữ: `liva-native-core/src/llm/prompt/chat_prompt.rs#build_chat_prompt_slices` gắn khối vào lượt người dùng cuối (lát P0 bắt buộc); không còn lát `p3_recalled_facts` (mục 5).

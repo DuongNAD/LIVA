@@ -1,7 +1,7 @@
 ---
 title: "Bộ nhớ đa tầng và truy xuất kết hợp"
 updated: 2026-11-30
-commit: 186fb7f0
+commit: ada0cf7b
 status: living
 covers:
   - crates/liva-storage/src/lib.rs
@@ -82,9 +82,9 @@ $$\text{Score}(d) = \frac{w_{\text{vec}}}{60 + \text{Rank}_{\text{vec}}(d)} + \f
 ## 5. L3 — Đồ thị tri thức CSR
 
 - `CsrGraph` (`liva-native-core/src/db/csr_graph.rs:21-44`) lưu đồ thị dạng Compressed Sparse Row (`row_ptr`, `col_indices`, `weights`); `liva-native-core/src/db/csr_graph.rs#CsrGraph::compile_csr` chuẩn hoá trọng số mỗi hàng về tổng 1.
-- Lúc khởi động đồ thị được dựng từ `l3_nodes`/`l3_edges`. Luồng phóng chiếu chạy nền (`liva-native-core/src/memory_consolidation.rs#spawn_projection_consumer`) trích bộ ba từ nội dung lượt hội thoại, ghi vào DB qua DbActor và công bố đồ thị mới.
+- Lúc khởi động đồ thị được dựng từ `l3_nodes`/`l3_edges`. Luồng phóng chiếu chạy nền (`liva-native-core/src/memory_consolidation.rs#spawn_projection_consumer`) trích bộ ba từ nội dung lượt hội thoại, ghi vào DB qua DbActor và công bố đồ thị mới. Từ U13b (`dfbf9df4`) bộ trích (`liva-native-core/src/cognitive/triple_extractor.rs#extract_triples`) chỉ lấy dòng của người dùng hoặc văn bản không gắn nhãn: dòng của trợ lý (`LIVA:`, `Assistant:`, `Lyra:`, `Trợ lý:` và các dòng nối tiếp sau nhãn) bị bỏ, câu hỏi (kết thúc bằng `?`) không thành bộ ba, thực thể dài hơn `MAX_ENTITY_CHARS` = 40 ký tự hoặc hơn `MAX_ENTITY_WORDS` = 7 từ bị loại. Trước đó ngưỡng là 80 ký tự và cả câu trả lời của trợ lý từng thành chủ thể của một cạnh (đo ở U13, xem hàng U13 ở §4.1 của [lộ trình](../04-ke-hoach/01-lo-trinh.md)).
 - Luồng đọc lấy ảnh chụp đã biên dịch qua `ArcSwap` (`liva-native-core/src/db.rs#DatabasePool::get_compiled_csr_graph`), không giữ khoá. Khi ghi, DbActor sửa bản dựng riêng của nó rồi thay cả ảnh chụp, không sửa tại chỗ.
-- Trên đường RAG: tìm tối đa 3 nút hạt giống trong câu hỏi, chạy Personalized PageRank 3 vòng nhân ma trận thưa với vector, hệ số giảm 0.85, lấy 3 nút đầu (`liva-native-core/src/db/csr_graph.rs#CsrGraph::personalized_pagerank_readonly`). Bước này nằm sau điều kiện "có model embedding" trong `recall_context_scoped`, nên thiếu model thì đồ thị không được đọc.
+- Trên đường RAG (`liva-native-core/src/agent/graph/memory_scope.rs#graph_context_block`, từ U13b): tìm tối đa `GRAPH_MAX_SEEDS` = 3 nút hạt giống trong câu hỏi (so khớp sau khi chuẩn hoá NFC và chữ thường, nên chuỗi tiếng Việt gõ dạng tổ hợp vẫn khớp: `liva-native-core/src/db/csr_graph.rs#fold_for_match`), chạy Personalized PageRank `GRAPH_PPR_ITERATIONS` = 4 vòng, hệ số giảm 0.85, giữ `GRAPH_PPR_TOP_K` = 8 nút (trước U13b là 3 vòng và 3 nút, và nút ở bước thứ ba bị cắt khỏi khối ký ức) (`liva-native-core/src/db/csr_graph.rs#CsrGraph::personalized_pagerank_readonly`). Khối đưa vào prompt liệt kê **cạnh có quan hệ** giữa các nút được kích hoạt, dạng `- [Tri thức] Trâm works_at Zeta Labs` (`liva-native-core/src/db/csr_graph.rs#CsrGraph::edges_among`, chỉ cạnh gốc, không kèm cạnh ngược tự thêm cho đồ thị hai chiều), rồi mới tới nút có thuộc tính hoặc nút chưa nằm trong cạnh nào. Bước này nằm sau điều kiện "có model embedding" trong `recall_context_scoped`, nên thiếu model thì đồ thị không được đọc.
 
 ## 6. Mã hoá dữ liệu
 
@@ -116,6 +116,8 @@ Kho bí mật của vỏ desktop (khoá API…) là Stronghold, khoá dẫn xu�
 - Thiếu model embedding thì L2, L3 trên đường trả lời và việc lưu lượt hội thoại đều tắt mà không báo lỗi cho người dùng (chỉ có log `WARN` lúc khởi động).
 - Mã hoá chỉ phủ `facts.value` và nội dung lượt hội thoại; các loại ký ức khác lưu dạng rõ và được đánh chỉ mục FTS.
 - Hàm suy giảm `compute_ebbinghaus_decay` và bản RRF có suy giảm trong `fts_vietnamese.rs` chỉ có test gọi; suy giảm thật trên đường trả lời nằm trong `search_similar_vectors` (mục 7).
+- Khối đồ thị L3 nằm **sau** các đoạn ký ức tìm được và cùng chịu trần `liva-native-core/src/llm/prompt/chat_prompt.rs#MAX_RECALLED_MEMORY_CHARS` = 1 500 ký tự, vốn cắt từ đuôi (`liva-native-core/src/llm/prompt/chat_prompt.rs#recalled_memory_block`). Đồ thị lớn hoặc ký ức dài thì phần cạnh bị cắt trước; phép thử U13 chỉ có ba cạnh nên chưa gặp. Trần này chưa đo (comment trên hằng ghi "chưa đo, chốt sau").
+- U13b đã đổi dữ liệu mẫu của `liva-native-core/tests/semantic_consolidation_tests.rs` bằng cách dời sự thật từ dòng trợ lý sang dòng người dùng (vì dòng trợ lý nay không sinh bộ ba), và thêm `liva-native-core/src/memory_consolidation.rs#luot_tro_ly_khong_sinh_thuc_the_l3`. Lượt phản biện của U13b ghi "CẦN SỬA", trong đó có nhận xét (mức nhỏ) rằng test mới chưa kiểm đúng điều nó tuyên bố; điểm này chưa được sửa và đợt tài liệu này không xác định test nào.
 - Chưa có số đo độ trễ cho trie, truy vấn kết hợp hay PPR; mọi con số kiểu "< 0.1 ms" trong tài liệu cũ không có nguồn.
 
 ## Liên quan

@@ -1,7 +1,7 @@
 ---
 title: "Mục lục bộ tài liệu LIVA"
 updated: 2026-11-30
-commit: 445e30ca
+commit: ada0cf7b
 status: index
 covers:
   - Cargo.toml
@@ -45,7 +45,12 @@ docs/
 ├── 04-ke-hoach/                           # Việc còn mở và đề xuất chưa có code — lỗi thời chỉ cảnh báo
 │   ├── 01-lo-trinh.md                     # Đường cơ sở cần đo lại, việc còn mở, việc đã đóng, danh sách "không làm"
 │   ├── 02-de-xuat-harness-va-prompt.md    # Vấn đề đã đối chiếu và thiết kế cho harness LLM, system prompt
-│   └── 03-doi-chieu-harness-ben-ngoai.md  # Cơ chế đáng mượn từ llama.cpp server, Pipecat, LiveKit, Codex, OpenCode, Aider, tài liệu Claude Code; đề xuất R1-1…R1-5
+│   ├── 03-doi-chieu-harness-ben-ngoai.md  # Cơ chế đáng mượn từ llama.cpp server, Pipecat, LiveKit, Codex, OpenCode, Aider, tài liệu Claude Code; đề xuất R1-1…R1-5
+│   ├── 05-nghien-cuu-prefill-cpu-windows.md   # Nghiên cứu: giảm độ trễ prefill của llama.cpp trên CPU Windows; đề xuất R2-1…R2-7
+│   ├── 06-nghien-cuu-asr-tts-tieng-viet.md    # Nghiên cứu: ASR và TTS tiếng Việt chạy cục bộ; đề xuất R3-1…R3-7
+│   ├── 07-nghien-cuu-llm-nho-tieng-viet.md    # Nghiên cứu: LLM nhỏ cho tiếng Việt trên CPU; đề xuất R4-1…R4-6
+│   ├── 08-nghien-cuu-luot-noi-tieng-viet.md   # Nghiên cứu: nhận biết hết lượt và ngắt lời cho tiếng Việt; đề xuất R5-1…R5-6
+│   └── 09-nghien-cuu-phat-hanh-beta-windows.md # Nghiên cứu: phát hành bản Beta trên Windows; đề xuất R6-1…R6-10
 └── 99-luu-tru/                            # Kho lưu trữ ĐÓNG BĂNG — không sửa, không dùng làm sự thật
 ```
 
@@ -61,7 +66,7 @@ docs/
 | **Giao diện (Vue / TypeScript)** | [liva-ui](02-thanh-phan/08-liva-ui.md) → [IPC Tauri](01-kien-truc/04-giao-thuc-ipc-tauri-v2.md) → [liva-desktop (src-tauri)](02-thanh-phan/07-liva-desktop-src-tauri.md) |
 | **Giọng nói** | [liva-native-core §6](02-thanh-phan/01-liva-native-core.md#6-đường-ống-thoại) → [Mô hình actor](01-kien-truc/02-nguyen-ly-cognitive-actor.md) → [liva-voice](02-thanh-phan/09-liva-voice.md) |
 | **Kiểm thử / CI** | [Kiểm thử và CI](03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) → [liva-tools](02-thanh-phan/06-liva-tools.md) |
-| **Chọn việc để làm** | [Lộ trình](04-ke-hoach/01-lo-trinh.md) → [Đề xuất harness và prompt](04-ke-hoach/02-de-xuat-harness-va-prompt.md) → [Đối chiếu harness bên ngoài](04-ke-hoach/03-doi-chieu-harness-ben-ngoai.md) |
+| **Chọn việc để làm** | [Lộ trình](04-ke-hoach/01-lo-trinh.md) → [Đề xuất harness và prompt](04-ke-hoach/02-de-xuat-harness-va-prompt.md) → [Đối chiếu harness bên ngoài](04-ke-hoach/03-doi-chieu-harness-ben-ngoai.md) → các tài liệu nghiên cứu [prefill CPU](04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md), [ASR/TTS](04-ke-hoach/06-nghien-cuu-asr-tts-tieng-viet.md), [LLM nhỏ](04-ke-hoach/07-nghien-cuu-llm-nho-tieng-viet.md), [lượt nói](04-ke-hoach/08-nghien-cuu-luot-noi-tieng-viet.md), [phát hành Beta](04-ke-hoach/09-nghien-cuu-phat-hanh-beta-windows.md) (mỗi tài liệu giữ đề xuất `R<n>-<m>` của nó; chỉ hai đề xuất đầu bảng mới được lấy lên lộ trình) |
 | **Vận hành trên máy thật** | [Biến môi trường](03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) → [Mô hình AI](03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) → [Sao lưu và sự cố](03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md) |
 
 ---

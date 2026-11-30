@@ -49,3 +49,5 @@ pub mod router_expert_autoswap_tests;
 pub mod scoped_tool_registry_tests;
 #[path = "../skills_commands.rs"]
 pub mod skills_commands;
+#[path = "../tool_result_cap_tests.rs"]
+pub mod tool_result_cap_tests;

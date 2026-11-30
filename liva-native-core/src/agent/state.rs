@@ -81,6 +81,28 @@ pub fn trim_messages(messages: &mut Vec<Value>) {
         }
     }
 
+    // N26: đây là lúc DUY NHẤT kết quả công cụ cũ được rút gọn (prompt đằng nào
+    // cũng đổi sau lần cắt bậc nên không mất thêm tiền tố KV). Kết quả của lượt
+    // hiện tại (sau tin `user` cuối) giữ nguyên.
+    let last_user = tail
+        .iter()
+        .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .unwrap_or(0);
+    for m in tail.iter_mut().take(last_user) {
+        if m.get("role").and_then(|r| r.as_str()) != Some("tool") {
+            continue;
+        }
+        if let Some(text) = m.get("content").and_then(|c| c.as_str()) {
+            let shrunk = crate::llm::prompt::chat_prompt::cap_tool_result_to(
+                text,
+                crate::llm::prompt::chat_prompt::TRIMMED_TOOL_RESULT_CHARS,
+            );
+            if shrunk != text {
+                m["content"] = Value::String(shrunk);
+            }
+        }
+    }
+
     messages.clear();
     if let Some(sys) = system_msg {
         messages.push(sys);

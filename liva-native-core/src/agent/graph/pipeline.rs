@@ -117,7 +117,7 @@ pub(crate) async fn ap_dung_chinh_sach_tool(
             crate::llm::tool_calling::record_ask_event(&ss.db, turn_id, &call).await;
             state.messages.push(json!({
                 "role": "tool",
-                "content": call.proposal_text(),
+                "content": crate::llm::prompt::chat_prompt::cap_tool_result(&call.proposal_text()),
             }));
             "chat_completion".to_string()
         }
@@ -337,9 +337,10 @@ pub fn build_pipeline_graph_with_tracker(
                 Err(e) => format!("Không chạy được công cụ {}: {e}", call.qualified()),
             };
 
-            state
-                .messages
-                .push(json!({ "role": "tool", "content": noi_dung }));
+            state.messages.push(json!({
+                "role": "tool",
+                "content": crate::llm::prompt::chat_prompt::cap_tool_result(&noi_dung)
+            }));
             state.current_node = "chat_completion".to_string();
             Ok(state)
         }
@@ -412,9 +413,10 @@ pub fn build_pipeline_graph_with_tracker(
                 }
             };
 
-            state
-                .messages
-                .push(json!({ "role": "tool", "content": noi_dung }));
+            state.messages.push(json!({
+                "role": "tool",
+                "content": crate::llm::prompt::chat_prompt::cap_tool_result(&noi_dung)
+            }));
             state.current_node = "chat_completion".to_string();
             Ok(state)
         }
@@ -435,10 +437,16 @@ pub fn build_pipeline_graph_with_tracker(
         });
         let result = crate::integrations::smart_home::execute(payload);
         let res_msg = match result {
-            Ok(msg) => json!({"role": "tool", "content": msg}),
-            Err(err) => {
-                json!({"role": "tool", "content": format!("Tool execution failed: {}", err)})
-            }
+            Ok(msg) => json!({
+                "role": "tool",
+                "content": crate::llm::prompt::chat_prompt::cap_tool_result(&msg)
+            }),
+            Err(err) => json!({
+                "role": "tool",
+                "content": crate::llm::prompt::chat_prompt::cap_tool_result(
+                    &format!("Tool execution failed: {}", err)
+                )
+            }),
         };
         state.messages.push(res_msg);
         state.current_node = "chat_completion".to_string();

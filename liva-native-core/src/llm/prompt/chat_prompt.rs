@@ -26,6 +26,33 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Trần số KÝ TỰ của một kết quả công cụ khi CHÈN vào lịch sử (N26, R1-4).
+/// Chưa đo, chốt sau: cần đo độ dài kết quả công cụ thật trên máy có model
+/// (`n_ctx` mặc định 4096 token nên một kết quả dài chiếm gần hết prompt).
+pub const MAX_TOOL_RESULT_CHARS: usize = 1500;
+
+/// Trần (số ký tự) mà kết quả công cụ CŨ bị rút xuống khi `trim_messages` cắt
+/// bậc. Chưa đo, chốt sau. Chỉ dùng ở lần cắt bậc, không bao giờ giữa hai lượt.
+pub const TRIMMED_TOOL_RESULT_CHARS: usize = 300;
+
+/// Dấu nối vào cuối nội dung đã bị cắt.
+pub const TOOL_RESULT_TRUNCATED_MARK: &str = "[…đã cắt bớt kết quả công cụ]";
+
+/// Cắt `text` còn tối đa `max_chars` ký tự (đúng ranh giới UTF-8) và nối dấu
+/// đã cắt nếu có cắt. Nội dung không dài hơn trần thì trả nguyên văn.
+pub fn cap_tool_result_to(text: &str, max_chars: usize) -> String {
+    let kept = truncate_chars(text, max_chars);
+    if kept.len() == text.len() {
+        return text.to_string();
+    }
+    format!("{kept}\n{TOOL_RESULT_TRUNCATED_MARK}")
+}
+
+/// Áp `MAX_TOOL_RESULT_CHARS` lúc chèn kết quả công cụ vào lịch sử.
+pub fn cap_tool_result(text: &str) -> String {
+    cap_tool_result_to(text, MAX_TOOL_RESULT_CHARS)
+}
+
 /// Vô hiệu hoá thẻ mở/đóng của khối ký ức (không phân biệt hoa thường) bằng
 /// cách thay `<` đầu thẻ thành `&lt;` — cùng cách `persona::sanitize_untrusted`.
 fn neutralize_block_tags(text: &str) -> String {

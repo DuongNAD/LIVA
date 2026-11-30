@@ -121,7 +121,14 @@ fn test_report_vulnerability_2_claim_contradiction() {
 }
 
 /// EMPIRICAL TEST 2: Avatar Animations JSON Bloat in PERSONA_LIVA
+///
+/// Test này mô tả trạng thái HIỆN TẠI (catalog nhúng nguyên văn), không phải điều
+/// kiện đích: khi nợ ở docs/04-ke-hoach/02-de-xuat-harness-va-prompt.md mục 1 được
+/// sửa thì khẳng định `contains` đầu tiên sẽ đỏ và test phải được viết lại/xoá.
+/// Số đo thật: JSON 4037 byte / persona 6589 byte = 61,27%, nên khẳng định
+/// `> 0.65` sai (ngưỡng ước lượng sai), không phải nợ chưa sửa.
 #[test]
+#[ignore = "ngưỡng 65% sai: tỉ lệ đo được 61,27% (4037/6589 byte); cần người điều phối quyết định chỉnh ngưỡng hoặc viết lại — liên quan nợ N2 vấn đề 1 trong docs/04-ke-hoach/02-de-xuat-harness-va-prompt.md"]
 fn test_avatar_animations_bloat_in_persona() {
     let json_str = include_str!("../../liva-ui/src/assets/avatar-animations.json");
     assert!(

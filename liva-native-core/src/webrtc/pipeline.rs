@@ -165,7 +165,7 @@ pub enum PipelineEvent {
     SpeechSustained,
     VadEnd(Vec<f32>),           // Raw audio samples
     AudioChunk(Vec<f32>),       // Streaming audio chunk during speech
-    SpeculativePrefill(String), // Speculative prompt prefill at 140ms silence mark
+    SpeculativePrefill(String), // Speculative prompt prefill at the speculative silence mark (default 4 frames = 128 ms)
     Interrupted,
     SpeakText(String),
     ResetDsp,
@@ -613,7 +613,7 @@ impl WebRTCActor {
             return;
         }
         info!(
-            "🔮 [SpeculativePrefill] Received early prompt (140ms mark): '{}'",
+            "🔮 [SpeculativePrefill] Received early prompt (partial STT): '{}'",
             prompt
         );
         // N25: prefill trước (không sinh). Tắt mặc định — xem `prefill_ahead`.
@@ -1087,7 +1087,8 @@ impl WebRTCActor {
                     "TTS clause synthesized for voice stream"
                 );
 
-                // Feed the AEC (opt-in, off by default) the same audio we're
+                // Feed the AEC (default on for Windows, off elsewhere; see
+                // `DEFAULT_AEC_ENABLED` in session.rs) the same audio we're
                 // about to play, so it can cancel LIVA's own voice back out
                 // of the mic during barge-in — see webrtc::aec module docs.
                 let mut aec_guard = session_aec

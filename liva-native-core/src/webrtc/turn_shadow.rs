@@ -1,10 +1,11 @@
 //! Smart Turn v3.2 (pipecat-ai/smart-turn, BSD-2-Clause) semantic end-of-turn
-//! classifier — **ACTIVE GATING & LATENCY BUDGET ENGINE**.
-//! Evaluates end-of-turn probability to power active turn gating in `VoiceCoordinator`
-//! and `turn_taking::ActiveTurnGate`.
-//! Guarantees T_gate <= 225ms for unambiguous turn completions (p > 0.92) while
-//! enforcing adaptive Vietnamese hesitation pause extension (200-450ms) for
-//! conversational particles (0.50 <= p <= 0.92).
+//! classifier.
+//! Evaluates end-of-turn probability for `VoiceCoordinator::ingest_mic_chunk`
+//! (via `VoiceSessionAudio::evaluate_turn`). Only the `ImmediateCutoff` branch
+//! (p > 0.92) ends the turn early; `HesitationWait` and `Incomplete` are logged
+//! and emitted as `voice:turn_arbitration` events, but the turn still ends when
+//! the VAD counts enough silence frames (default 14 = 448 ms). The model can
+//! shorten a turn, never extend it.
 //!
 //! Model: `models/smart_turn_v3.2_cpu.onnx`. There are no feature-extraction
 //! ops in the ONNX graph itself (verified by inspecting the graph directly)

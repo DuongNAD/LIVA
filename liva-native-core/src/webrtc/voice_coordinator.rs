@@ -302,9 +302,14 @@ impl VoiceCoordinator {
                         }
                     }
                 }
-                TurnAudioAction::SpeculativePrefill { audio } => {
+                TurnAudioAction::SpeculativePrefill {
+                    silence_frames,
+                    audio,
+                } => {
+                    let silence_duration_ms = (silence_frames as u64) * 32;
                     info!(
-                        "[smart-turn:adaptive] Speculative early token flush at 140ms mark ({} samples)",
+                        "[smart-turn:adaptive] Speculative early token flush at {}ms mark ({} samples)",
+                        silence_duration_ms,
                         audio.len()
                     );
                     self.emit_event(VoiceIpcEvent::TextEvent {
@@ -312,7 +317,7 @@ impl VoiceCoordinator {
                         payload: serde_json::json!({
                             "stage": "speculative_prefill",
                             "confidence_score": 0.0,
-                            "silence_duration_ms": 140,
+                            "silence_duration_ms": silence_duration_ms,
                             "is_turn_complete": false
                         }),
                     });
@@ -360,8 +365,7 @@ impl VoiceCoordinator {
                     let inference_duration_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
                     let silence_duration_ms = (consecutive_silence_frames as u64) * 32;
                     let t_gate_ms = (silence_duration_ms as f64) + inference_duration_ms;
-                    let sla_met =
-                        t_gate_ms <= crate::webrtc::turn_taking::ActiveTurnGate::SLA_DEADLINE_MS;
+                    let sla_met = t_gate_ms <= crate::webrtc::turn_taking::SLA_DEADLINE_MS;
 
                     match decision {
                         Some(Ok(
@@ -370,7 +374,7 @@ impl VoiceCoordinator {
                             },
                         )) => {
                             info!(
-                                "[smart-turn:adaptive] Stage 1 Fast Cutoff at frame {} (p={:.3} > 0.92, silence: ~{}ms, T_gate: {:.2}ms, SLA: {})",
+                                "[smart-turn:adaptive] early cutoff at frame {} (p={:.3} > 0.92, silence: ~{}ms, T_gate: {:.2}ms, SLA: {})",
                                 consecutive_silence_frames,
                                 probability,
                                 silence_duration_ms,
@@ -445,7 +449,7 @@ impl VoiceCoordinator {
                             },
                         )) => {
                             info!(
-                                "[smart-turn:adaptive] Stage 2 Adaptive Hold at frame {} (p={:.3}, adaptive extension 200-450ms for Vietnamese pause)",
+                                "[smart-turn:adaptive] model says hesitation at frame {} (p={:.3}); only logged, turn still ends when VAD counts 14 frames",
                                 consecutive_silence_frames, probability
                             );
                             self.emit_event(VoiceIpcEvent::TextEvent {
@@ -467,7 +471,7 @@ impl VoiceCoordinator {
                             },
                         )) => {
                             info!(
-                                "[smart-turn:adaptive] Stage 2 Adaptive Hold (incomplete utterance, p={:.3} < 0.50)",
+                                "[smart-turn:adaptive] model says incomplete utterance (p={:.3} < 0.50); only logged, turn still ends when VAD counts 14 frames",
                                 probability
                             );
                             self.emit_event(VoiceIpcEvent::TextEvent {
@@ -492,7 +496,7 @@ impl VoiceCoordinator {
                     }
                     let silence_duration_ms = 14u64 * 32;
                     info!(
-                        "[smart-turn:adaptive] Stage 3 Timeout fallback at frame 14 (~{}ms)",
+                        "[smart-turn:adaptive] VAD silence timeout at frame 14 (~{}ms)",
                         silence_duration_ms
                     );
                     self.emit_event(VoiceIpcEvent::TextEvent {

@@ -153,7 +153,7 @@ impl VadConfig {
     }
 
     /// Product config: `Default` values overridable via env, with Two-Stage Gate:
-    /// silence probe at frame 6 (~192ms) and Stage 3 timeout at frame 14 (~448ms).
+    /// silence probe at frame 6 (~192ms) and silence timeout at frame 14 (~448ms).
     pub fn from_env() -> Self {
         let base = Self::default();
         let get_usize = |key: &str, d: usize| {
@@ -1015,7 +1015,7 @@ mod tests {
             assert!(engine.is_speaking());
         }
 
-        // Frame 4: SpeculativeProbe (~128-140ms mark)
+        // Frame 4: SpeculativeProbe (128 ms mark)
         let ev4 = engine.test_update_state_machine(false);
         assert_eq!(
             ev4,

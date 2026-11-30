@@ -135,6 +135,8 @@ pub enum TurnAudioAction {
         audio: Vec<f32>,
     },
     SpeculativePrefill {
+        /// Số khung im lặng liên tiếp thật tại lúc bắn (mỗi khung 32 ms).
+        silence_frames: usize,
         audio: Vec<f32>,
     },
 }
@@ -172,10 +174,13 @@ impl TurnAudioBuffer {
                     self.speculative_triggered = false;
                     actions.push(TurnAudioAction::Started);
                 }
-                VadEvent::SpeculativeProbe { .. }
+                VadEvent::SpeculativeProbe {
+                    consecutive_silence_frames,
+                }
                 | VadEvent::SilenceProbe {
-                    consecutive_silence_frames: 4,
+                    consecutive_silence_frames: consecutive_silence_frames @ 4,
                 } if self.active.is_some() && !self.speculative_triggered => {
+                    let silence_frames = *consecutive_silence_frames;
                     self.speculative_triggered = true;
                     if !chunk_attached && let Some(active) = self.active.as_mut() {
                         active.extend_from_slice(chunk);
@@ -185,6 +190,7 @@ impl TurnAudioBuffer {
                         && active.len() >= Self::MIN_TURN_SAMPLES
                     {
                         actions.push(TurnAudioAction::SpeculativePrefill {
+                            silence_frames,
                             audio: active.clone(),
                         });
                     }
@@ -281,7 +287,7 @@ impl TurnAudioBuffer {
     }
 
     /// Immediately force the current turn to end and extract accumulated speech audio.
-    /// Used by Stage 1 Fast Cutoff when Smart Turn confirms turn completion at ~200ms.
+    /// Used by Stage 1 Fast Cutoff when Smart Turn confirms turn completion at the probe frame (~192ms).
     pub fn force_end(&mut self) -> Option<Vec<f32>> {
         self.speculative_triggered = false;
         if let Some(turn_data) = self.active.take() {
@@ -728,7 +734,7 @@ mod tests {
         let mid = buffer.ingest(&vec![2.0; 800], &[]);
         assert!(mid.is_empty());
 
-        // At frame 4 (~128-140ms silence mark), SpeculativeProbe fires
+        // At frame 4 (128 ms silence mark), SpeculativeProbe fires
         let spec = buffer.ingest(
             &vec![0.0; 160],
             &[VadEvent::SpeculativeProbe {
@@ -736,9 +742,14 @@ mod tests {
             }],
         );
         assert_eq!(spec.len(), 1);
-        let TurnAudioAction::SpeculativePrefill { ref audio } = spec[0] else {
+        let TurnAudioAction::SpeculativePrefill {
+            silence_frames,
+            ref audio,
+        } = spec[0]
+        else {
             panic!("Expected SpeculativePrefill action at frame 4");
         };
+        assert_eq!(silence_frames, 4);
         // 800 + 800 + 160 = 1760 samples
         assert_eq!(audio.len(), 1760);
         assert!(

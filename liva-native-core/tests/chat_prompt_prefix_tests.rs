@@ -1,5 +1,8 @@
-//! N10b: đường chat giữ tiền tố KV. Dựng prompt cho lượt N và N+1 của cùng một
-//! hội thoại với ký ức khác nhau, không cần model.
+//! N10b và N10d: đường chat giữ tiền tố KV. N10b: ký ức đi vào lượt người dùng
+//! cuối và bỏ lược đồ tool khi tắt tool-calling; N10d: khối ký ức đặt SAU câu
+//! người dùng để lịch sử của lượt trước (dựng bằng câu gốc) vẫn là tiền tố của
+//! lượt sau. Dựng prompt cho lượt N và N+1 của cùng một hội thoại với ký ức khác
+//! nhau, không cần model.
 
 use liva_native_core::llm::ChatMessage;
 use liva_native_core::llm::prompt::chat_prompt::{

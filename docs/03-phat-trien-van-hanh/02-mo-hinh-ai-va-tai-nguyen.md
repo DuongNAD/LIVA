@@ -1,8 +1,7 @@
 ---
 title: "Mô hình AI và tài nguyên"
-updated: 2026-11-28
-commit: 2772cf35
-stale-ok: 750d3e1d
+updated: 2026-11-30
+commit: 158545ea
 status: living
 covers:
   - data/models-manifest.json
@@ -52,7 +51,7 @@ Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`li
 
 Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:180`, Piper vi `data/models-manifest.json:238`, embedding `data/models-manifest.json:318`, Silero `data/models-manifest.json:334`, Parakeet `data/models-manifest.json:400`. File model embedding là bản ONNX gốc (FP32) của `intfloat/multilingual-e5-small`; phần `int8` chỉ là cột vector `vec_idx` trong SQLite. Manifest còn ghim SHA-256 cho `vec0.dll` (sqlite-vec) trong `runtimeArtifacts` (`data/models-manifest.json:3`).
 
-**Kokoro không có trong manifest.** `LIVA_TTS_MODEL_PATH` mặc định trỏ `models/kokoro-v1.0.onnx` và voice embedding `node_modules/kokoro-js/voices/af_heart.bin` (`liva-native-core/src/boot.rs#build_app_state`), nhưng không có lệnh nào tải chúng. Thiếu file thì chỉ Kokoro hỏng; Piper và VieNeu vẫn chạy (`liva-native-core/src/tts/mod.rs#TtsManager::from_bin`).
+**Kokoro không có trong manifest.** `LIVA_TTS_MODEL_PATH` mặc định trỏ `models/kokoro-v1.0.onnx` và voice embedding `models/af_heart.bin` (từ U7t, `ba1f183f`; trước đó trỏ vào `node_modules/kokoro-js/voices/`; `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state`), nhưng không có lệnh nào tải chúng (không có `af_heart` trong `scripts/`, grep 30/11/2026). Thiếu file thì chỉ Kokoro hỏng; Piper và VieNeu vẫn chạy (`liva-native-core/src/tts/mod.rs#TtsManager::from_bin`).
 
 ## 2. Tải model
 

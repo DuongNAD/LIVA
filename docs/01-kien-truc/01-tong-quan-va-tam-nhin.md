@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: 158545ea
 status: living
 covers:
   - Cargo.toml
@@ -44,7 +44,7 @@ Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri ph�
 
 ## 3. Ba bề mặt chạy của lõi
 
-Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_state` và cùng danh sách dịch vụ nền `liva-native-core/src/boot.rs#spawn_background_services`.
+Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_state` và cùng danh sách dịch vụ nền `liva-native-core/src/boot.rs#spawn_background_services`. Từ N28 (`158545ea`) danh sách này có thêm một tác vụ chạy nền một lần lúc khởi động: `liva-native-core/src/learning_hub.rs#run_on_boot` đọc Sirius (hạn chót) và Vega (thẻ cần ôn) qua MCP, chỉ bằng hai công cụ chỉ đọc (`sirius_deadlines`, `vega_due`), rồi ghi vào sổ báo cáo; không đặt `SIRIUS_HUB`/`VEGA_HUB` thì tắt. Chưa chạy với dữ liệu thật; `sirius_today` và tóm tắt buổi sáng chưa làm (N28 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md)). Lúc `build_app_state`, các câu hỏi xác nhận quá hạn từ lần chạy trước được đóng thành `expired` trong `turn_events`.
 
 | Bề mặt | Cách giao tiếp | Trạng thái |
 |---|---|---|
@@ -58,16 +58,16 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 
 | Feature | Tác dụng |
 |---|---|
-| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-119`) |
-| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:120`) |
-| `cuda`, `vulkan`, `openblas` | Chọn backend tăng tốc cho llama.cpp; mặc định là CPU (`liva-native-core/Cargo.toml:121-123`) |
+| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-121`) |
+| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:122`) |
+| `cuda`, `vulkan`, `openblas` | Chọn backend tăng tốc cho llama.cpp; mặc định là CPU (`liva-native-core/Cargo.toml:123-125`) |
 
 ## 5. Ranh giới an toàn như đang có
 
 | Cơ chế | Hiện trạng | Trạng thái |
 |---|---|---|
 | Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`; binary độc lập gọi thẳng `handle_command`, không qua bước này. Bot Telegram cũng không qua bước này: nó gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ riêng, ranh giới thật là `TELEGRAM_ALLOWED_IDS` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)) | **[OK]** |
-| Xác nhận hai pha | Chỉ cho gửi tin nhắn: `message:draft` tạo bản nháp, `message:confirm` mới gửi (`liva-native-core/src/commands/messaging.rs#OWNED`) | **[OK]** cho nhắn tin |
+| Xác nhận hai pha | Chỉ cho gửi tin nhắn: `message:draft` tạo bản nháp, `message:confirm` mới gửi (`liva-native-core/src/commands/messaging.rs#OWNED`). Từ N13e (`f5a00a85`) bản nháp có `turnId` ghi một dòng "hỏi" vào bảng `turn_events`, và gửi, huỷ hoặc hết hạn ghi dòng "quyết định" (`liva-native-core/src/db/turn_events.rs`; chỉ tên công cụ, không lưu nội dung tin) | **[OK]** cho nhắn tin |
 | Chế độ quyền CUA | `standard` (chỉ đọc), `bounded` (mặc định: allowlist tiến trình, chặn cửa sổ được bảo vệ và phím tắt nguy hiểm), `unrestricted`; chọn bằng `LIVA_CUA_PERMISSION_MODE` (`crates/liva-cua/src/types.rs#PermissionMode`). Hành động CUA chạy ngay, không có bước chờ duyệt | **[OK]** |
 | Công tắc ngắt CUA | Luồng riêng hỏi phím Esc mỗi 5 ms và dừng hành động đang chạy (`crates/liva-cua/src/kill_switch.rs#KillSwitchController::start_poller`); tắt bằng `LIVA_CUA_KILL_SWITCH=0` | **[OK]** |
 | Nhật ký CUA | Ghi bảng `cua_audit_ledger` (`crates/liva-cua/src/audit.rs#CuaAuditStore::init_tables`) qua DbActor, nối ở `liva-native-core/src/boot.rs#build_app_state`; tắt bằng `LIVA_CUA_AUDIT_LOGGING=0` | **[OK]** |

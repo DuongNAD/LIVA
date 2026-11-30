@@ -1,7 +1,7 @@
 ---
 title: "Sao lưu dữ liệu và xử lý sự cố"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: 158545ea
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs
@@ -112,11 +112,13 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 - Mỗi lượt thoại mở một dòng bảng `turn_ledger` lúc bắt đầu và đóng lúc kết thúc (`liva-native-core/src/db/turn_ledger.rs#open_turn`, `liva-native-core/src/db/turn_ledger.rs#close_turn`). Tiến trình chết giữa lượt thì dòng đó còn mở.
 - Lần khởi động sau, `liva-native-core/src/boot.rs#build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns`: mọi dòng chưa đóng thành `outcome = 'interrupted'`, `ended_at` = giờ lúc khởi động, và log `INFO` ghi số dòng đã đóng. Không xoá dòng nào. Lỗi khi sửa chỉ ghi `WARN`, lõi vẫn khởi động.
 - **Giả định một tiến trình chủ trên một file DB.** Hàm sửa đóng *mọi* lượt còn mở, nên chạy một phiên LIVA thứ hai (hoặc dựng `AppState` bằng công cụ khác) trên cùng file lúc phiên đầu đang trả lời sẽ đóng nhầm lượt đang chạy thật. Vì vậy việc sửa chỉ nằm ở `build_app_state`, không nằm trong `Database::new`.
-- Từ N13c (`7fad0203`) lượt chat văn bản, Telegram và API OpenAI cũng ghi sổ này (`entry_path` = `chat`, `telegram`, `openai`), nên chết giữa các lượt đó cũng để lại dòng mở để `repair_open_turns` đóng thành `interrupted`. Lượt chữ mà đường vào bị huỷ giữa chừng (guard bị drop, không phải tiến trình chết) được đóng thành `aborted`. Lượt trả lời bằng Active Recall (không qua LLM) không mở dòng nào. **[MỘT PHẦN]**: `err_kind` trống cho mọi lượt `aborted`, và `dropped_slices`, `partial_reply` luôn trống (xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 10 điểm 11).
+- Từ N13c (`7fad0203`) lượt chat văn bản, Telegram và API OpenAI cũng ghi sổ này (`entry_path` = `chat`, `telegram`, `openai`), nên chết giữa các lượt đó cũng để lại dòng mở để `repair_open_turns` đóng thành `interrupted`. Lượt chữ mà đường vào bị huỷ giữa chừng (guard bị drop, không phải tiến trình chết) được đóng thành `aborted`. Lượt trả lời bằng Active Recall (không qua LLM) không mở dòng nào. **[MỘT PHẦN]**: `err_kind` trống cho mọi lượt `aborted`, `dropped_slices` luôn trống, và `partial_reply` chỉ có giá trị ở đường thoại khi người dùng đã nghe ≥ 1 mệnh đề trước lúc bị ngắt (N23; điều kiện này cần khung `OP_ACK_PLAYING` mà client chưa gửi) (xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 10 điểm 11 và 17).
+- Từ N13e (`f5a00a85`) lõi còn đóng các câu hỏi xác nhận quá hạn từ lần chạy trước thành `expired` trong bảng `turn_events` lúc `build_app_state` (log `INFO` ghi số câu hỏi; lỗi chỉ ghi `WARN`). Không xoá dòng nào.
+- **File KV persona là bộ nhớ đệm, không phải dữ liệu cần sao lưu (N16).** `data/kv_cache/*.kvseq` (khoảng 15,9 MB mỗi file với persona 545 token trên gemma-4-E4B, số đo ngày 30/11/2026) được dựng lại bằng warm-up nếu mất; file lạ hoặc không khớp tiền tố persona bị lõi xoá và dựng lại. Xoá cả thư mục là an toàn, lần khởi động kế tiếp chậm hơn một lần warm-up. Tắt hẳn bằng `LIVA_KV_CACHE_FILE=0`.
 
 ### 4.7. Không có model khi khởi động
 
-- Nếu `ai.provider` là `local` mà lõi không nạp được model lúc khởi động, lõi vẫn chạy và chat trả `No model loaded`. Từ N22a (`750d3e1d`) lõi còn ghi một báo cáo `important` (`kind = model_load_failed`, tiêu đề "Lyra chưa nạp được model ngôn ngữ") vào bảng `lyra_reports` (`liva-native-core/src/boot.rs#report_if_router_model_missing`); đường dẫn model nằm trong `body` mã hoá, nguyên nhân chi tiết nằm ở nhật ký khởi động. Báo cáo xem được qua lệnh `reports:list` (chỉ cửa sổ dashboard; chưa có màn hình trong `liva-ui`).
+- Nếu `ai.provider` là `local` mà lõi không nạp được model lúc khởi động, lõi vẫn chạy và chat trả `No model loaded`. Từ N22a (`750d3e1d`) lõi còn ghi một báo cáo `important` (`kind = model_load_failed`, tiêu đề "Lyra chưa nạp được model ngôn ngữ") vào bảng `lyra_reports` (`liva-native-core/src/boot.rs#report_if_router_model_missing`); đường dẫn model nằm trong `body` mã hoá, nguyên nhân chi tiết nằm ở nhật ký khởi động. Báo cáo xem được qua lệnh `reports:list` (chỉ cửa sổ dashboard; màn hình là `liva-ui/src/components/dashboard/ReportsView.vue`, N22b). Từ N28 báo cáo còn có nguồn hạn chót Sirius và thẻ Vega khi đặt `SIRIUS_HUB`/`VEGA_HUB`.
 - Nếu có `TELEGRAM_BOT_TOKEN` và `TELEGRAM_ALLOWED_IDS`, tiêu đề đó cũng được đẩy tới các ID trong danh sách, trừ khi tắt bằng `LIVA_REPORT_PUSH=0`, đang trong giờ yên lặng (`LIVA_REPORT_QUIET_HOURS`, mặc định `22-7`; chỉ `urgent` vượt được) hoặc đã đủ `LIVA_REPORT_PUSH_PER_HOUR` tin trong 60 phút. Chi tiết ở [cấu hình](./01-cau-hinh-va-bien-moi-truong.md).
 
 ## 5. Hạn chế đã biết

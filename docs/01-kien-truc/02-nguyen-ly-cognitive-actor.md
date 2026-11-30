@@ -1,7 +1,7 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: 158545ea
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -29,15 +29,15 @@ Tài liệu này mô tả một lượt hội thoại đi qua lõi như thế n�
 
 Đường văn bản, theo thứ tự trong `handle_chat_completion_scoped`:
 
-1. Ghép các lát prompt theo độ ưu tiên: persona (P0), lược đồ công cụ MCP (P1), ký ức truy hồi (P3), lịch sử (P4), lượt người dùng mới nhất (bắt buộc giữ).
-2. Truy hồi ký ức bằng `liva-native-core/src/agent/graph/memory_scope.rs#recall_context_scoped` — chỉ chạy khi có model embedding, không có thì bỏ qua (xem [bộ nhớ](./03-kien-truc-bo-nho-da-tang.md)). **[MỘT PHẦN]**
+1. Ghép các lát prompt theo độ ưu tiên: persona (P0), lược đồ công cụ MCP (P1, chỉ khi `LIVA_TOOL_CALLING` bật — từ N10b), lịch sử (P4), lượt người dùng mới nhất (bắt buộc giữ, kèm khối ký ức nếu có; từ N10b/N10d không còn lát ký ức P3 riêng). Dựng bằng `liva-native-core/src/llm/prompt/chat_prompt.rs#build_chat_prompt_slices`.
+2. Truy hồi ký ức bằng `liva-native-core/src/agent/graph/memory_scope.rs#recall_context_scoped` — chỉ chạy khi có model embedding, không có thì bỏ qua (xem [bộ nhớ](./03-kien-truc-bo-nho-da-tang.md)). Kết quả vào khối `<recalled_memory>` đặt **sau** câu của người dùng trong lượt cuối, để lịch sử (dựng bằng câu gốc) vẫn là tiền tố KV của lượt sau (chi tiết ở [harness](./05-harness-va-system-prompt.md) mục 4 và 8). **[MỘT PHẦN]**
 3. Active Recall: `liva-native-core/src/active_recall.rs#ActiveRecallManager::try_intercept_turn` có thể trả lời thẳng mà không gọi LLM; chỉ bật khi `LIVA_ENABLE_ACTIVE_RECALL=1` (`liva-native-core/src/active_recall.rs#ActiveRecallConfig::from_env`). **[MỘT PHẦN]**
 4. Khoá engine llama.cpp dùng chung (`liva-native-core/src/llm/service.rs#LlmService::require_router`), tự tráo sang model expert theo độ khó nếu file model expert đã được cấu hình và tồn tại, rồi sinh có ngân sách token; khi `stream: true` từng mảnh được đẩy qua kênh `tx` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)).
 5. Lưu lượt hội thoại qua DbActor bằng `liva-native-core/src/agent/graph/memory_scope.rs#persist_turn_scoped` — cũng cần model embedding; thiếu thì lượt không được lưu vào bộ nhớ dài hạn.
 
 Trần token sinh (N14, `3e4a3ba1`): trước khi sinh, bước 4 đặt `request_max_tokens` từ trường `max_tokens` của payload (chỉ API OpenAI điền trường này) và xoá nó sau lượt; kết quả trả thêm `stop_reason` (`liva-native-core/src/llm/engine.rs#StopReason`). Trần thực tế còn tính với `LIVA_LLM_MAX_TOKENS` và phần ngữ cảnh còn lại (`liva-native-core/src/llm/engine.rs#max_new_tokens`; chi tiết ở [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Đường thoại không có `max_tokens` của request nên chỉ chịu hai ràng buộc còn lại.
 
-Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`; `aborted` không mang nhãn lý do, xem [harness](./05-harness-va-system-prompt.md) mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). **[MỘT PHẦN]**
+Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`; `aborted` không mang nhãn lý do, xem [harness](./05-harness-va-system-prompt.md) mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). Nút `router` cấp mã lượt (`turn_id`) và `chat_completion` dùng lại mã đó (N13e, `f5a00a85`), để cặp sự kiện hỏi/quyết định khi `ExecPolicy` trả `ask` gắn đúng lượt (bảng `turn_events`). Đường thoại lúc bị ngắt: nếu người dùng đã nghe ≥ 1 mệnh đề thì checkpoint có tin `assistant` gồm đúng các mệnh đề đó (N23, `7532132d`; `SpokenTracker` nối vào đường phát ở N23b, `4b3a10ed`), nhưng điều kiện "đã nghe" cần khung `OP_ACK_PLAYING` từ client mà chưa có đường production nào đưa vào lõi (harness mục 10 điểm 17). Ngắt lời khi trợ lý đang nói chỉ có hiệu lực sau khi đoạn nói đủ ngưỡng thời lượng (N24, `ca15e598`, harness mục 10 điểm 16). **[MỘT PHẦN]**
 
 ## 2. Actor LLM và engine dùng chung
 

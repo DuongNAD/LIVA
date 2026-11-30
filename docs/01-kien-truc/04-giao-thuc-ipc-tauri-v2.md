@@ -1,7 +1,7 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: 158545ea
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -52,7 +52,7 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
 | Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và các lệnh `cua:*` gồm cả `cua:execute_action`, `cua:set_mode`; không có `update_config` hay lệnh xoá bộ nhớ |
-| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` (không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`)… |
+| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`)… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
 | Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
 | CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |
@@ -105,7 +105,9 @@ channel.onmessage = (e) => {
 await invoke('voice_subscribe', { channel });
 ```
 
-`voice_interrupt` gọi `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::interrupt`; độ trễ ngắt chưa đo.
+`voice_interrupt` gọi `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::interrupt`; độ trễ ngắt chưa đo. Ngắt do giọng nói (VAD) lúc trợ lý đang nói chỉ có hiệu lực sau ngưỡng thời lượng tiếng nói, mặc định 300 ms, đổi bằng `LIVA_VAD_BARGE_IN_MIN_MS` (N24, `ca15e598`; `0` tắt ngưỡng).
+
+Từ N23b (`4b3a10ed`) lõi có điểm vào cho khung xác nhận đã phát từ client: `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::on_client_frame` đọc khung `OP_ACK_PLAYING` (header `seq_id` là số gói loa vừa phát xong, payload 4 byte `turn_epoch` little-endian lấy từ chính gói loa đó) rồi chuyển cho actor để biết người dùng đã nghe tới mệnh đề nào. **[THIẾU]** ở bản chạy thật: không có lệnh IPC nào trong bảng lệnh Tauri của tài liệu này gọi hàm này (grep `on_client_frame` chỉ thấy định nghĩa và test) và `liva-ui/src` không gửi khung đó (grep 30/11/2026), nên lịch sử không nhận phần đã nghe của lượt bị ngắt (harness, mục 10 điểm 17).
 
 ## 6. Ngoài Tauri: stdin/stdout và HTTP
 

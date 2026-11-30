@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: 158545ea
 status: living
 covers:
   - .env.example
@@ -91,6 +91,8 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_LLM_MAX_TOKENS` | (không đặt) | Trần số token sinh tối đa mỗi lượt. Không đặt, rỗng, `"0"`, hoặc không phải số dương → không giới hạn (dùng toàn bộ ngữ cảnh còn lại). Số dương → trần token sinh; trần thực tế = min(giá trị này, `max_tokens` của request, `n_ctx − prompt_tokens − 1`), tối thiểu 1 (chỉ vượt phần ngữ cảnh còn lại khi prompt đã chiếm gần hết `n_ctx`) | `liva-native-core/src/llm/engine.rs#env_max_tokens` |
 | `LIVA_LLM_THREADS` | nửa số luồng logic, kẹp `[4, 8]` | Luồng CPU cho llama.cpp. Đo 10/10/2026 trên i5-14600KF: 8 luồng cho prefill và lượt đầu nhanh nhất; 12–14 luồng làm các lượt chat chậm hơn cả 4 | `liva-native-core/src/llm/engine.rs#llm_thread_count`, `liva-native-core/src/llm/engine.rs#default_llm_threads` |
 | `LIVA_LLM_WARMUP` | bật | `0` → bỏ bước nạp sẵn persona vào KV cache sau khi nạp model | `liva-native-core/src/lib.rs#warm_up_router_prefix` |
+| `LIVA_KV_CACHE_FILE` | bật | N16: chỉ giá trị `0` (sau khi cắt khoảng trắng) tắt việc lưu/nạp KV persona ra file `data/kv_cache/<khoá>.kvseq`; khoá theo model, token persona, kiểu KV, `n_ctx` và phiên bản crate | `liva-native-core/src/llm/kv_cache_file.rs#enabled` |
+| `LIVA_KV_SNAPSHOT` | bật | N27e: `0`, `false` hoặc `off` tắt việc chụp KV chuỗi chính vào RAM quanh lời gọi phụ (tiến hoá, thị giác) | `liva-native-core/src/llm/engine.rs#kv_snapshot_enabled` |
 | `LIVA_MAX_HISTORY_MESSAGES` | `20` | Trần số tin nhắn lịch sử (không tính `system`). Vượt trần thì cắt theo bậc xuống `cap / 2` và giữ ranh giới lượt (phần thân bắt đầu bằng tin `user`), nên sau khi cắt lịch sử ngắn hơn trần (N17, `fd23ca0c`) | `liva-native-core/src/agent/state.rs#max_history_messages` |
 | `LIVA_EXPERT_MODEL_PATH` | `ai.expertModel` trong config | Đường dẫn GGUF expert; không có thì không có expert | `liva-native-core/src/paths.rs#configured_expert_model_path` |
 | `LIVA_DISABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi bật | `1`/`true` → tắt tự đổi router ↔ expert theo độ khó | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
@@ -136,7 +138,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
 | `LIVA_TTS_MODEL_PATH` | `models/kokoro-v1.0.onnx` | Model Kokoro (tiếng Anh); không có trong manifest tải model | `liva-native-core/src/boot.rs#build_app_state` |
-| `LIVA_TTS_VOICE_PATH` | `node_modules/kokoro-js/voices/af_heart.bin` | Voice embedding Kokoro; thiếu thì chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy | `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Chưa có lệnh nào tải file này về `models/` | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_TTS_PIPER_DIR` | `models/piper` | Thư mục giọng Piper | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_LANGUAGE` | `vi` | Ngôn ngữ TTS mặc định | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_VIENEU` | `vieneuEnabled` trong config, không có thì `false` | **[MỘT PHẦN]** Bật VieNeu (ưu tiên trước Piper cho tiếng Việt) | `liva-native-core/src/tts/mod.rs#vieneu_settings` |
@@ -167,6 +169,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VAD_ENERGY_THRESHOLD` | `0.001` | Ngưỡng năng lượng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_HIGH_CONFIDENCE_THRESHOLD` | `0.85` | Ngưỡng tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_FAST_START` | `true` | Mở lượt nhanh khi tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
+| `LIVA_VAD_BARGE_IN_MIN_MS` | `300` (ms; `0` tắt ngưỡng; giá trị không hợp lệ thì dùng 300 và ghi cảnh báo) | N24: thời lượng tiếng nói tối thiểu trước khi coi là ngắt lời, chỉ áp khi trợ lý đang nói; mặc định chưa chốt bằng đo | `liva-native-core/src/webrtc/vad.rs#barge_in_min_duration` |
 | `LIVA_VAD_ZCR_MIN` / `LIVA_VAD_ZCR_MAX` | `0.01` / `0.50` | Khoảng tỉ lệ qua điểm không | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_DENOISE_ENABLED` | `true` | Khử ồn GTCRN trước VAD/STT; thiếu file model thì chạy không khử ồn | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_DENOISE_MODEL_PATH` | `models/gtcrn_simple.onnx` | Model GTCRN | `liva-native-core/src/webrtc/denoise.rs#resolve_model_path` |
@@ -215,6 +218,9 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 | `TELEGRAM_BOT_TOKEN` | (không đặt) → bot không chạy | **[MỘT PHẦN]** Token bot Telegram | `liva-native-core/src/boot.rs#spawn_background_services` |
 | `TELEGRAM_ALLOWED_IDS` | `""` | CSV ID được phép nhắn bot | `liva-native-core/src/boot.rs#spawn_background_services` |
 | `LIVA_REPORT_PUSH` | bật | **[MỘT PHẦN]** Sổ báo cáo Lyra (N22a): đặt `0` (đã cắt khoảng trắng) để tắt hẳn việc đẩy báo cáo qua Telegram; giá trị khác hoặc không đặt thì bật. Báo cáo vẫn được ghi vào SQLite. Chỉ tin `important`/`urgent` được đẩy, và chỉ tiêu đề (tối đa 80 ký tự); đích là `TELEGRAM_BOT_TOKEN` cùng `TELEGRAM_ALLOWED_IDS` ở trên (thiếu một trong hai thì không đẩy, không lỗi) | `liva-native-core/src/reports.rs#PushConfig::from_env` |
+| `SIRIUS_HUB` | (không đặt) → bỏ nguồn Sirius | **[MỘT PHẦN]** N28: thư mục hub truyền cho tham số `hub` của công cụ chỉ đọc `sirius_deadlines` qua MCP; hạn chót quá hạn hoặc còn dưới 24 giờ thành báo cáo `urgent` trong sổ Lyra. Mặc định của chính server Sirius là đường dẫn Windows, nên máy khác phải đặt. Chưa chạy với dữ liệu thật | `liva-native-core/src/learning_hub.rs#run_on_boot` |
+| `VEGA_HUB` | (không đặt) → bỏ nguồn Vega | **[MỘT PHẦN]** N28: như trên cho công cụ chỉ đọc `vega_due` (số thẻ cần ôn, tối đa 3 mục đầu, báo cáo mức `info`) | `liva-native-core/src/learning_hub.rs#run_on_boot` |
+| `LIVA_SIRIUS_MCP_SERVER` / `LIVA_VEGA_MCP_SERVER` | `sirius` / `vega` | N28: tên server Sirius/Vega trong cấu hình MCP (`mcp_config.json`) | `liva-native-core/src/learning_hub.rs` |
 | `LIVA_REPORT_QUIET_HOURS` | `22-7` | Giờ yên lặng `bắt_đầu-kết_thúc`, giờ địa phương, mỗi số 0–23, có thể vắt qua nửa đêm; trong khoảng này chỉ `urgent` được đẩy. Hai số bằng nhau nghĩa là không có giờ yên lặng. Sai định dạng thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#parse_quiet_hours` |
 | `LIVA_REPORT_PUSH_PER_HOUR` | `6` | Số tin đẩy tối đa trong 60 phút gần nhất, áp cho cả `urgent`. Không phải số nguyên dương thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#should_push` |
 | `LIVA_TELEGRAM_DOWNLOAD_TIMEOUT_SECS` | `30` | Timeout tải file voice từ Telegram | `liva-native-core/src/telegram.rs:415` |
@@ -224,7 +230,7 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 
 ## 4. Biến không có tác dụng lúc chạy
 
-**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `wer_bench` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:125-135`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
+**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `wer_bench` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-141`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
 
 `LIVA_LLM_MODEL_DIR` (`router_stress.rs`), `LIVA_QWENVL_DIR`, `LIVA_QWENVL_LM`, `LIVA_QWENVL_MMPROJ`, `LIVA_QWENVL_NCTX`, `LIVA_QWENVL_NGL`, `LIVA_QWENVL_SKIP_VISION` (`qwen3vl_probe.rs`), `LIVA_GEMMA4_LM`, `LIVA_GEMMA4_MMPROJ`, `LIVA_GEMMA4_NCTX`, `LIVA_GEMMA4_NGL`, `LIVA_GEMMA4_SKIP_VISION` (`gemma4_probe.rs`), `LIVA_ROUTER_LM`, `LIVA_EXPERT_LM`, `LIVA_MMPROJ`, `LIVA_PROBE_NCTX`, `LIVA_PROBE_NGL`, `LIVA_PROBE_SKIP_VISION` (`router_gate_probe.rs`), `LIVA_CMP_A`, `LIVA_CMP_B`, `LIVA_CMP_NCTX`, `LIVA_CMP_NGL` (`model_compare.rs`), `LIVA_EVAL_API_BASE`, `LIVA_EVAL_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `DEEPSEEK_API_KEY` (`liva_eval.rs`). Các file trên nằm trong `liva-native-core/src/bin/`.
 

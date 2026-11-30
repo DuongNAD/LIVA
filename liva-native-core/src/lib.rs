@@ -16,6 +16,7 @@ pub mod governor;
 pub mod integrations;
 pub mod keystore;
 pub mod llm;
+pub mod logging;
 pub mod mcp;
 pub mod memory_consolidation;
 pub mod memory_retention;
@@ -1033,6 +1034,9 @@ pub async fn handle_command(
     // không chặn được gì trong bản giao cho người dùng.
     if let Some(verb) = command.strip_prefix("consent:") {
         return commands::consent::handle(state, verb, payload).await;
+    }
+    if let Some(verb) = command.strip_prefix("diagnostics:") {
+        return commands::diagnostics::handle(verb).await;
     }
     // CUA desktop automation monitoring and control
     if let Some(verb) = command.strip_prefix("cua:") {

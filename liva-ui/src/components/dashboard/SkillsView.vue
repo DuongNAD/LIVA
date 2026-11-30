@@ -65,7 +65,7 @@ const inferActionKind = (name: string, raw?: SkillActionKind): SkillActionKind =
 };
 
 const gateway = useGateway();
-const { t, currentLang } = useI18n();
+const { t } = useI18n();
 const searchQuery = ref("");
 const filterMode = ref<"all" | "enabled" | "disabled" | "auto" | "ask">("all");
 const collapsedCategories = ref<Set<string>>(new Set());
@@ -265,52 +265,8 @@ onDeactivated(() => {
   gateway.offAllSkillsCheckComplete();
 });
 
-const checkSkill = (name: string) => {
-  checkingSkill.value = name;
-  checkingSkills.value.add(name);
-  delete checkResults.value[name];
-
-  const skill = skills.value.find(s => s.name === name);
-  setTimeout(() => {
-    checkResults.value[name] = {
-      success: skill ? skill.status !== "error" : true,
-      message: skill && skill.status === "error" ? "Lỗi cấu hình skill" : "Skill khả dụng & cú pháp hợp lệ",
-      details: skill ? `${skill.name} (${skill.category} · ${skill.policy.toUpperCase()})` : name,
-      time: Date.now(),
-    };
-    checkingSkills.value.delete(name);
-    if (checkingSkill.value === name) {
-      checkingSkill.value = null;
-    }
-  }, 400);
-};
-
-const checkAllSkills = () => {
-  if (isCheckingAll.value) return;
-  isCheckingAll.value = true;
-
-  filteredSkills.value.forEach(s => {
-    if (s.enabled) {
-      delete checkResults.value[s.name];
-      checkingSkills.value.add(s.name);
-    }
-  });
-
-  setTimeout(() => {
-    filteredSkills.value.forEach(s => {
-      if (s.enabled) {
-        checkResults.value[s.name] = {
-          success: s.status !== "error",
-          message: s.status === "error" ? "Lỗi cấu hình skill" : "Skill khả dụng & cú pháp hợp lệ",
-          details: `${s.name} (${s.category} · ${s.policy.toUpperCase()})`,
-          time: Date.now(),
-        };
-      }
-    });
-    isCheckingAll.value = false;
-    checkingSkills.value.clear();
-  }, 600);
-};
+// N9: đã gỡ nút "Kiểm tra" skill — lõi không có lệnh kiểm skill (`check_skill`),
+// bản cũ chỉ chờ setTimeout rồi tự báo "khả dụng" từ trường status.
 
 // Set 3-tier policy for a single skill
 const setSkillPolicy = (name: string, policy: SkillPolicy) => {
@@ -397,10 +353,6 @@ const toolDisplayName = (name: string): string => {
           <p class="page-desc">{{ t('sk_desc').replace('{total}', totalSkills.toString()) }}</p>
         </div>
         <div class="header-actions">
-          <button class="btn btn-secondary btn-sm" @click="checkAllSkills" :disabled="isCheckingAll">
-            <span v-if="isCheckingAll" class="spinner"></span>
-            <span v-else>🔍 {{ currentLang === 'vi-VN' ? 'Kiểm tra tất cả' : 'Check All' }}</span>
-          </button>
           <button class="btn btn-secondary btn-sm" @click="enableAll" :title="t('sk_enable_all')">
             {{ t('sk_enable_all') }}
           </button>
@@ -557,17 +509,6 @@ const toolDisplayName = (name: string): string => {
             </div>
 
             <div class="skill-actions">
-              <button
-                type="button"
-                class="btn-check-skill"
-                @click.stop="checkSkill(skill.name)"
-                :disabled="!skill.enabled || checkingSkill === skill.name || checkingSkills.has(skill.name)"
-                title="Kiểm tra chi tiết kĩ năng"
-              >
-                <span v-if="checkingSkill === skill.name || checkingSkills.has(skill.name)" class="check-spinner"></span>
-                <span v-else>🔍</span>
-              </button>
-
               <!-- 3-Tier Segmented Control: Auto | Ask | Block -->
               <div class="policy-segment" role="group" :aria-label="`Permission policy for ${skill.name}`">
                 <button

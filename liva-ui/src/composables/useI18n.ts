@@ -42,6 +42,8 @@ const enUS = {
   nav_memory: 'Memory Space',
   nav_bi: 'BI Analytics',
   nav_vault: 'Knowledge Vault',
+  dev_title: 'Under development',
+  dev_desc: 'This screen is not wired to the core yet, so it shows no data. Nothing here is real until the core exposes the matching commands.',
   nav_sys_settings: 'Settings',
   
   // Dashboard App
@@ -365,6 +367,8 @@ const viVN = {
   nav_memory: 'Không gian Trí nhớ',
   nav_bi: 'Phân tích BI',
   nav_vault: 'Kho Tri thức PKM',
+  dev_title: 'Đang phát triển',
+  dev_desc: 'Màn này chưa nối với lõi nên không hiển thị số liệu. Chưa có gì ở đây là dữ liệu thật cho tới khi lõi có lệnh tương ứng.',
   nav_sys_settings: 'Cài đặt',
 
   // Dashboard App

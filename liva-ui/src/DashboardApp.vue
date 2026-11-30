@@ -5,7 +5,7 @@
  * Custom titlebar + Sidebar + Dynamic content area + Status bar.
  * Single-page app with component switching via sidebar navigation.
  */
-import { ref, shallowRef, markRaw, onMounted, onUnmounted, computed, onErrorCaptured } from "vue";
+import { ref, shallowRef, markRaw, defineComponent, h, onMounted, onUnmounted, computed, onErrorCaptured } from "vue";
 import type { Component } from "vue";
 import type { SystemStatus } from "liva-common";
 import { useGateway } from "./composables/useGateway";
@@ -26,8 +26,7 @@ import ToastContainer from "./components/ToastContainer.vue";
 import AvatarGallery from "./components/dashboard/AvatarGallery.vue";
 import AISettings from "./components/dashboard/AISettings.vue";
 import TaskManager from "./components/dashboard/TaskManager.vue";
-import BiAnalyticsView from "./components/dashboard/BiAnalyticsView.vue";
-import ObsidianVaultView from "./components/dashboard/ObsidianVaultView.vue";
+import UnderDevelopmentView from "./components/dashboard/UnderDevelopmentView.vue";
 import SkillsView from "./components/dashboard/SkillsView.vue";
 import SystemView from "./components/dashboard/SystemView.vue";
 import UserProfile from "./components/dashboard/UserProfile.vue";
@@ -40,6 +39,15 @@ import MemoryViewer from "./components/dashboard/MemoryViewer.vue";
 import VisionView from "./components/dashboard/VisionView.vue";
 import ReportsView from "./components/dashboard/ReportsView.vue";
 
+// N9: BI và Obsidian chưa có lệnh lõi; BiAnalyticsView.vue / ObsidianVaultView.vue
+// (dữ liệu mẫu cứng) không còn được hiển thị, thay bằng màn "Đang phát triển".
+const biPlaceholder = defineComponent({
+  render: () => h(UnderDevelopmentView, { titleKey: "nav_bi" }),
+});
+const obsidianPlaceholder = defineComponent({
+  render: () => h(UnderDevelopmentView, { titleKey: "nav_vault" }),
+});
+
 // Page mapping
 const pageMap: Record<string, Component> = {
   avatar: markRaw(AvatarGallery),
@@ -47,8 +55,8 @@ const pageMap: Record<string, Component> = {
   api: markRaw(ApiManagementView),
   voice: markRaw(VoiceManagementView),
   tasks: markRaw(TaskManager),
-  bi: markRaw(BiAnalyticsView),
-  obsidian: markRaw(ObsidianVaultView),
+  bi: markRaw(biPlaceholder),
+  obsidian: markRaw(obsidianPlaceholder),
   memory: markRaw(MemoryViewer),
   skills: markRaw(SkillsView),
   system: markRaw(SystemView),

@@ -160,6 +160,8 @@ pub enum PipelineState {
 #[derive(Debug)]
 pub enum PipelineEvent {
     VadStart,
+    /// Đoạn nói đã đủ số khung có tiếng nói (ngưỡng ngắt lời, N24).
+    SpeechSustained,
     VadEnd(Vec<f32>),           // Raw audio samples
     AudioChunk(Vec<f32>),       // Streaming audio chunk during speech
     SpeculativePrefill(String), // Speculative prompt prefill at 140ms silence mark
@@ -198,6 +200,14 @@ impl WebRTCPipelineHandle {
         self.event_tx
             .try_send(PipelineEvent::VadStart)
             .map_err(|e| format!("Failed to queue VadStart: {}", e))
+    }
+
+    /// Đoạn nói đã đủ thời lượng tiếng nói (N24): nếu `VadStart` đang chờ ở
+    /// `TtsSpeaking` thì giờ mới thành ngắt lời.
+    pub fn on_speech_sustained(&self) -> Result<(), String> {
+        self.event_tx
+            .try_send(PipelineEvent::SpeechSustained)
+            .map_err(|e| format!("Failed to queue SpeechSustained: {}", e))
     }
 
     pub fn on_audio_chunk(&self, chunk: Vec<f32>) -> Result<(), String> {
@@ -271,6 +281,21 @@ pub struct WebRTCActor {
     turn_origin: Option<(u64, Instant)>,
     /// Mốc `stt_done` của lượt đang đo — phát đúng một lần.
     ms_stt_done: TurnMilestone,
+
+    /// Ngưỡng thời lượng tiếng nói (ms) trước khi `SpeechStart` lúc `TtsSpeaking`
+    /// thành ngắt lời (N24). `ZERO` = tắt ngưỡng. Actor chỉ dùng làm cờ bật/tắt
+    /// và để ghi log; việc đếm khung có tiếng nằm ở `VadEngine`
+    /// (`VadEvent::SpeechSustained`).
+    barge_in_hold: std::time::Duration,
+    /// `SpeechStart` đang chờ `SpeechSustained`: mốc thời gian + chunk đã nhận.
+    pending_barge_in: Option<PendingBargeIn>,
+}
+
+/// Đoạn nói bắt đầu lúc trợ lý đang nói, chưa đủ dài để huỷ câu trả lời.
+struct PendingBargeIn {
+    /// Lúc actor nhận `VadStart` (để đo độ trễ tới `OP_FLUSH`).
+    started: Instant,
+    chunks: Vec<Vec<f32>>,
 }
 
 impl WebRTCActor {
@@ -309,9 +334,29 @@ impl WebRTCActor {
             speculative_prompt: None,
             turn_origin: None,
             ms_stt_done: TurnMilestone::none(),
+            barge_in_hold: crate::webrtc::vad::barge_in_min_duration(),
+            pending_barge_in: None,
         };
 
         (handle, actor)
+    }
+
+    /// Đặt ngưỡng ngắt lời (ghi đè giá trị từ biến môi trường).
+    pub fn with_barge_in_hold(mut self, hold: std::time::Duration) -> Self {
+        self.barge_in_hold = hold;
+        self
+    }
+
+    /// Chỉ dành cho test: đặt sẵn trạng thái (không có đường công khai nào đưa
+    /// actor tới `TtsSpeaking` mà không có STT/LLM/TTS thật).
+    ///
+    /// Lưu ý: hàm `pub` + `#[doc(hidden)]` vì test tích hợp nằm ngoài crate nên
+    /// không dùng được `cfg(test)`; không dùng trong code production.
+    #[doc(hidden)]
+    pub fn with_state_for_test(mut self, state: PipelineState) -> Self {
+        self.state = state;
+        let _ = self.state_tx.send(state);
+        self
     }
 
     /// Attach connection-scoped DSP processors (VAD, GTCRN denoiser, AEC) to enable
@@ -342,6 +387,9 @@ impl WebRTCActor {
             match event {
                 PipelineEvent::VadStart => {
                     self.handle_vad_start().await;
+                }
+                PipelineEvent::SpeechSustained => {
+                    self.handle_speech_sustained().await;
                 }
                 PipelineEvent::AudioChunk(chunk) => {
                     self.handle_audio_chunk(chunk).await;
@@ -387,8 +435,55 @@ impl WebRTCActor {
     }
 
     async fn handle_vad_start(&mut self) {
+        // Mốc này là lúc actor nhận sự kiện, không phải lúc VAD phát hiện:
+        // các số `*_us` không tính độ trễ hàng đợi `try_send` lẫn độ trễ VAD.
+        // Đánh đổi: đoạn nói ngắn hơn ngưỡng lúc đang nói (vd "dừng") bị bỏ.
+        let t_start = Instant::now();
+        if self.state == PipelineState::TtsSpeaking && !self.barge_in_hold.is_zero() {
+            // Đang nói: chưa huỷ, chờ đoạn nói qua ngưỡng (N24).
+            if self.pending_barge_in.is_none() {
+                info!(
+                    hold_ms = self.barge_in_hold.as_millis() as u64,
+                    "🎙️ [VAD] Speech START while TTS speaking; waiting for barge-in threshold."
+                );
+                self.pending_barge_in = Some(PendingBargeIn {
+                    started: t_start,
+                    chunks: Vec::new(),
+                });
+            }
+            return;
+        }
+        self.begin_speech(t_start).await;
+    }
+
+    /// VAD báo đoạn nói đã đủ thời lượng tiếng nói thật: coi là ngắt lời.
+    /// Không có `VadStart` đang chờ (Idle/đã huỷ) thì bỏ qua.
+    async fn handle_speech_sustained(&mut self) {
+        if let Some(pending) = self.pending_barge_in.take() {
+            self.begin_speech(pending.started).await;
+            for buffered in pending.chunks {
+                self.feed_stt_chunk(buffered);
+            }
+        }
+    }
+
+    /// Huỷ lượt cũ và vào `VadStart`. `t_start` là lúc nhận `SpeechStart`.
+    /// Log tách `threshold_wait_us` (chờ ngưỡng) và `cancel_flush_us`
+    /// (thời gian `cancel_active_operations`, gồm `OP_FLUSH`).
+    async fn begin_speech(&mut self, t_start: Instant) {
         info!("🎙️ [VAD] Speech START detected.");
+        let from_state = self.state;
+        let t_cancel = Instant::now();
+        let threshold_wait_us = t_cancel.duration_since(t_start).as_micros() as u64;
         self.cancel_active_operations().await;
+        info!(
+            threshold_wait_us,
+            cancel_flush_us = t_cancel.elapsed().as_micros() as u64,
+            speech_start_to_flush_us = t_start.elapsed().as_micros() as u64,
+            from_state = ?from_state,
+            turn_epoch = self.session_id,
+            "Barge-in flush latency"
+        );
         if let Ok(mut stt) = self.state_shared.stt.try_lock() {
             stt.reset_stream();
         }
@@ -396,10 +491,29 @@ impl WebRTCActor {
     }
 
     async fn handle_audio_chunk(&mut self, chunk: Vec<f32>) {
-        if chunk.is_empty() || self.state != PipelineState::VadStart {
+        if chunk.is_empty() {
             return;
         }
+        if let Some(mut pending) = self.pending_barge_in.take() {
+            if self.state == PipelineState::TtsSpeaking {
+                // Chưa đủ khung có tiếng: giữ chunk, chờ `SpeechSustained`.
+                pending.chunks.push(chunk);
+                self.pending_barge_in = Some(pending);
+                return;
+            }
+            // TTS đã tự hết trong lúc chờ: đây là lượt nói thật.
+            self.begin_speech(pending.started).await;
+            for buffered in pending.chunks {
+                self.feed_stt_chunk(buffered);
+            }
+        }
+        if self.state != PipelineState::VadStart {
+            return;
+        }
+        self.feed_stt_chunk(chunk);
+    }
 
+    fn feed_stt_chunk(&self, chunk: Vec<f32>) {
         let session_id = self.session_id;
         let state_shared = Arc::clone(&self.state_shared);
         let active_session_id_stt = Arc::clone(&self.active_session_id);
@@ -438,7 +552,20 @@ impl WebRTCActor {
         let turn_t0 = Instant::now();
         if audio_data.is_empty() {
             tracing::warn!("[WebRTCActor] Received empty audio_data in handle_vad_end, ignoring");
+            self.pending_barge_in = None;
             return;
+        }
+        if let Some(pending) = self.pending_barge_in.take() {
+            if self.state == PipelineState::TtsSpeaking {
+                // Đoạn nói kết thúc mà chưa đủ khung có tiếng (không có
+                // `SpeechSustained`): tiếng động ngắn, TTS chạy tiếp.
+                info!(
+                    since_start_ms = pending.started.elapsed().as_millis() as u64,
+                    hold_ms = self.barge_in_hold.as_millis() as u64,
+                    "🎙️ [VAD] Speech shorter than barge-in threshold; TTS continues."
+                );
+                return;
+            }
         }
         info!("🎙️ [VAD] Speech END detected. Processing audio...");
         let session_id = self.cancel_active_operations().await;
@@ -820,6 +947,7 @@ impl WebRTCActor {
     /// epoch sau khi huỷ (bẫy 1 VC-4: đọc epoch trước khi huỷ = lệch epoch).
     async fn cancel_active_operations(&mut self) -> u64 {
         self.speculative_prompt = None;
+        self.pending_barge_in = None;
         self.session_id += 1;
         self.active_session_id
             .store(self.session_id, std::sync::atomic::Ordering::SeqCst);

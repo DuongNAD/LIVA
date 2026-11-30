@@ -276,10 +276,25 @@ impl VoiceCoordinator {
             turn_guard.ingest(&cleaned_samples, &vad_events)
         };
 
+        // N24: đoạn nói đủ khung có tiếng. Gửi SAU khi `Started` (cùng chunk) đã
+        // thành `on_vad_start`, nên đặt trước vòng lặp sẽ sai thứ tự; actor bỏ
+        // qua nếu không có `VadStart` đang chờ.
+        let sustained = vad_events
+            .iter()
+            .any(|e| matches!(e, crate::webrtc::vad::VadEvent::SpeechSustained { .. }));
+
+        // N24: lúc Lyra đang nói và có ngưỡng ngắt lời, TTS còn phát tiếp nếu chỉ
+        // là tiếng động ngắn; giữ tham chiếu AEC tới khi `SpeechSustained` xác
+        // nhận ngắt lời thật (xoá sau vòng lặp).
+        let tts_speaking_with_hold = self.pipeline_handle.state() == PipelineState::TtsSpeaking
+            && !crate::webrtc::vad::barge_in_min_duration().is_zero();
+
         for action in actions {
             match action {
                 TurnAudioAction::Started => {
-                    self.voice_session.clear_aec_render();
+                    if !tts_speaking_with_hold {
+                        self.voice_session.clear_aec_render();
+                    }
                     let is_awake = self.wake_gate.lock().map(|g| g.is_awake()).unwrap_or(true);
                     if is_awake {
                         if let Err(e) = self.pipeline_handle.on_vad_start() {
@@ -529,6 +544,13 @@ impl VoiceCoordinator {
                     }
                 }
             }
+        }
+
+        if sustained && tts_speaking_with_hold {
+            self.voice_session.clear_aec_render();
+        }
+        if sustained && let Err(e) = self.pipeline_handle.on_speech_sustained() {
+            error!("Failed on_speech_sustained: {e}");
         }
 
         Ok(())

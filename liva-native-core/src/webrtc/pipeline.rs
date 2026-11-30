@@ -613,8 +613,8 @@ impl WebRTCActor {
             return;
         }
         info!(
-            "🔮 [SpeculativePrefill] Received early prompt (partial STT): '{}'",
-            prompt
+            chars = prompt.chars().count(),
+            "🔮 [SpeculativePrefill] Received early prompt (partial STT)"
         );
         // N25: prefill trước (không sinh). Tắt mặc định — xem `prefill_ahead`.
         let decision = super::prefill_ahead::decide(
@@ -819,7 +819,10 @@ impl WebRTCActor {
             info!("[StopCommand] Transcript matches the clause being spoken; ignoring as echo.");
             return;
         }
-        info!(transcript = %text, "🛑 [StopCommand] Short stop command while TTS speaking; interrupting.");
+        info!(
+            chars = text.chars().count(),
+            "🛑 [StopCommand] Short stop command while TTS speaking; interrupting."
+        );
         self.handle_interrupted().await;
     }
 
@@ -884,7 +887,7 @@ impl WebRTCActor {
 
         match result {
             Ok(Some(text)) if !text.trim().is_empty() => {
-                info!("🎙️ [Pipeline] Transcribed: '{}'", text);
+                info!(chars = text.chars().count(), "🎙️ [Pipeline] Transcribed");
                 self.transition_to(PipelineState::LlmGenerating);
                 self.spawn_llm_and_tts(text).await;
             }

@@ -433,7 +433,10 @@ impl VoiceCoordinator {
                                         .map(|mut g| g.try_wake(&text))
                                         .unwrap_or(false);
                                     if woken {
-                                        info!("Wake word detected (tier-2 STT): {:?}", text);
+                                        info!(
+                                            chars = text.chars().count(),
+                                            "Wake word detected (tier-2 STT)"
+                                        );
                                         if let Err(e) =
                                             self.pipeline_handle.on_vad_end(speech_audio)
                                         {
@@ -541,7 +544,10 @@ impl VoiceCoordinator {
                                 .map(|mut g| g.try_wake(&text))
                                 .unwrap_or(false);
                             if woken {
-                                info!("Wake word detected (tier-2 STT): {:?}", text);
+                                info!(
+                                    chars = text.chars().count(),
+                                    "Wake word detected (tier-2 STT)"
+                                );
                                 if let Err(e) = self.pipeline_handle.on_vad_end(speech_audio) {
                                     error!("Failed on_vad_end: {e}");
                                 }
@@ -643,7 +649,7 @@ impl VoiceCoordinator {
         if matched {
             info!("Wake word confirmed via {tier} (widget probe)");
         } else {
-            info!("Wake probe rejected — heard: {:?}", heard);
+            info!(heard_chars = heard.chars().count(), "Wake probe rejected");
         }
 
         let resp = WakeProbeResponse {

@@ -195,6 +195,7 @@ mod complexity;
 mod intent;
 mod memory_scope;
 mod pipeline;
+mod turn_record;
 
 pub use complexity::{
     COMPLEX_ABSOLUTE_THRESHOLD, ComplexityCentroids, DEFAULT_ROUTING_THRESHOLD, DoKho,

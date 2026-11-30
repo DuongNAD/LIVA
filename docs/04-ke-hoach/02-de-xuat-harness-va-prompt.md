@@ -9,11 +9,17 @@ covers:
   - liva-native-core/src/llm/prompt/compact_assembler.rs
   - liva-native-core/src/agent/graph/complexity.rs
   - liva-native-core/src/llm/tool_calling.rs
+  - liva-native-core/src/llm/engine.rs
+  - liva-native-core/src/llm/sampler.rs
+  - liva-native-core/src/agent/graph/pipeline.rs
+  - liva-native-core/src/agent/graph/memory_scope.rs
 ---
 
 # Đề xuất cho harness LLM và system prompt
 
 Tài liệu này giữ các **vấn đề đã đối chiếu kèm đề xuất sửa** và **thiết kế chưa có code** cho phần harness quanh model. Nội dung được tách nguyên văn từ mục 10–11 của [Harness LLM và system prompt](../01-kien-truc/05-harness-va-system-prompt.md) ngày 30/11/2026, vì tài liệu kiến trúc chỉ mô tả hiện trạng đã xây; phần hiện trạng (bằng chứng, nhãn) vẫn tóm tắt ở mục "Hạn chế đã biết" bên đó. Mọi chỗ ghi "harness, mục N" dưới đây là mục N của tài liệu harness.
+
+Mục 3 (thêm ngày 30/11/2026) đối chiếu harness với DeepSeek Harness và các nguyên tắc harness bền, kèm thiết kế cho từng khoảng trống.
 
 Việc nào trong đây được nhận làm thì ghi vào [lộ trình](./01-lo-trinh.md); làm xong thì sửa tài liệu harness và gỡ mục tương ứng khỏi đây.
 
@@ -141,6 +147,118 @@ Thứ tự làm, việc rủi ro thấp trước:
 3. Cho đường chat gõ chữ dùng embedder khi phân loại (mục 2.1).
 4. Dựng bộ câu có nhãn, rồi làm tầng 1 cho hai câu hỏi công cụ và ký ức.
 5. Chỉ sau đó mới thử Laya.
+
+## 3. Đối chiếu với DeepSeek Harness và các nguyên tắc harness bền (30/11/2026)
+
+Nhãn: **[THIẾU]** cho mọi thiết kế trong mục này; chưa có dòng code nào. Ghi ngày 30/11/2026, đối chiếu với code ở `0f369d95`. Hiện trạng tương ứng (có trích dẫn) nằm ở mục 10 "Hạn chế đã biết" của [tài liệu harness](../01-kien-truc/05-harness-va-system-prompt.md), các mục 5 và 8–11.
+
+### 3.1 Nguồn
+
+- **DeepSeek Harness (`dsh`)**: [github.com/deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness), giấy phép MIT, TypeScript, bản preview (README báo API còn đổi). Đọc ngày 30/11/2026 qua `gh api`, không clone, không chạy. Kho có bộ ghi chú quyết định kiến trúc trong `.agents/notes/`; chỗ nào ghi chú cũ lệch với mã nguồn thì mục này theo mã nguồn. Mọi con số của `dsh` dưới đây là mặc định trong mã nguồn của họ, không phải số đo trên máy Lyra.
+- **Nguyên tắc harness bền** do người dùng cung cấp ngày 30/11/2026: LLM là thành phần không tất định nằm trong một bộ điều phối tất định; ranh giới trạng thái, quyền, chi phí, định dạng đầu ra phải được code ở tầng harness thực thi, không trông vào việc model tự tuân thủ prompt.
+
+Bối cảnh khác nhau cần nhớ khi mượn: `dsh` là agent nhiều bước cho lập trình, gọi model qua API có prompt cache phía nhà cung cấp; Lyra là trợ lý giọng nói, một lượt sinh là chính, tối đa một lần chọn công cụ, một engine llama.cpp sau một mutex, `n_ctx` mặc định 4096, chạy CPU là trường hợp thường gặp.
+
+### 3.2 Bảng đối chiếu
+
+| Nguyên tắc | Lyra hiện có | `dsh` làm thế nào | Khoảng trống |
+|---|---|---|---|
+| Giới hạn cứng (bước, token, thời gian) | Ngân sách prompt `ContextTokenBudget` đo bằng tokenizer thật; một lần chọn công cụ mỗi lượt nên không có vòng lặp nhiều bước | Không có trần số bước (vòng lặp chạy tới khi một bước không còn lời gọi công cụ, chủ ý); timeout theo từng công cụ; kết thúc lượt mang lý do `max-tokens` | Không có trần token sinh cho văn bản (harness, hạn chế 10) → thiết kế E |
+| Ép cấu trúc đầu ra | Hợp đồng hai dòng `TOOL:`/`ARGS:` và bộ parse khoan dung `liva-native-core/src/llm/tool_calling.rs#parse_selection` | Kiểm tham số theo schema trước khi chạy công cụ, lỗi trả lại cho model như kết quả sửa được (`INVALID_ARGS`) | Không dùng grammar dù crate có (hạn chế 9) → thiết kế C |
+| Tách điều phối và worker | Không áp dụng: một lượt, một engine | Agent con có vòng đời và quyền sở hữu riêng | Không cần |
+| Nạp công cụ theo nhu cầu | Bộ chọn công cụ xếp hạng bằng embedder (`DEFAULT_TOP_K`); nhưng đường chat luôn chèn lược đồ 11 công cụ dù không chạy công cụ nào (hạn chế 2) | Lược đồ công cụ dựng cùng một lượt ghép prompt, nên lọc công cụ chỉ là sửa bản ghép đó | Bỏ lát lược đồ ở đường chat → thiết kế A |
+| Tách trạng thái khỏi lịch sử | Checkpoint hội thoại thoại; ký ức dài hạn trong SQLite | Mọi thứ model thấy đều được ghi bền; request là hàm thuần của sổ sự kiện | Không có sổ sự kiện theo lượt → thiết kế D |
+| Nén ngữ cảnh | Cắt lịch sử cũ nhất theo nhóm nguyên tử | Đo áp lực sau mỗi lần gọi; cắt bớt kết quả công cụ quá dài trước, chỉ tóm tắt khi vẫn còn quá ngưỡng; mặc định `headroomTokens` 65 536 | Mặc định của `dsh` vô nghĩa với 4096 token; với Lyra ưu tiên cắt theo cửa sổ hơn là để model tóm tắt (tốn thêm một lần sinh) |
+| Thứ tự prompt thân thiện KV-cache | Warm-up persona sau mỗi lần nạp model; engine dùng lại tiền tố token chung | Phần đầu prompt cố định; ngữ cảnh động (giờ, chính sách) thêm vào **cuối** lịch sử và chỉ khi nội dung đổi; không bao giờ viết lại token đã gửi | Ký ức đứng trước lịch sử (hạn chế 8); bộ chọn công cụ đè tiền tố (hạn chế 9) → thiết kế A và C |
+| Cô lập thực thi | JobObject cho tiến trình con, chế độ quyền CUA, công tắc ngắt Esc | Sandbox và thư mục làm việc theo phiên | Không thuộc phạm vi mục này |
+| Cổng kiểm chứng tất định | `liva-native-core/src/llm/tool_calling.rs#validate_arguments` kiểm tham số trước khi chạy | Kiểm tham số, rồi hợp đồng đầu ra chuẩn của công cụ (giá trị có kiểu, chỉ lưu bản đã render) | Đủ cho một lần gọi công cụ |
+| Phân tầng rủi ro và người duyệt | `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool` (`auto`/`ask`/`block`); nhắn tin đi qua hai pha nháp/xác nhận | Quyết định trước khi chạy: cho phép, từ chối, huỷ, hoặc hỏi; **đóng khi lỗi**: không có người trả lời, người trả lời lỗi hay lựa chọn lạ đều là từ chối; mỗi lần hỏi ghi một cặp sự kiện hỏi/quyết định | Ghi cặp hỏi/quyết định vào sổ sự kiện (thiết kế D) |
+| Huỷ lượt | Cờ huỷ toàn cục, bị xoá khi vào lượt mới (hạn chế 5) | Một tín hiệu huỷ cho mỗi lượt, tạo trước khi lượt báo "đang chạy", truyền tường minh tới mọi bước; nguyên nhân huỷ là một tập đóng; chỉ lưu `aborted` | → thiết kế B |
+| Sổ sự kiện, phục hồi khi sập | `turn_telemetry` chỉ ghi lúc lượt xong | Mọi sự kiện nằm giữa `turn/start` và `turn/end`; khi nạp lại, lượt dở được đóng bằng `interrupted` chứ không bị cắt | → thiết kế D |
+
+### 3.3 Thiết kế A — prompt giữ tiền tố KV
+
+Mục tiêu: giữa hai lượt liên tiếp của cùng một hội thoại, phần dùng lại được của KV-cache là persona **cộng toàn bộ lịch sử trước lượt mới**, thay vì chỉ persona như hiện nay mỗi khi ký ức đổi.
+
+1. **Ký ức đi vào lượt người dùng mới nhất**, không còn là tin `system` thứ hai. Nội dung lượt cuối thành một khối có thẻ bao (ví dụ `<recalled_memory>`), đặt trước câu của người dùng, giữ lời dặn hiện có của `liva-native-core/src/agent/graph/memory_scope.rs#memory_system_message` ("dùng nếu hữu ích, bỏ qua nếu không liên quan"). Vì nội dung `user` đi qua `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` khi dựng prompt, ký ức được làm sạch luôn — hiện nay thì không (harness, mục 4). Thẻ đóng của chính khối này cũng phải được vô hiệu hoá bên trong nội dung ký ức để không thoát khối được.
+2. **Chỉ lượt đang hỏi mang ký ức.** Lịch sử, checkpoint và việc lưu lượt vào bộ nhớ dùng câu gốc của người dùng, không dùng bản có khối ký ức; nếu không, lượt sau sẽ không khớp tiền tố và ký ức cũ bị lưu chồng thành ký ức mới.
+3. **Ngân sách.** Ở đường chat, ký ức hiện là P3, bị cắt trước persona nhưng sau lịch sử; khi gộp vào lượt cuối (bắt buộc) thì không cắt được nữa. Cần một trần độ dài cho khối ký ức, cắt theo ranh giới ký tự UTF-8 (tiếng Việt nhiều byte), con số chốt sau khi đo độ dài ký ức thật; ở đường thoại mọi tin `system` đã là P0 nên ngân sách không đổi.
+4. **Bỏ lát `p1_active_tool_schemas` khỏi đường chat**, vì đường này không chạy công cụ (vấn đề 2 ở mục 1); giải phóng token và bớt việc model nói như thể đã thao tác thiết bị.
+5. **Ghi số đo**: mỗi lượt log số token prompt, số token dùng lại được (`common_len` trong `generate_completion`) và danh sách `dropped_slice_ids`. Đây là số đo cần có để chứng minh lợi ích của thiết kế này, và là vấn đề 4a ở mục 1.
+
+Nghiệm thu: test dựng prompt cho lượt N và N+1 của cùng hội thoại, có ký ức khác nhau, khẳng định chuỗi đã dựng của lượt N+1 bắt đầu bằng toàn bộ phần persona + lịch sử của lượt N; test ký ức chứa thẻ đóng và dấu lượt không thoát khối; log có ba số đo trên; đo trên máy có model: số token prefill ở lượt thứ hai trước/sau.
+
+### 3.4 Thiết kế B — huỷ theo lượt và lý do kết thúc lượt
+
+Theo hướng của `dsh`: một tín hiệu huỷ cho mỗi lượt, tạo **trước khi** lượt chờ khoá engine.
+
+- Mỗi lượt lấy một số thứ tự tăng dần ngay khi nhận request (trước `blocking_lock`). Lệnh `llm:cancel` (`liva-native-core/src/commands/llm.rs#cancel`) huỷ mọi lượt có số thứ tự nhỏ hơn hoặc bằng số đã cấp gần nhất, kể cả lượt đang xếp hàng. Lượt cấp số sau lệnh huỷ không bị ảnh hưởng, nên không cần `reset_cancel()` ở `liva-native-core/src/llm/engine.rs#GeneratingGuard::enter` nữa — đó chính là chỗ làm mất lệnh huỷ đến sớm (harness, hạn chế 5).
+- Giữ chữ ký `request_cancel()` / `is_cancel_requested()` để không phải sửa mọi chỗ gọi; `is_cancel_requested()` so số của lượt đang giữ engine với mốc huỷ. `GeneratingGuard` lồng nhau (các hàm `generate_budgeted_*` gọi `generate_completion`) dùng chung số của lượt ngoài.
+- **Lý do kết thúc lượt** là một tập đóng, lấy theo `dsh`: `completed`, `aborted`, `error`, `max_tokens`, `interrupted`. Huỷ không còn là `Err` chung: telemetry ghi `aborted` và không lẫn với lỗi thật (harness, hạn chế 11).
+- **Phần đã nói khi bị ngắt lời**: `dsh` lưu phần văn bản đã giao cho người dùng thành tin trợ lý có cờ `interrupted`. Với Lyra, "đã giao" là phần đã gửi sang TTS; lưu phần đó (có cờ) giúp câu hỏi kiểu "bạn đang nói gì dở?" có ngữ cảnh. Không đưa lỗi hay vết ngăn xếp vào ngữ cảnh model.
+
+Nghiệm thu: test huỷ trong lúc lượt còn chờ khoá thì lượt đó kết thúc `aborted` ngay khi vào engine; huỷ lúc rảnh không ảnh hưởng lượt kế tiếp; test hiện có `test_llm_cancel_sets_atomic_flag` vẫn qua hoặc được viết lại theo ngữ nghĩa mới; telemetry của lượt bị ngắt lời ghi `aborted`.
+
+### 3.5 Thiết kế C — chọn công cụ bằng grammar, dùng chung tiền tố persona
+
+Chỉ ảnh hưởng đường `LIVA_TOOL_CALLING=1` (`liva-native-core/src/llm/tool_calling.rs#enabled`, mặc định tắt).
+
+1. **Grammar GBNF** ép đầu ra đúng hợp đồng hiện có: `TOOL: ` theo sau là `NONE` hoặc một trong các số **đang có trong prompt** (liệt kê tường minh, không cho số ngoài phạm vi), xuống dòng, `ARGS: ` và một object JSON. Sampler thêm `LlamaSampler::grammar` trước bước chọn token tham lam (nhiệt độ 0 như hiện nay). Grammar kết thúc thì model buộc phải dừng, nên không còn lời dẫn, khối ``` hay câu thừa; `parse_selection` vẫn giữ làm lớp phòng thủ, và `validate_arguments` vẫn bắt lỗi ngữ nghĩa (thiếu tham số bắt buộc, sai kiểu).
+2. **Prompt chọn công cụ mở đầu bằng đúng persona** (tin `system`), lời dặn chọn công cụ thành tin `user` sau đó. Khi đó lần sinh chọn công cụ và lượt chat ngay sau dùng chung tiền tố đã warm-up, thay vì đè nó (harness, hạn chế 9). Đổi lại prompt chọn công cụ dài thêm đúng bằng persona, nhưng phần đó đã nằm sẵn trong KV-cache.
+3. **Thử lại**: `dsh` lấy mẫu lại khi JSON lời gọi công cụ không hợp lệ hoặc đầu ra rỗng. Có grammar thì JSON không thể sai cú pháp; giữ tối đa một lần thử lại cho trường hợp đầu ra rỗng, không đưa lỗi vào prompt.
+4. `json_schema_to_grammar` của crate cho phép sinh grammar theo đúng schema tham số của từng công cụ. Để sau: grammar chung cho object JSON đã đủ cho bước đầu, và grammar theo từng schema làm prompt khó dùng lại hơn nếu dựng lại mỗi lượt.
+
+Nghiệm thu: unit test dựng chuỗi grammar cho 1, 3 và 11 công cụ; chạy `liva-native-core/src/bin/tool_calling_probe.rs` trên máy có model, so tỷ lệ `Unreadable` trước/sau trên cùng bộ câu; log số token dùng lại ở lượt chat ngay sau bước chọn công cụ.
+
+### 3.6 Thiết kế D — sổ sự kiện theo lượt
+
+Theo bất biến "bao lượt" của `dsh`: mọi sự kiện của một lượt nằm giữa sự kiện mở và đóng lượt.
+
+- **Bảng mới** qua khung `liva-native-core/src/db.rs#MIGRATIONS` (đã có `PRAGMA user_version`): mỗi lượt một dòng, ghi lúc **bắt đầu** (mã lượt, đường vào `chat`/`voice`/`telegram`/`openai`, thời điểm bắt đầu) và cập nhật lúc kết thúc (lý do kết thúc ở thiết kế B, số token prompt, số token dùng lại, số token sinh, lát bị cắt, phần đã nói nếu bị ngắt). Có thể gộp với `turn_telemetry` bằng cách thêm cột, nhưng `liva-native-core/src/db.rs#TurnTelemetryRecord` đang được dựng ở hơn hai mươi chỗ (kể cả test), nên bảng riêng ít đụng chạm hơn.
+- **Phục hồi khi khởi động**: lượt nào còn mở (chưa có thời điểm kết thúc) được đóng với lý do `interrupted`; không xoá, không cắt.
+- **Sự kiện duyệt**: mỗi lần `ExecPolicy` trả `ask`, hoặc nhắn tin chờ xác nhận, ghi một cặp hỏi/quyết định gắn với mã lượt; không đưa vào ngữ cảnh model.
+- Không cần JSONL + zstd như `dsh`: SQLite đã cho ghi nguyên tử qua `DbActor`. Lấy ý tưởng, không lấy định dạng.
+- Mọi ghi đi qua actor ghi hiện có, không chặn đường sinh.
+
+Nghiệm thu: test migration trên DB cũ và DB mới; test mở lượt, "sập" (không đóng), khởi động lại thì lượt thành `interrupted`; lệnh đọc telemetry hiện có không đổi kết quả.
+
+### 3.7 Thiết kế E — trần token sinh và dịch ngữ cảnh
+
+Thêm, ngoài bốn nhóm trên, theo nguyên tắc "giới hạn cứng".
+
+- **Trần mặc định** cho mỗi lần sinh văn bản: phần ngữ cảnh còn lại, `n_ctx − số token prompt − 1`. Con số này suy ra từ chính lượt đó, không phải số đặt tay: sinh tới đó thì dừng với lý do `max_tokens`, không bao giờ chạm `prune_kv_cache`. Cho phép hạ thấp bằng một biến môi trường (tên chốt khi làm) cho các đường cần câu ngắn như thoại.
+- **Không dịch ngữ cảnh vào giữa persona, và không dịch với model không cho dời.** Với trần ở trên, `prune_kv_cache` không còn chạy tới trên đường mặc định. Nếu vẫn giữ nó cho đường nào cần sinh dài, (a) chỉ bật khi `LlamaModel::rope_type()` của crate trả kiểu dời được (kiểu `IMROPE` của Qwen3-VL trả `None`; dời ở đó làm llama.cpp `abort`, harness hạn chế 10), và (b) vị trí giữ lại tính từ độ dài tiền tố đã warm-up (persona), không phải `min(n_ctx/8, 512)`.
+- **Đọc `max_tokens` của request** ở API tương thích OpenAI (hiện bị bỏ qua) và lấy giá trị nhỏ hơn giữa nó và trần ở trên.
+- **Ngân sách thời gian** cho mỗi lần sinh (tuỳ chọn, mặc định tắt) cho đường Telegram và API OpenAI, nơi không có người bấm dừng.
+
+Nghiệm thu: test vòng sinh dừng ở trần và trả `max_tokens`; test vị trí cắt của `prune_kv_cache` không rơi vào tiền tố persona; trên máy có Qwen3-VL, một yêu cầu trả lời dài (vượt quá phần ngữ cảnh còn lại) kết thúc `max_tokens` thay vì làm lõi chết.
+
+### 3.8 Kỹ thuật khác (nghiên cứu thêm)
+
+Đọc mã nguồn crate `llama-cpp-2` 0.1.156 và `llama-cpp-sys-2` 0.1.156 (bản trong `Cargo.lock`) ngày 30/11/2026, đối chiếu với code ở `0f369d95`. Chưa đo cái nào; mọi lợi ích ghi "ước tính" là suy từ con số 101–149 s cho lượt nguội trong comment của `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix`.
+
+| # | Kỹ thuật | API của crate | Lyra đã có chưa | Lợi ích, rủi ro |
+|---|---|---|---|---|
+| 1 | **Tráo model có đường lui, warm-up sau khi tráo** | Không cần API mới | Chưa: harness hạn chế 12 | Nạp expert lỗi thì nạp lại router thay vì để engine trống; warm-up persona sau mỗi lần tráo (hoặc giữ trạng thái KV của router trong RAM bằng `state_seq_get`/`state_seq_set` trong lúc expert chạy). Rủi ro thấp |
+| 2 | **Lưu KV persona ra đĩa**, nạp lại lúc khởi động và sau khi tráo | `state_seq_save_file(path, seq_id, tokens)` và `state_seq_load_file(path, seq_id, max_tokens)`; bản cả context `state_save_file`/`state_load_file` | Chưa: warm-up chạy lại sau mỗi lần nạp model | Lượt nguội thành một lần đọc file, mỗi cặp model + persona một lần (ước tính). Rủi ro: file KV lạ hoặc cũ cho câu trả lời sai mà không báo; llama.cpp chỉ kiểm magic, phiên bản và số token, không kiểm model nào đã ghi. Khoá file theo định danh model, mã token của persona, kiểu KV (`Q8_0`) và phiên bản crate; chỉ dùng khi dãy token trả về trùng khớp đúng tiền tố vừa token hoá, không thì warm-up như thường |
+| 3 | **Cắt lịch sử theo bậc** (có trễ) | Không cần API | Chưa: harness hạn chế 14 | Khi phải cắt thì cắt xuống một mốc thấp (ví dụ một tỷ lệ của trần prompt, chốt khi đo), rồi để lịch sử mọc lại tới trần mà không cắt; giữa hai lần cắt, tiền tố đứng yên và được dùng lại. Rủi ro: mất ngữ cảnh sớm hơn |
+| 4 | **Số đo prefill thật** cho từng lượt | `LlamaContext::timings()` / `reset_timings()` cho số token đã prefill và thời gian prefill | Chưa: chỉ có bản giả lập trong `liva-native-core/src/bin/ttft_bench.rs` | Là phép nghiệm thu cho thiết kế A, C và kỹ thuật 1–3, 5. Rủi ro không đáng kể |
+| 5 | **Prefill theo khúc** để huỷ được giữa chừng | `LlamaContext::n_ubatch()` và `decode` | Chưa: harness hạn chế 13 | Decode từng khúc `n_ubatch`, chỉ lấy logits ở token cuối, kiểm cờ huỷ (thiết kế B) và ngân sách thời gian (thiết kế E) giữa các khúc; bị huỷ thì giữ phần đã decode làm tiền tố cho lượt sau. Rủi ro thấp: llama.cpp vốn đã chia khúc bên trong |
+| 6 | **Lời gọi phụ không đè KV của lượt chính** | Cách rẻ: lời gọi phụ mở đầu bằng đúng persona (thiết kế C). Cách đầy đủ: chuỗi riêng với `with_n_seq_max` + `with_kv_unified(true)`, chép tiền tố bằng `copy_kv_cache_seq`, dọn bằng `clear_kv_cache_seq` | Chưa: bộ chọn công cụ, `liva-native-core/src/evolution/mod.rs` và đường thị giác đều sinh trên cùng chuỗi với prompt không có persona | Tránh prefill lại persona sau mỗi lời gọi phụ (ước tính tới cả lượt nguội trên CPU). Rủi ro trung bình: mỗi chuỗi cần `last_tokens` riêng; không bật KV hợp nhất thì llama.cpp chia `n_ctx` cho các chuỗi |
+| 7 | Dời KV để bỏ lượt cũ mà không prefill lại | `kv_cache_seq_rm`, `kv_cache_seq_add` | Chỉ có bản trong `prune_kv_cache` (đang lỗi, harness hạn chế 10) | Không làm được với Qwen3-VL; với Gemma chỉ khi giữ mặc định `swa_full`; dời khoá K đã lượng tử hoá `Q8_0` không khớp từng bit. Để sau kỹ thuật 3, nếu còn cần |
+| 8 | Phạt lặp (`penalties`, DRY) | `LlamaSampler::penalties`, `LlamaSampler::dry` | Chưa: `liva-native-core/src/llm/sampler.rs#create_sampler` | Có thể phạt nhầm token tiếng Việt lặp hợp lệ; chỉ bật sau khi chạy bộ đánh giá tiếng Việt trong `liva-native-core/src/eval/` |
+| 9 | Chỉnh `n_ubatch` | `with_n_ubatch` | Chưa đặt, dùng mặc định của llama.cpp; `n_batch` đã đặt bằng `n_ctx` | Chưa biết; đo bằng `ttft_bench` trước khi đổi |
+
+Đã có hoặc không đáng làm lúc này: flash attention đã tự bật vì KV cache lượng tử hoá; KV cache đã là `Q8_0`, xuống mức thấp hơn là đổi chất lượng lấy RAM; giải mã suy đoán (speculative) trong crate chỉ có dạng MTP, cần bật feature `common` (Lyra tắt), cần model có đầu MTP hoặc model nháp phù hợp, và giải mã không phải nút thắt của Lyra — prefill mới là.
+
+### 3.9 Thứ tự làm đề xuất
+
+1. Thiết kế E trước: nó chặn một đường làm lõi chết với Qwen3-VL, và rủi ro thấp.
+2. Số đo (A.5 và mục 3.8, kỹ thuật 4): không có số token prefill thật thì không chứng minh được lợi ích của các bước sau.
+3. Thiết kế A (đường thoại là đường chính), rồi sửa tráo model hỏng (mục 3.8, kỹ thuật 1).
+4. Thiết kế B, rồi D (D dùng lý do kết thúc lượt của B).
+5. Lưu KV persona ra đĩa và cắt lịch sử theo bậc (mục 3.8, kỹ thuật 2 và 3).
+6. Thiết kế C khi có kế hoạch bật `LIVA_TOOL_CALLING` mặc định.
 
 ## Liên quan
 

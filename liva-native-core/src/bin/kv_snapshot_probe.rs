@@ -122,6 +122,12 @@ fn stats_json(s: Stats) -> serde_json::Value {
     serde_json::json!({ "min_ms": s.min, "p50_ms": s.p50, "max_ms": s.max })
 }
 
+/// Dấu mốc ra stderr trước/sau mỗi bước: nếu tiến trình chết (SIGSEGV trong
+/// llama.cpp không có backtrace), dòng cuối cùng cho biết chết ở bước nào.
+fn moc(buoc: &str, pha: &str) {
+    eprintln!("[probe] {buoc} {pha}");
+}
+
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
@@ -143,7 +149,10 @@ fn sinh_mot_buoc(ctx: &mut LlamaContext, n: usize, duoi: &[LlamaToken]) -> Resul
     }
     ctx.decode(&mut batch)
         .map_err(|e| format!("decode đuôi kiểm: {e:?}"))?;
-    let logits = ctx.get_logits().to_vec();
+    // Như vòng sinh của lõi: đọc logits theo chỉ số của token cuối trong batch
+    // (`get_logits_ith`, có assert chỉ số đã khởi tạo) thay vì `get_logits()`
+    // đọc con trỏ thô của llama.cpp.
+    let logits = ctx.get_logits_ith(duoi.len() as i32 - 1).to_vec();
     let top1 = logits
         .iter()
         .enumerate()
@@ -177,6 +186,7 @@ fn so_sanh(nhan: &str, tham_chieu: &Buoc, thu: &Buoc) -> serde_json::Value {
 }
 
 fn chay(args: &Args) -> Result<serde_json::Value, String> {
+    moc("load", "begin");
     let mut mgr = LlamaRouterManager::new(args.n_ctx, 0)?;
     let ngl = args
         .n_gpu_layers
@@ -195,6 +205,7 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
         SwapOutcome::RolledBack(l) => return Err(format!("nạp model lỗi: {l}")),
     }
     let engine = mgr.engine.as_mut().ok_or("không có engine sau khi nạp")?;
+    moc("load", "end");
 
     let tokens = persona_prefix_tokens(&engine.model, PERSONA_LIVA)?;
     let n = tokens.len();
@@ -217,21 +228,29 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
     };
 
     // Khởi động nguội một lần (không tính): lần decode đầu thường chậm do cấp phát.
+    moc("warmup#cold", "begin");
     warm(&mut engine.context)?;
+    moc("warmup#cold", "end");
 
     // (a) warm-up lại.
     let mut mau_a = Vec::new();
-    for _ in 0..args.repeat {
+    for i in 0..args.repeat {
+        let nhan = format!("warmup#{i}");
+        moc(&nhan, "begin");
         let t = Instant::now();
         warm(&mut engine.context)?;
         mau_a.push(ms_since(t));
+        moc(&nhan, "end");
     }
+    moc("reference", "begin");
     let tham_chieu = sinh_mot_buoc(&mut engine.context, n, &duoi)?;
+    moc("reference", "end");
 
     // (b) chụp RAM.
     let (mut get_ms, mut set_ms, mut tong_ms) = (Vec::new(), Vec::new(), Vec::new());
     let mut bytes_ram = 0usize;
     for _ in 0..args.repeat {
+        moc("seq_get", "begin");
         let t0 = Instant::now();
         let snap = engine
             .context
@@ -239,22 +258,29 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
             .map_err(|e| format!("state_seq_get: {e:?}"))?;
         let g = ms_since(t0);
         bytes_ram = snap.byte_len();
+        moc("seq_get", "end");
+        moc("clear", "begin");
         engine.context.clear_kv_cache();
+        moc("clear", "end");
+        moc("seq_set", "begin");
         let t1 = Instant::now();
         engine
             .context
             .state_seq_set(&snap, 0)
             .map_err(|e| format!("state_seq_set: {e:?}"))?;
         let s = ms_since(t1);
+        moc("seq_set", "end");
         get_ms.push(g);
         set_ms.push(s);
         tong_ms.push(g + s);
     }
+    moc("check", "begin");
     let kiem_ram = so_sanh(
         "RAM",
         &tham_chieu,
         &sinh_mot_buoc(&mut engine.context, n, &duoi)?,
     );
+    moc("check", "end");
 
     // (c) file (hàm N16: state_seq_save_file / state_seq_load_file), trong thư mục tạm.
     let dir = std::env::temp_dir().join(format!("liva_kv_snapshot_probe_{}", std::process::id()));
@@ -265,6 +291,7 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
     let mut bytes_file = 0usize;
     let ket_qua_file = (|| -> Result<serde_json::Value, String> {
         for _ in 0..args.repeat {
+            moc("file_save", "begin");
             let t0 = Instant::now();
             bytes_file = engine
                 .context
@@ -272,13 +299,18 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
                 .map_err(|e| format!("state_seq_save_file: {e}"))?;
             std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
             let sv = ms_since(t0);
+            moc("file_save", "end");
+            moc("clear", "begin");
             engine.context.clear_kv_cache();
+            moc("clear", "end");
+            moc("file_load", "begin");
             let t1 = Instant::now();
             let (doc, _) = engine
                 .context
                 .state_seq_load_file(&path, 0, n)
                 .map_err(|e| format!("state_seq_load_file: {e}"))?;
             let ld = ms_since(t1);
+            moc("file_load", "end");
             if doc != tokens {
                 return Err("dãy token trong file không trùng tiền tố persona".to_string());
             }
@@ -286,11 +318,14 @@ fn chay(args: &Args) -> Result<serde_json::Value, String> {
             load_ms.push(ld);
             file_tong_ms.push(sv + ld);
         }
-        Ok(so_sanh(
+        moc("check_file", "begin");
+        let kq = so_sanh(
             "file",
             &tham_chieu,
             &sinh_mot_buoc(&mut engine.context, n, &duoi)?,
-        ))
+        );
+        moc("check_file", "end");
+        Ok(kq)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     let kiem_file = ket_qua_file?;

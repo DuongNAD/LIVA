@@ -40,8 +40,22 @@ pub struct TurnClose {
     /// Câu trả lời dở, lưu NGUYÊN VĂN (plaintext). Khi nối dây phải cắt độ dài
     /// hoặc mã hoá trước khi ghi.
     pub partial_reply: Option<String>,
+    /// Nhãn ngắn, ổn định. Với `outcome = 'error'` là nhãn lỗi; với
+    /// `outcome = 'aborted'` là lý do huỷ thuộc [`ABORT_ERR_KINDS`] (hoặc `None`
+    /// khi nơi gọi chưa biết lý do, ví dụ guard bị drop). Vì vậy `err_kind` khác
+    /// rỗng KHÔNG còn đồng nghĩa với lỗi: truy vấn "lượt lỗi" phải lọc theo
+    /// `outcome`, không theo `err_kind IS NOT NULL`.
     pub err_kind: Option<String>,
 }
+
+/// Tập đóng các lý do huỷ ghi vào `err_kind` của lượt `aborted`:
+/// đổi phiên, người dùng/ngắt lời bằng giọng (`request_cancel`), và bị huỷ
+/// trước khi bắt đầu sinh.
+pub const ABORT_ERR_KINDS: [&str; 3] = [
+    "session_cancelled",
+    "user_cancelled",
+    "cancelled_before_generation",
+];
 
 /// Mở một lượt mới (`ended_at` NULL).
 ///

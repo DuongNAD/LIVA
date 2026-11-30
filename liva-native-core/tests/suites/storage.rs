@@ -48,3 +48,5 @@ pub mod storage_wal_pool_integration_tests;
 pub mod subject_retention;
 #[path = "../turn_events_tests.rs"]
 pub mod turn_events_tests;
+#[path = "../turn_record_labels_tests.rs"]
+pub mod turn_record_labels_tests;

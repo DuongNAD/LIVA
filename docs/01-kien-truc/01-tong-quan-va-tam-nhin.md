@@ -62,7 +62,7 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 | `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-121`) |
 | `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:122`) |
 | `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:123-124`) |
-| `openblas` | **Feature rỗng**, không phải backend: `openblas = []` (`liva-native-core/Cargo.toml:125`), không bật gì của `llama-cpp-2` và grep `openblas` trong `liva-native-core/src`: 0 kết quả (30/11/2026); `--features openblas` cho ra đúng bản CPU mặc định. Việc gỡ hoặc ghi chú feature này là R2-2 ở [nghiên cứu prefill CPU](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md) |
+| `openblas` | **Đã gỡ ở N30** (R2-2 ở [nghiên cứu prefill CPU](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md)): trước đó chỉ là feature rỗng `openblas = []`, không bật gì của `llama-cpp-2` và không phải backend; `--features openblas` từng cho ra đúng bản CPU mặc định. Giờ `Cargo.toml` không còn khai báo feature này |
 
 ## 5. Ranh giới an toàn như đang có
 

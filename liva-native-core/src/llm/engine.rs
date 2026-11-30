@@ -193,6 +193,60 @@ pub struct CompletionOutput {
     pub stop_reason: StopReason,
 }
 
+/// Tham số nạp model dùng cho tráo/đường lui.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwapLoadParams {
+    n_ctx: usize,
+    n_gpu_layers: u32,
+    vocab_only: bool,
+}
+
+/// Thời gian không thử tráo tự động lại sau khi tráo lỗi (đã lui về model cũ).
+const SWAP_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Kết quả quyết định tráo (trường hợp cả hai lỗi là `Err`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwapOutcome {
+    /// Model đích đã nạp vào `slot`.
+    Target,
+    /// Đích lỗi (kèm lý do); model cũ đã nạp lại vào `slot`.
+    RolledBack(String),
+}
+
+/// Logic quyết định tráo có đường lui, tách khỏi llama để test không cần GGUF.
+/// Model cũ phải đã được giải phóng trước khi gọi (không giữ hai model cùng lúc).
+/// Nạp đích; lỗi thì nạp lại `prev`; cả hai lỗi ⇒ `slot` rỗng và `Err` nêu cả hai lý do.
+fn swap_with_fallback<E>(
+    slot: &mut Option<E>,
+    target_path: &Path,
+    target_params: &SwapLoadParams,
+    prev: Option<(&Path, &SwapLoadParams)>,
+    mut load: impl FnMut(&Path, &SwapLoadParams) -> Result<E, String>,
+) -> Result<SwapOutcome, String> {
+    *slot = None;
+    let target_err = match load(target_path, target_params) {
+        Ok(e) => {
+            *slot = Some(e);
+            return Ok(SwapOutcome::Target);
+        }
+        Err(e) => e,
+    };
+    let Some((prev_path, prev_params)) = prev else {
+        return Err(format!(
+            "Nạp model đích {target_path:?} thất bại: {target_err}; không có model cũ để khôi phục"
+        ));
+    };
+    match load(prev_path, prev_params) {
+        Ok(e) => {
+            *slot = Some(e);
+            Ok(SwapOutcome::RolledBack(target_err))
+        }
+        Err(prev_err) => Err(format!(
+            "Nạp model đích {target_path:?} thất bại: {target_err}; nạp lại model cũ {prev_path:?} cũng thất bại: {prev_err}"
+        )),
+    }
+}
+
 pub struct LlamaRouterManager {
     pub engine: Option<LlamaEngine>,
     pub n_ctx: usize,
@@ -204,6 +258,8 @@ pub struct LlamaRouterManager {
     /// `MtmdContext` is built lazily from it on the first vision request.
     pub mmproj_path: Option<PathBuf>,
     pub governor: super::expert_governor::ExpertSwapGovernor,
+    /// Không thử tráo tự động trước mốc này (đặt sau khi tráo lỗi và đã lui).
+    pub swap_backoff_until: Option<std::time::Instant>,
     /// N14: Có thể dời KV cache không? `true` chỉ khi `rope_type()` là `Norm`
     /// hoặc `NeoX`. Với `IMROPE` (Qwen3-VL), `kv_cache_seq_add` gây
     /// `GGML_ABORT` nên cờ này là `false`.
@@ -487,6 +543,7 @@ impl LlamaRouterManager {
             vocab_only: false,
             mmproj_path: None,
             governor: super::expert_governor::ExpertSwapGovernor::default(),
+            swap_backoff_until: None,
             can_shift_kv: false,
             warm_up_token_count: 0,
             request_max_tokens: None,
@@ -634,26 +691,94 @@ impl LlamaRouterManager {
     }
 
     /// Tráo đổi model một cách đồng bộ trên luồng hiện tại (dùng trong spawn_blocking hoặc khi đã giữ lock).
+    ///
+    /// Có đường lui: nạp model đích lỗi thì nạp lại model đang dùng (đường dẫn và tham số
+    /// cũ). Đích lỗi mà lui được ⇒ `Ok(SwapOutcome::RolledBack(lý do))` (engine là model cũ);
+    /// chỉ khi cả hai đều lỗi mới `Err` và engine trống.
     pub fn swap_model_blocking(
         &mut self,
         new_model_path: &Path,
         n_ctx: Option<usize>,
         n_gpu_layers: Option<u32>,
         vocab_only: Option<bool>,
-    ) -> Result<(), String> {
-        // 1. Release active model/context to drop VRAM instantly
-        if self.engine.is_some() {
-            self.engine = None;
-            self.last_tokens.clear();
-        }
-
-        // 2. Yield briefly without artificial sleep penalty
+    ) -> Result<SwapOutcome, String> {
+        let target = SwapLoadParams {
+            n_ctx: n_ctx.unwrap_or(self.n_ctx),
+            n_gpu_layers: n_gpu_layers.unwrap_or(self.n_gpu_layers),
+            vocab_only: vocab_only.unwrap_or(false),
+        };
+        let prev = self.engine.is_some().then(|| {
+            (
+                self.current_model_path.clone(),
+                SwapLoadParams {
+                    n_ctx: self.n_ctx,
+                    n_gpu_layers: self.n_gpu_layers,
+                    vocab_only: self.vocab_only,
+                },
+            )
+        });
+        self.last_tokens.clear();
+        // Giải phóng VRAM của model cũ trước khi nạp (không giữ hai model cùng lúc).
+        self.engine = None;
         std::thread::yield_now();
 
-        // 3. Load parameters (enforce use_mmap=true, use_mlock=false)
-        let target_n_gpu_layers = n_gpu_layers.unwrap_or(self.n_gpu_layers);
-        let target_n_ctx = n_ctx.unwrap_or(self.n_ctx);
-        let target_vocab_only = vocab_only.unwrap_or(false);
+        let mut slot: Option<(LlamaEngine, bool)> = None;
+        let outcome = swap_with_fallback(
+            &mut slot,
+            new_model_path,
+            &target,
+            prev.as_ref().map(|(p, q)| (p.as_path(), q)),
+            Self::load_engine_blocking,
+        );
+        match outcome {
+            Ok(SwapOutcome::Target) => {
+                let (engine, can_shift) = slot.take().ok_or_else(|| {
+                    tracing::error!("swap: slot trống sau khi nạp đích; engine bị bỏ trống");
+                    "swap: slot trống".to_string()
+                })?;
+                self.engine = Some(engine);
+                self.n_ctx = target.n_ctx;
+                self.n_gpu_layers = target.n_gpu_layers;
+                self.current_model_path = new_model_path.to_path_buf();
+                self.vocab_only = target.vocab_only;
+                self.can_shift_kv = can_shift;
+                self.warm_up_token_count = 0;
+                update_active_metadata(
+                    &new_model_path.to_string_lossy(),
+                    true,
+                    target.n_ctx,
+                    target.n_gpu_layers,
+                );
+                Ok(SwapOutcome::Target)
+            }
+            Ok(SwapOutcome::RolledBack(target_err)) => {
+                let (engine, can_shift) = slot.take().ok_or_else(|| {
+                    tracing::error!("swap: slot trống sau khi lui; engine bị bỏ trống");
+                    "swap: slot trống".to_string()
+                })?;
+                self.engine = Some(engine);
+                self.can_shift_kv = can_shift;
+                self.warm_up_token_count = 0;
+                update_active_metadata(
+                    &self.current_model_path.to_string_lossy(),
+                    true,
+                    self.n_ctx,
+                    self.n_gpu_layers,
+                );
+                Ok(SwapOutcome::RolledBack(target_err))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Nạp trọng số + context cho một model (không đụng trạng thái manager).
+    fn load_engine_blocking(
+        new_model_path: &Path,
+        params: &SwapLoadParams,
+    ) -> Result<(LlamaEngine, bool), String> {
+        let target_n_gpu_layers = params.n_gpu_layers;
+        let target_n_ctx = params.n_ctx;
+        let target_vocab_only = params.vocab_only;
 
         // 4. Load weights and setup context
         let new_model_path_buf = new_model_path.to_path_buf();
@@ -719,25 +844,14 @@ impl LlamaRouterManager {
             }
         );
 
-        self.engine = Some(LlamaEngine {
-            context: context_static,
-            mtmd: None,
-            model,
-        });
-        self.n_ctx = target_n_ctx;
-        self.n_gpu_layers = target_n_gpu_layers;
-        self.current_model_path = new_model_path.to_path_buf();
-        self.vocab_only = target_vocab_only;
-        self.can_shift_kv = can_shift;
-        self.warm_up_token_count = 0;
-        update_active_metadata(
-            &new_model_path.to_string_lossy(),
-            true,
-            target_n_ctx,
-            target_n_gpu_layers,
-        );
-
-        Ok(())
+        Ok((
+            LlamaEngine {
+                context: context_static,
+                mtmd: None,
+                model,
+            },
+            can_shift,
+        ))
     }
 
     /// Tự động đánh giá và tráo đổi Router <-> Expert model một cách đồng bộ trong ngữ cảnh đã giữ lock.
@@ -748,7 +862,16 @@ impl LlamaRouterManager {
         let expert_path_opt = crate::paths::configured_expert_model_path();
         let co_expert = expert_path_opt.as_ref().is_some_and(|p| p.exists());
 
-        let decision = self.governor.evaluate_swap(do_kho, co_expert);
+        let mut decision = self.governor.evaluate_swap(do_kho, co_expert);
+        if !matches!(decision, super::expert_governor::SwapDecision::Stay(_)) {
+            if let Some(until) = self.swap_backoff_until {
+                if std::time::Instant::now() < until {
+                    // Vừa tráo lỗi: giữ model hiện có, không lặp chu trình gỡ/nạp.
+                    decision =
+                        super::expert_governor::SwapDecision::Stay(self.governor.current_role);
+                }
+            }
+        }
         match decision {
             super::expert_governor::SwapDecision::Stay(role) => {
                 self.governor.record_used(role);
@@ -761,10 +884,8 @@ impl LlamaRouterManager {
                     "[AutoSwap U14] Độ khó={do_kho:?} -> Tự động chuyển sang Expert Model: {:?}",
                     expert_path
                 );
-                self.swap_model_blocking(&expert_path, None, None, None)?;
-                self.governor
-                    .record_used(super::expert_governor::ModelRole::Expert);
-                Ok(self.current_model_path.clone())
+                let outcome = self.swap_model_blocking(&expert_path, None, None, None)?;
+                self.finish_auto_swap(outcome, super::expert_governor::ModelRole::Expert)
             }
             super::expert_governor::SwapDecision::SwapToRouter => {
                 let router_path = crate::paths::configured_router_model_path()
@@ -773,10 +894,33 @@ impl LlamaRouterManager {
                     "[AutoSwap U14] Cooldown TTL đã hết -> Tự động hoàn trả tài nguyên về Router Model: {:?}",
                     router_path
                 );
-                self.swap_model_blocking(&router_path, None, None, None)?;
-                self.governor
-                    .record_used(super::expert_governor::ModelRole::Router);
+                let outcome = self.swap_model_blocking(&router_path, None, None, None)?;
+                self.finish_auto_swap(outcome, super::expert_governor::ModelRole::Router)
+            }
+        }
+    }
+
+    /// Cập nhật governor sau tráo: thành công ⇒ role đích; đã lui ⇒ giữ role khớp model thật,
+    /// đặt backoff và trả `Err` (lý do) để người gọi ghi log; engine vẫn có model cũ.
+    fn finish_auto_swap(
+        &mut self,
+        outcome: SwapOutcome,
+        target_role: super::expert_governor::ModelRole,
+    ) -> Result<PathBuf, String> {
+        match outcome {
+            SwapOutcome::Target => {
+                self.swap_backoff_until = None;
+                self.governor.record_used(target_role);
                 Ok(self.current_model_path.clone())
+            }
+            SwapOutcome::RolledBack(reason) => {
+                self.swap_backoff_until = Some(std::time::Instant::now() + SWAP_FAILURE_BACKOFF);
+                let actual = self.governor.current_role;
+                self.governor.record_used(actual);
+                Err(format!(
+                    "Nạp model đích thất bại, đã khôi phục model cũ {:?}: {reason}",
+                    self.current_model_path
+                ))
             }
         }
     }
@@ -1838,6 +1982,109 @@ impl LlamaRouterManager {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn fake_params() -> SwapLoadParams {
+        params(128)
+    }
+
+    fn params(n_ctx: usize) -> SwapLoadParams {
+        SwapLoadParams {
+            n_ctx,
+            n_gpu_layers: 0,
+            vocab_only: false,
+        }
+    }
+
+    fn fake_load(p: &Path, _: &SwapLoadParams) -> Result<String, String> {
+        let name = p.to_string_lossy().to_string();
+        if name.starts_with("bad") {
+            Err(format!("lỗi nạp {name}"))
+        } else {
+            Ok(name)
+        }
+    }
+
+    #[test]
+    fn swap_fallback_target_fails_old_reloads() {
+        let mut slot: Option<String> = None;
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        let r = swap_with_fallback(
+            &mut slot,
+            Path::new("bad-expert"),
+            &params(4096),
+            Some((Path::new("router"), &params(128))),
+            |p, q| {
+                calls.push((p.to_string_lossy().to_string(), q.n_ctx));
+                fake_load(p, q)
+            },
+        );
+        assert!(matches!(r, Ok(SwapOutcome::RolledBack(ref e)) if e.contains("bad-expert")));
+        assert_eq!(slot.as_deref(), Some("router"));
+        // Model cũ phải được nạp lại với đúng tham số cũ (n_ctx=128), không phải của đích.
+        assert_eq!(
+            calls,
+            vec![
+                ("bad-expert".to_string(), 4096),
+                ("router".to_string(), 128)
+            ]
+        );
+    }
+
+    #[test]
+    fn swap_fallback_no_previous_model() {
+        let mut slot: Option<String> = None;
+        let params = fake_params();
+        let r = swap_with_fallback(&mut slot, Path::new("bad-expert"), &params, None, fake_load);
+        let err = r.unwrap_err();
+        assert!(err.contains("lỗi nạp bad-expert") && err.contains("không có model cũ"));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn finish_auto_swap_rolled_back_sets_backoff_and_keeps_role() {
+        use crate::llm::expert_governor::ModelRole;
+        let mut m = LlamaRouterManager::new(128, 0).expect("manager");
+        assert!(m.swap_backoff_until.is_none());
+        let r = m.finish_auto_swap(SwapOutcome::RolledBack("x".into()), ModelRole::Expert);
+        assert!(r.unwrap_err().contains('x'));
+        assert_eq!(m.governor.current_role, ModelRole::Router);
+        assert!(m.swap_backoff_until.is_some());
+        let r = m.finish_auto_swap(SwapOutcome::Target, ModelRole::Expert);
+        assert!(r.is_ok());
+        assert_eq!(m.governor.current_role, ModelRole::Expert);
+        assert!(m.swap_backoff_until.is_none());
+    }
+
+    #[test]
+    fn swap_fallback_both_fail() {
+        let mut slot: Option<String> = Some("stale".into());
+        let params = fake_params();
+        let r = swap_with_fallback(
+            &mut slot,
+            Path::new("bad-expert"),
+            &params,
+            Some((Path::new("bad-router"), &params)),
+            fake_load,
+        );
+        let err = r.unwrap_err();
+        assert!(err.contains("lỗi nạp bad-expert") && err.contains("lỗi nạp bad-router"));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn swap_fallback_target_ok() {
+        let mut slot: Option<String> = None;
+        let params = fake_params();
+        let r = swap_with_fallback(
+            &mut slot,
+            Path::new("expert"),
+            &params,
+            Some((Path::new("router"), &params)),
+            fake_load,
+        );
+        assert_eq!(r, Ok(SwapOutcome::Target));
+        assert_eq!(slot.as_deref(), Some("expert"));
+    }
 
     #[tokio::test]
     async fn test_llama_router_manager_swap_and_tokenize() {

@@ -514,7 +514,11 @@ pub fn build_pipeline_graph(
                         let mut llm = router.blocking_lock();
                         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
                         // Thực hiện NGAY trong khi đang giữ lock, loại bỏ hoàn toàn race condition check-then-act.
-                        let _ = llm.maybe_auto_swap_blocking(do_kho);
+                        if let Err(e) = llm.maybe_auto_swap_blocking(do_kho) {
+                            tracing::warn!(
+                                "[AutoSwap] Tráo model thất bại, dùng model hiện có nếu còn: {e}"
+                            );
+                        }
                         let _ = model_tx.send(llm.current_model_path.to_string_lossy().to_string());
                         if as_gen.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                             return Err("LLM cancelled post-lock".to_string());

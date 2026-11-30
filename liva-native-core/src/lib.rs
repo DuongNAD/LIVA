@@ -780,7 +780,9 @@ pub async fn handle_chat_completion_scoped(
         let mut llm_manager = router.blocking_lock();
         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
         // Thực hiện NGAY trong khi đang giữ lock, loại bỏ hoàn toàn race condition check-then-act.
-        let _ = llm_manager.maybe_auto_swap_blocking(do_kho);
+        if let Err(e) = llm_manager.maybe_auto_swap_blocking(do_kho) {
+            tracing::warn!("[AutoSwap] Tráo model thất bại, dùng model hiện có nếu còn: {e}");
+        }
         let _ = model_tx.send(llm_manager.current_model_path.to_string_lossy().to_string());
         let result = if stream {
             let tx_inner =

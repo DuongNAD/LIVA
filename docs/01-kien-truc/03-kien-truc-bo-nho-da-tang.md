@@ -1,7 +1,7 @@
 ---
 title: "Bộ nhớ đa tầng và truy xuất kết hợp"
 updated: 2026-11-30
-commit: ada0cf7b
+commit: f10f1ab2
 status: living
 covers:
   - crates/liva-storage/src/lib.rs
@@ -116,7 +116,7 @@ Kho bí mật của vỏ desktop (khoá API…) là Stronghold, khoá dẫn xu�
 - Thiếu model embedding thì L2, L3 trên đường trả lời và việc lưu lượt hội thoại đều tắt mà không báo lỗi cho người dùng (chỉ có log `WARN` lúc khởi động).
 - Mã hoá chỉ phủ `facts.value` và nội dung lượt hội thoại; các loại ký ức khác lưu dạng rõ và được đánh chỉ mục FTS.
 - Hàm suy giảm `compute_ebbinghaus_decay` và bản RRF có suy giảm trong `fts_vietnamese.rs` chỉ có test gọi; suy giảm thật trên đường trả lời nằm trong `search_similar_vectors` (mục 7).
-- Khối đồ thị L3 nằm **sau** các đoạn ký ức tìm được và cùng chịu trần `liva-native-core/src/llm/prompt/chat_prompt.rs#MAX_RECALLED_MEMORY_CHARS` = 1 500 ký tự, vốn cắt từ đuôi (`liva-native-core/src/llm/prompt/chat_prompt.rs#recalled_memory_block`). Đồ thị lớn hoặc ký ức dài thì phần cạnh bị cắt trước; phép thử U13 chỉ có ba cạnh nên chưa gặp. Trần này chưa đo (comment trên hằng ghi "chưa đo, chốt sau").
+- Khối đồ thị L3 và các đoạn ký ức tìm được vẫn **cùng chịu một trần** `liva-native-core/src/llm/prompt/chat_prompt.rs#MAX_RECALLED_MEMORY_CHARS` = 1 500 ký tự, cắt từ đuôi (`liva-native-core/src/llm/prompt/chat_prompt.rs#recalled_memory_block`); không có ngân sách ký tự riêng cho đồ thị. Từ U13c (`f10f1ab2`) `liva-native-core/src/agent/graph/memory_scope.rs#combine_memory_parts` đặt phần đồ thị **trước** phần RAG, nên ký ức dài chỉ làm mất chính nó trước; và `recalled_memory_block` khi phải cắt thì lùi về ranh giới dòng gần nhất để không cắt giữa một cạnh (nếu phần giữ lại không có dòng nào thì cắt cứng). Test khoá hành vi này: `rag_dai_vuot_tran_van_giu_du_ba_su_that_do_thi` (ba cạnh còn nguyên khi RAG dài gấp nhiều lần trần) và `khoi_ky_uc_cat_o_ranh_gioi_muc_khong_cat_giua_su_that`. Hệ quả chưa đo: một đồ thị đủ lớn tự nó vượt 1 500 ký tự thì vẫn bị cắt từ đuôi, và đồ thị đứng trước chiếm chỗ của ký ức RAG. Trần này chưa đo (comment trên hằng ghi "chưa đo, chốt sau"). Ảnh hưởng của U13c lên chất lượng câu trả lời **chưa kết luận được**: xem hàng U13 ở §3 của [lộ trình](../04-ke-hoach/01-lo-trinh.md).
 - U13b đã đổi dữ liệu mẫu của `liva-native-core/tests/semantic_consolidation_tests.rs` bằng cách dời sự thật từ dòng trợ lý sang dòng người dùng (vì dòng trợ lý nay không sinh bộ ba), và thêm `liva-native-core/src/memory_consolidation.rs#luot_tro_ly_khong_sinh_thuc_the_l3`. Lượt phản biện của U13b ghi "CẦN SỬA", trong đó có nhận xét (mức nhỏ) rằng test mới chưa kiểm đúng điều nó tuyên bố; điểm này chưa được sửa và đợt tài liệu này không xác định test nào.
 - Chưa có số đo độ trễ cho trie, truy vấn kết hợp hay PPR; mọi con số kiểu "< 0.1 ms" trong tài liệu cũ không có nguồn.
 

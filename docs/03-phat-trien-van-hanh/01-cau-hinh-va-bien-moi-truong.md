@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-11-30
-commit: ada0cf7b
+commit: f10f1ab2
 status: living
 covers:
   - .env.example
@@ -91,6 +91,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_LLM_N_GPU_LAYERS` | tự tính | Số lớp đưa lên GPU. Không đặt: đọc VRAM trống (NVIDIA), trừ 2 GiB dự phòng, so với kích thước router + mmproj; không đọc được VRAM thì `0` (CPU) | `liva-native-core/src/boot.rs#gpu_layers_mac_dinh`, `liva-native-core/src/boot.rs#DU_PHONG_VRAM` |
 | `LIVA_LLM_MAX_TOKENS` | (không đặt) | Trần số token sinh tối đa mỗi lượt. Không đặt, rỗng, `"0"`, hoặc không phải số dương → không giới hạn (dùng toàn bộ ngữ cảnh còn lại). Số dương → trần token sinh; trần thực tế = min(giá trị này, `max_tokens` của request, `n_ctx − prompt_tokens − 1`), tối thiểu 1 (chỉ vượt phần ngữ cảnh còn lại khi prompt đã chiếm gần hết `n_ctx`) | `liva-native-core/src/llm/engine.rs#env_max_tokens` |
 | `LIVA_LLM_THREADS` | nửa số luồng logic, kẹp `[4, 8]` | Luồng CPU cho llama.cpp. Đo 10/10/2026 trên i5-14600KF: 8 luồng cho prefill và lượt đầu nhanh nhất; 12–14 luồng làm các lượt chat chậm hơn cả 4 | `liva-native-core/src/llm/engine.rs#llm_thread_count`, `liva-native-core/src/llm/engine.rs#default_llm_threads` |
+| `LIVA_LLM_THREADS_BATCH` | bằng `LIVA_LLM_THREADS` (hành vi cũ) | R23 (đề xuất R2-3): luồng CPU riêng cho prefill (`n_threads_batch` của llama.cpp). Để trống hoặc không đặt thì bằng số luồng sinh; không phải số nguyên dương (chữ, `0`, âm, số thập phân) thì dùng số luồng sinh và ghi một dòng `warn`. Chưa có số đo cho giá trị nào khác mặc định (quét trên Windows là phần còn mở của R2-3 ở [nghiên cứu prefill](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md)); dòng log thông tin hệ thống sau khi nạp model ghi `n_threads_batch` thực dùng | `liva-native-core/src/llm/engine.rs#llm_thread_batch_count`, `liva-native-core/src/llm/engine.rs#llm_thread_batch_count_from` |
 | `LIVA_LLM_WARMUP` | bật | `0` → bỏ bước nạp sẵn persona vào KV cache sau khi nạp model | `liva-native-core/src/lib.rs#warm_up_router_prefix` |
 | `LIVA_KV_CACHE_FILE` | bật | N16: chỉ giá trị `0` (sau khi cắt khoảng trắng) tắt việc lưu/nạp KV persona ra file `data/kv_cache/<khoá>.kvseq`; khoá theo model, token persona, kiểu KV, `n_ctx` và phiên bản crate | `liva-native-core/src/llm/kv_cache_file.rs#enabled` |
 | `LIVA_KV_SNAPSHOT` | bật | N27e: `0`, `false` hoặc `off` tắt việc chụp KV chuỗi chính vào RAM quanh lời gọi phụ (tiến hoá, thị giác) | `liva-native-core/src/llm/engine.rs#kv_snapshot_enabled` |
@@ -171,7 +172,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VAD_ENERGY_THRESHOLD` | `0.001` | Ngưỡng năng lượng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_HIGH_CONFIDENCE_THRESHOLD` | `0.85` | Ngưỡng tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_FAST_START` | `true` | Mở lượt nhanh khi tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
-| `LIVA_VAD_BARGE_IN_MIN_MS` | `300` (ms; `0` tắt ngưỡng; giá trị không hợp lệ thì dùng 300 và ghi cảnh báo) | N24: thời lượng tiếng nói tối thiểu trước khi coi là ngắt lời, chỉ áp khi trợ lý đang nói; mặc định chưa chốt bằng đo | `liva-native-core/src/webrtc/vad.rs#barge_in_min_duration` |
+| `LIVA_VAD_BARGE_IN_MIN_MS` | `300` (ms; `0` tắt ngưỡng; giá trị không hợp lệ thì dùng 300 và ghi cảnh báo) | N24: thời lượng tiếng nói tối thiểu trước khi coi là ngắt lời, chỉ áp khi trợ lý đang nói; mặc định chưa chốt bằng đo. Đoạn ngắn hơn ngưỡng đã kết thúc lúc đang nói có thể vẫn ngắt được nếu là lệnh dừng (R52/R5-2): danh sách lệnh, danh sách tiếng đệm và trần độ dài đoạn kiểm (`STOP_CHECK_MAX_SAMPLES` = 2 × 16 000 mẫu) là **hằng trong code**, không có biến môi trường | `liva-native-core/src/webrtc/vad.rs#barge_in_min_duration` |
 | `LIVA_VAD_ZCR_MIN` / `LIVA_VAD_ZCR_MAX` | `0.01` / `0.50` | Khoảng tỉ lệ qua điểm không | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_DENOISE_ENABLED` | `true` | Khử ồn GTCRN trước VAD/STT; thiếu file model thì chạy không khử ồn | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_DENOISE_MODEL_PATH` | `models/gtcrn_simple.onnx` | Model GTCRN | `liva-native-core/src/webrtc/denoise.rs#resolve_model_path` |

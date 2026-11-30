@@ -1,7 +1,7 @@
 ---
 title: "Thành phần liva-ui: giao diện Vue 3"
 updated: 2026-11-30
-commit: f2227448
+commit: ccd4df02
 status: living
 covers:
   - liva-ui/package.json
@@ -150,14 +150,14 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 
 ## 5. Dashboard
 
-`liva-ui/src/DashboardApp.vue` là khung một trang: thanh tiêu đề tự vẽ (`TitleBar.vue`: thu nhỏ, phóng to/thu về, nút đóng chỉ **ẩn** cửa sổ — `liva-ui/src/components/dashboard/TitleBar.vue#close`), thanh bên 12 mục + mục Cài đặt (`liva-ui/src/components/dashboard/Sidebar.vue#settingsItem`), vùng nội dung bọc `<KeepAlive>` và thanh trạng thái. `onMounted` gọi `gateway.init()`. Các lớp phủ:
+`liva-ui/src/DashboardApp.vue` là khung một trang: thanh tiêu đề tự vẽ (`TitleBar.vue`: thu nhỏ, phóng to/thu về, nút đóng chỉ **ẩn** cửa sổ — `liva-ui/src/components/dashboard/TitleBar.vue#close`), thanh bên 13 mục + mục Cài đặt (thêm mục `reports` ở N22b) (`liva-ui/src/components/dashboard/Sidebar.vue#settingsItem`), vùng nội dung bọc `<KeepAlive>` và thanh trạng thái. `onMounted` gọi `gateway.init()`. Các lớp phủ:
 
 - Đang nạp hồ sơ: hiện khi `isProfileLoading`; trong Tauri cờ này tắt ngay ở `connect`.
 - Form làm quen (`OnboardingForm.vue`): hiện khi hồ sơ rỗng, kiểm sau 3500 ms (`liva-ui/src/DashboardApp.vue#needsOnboarding`, `liva-ui/src/DashboardApp.vue:105-111`); gửi `update_user_profile`.
 - "Smart GPU Wizard": chỉ hiện khi `gpuSetupStatus` khác rỗng, mà giá trị này chỉ được đặt ở nhánh WebSocket `gpu_setup_progress` và lõi không phát sự kiện đó. **[THIẾU]**
 - Lỗi render bắt bằng `onErrorCaptured` được in nguyên văn kèm stack vào vùng nội dung.
 
-`liva-ui/src/DashboardApp.vue#pageMap` ánh xạ 13 trang. Danh sách lệnh lấy bằng cách tìm `sendMsg('…')` và các hàm bọc (`updateConfig`, `saveUserProfile`, `askVision`, `startScreenWatch`) trong từng file; tất cả lệnh dưới đây nằm trong `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`, trừ chỗ ghi rõ.
+`liva-ui/src/DashboardApp.vue#pageMap` ánh xạ 14 trang (đếm `markRaw(` trong file, 30/11/2026; N22b thêm `reports`). Danh sách lệnh lấy bằng cách tìm `sendMsg('…')` và các hàm bọc (`updateConfig`, `saveUserProfile`, `askVision`, `startScreenWatch`) trong từng file; tất cả lệnh dưới đây nằm trong `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`, trừ chỗ ghi rõ.
 
 | Trang | Component | Việc làm | Lệnh gửi lõi | Trạng thái |
 |---|---|---|---|---|
@@ -172,12 +172,13 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 | `skills` | `SkillsView.vue` | Danh sách skill/công cụ, chính sách Auto/Ask/Block, preset hồ sơ agent | `get_skills_list`, `toggle_skill`, `toggle_all_skills` | **[OK]**; nút kiểm tra skill **[THIẾU]** — kết quả tính tại chỗ từ `status` sau một `setTimeout`, không gửi lệnh nào (`liva-ui/src/components/dashboard/SkillsView.vue#checkSkill`, `liva-ui/src/components/dashboard/SkillsView.vue#checkAllSkills`) |
 | `system` | `SystemView.vue` | Tình trạng các dịch vụ, bộ nhớ, preflight; hỏi lại mỗi 3000 ms khi trang đang mở (`liva-ui/src/components/dashboard/SystemView.vue#startPoll`) | `get_system_status`, `get_preflight_status` | **[OK]** |
 | `vision` | `VisionView.vue` | Hỏi về màn hình; canh chừng thay đổi màn hình | `vision:ask`; canh chừng: `vision:capture` → `vision:add_region` → `vision:get_changed_regions` mỗi `WATCH_POLL_MS` = 3000 ms → `vision:remove_region` | Hỏi: **[MỘT PHẦN]** — cần cấu hình mmproj, và trên Windows cần bản build release (`liva-native-core/src/llm/engine.rs:1419-1435`). Canh chừng: **[THIẾU]** trong Tauri — chuỗi bước chỉ nối ở nhánh WebSocket; `mapTauriResponse` không có nhánh `vision:capture` nên nút kẹt ở trạng thái "đang bật" |
+| `reports` | `ReportsView.vue` + `liva-ui/src/components/dashboard/reports/useReports.ts#useReports` | Sổ báo cáo của Lyra (N22b, `c2ae49e1`): danh sách mới nhất trước kèm mức `info`/`important`/`urgent`, nguồn, thời gian tương đối; lọc chưa đọc; mở một mục để xem nội dung (mở là đánh dấu đã đọc); đánh dấu tất cả đã đọc; báo cáo bị khoá hiện thông báo thay vì nội dung | `reports:list` (`limit` 200, `unread_only`), `reports:mark_read` (`id` hoặc `all: true`), gọi qua `native_ipc_call` bằng `invokeBackend` chứ không qua `sendMsg` vì cần kết quả và lỗi quyền (`liva-ui/src/components/dashboard/reports/useReports.ts#useReports`); cả hai nằm trong `DASHBOARD_COMMANDS` | **[OK]** theo test vitest `liva-ui/src/components/dashboard/reports/__tests__/ReportsView.test.ts` (11 ca, đếm `it(`); chưa chạy trên vỏ Tauri thật. Nguồn báo cáo duy nhất đã nối ở lõi là model không nạp được lúc khởi động (xem [lộ trình](../04-ke-hoach/01-lo-trinh.md), hàng N22), nên (suy từ đó, chưa chạy) danh sách thường rỗng |
 | `profile` | `UserProfile.vue` | Hồ sơ người dùng, trong đó có ngôn ngữ giao diện | `get_user_profile`, `update_user_profile` | **[OK]** |
 | `settings` | `SettingsView.vue` (+ `ObservationConsentPanel.vue`) | Cấu hình chung, xoá trí nhớ, công tắc đồng ý quan sát thụ động | `get_config`, `update_config`, `memory:delete_subject` (`liva-ui/src/components/dashboard/SettingsView.vue#confirmReset`), `consent:get`, `consent:grant`, `consent:revoke` | **[OK]** |
 
 ## 6. i18n, trạng thái, kiểu và tiện ích
 
-- **i18n.** `liva-ui/src/composables/useI18n.ts#useI18n` chọn từ điển theo `userProfile.language` của `useGateway`, mặc định `vi-VN`; thiếu khoá thì hiện nguyên tên khoá. Có hai từ điển `en-US` và `vi-VN` (`liva-ui/src/composables/useI18n.ts#dictionaries`), mỗi bên 267 khoá và cùng một tập khoá (đếm bằng regex khoá ở đầu dòng trong hai object `enUS`, `viVN` của bản tại `445e30ca`). Tham số `{tên}` được thay bằng `String.replace` với mẫu chuỗi, nên chỉ lần xuất hiện đầu tiên được thay. Chuỗi hiển thị dùng tên Lyra từ `0f369d95`.
+- **i18n.** `liva-ui/src/composables/useI18n.ts#useI18n` chọn từ điển theo `userProfile.language` của `useGateway`, mặc định `vi-VN`; thiếu khoá thì hiện nguyên tên khoá. Có hai từ điển `en-US` và `vi-VN` (`liva-ui/src/composables/useI18n.ts#dictionaries`), mỗi bên 267 khoá và cùng một tập khoá (đếm bằng regex khoá ở đầu dòng trong hai object `enUS`, `viVN` của bản tại `445e30ca`). Từ N22b (`c2ae49e1`) mỗi bên thêm khoá `nav_reports` và các khoá `rep_*` của màn sổ báo cáo: 50 dòng khoá được thêm vào cả hai object (đếm bằng regex trên diff), tức 25 mỗi bên nếu hai bên đều nhau; tổng mới chưa đếm lại. Tham số `{tên}` được thay bằng `String.replace` với mẫu chuỗi, nên chỉ lần xuất hiện đầu tiên được thay. Chuỗi hiển thị dùng tên Lyra từ `0f369d95`.
 - **Trạng thái.** Không có Pinia, Vuex hay vue-router (`liva-ui/package.json`). Trạng thái dùng chung nằm trong `ref` cấp module của `useGateway.ts` (mục 3.2); danh sách thông báo giữ theo cùng cách (`liva-ui/src/composables/useToast.ts#toasts`).
 - **Kiểu.** Kiểu cấu hình và sự kiện dùng chung (`LivaConfig`, `WSClientEvent`, `TaskPlanReplyPayload`…) lấy từ gói workspace `liva-common` (`packages/liva-common`). Kiểu cục bộ: gói tin widget trong `liva-ui/src/types/gateway.ts#GatewayMessage`, trạng thái bảng công cụ trong `liva-ui/src/types/ui.ts`, khai báo bổ sung cho three.js trong `liva-ui/src/types/three-shims.d.ts`.
 - **Tiện ích chính** trong `liva-ui/src/utils/`:

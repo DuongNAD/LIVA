@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-11-30
-commit: 750d3e1d
+commit: ccd4df02
 status: living
 covers:
   - .github/workflows/test.yml
@@ -11,6 +11,7 @@ covers:
   - crates/liva-cua/Cargo.toml
   - package.json
   - scripts/e2e-gateway-ci.mjs
+  - scripts/llm-turn-bench.mjs
 ---
 
 # Kiểm thử tự động và CI
@@ -46,6 +47,8 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Chỉ harness tích hợp | `cargo test -p liva-native-core --test harness -j 2 -- --test-threads 2` | — |
 | Test vỏ Tauri | `cargo test -p liva-desktop -j 2 -- --test-threads 2` | Có (Windows) |
 | Test `liva-storage` / `liva-llm` / `liva-cua` | `cargo test -p <crate> -j 2 -- --test-threads 2` | **Không** |
+| Đo `llm turn` nhiều lượt với model thật (token dùng lại, `prefill_ms`, `wall_ms`; kịch bản A: cùng hội thoại, B: hội thoại mới) | `node scripts/llm-turn-bench.mjs --bin target/debug/liva-native-core --turns 6` (thêm `--json`, `--timeout-s`; thoát 2 nếu không có model). Số đo mẫu ở [Harness §8](../01-kien-truc/05-harness-va-system-prompt.md#8-kv-prefix-warm-up-và-tái-sử-dụng) | **Không** (cần model thật) |
+| Test của chính script đo trên | `node --test scripts/llm-turn-bench.test.mjs` (không có script npm; kiểm bộ đọc dòng log, không cần model) | **Không** |
 | Kiểm biên dịch workspace | `cargo check --workspace -j 2` | Có |
 | Module `experimental` | `cd liva-native-core; cargo check --all-targets --features experimental` | Có |
 | Clippy | `cd liva-native-core; cargo clippy --all-targets -- -D warnings` | Có |
@@ -128,6 +131,9 @@ Các số trong hai bảng trên là số của ngày 28/11/2026, trước các 
 - **[MỘT PHẦN]** Clippy `-D warnings` ngoài Windows: 20 lỗi ở `crates/liva-cua` (đo 28/11/2026 trên macOS) đã được sửa bằng `cfg(windows)` ở `976ee526`, và `b2199abc` xử lý lỗi clippy riêng của Linux; thân các commit N13c, N18, N19, N22a ghi `rust/clippy=ok`. Chưa có lần chạy `rust-check` trên CI sau các commit này, và chưa đo lại trên Windows.
 - **[MỘT PHẦN]** Build Windows phụ thuộc phiên bản Cargo: với Cargo từ 1.100, `ort-sys` (rc.11) panic vì build script tìm sai thư mục `target`; workspace tắt feature `copy-dylibs` của `ort` để tránh (xem chú thích ở `Cargo.toml` gốc, `8780714a`). Hệ quả: build không sao chép `DirectML.dll` cạnh binary; bộ cài NSIS vốn không đóng DLL đó (ứng dụng dùng `System32\DirectML.dll`, theo chú thích trong `Cargo.toml`).
 - **[THIẾU]** `npm run test:e2e` dùng gateway WebSocket đã xoá; kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`.
+- **Chạy e2e hay đo `llm turn` với model thật trên máy không phải Windows phải đổi tạm cấu hình.** `data/liva-config.json` đặt `ai.localModelsDir` là `E:\AI_Models` (cũng là `DEFAULT_MODELS_DIR` ở `liva-native-core/src/paths.rs`), và lõi đọc vị trí model chat từ file đó; grep `LIVA_MODELS_DIR` và `MODELS_DIR` trong `*.rs`, `*.mjs` không thấy biến môi trường nào ghi đè. Ngày 30/11/2026 trên macOS phải tạm đổi `ai.localModelsDir` sang thư mục chứa model rồi trả lại sau khi đo (ghi theo lời người điều phối, chưa dựng lại trong đợt này).
+- **macOS ghi file `._<tên>` (metadata AppleDouble) cạnh model trên ổ exFAT.** Quan sát ngày 30/11/2026 với model nằm trên SSD ngoài: vô hại với việc chạy, xoá được bằng `dot_clean`.
+- **Test vòng đời `trust_cache` ghi một dòng vào `data/db.sqlite` thật nếu máy có file đó.** Do phản biện của T5 nêu; đã chấp nhận vì không đổi kết quả test. Chưa kiểm lại bằng chạy.
 
 ## Liên quan
 

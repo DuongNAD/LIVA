@@ -157,6 +157,7 @@ Nhãn **[THIẾU]** cho các thiết kế chưa được đánh dấu khác: ch�
 ### 3.1 Nguồn
 
 - **DeepSeek Harness (`dsh`)**: [github.com/deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness), giấy phép MIT, TypeScript, bản preview (README báo API còn đổi). Đọc ngày 30/11/2026 qua `gh api`, không clone, không chạy. Kho có bộ ghi chú quyết định kiến trúc trong `.agents/notes/`; chỗ nào ghi chú cũ lệch với mã nguồn thì mục này theo mã nguồn. Mọi con số của `dsh` dưới đây là mặc định trong mã nguồn của họ, không phải số đo trên máy Lyra.
+- **Đối chiếu với các harness khác** (llama.cpp `tools/server`, Pipecat, LiveKit Agents, Codex CLI, OpenCode, Aider, tài liệu công khai của Claude Code): xem [Đối chiếu harness Lyra với harness mã nguồn mở và tài liệu công khai](./03-doi-chieu-harness-ben-ngoai.md). Các nguồn đọc ngày 30/11/2026 qua web; tài liệu đó ghi rõ phần nào chưa kiểm.
 - **Nguyên tắc harness bền** do người dùng cung cấp ngày 30/11/2026: LLM là thành phần không tất định nằm trong một bộ điều phối tất định; ranh giới trạng thái, quyền, chi phí, định dạng đầu ra phải được code ở tầng harness thực thi, không trông vào việc model tự tuân thủ prompt.
 
 Bối cảnh khác nhau cần nhớ khi mượn: `dsh` là agent nhiều bước cho lập trình, gọi model qua API có prompt cache phía nhà cung cấp; Lyra là trợ lý giọng nói, một lượt sinh là chính, tối đa một lần chọn công cụ, một engine llama.cpp sau một mutex, `n_ctx` mặc định 4096, chạy CPU là trường hợp thường gặp.
@@ -270,5 +271,6 @@ Nghiệm thu: test vòng sinh dừng ở trần và trả `max_tokens`; test v�
 
 - [Harness LLM và system prompt](../01-kien-truc/05-harness-va-system-prompt.md) — hiện trạng mà các đề xuất này nhắm tới
 - [Lộ trình và việc còn mở](./01-lo-trinh.md)
+- [Đối chiếu harness Lyra với harness mã nguồn mở và tài liệu công khai](./03-doi-chieu-harness-ben-ngoai.md): cơ chế đáng mượn và đề xuất R1-1 đến R1-5
 - [Crate liva-llm](../02-thanh-phan/03-liva-llm.md)
 - [Mô hình AI và tài nguyên](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)

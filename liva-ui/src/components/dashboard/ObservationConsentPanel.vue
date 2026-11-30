@@ -53,8 +53,8 @@ const thoiDiem = computed(() => {
 
     <p class="mo-ta">
       {{ vi
-        ? "Cho phép LIVA quan sát ngữ cảnh màn hình (tên cửa sổ, tiến trình) để về sau nhớ được “hôm qua mình làm gì”. Mọi thứ nằm trên máy bạn, không rời đi đâu."
-        : "Let LIVA observe screen context (window titles, processes) so it can later recall “what was I doing yesterday”. Everything stays on your machine." }}
+        ? "Cho phép Lyra quan sát ngữ cảnh màn hình (tên cửa sổ, tiến trình) để về sau nhớ được “hôm qua mình làm gì”. Mọi thứ nằm trên máy bạn, không rời đi đâu."
+        : "Let Lyra observe screen context (window titles, processes) so it can later recall “what was I doing yesterday”. Everything stays on your machine." }}
     </p>
 
     <!-- Ranh giới quan trọng nhất của panel: đã cho phép ≠ đang ghi. -->

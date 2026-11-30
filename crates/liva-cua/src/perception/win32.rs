@@ -1,8 +1,13 @@
 //! Native Win32 child control traversal using EnumChildWindows.
 
+#[cfg(windows)]
 use super::indexer::SoMIndexer;
-use super::types::{UiElement, UiRole, UiState, UiTree};
-use crate::types::{CuaError, CuaRect};
+use super::types::UiTree;
+#[cfg(windows)]
+use super::types::{UiElement, UiRole, UiState};
+use crate::types::CuaError;
+#[cfg(windows)]
+use crate::types::CuaRect;
 
 #[cfg(windows)]
 pub fn extract_win32_ui_tree(root_hwnd: u64) -> Result<UiTree, CuaError> {

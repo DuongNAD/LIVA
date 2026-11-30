@@ -11,6 +11,7 @@ pub mod uipi;
 pub mod win32_msg;
 
 use crate::types::{CuaDeliveryMode, CuaError, MouseButton};
+#[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]

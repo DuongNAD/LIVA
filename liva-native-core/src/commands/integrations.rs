@@ -14,7 +14,7 @@
 //! `tests/verify_commands.rs` từng assert `{"success": true}` cho lệnh này và
 //! coi đó là bằng chứng gửi được — một assertion vô nghĩa, và tệ hơn: nó khiến
 //! `cargo test` trong CI phát sinh một request mạng THẬT ra `api.telegram.org`
-//! (lỗi bị nuốt vì fire-and-forget). Xem `docs/02-van-hanh/04-kiem-thu-va-ci.md`.
+//! (lỗi bị nuốt vì fire-and-forget). Xem `docs/99-luu-tru/ban-ve-va-khao-sat-2026-07/04-kiem-thu-va-ci.md`.
 
 use crate::{AppState, integrations};
 use serde_json::{Value, json};

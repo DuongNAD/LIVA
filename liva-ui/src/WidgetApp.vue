@@ -548,7 +548,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
           msg.role === 'assistant' &&
           (msg.text.includes('sys-thinking-flag') ||
             msg.text.includes('sys-skill-flag') ||
-            msg.text.includes('LIVA đang') ||
+            msg.text.includes('Lyra đang') ||
             msg.text.includes('Identify Tool') ||
             msg.text.includes('Determine Parameters') ||
             msg.text.includes('Execute Tool Call') ||
@@ -620,7 +620,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
           msg.role === 'assistant' &&
           (msg.text.includes('sys-thinking-flag') ||
             msg.text.includes('sys-skill-flag') ||
-            msg.text.includes('LIVA đang') ||
+            msg.text.includes('Lyra đang') ||
             msg.text.includes('Identify Tool') ||
             msg.text.includes('Determine Parameters') ||
             msg.text.includes('Execute Tool Call') ||
@@ -1316,7 +1316,7 @@ onDeactivated(() => {
       >
         <div class="flex justify-between items-center border-b border-white/10 pb-2">
           <strong class="text-purple-400 font-semibold tracking-wide flex items-center gap-1.5">
-            <span>🛠️</span> LIVA WAKE DIAGNOSTICS
+            <span>🛠️</span> Lyra WAKE DIAGNOSTICS
           </strong>
           <span
             class="px-2 py-0.5 rounded-full text-[10px] uppercase font-bold tracking-wider"
@@ -1354,7 +1354,7 @@ onDeactivated(() => {
             <template v-if="pipelineErrorKind === 'permission'">
               Cấp quyền Micro trong Windows Settings → Privacy → Microphone (và trong trình duyệt),
               rồi bật lại mic. Trình duyệt nhúng của các công cụ dev thường chặn cứng quyền này — mở
-              LIVA bằng trình duyệt thường hoặc app desktop để dùng giọng nói.
+              Lyra bằng trình duyệt thường hoặc app desktop để dùng giọng nói.
             </template>
             <template v-else-if="pipelineErrorKind === 'no-device'">
               Cắm micro vào rồi bật lại mic.
@@ -1363,14 +1363,14 @@ onDeactivated(() => {
               Đóng ứng dụng đang giữ micro (Zoom, Teams, OBS…) rồi bật lại mic.
             </template>
             <template v-else-if="pipelineErrorKind === 'unsupported'">
-              Mở LIVA bằng app desktop hoặc một trình duyệt hỗ trợ thu âm.
+              Mở Lyra bằng app desktop hoặc một trình duyệt hỗ trợ thu âm.
             </template>
             <template v-else>
               Kiểm tra quyền Micro trong Windows Settings → Privacy → Microphone, hoặc trong cài đặt
               trình duyệt.
             </template>
             <span v-if="pipelineErrorKind !== 'failure'">
-              Mọi thứ khác của LIVA vẫn chạy bình thường.</span
+              Mọi thứ khác của Lyra vẫn chạy bình thường.</span
             >
           </div>
         </div>

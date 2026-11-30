@@ -68,17 +68,22 @@ impl DeterministicSemanticEmbedder {
     }
 }
 
+/// Nạp embedder ONNX thật. `Err` mang lý do khi thiếu file model;
+/// có đủ file mà nạp lỗi thì panic (lỗi thật, không được bỏ qua).
+fn try_load_real_embedder() -> Result<Arc<dyn ToolEmbedder>, String> {
+    let model_dir = resolve_model_dir();
+    if !(model_dir.join("model.onnx").exists() && model_dir.join("tokenizer.json").exists()) {
+        return Err("thiếu model embedding (models/embedding/model.onnx + tokenizer.json; tải bản ONNX của intfloat/multilingual-e5-small vào đó hoặc đặt LIVA_EMBEDDING_MODEL_DIR)".to_string());
+    }
+    let engine = EmbeddingEngine::load(&model_dir)
+        .unwrap_or_else(|e| panic!("model embedding có file nhưng nạp lỗi: {e}"));
+    Ok(Arc::new(engine))
+}
+
 /// Lấy embedder phục vụ kiểm thử: ưu tiên EmbeddingEngine (ONNX) nếu có file model,
 /// fallback sang DeterministicSemanticEmbedder để kiểm thử độc lập mà không cần model 470MB.
 fn get_test_embedder() -> Arc<dyn ToolEmbedder> {
-    let model_dir = resolve_model_dir();
-    if model_dir.join("model.onnx").exists() && model_dir.join("tokenizer.json").exists() {
-        let load_res = EmbeddingEngine::load(&model_dir);
-        if let Ok(engine) = load_res {
-            return Arc::new(engine);
-        }
-    }
-    Arc::new(DeterministicSemanticEmbedder)
+    try_load_real_embedder().unwrap_or_else(|_| Arc::new(DeterministicSemanticEmbedder))
 }
 
 // =========================================================================
@@ -216,7 +221,13 @@ const VISION_QUERIES: &[&str] = &[
 
 #[test]
 fn test_routellm_simple_queries_accuracy_with_embedder() {
-    let embedder = get_test_embedder();
+    let embedder = match try_load_real_embedder() {
+        Ok(e) => e,
+        Err(reason) => {
+            eprintln!("SKIP test_routellm_simple_queries_accuracy_with_embedder: {reason}");
+            return;
+        }
+    };
 
     for query in SIMPLE_VIETNAMESE_QUERIES {
         let do_kho = phan_loai_do_kho_with_embedder(query, Some(&*embedder));

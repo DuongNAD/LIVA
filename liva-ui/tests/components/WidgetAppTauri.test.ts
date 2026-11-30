@@ -1,0 +1,446 @@
+/**
+ * Widget trong Tauri (N8 của `docs/04-ke-hoach/01-lo-trinh.md`).
+ *
+ * `WidgetApp.test.ts` bơm sự kiện qua `MockWebSocket`, tức đường trình duyệt —
+ * đường mà bản Tauri không bao giờ đi. Từ `f041c087` lõi không còn gateway
+ * WebSocket, nên một bộ test chỉ có đường đó xanh trong khi bong bóng chat của
+ * bản Tauri không hiện chữ nào.
+ *
+ * File này mount `WidgetApp.vue` với `TauriAdapter` (xem `TestTauriAdapter`)
+ * và chỉ mock biên `@tauri-apps/api` (`invoke`, `listen`, `Channel`): mảnh trả lời được phát
+ * trên `ipc-stream:<reqId>` đúng hình `IpcTokenChunkRef` mà lõi tuần tự hoá,
+ * và giá trị trả về của `native_ipc_call_stream` là `{ text, done, usage }`
+ * như `handle_chat_completion_scoped`.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { defineComponent, h, nextTick, ref } from 'vue';
+
+type StreamHandler = (event: { payload: unknown }) => void;
+
+const tauri = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(),
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+  unlisteners: new Map<string, ReturnType<typeof vi.fn>>(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: tauri.invoke,
+  Channel: class {
+    onmessage: ((message: unknown) => void) | null = null;
+  },
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: tauri.listen,
+}));
+
+vi.mock('url', async (importOriginal) => {
+  const original = await importOriginal<typeof import('url')>();
+  return { ...original, fileURLToPath: () => 'C:\\dummy' };
+});
+
+vi.mock('../../src/composables/useGateway', () => ({
+  useGateway: () => ({
+    userProfile: ref({ name: 'User', language: 'vi-VN' }),
+    isConnected: ref(true),
+    systemStatus: ref({}),
+    configData: ref({}),
+    sendMsg: vi.fn(),
+    init: vi.fn(),
+    saveUserProfile: vi.fn(),
+    registerCallback: vi.fn(),
+    unregisterCallback: vi.fn(),
+  }),
+}));
+
+vi.mock('../../src/composables/useI18n', () => ({
+  useI18n: () => ({ t: (key: string) => key, currentLang: ref('vi-VN') }),
+}));
+
+const voiceMock = vi.hoisted(() => ({
+  startPipeline: vi.fn().mockResolvedValue(undefined),
+  stopPipeline: vi.fn().mockResolvedValue(undefined),
+  interrupt: vi.fn().mockResolvedValue(undefined),
+  setPassive: vi.fn(),
+  setProcessing: vi.fn(),
+  keepAlive: vi.fn(),
+  setLanguage: vi.fn(),
+  setTtsVoice: vi.fn(),
+  setWakeWordThreshold: vi.fn(),
+  toggleVoice: vi.fn(),
+  onWakeWordDetected: vi.fn(),
+  muteWakeWord: vi.fn(),
+  unmuteWakeWord: vi.fn(),
+  muteWakeWordFor: vi.fn(),
+  activateWebSpeechFallback: vi.fn(),
+  deactivateWebSpeechFallback: vi.fn(),
+}));
+
+vi.mock('../../src/composables/useVoicePipeline', () => ({
+  useVoicePipeline: () => ({
+    ...voiceMock,
+    state: ref('OFF'),
+    isReady: ref(true),
+    pipelineState: ref('IDLE'),
+    isSpeaking: ref(false),
+    transcript: ref(''),
+    aiResponse: ref(''),
+    audioLevel: ref(0),
+    volumeLevel: ref(0),
+    wakeWordThreshold: ref(0.5),
+    wakeProbeFeedback: ref({ outcome: 'idle', score: null, transcript: '' }),
+    diagnosticsPanelRef: ref(null),
+    isSupported: ref(true),
+    pipelineError: ref(''),
+    pipelineErrorKind: ref('none'),
+  }),
+}));
+
+vi.mock('../../src/composables/useSpeakerPlayback', () => ({
+  useSpeakerPlayback: () => ({
+    stop: vi.fn(),
+    flush: vi.fn(),
+    close: vi.fn(),
+    unblock: vi.fn(),
+    isBlocked: vi.fn(() => false),
+    isPlaying: vi.fn(() => false),
+    hasActiveSources: vi.fn(() => false),
+    setMasterVolume: vi.fn(),
+    enqueueSpeakerPayload: vi.fn(),
+    enqueueEncodedAudio: vi.fn().mockResolvedValue(undefined),
+    getContext: vi.fn(() => ({ currentTime: 0 })),
+    getAnalyser: vi.fn(() => null),
+  }),
+}));
+
+vi.mock('../../src/composables/use3DModel', () => ({
+  use3DModel: () => ({
+    vrm: ref(null),
+    currentModelFormat: ref(null),
+    loadModel: vi.fn(),
+    initRenderer: vi.fn(),
+    startRenderLoop: vi.fn(),
+    stopRenderLoop: vi.fn(),
+    dispose: vi.fn(),
+    updateLookAt: vi.fn(),
+    updateExpressions: vi.fn(),
+    setThinking: vi.fn(),
+  }),
+}));
+
+vi.mock('../../src/composables/useFaceTracking', () => ({
+  useFaceTracking: () => ({
+    isActive: ref(false),
+    startTracking: vi.fn(),
+    stopTracking: vi.fn(),
+    expressions: ref({}),
+    lookAt: ref({ x: 0, y: 0, z: 0 }),
+  }),
+}));
+
+const avatarEngineMock = {
+  setExpression: vi.fn(),
+  playGesture: vi.fn(),
+  moveTo: vi.fn(),
+  inspectScreenPoint: vi.fn(),
+  clearInspection: vi.fn(),
+  jump: vi.fn(),
+  stopMoving: vi.fn(),
+  setWander: vi.fn(),
+  setThinking: vi.fn(),
+  onBargeIn: vi.fn(),
+  triggerMotion: vi.fn(),
+  getScreenBounds: vi.fn(() => null),
+  setVisemeTimeline: vi.fn(),
+  flush: vi.fn(),
+};
+
+const AvatarEngineStub = defineComponent({
+  name: 'VRMEngine',
+  setup(_, { expose }) {
+    expose(avatarEngineMock);
+    return () => h('div', { 'data-testid': 'avatar-engine' });
+  },
+});
+
+import WidgetApp from '../../src/WidgetApp.vue';
+import { TauriAdapter } from '../../src/platform/TauriAdapter';
+
+/**
+ * `TauriAdapter` thật, trừ một chỗ: `invokeBackend` gốc làm
+ * `await import('@tauri-apps/api/core')` mỗi lần gọi, và dưới Vitest 4.1 khi
+ * nhiều lần import động như thế cùng đang chờ thì chỉ lần đầu nhận module đã
+ * mock, các lần sau nhận module thật (đo 30/11/2026: `voice_subscribe` và ba
+ * lệnh nạp dữ liệu của widget không bao giờ tới `invoke` mock). Đây là tật của
+ * bộ chạy test, không phải của app — Vite đóng gói một module duy nhất — nên
+ * ở đây gọi thẳng `invoke` đã mock, giữ nguyên ngữ nghĩa trả/ném của bản gốc.
+ */
+class TestTauriAdapter extends TauriAdapter {
+  async invokeBackend(command: string, args?: Record<string, unknown>) {
+    return tauri.invoke(command, args);
+  }
+}
+
+interface StreamCall {
+  command: string;
+  reqId: string;
+  payload: unknown;
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+}
+
+/** Kết quả `native_ipc_call` theo tên lệnh lõi; `Error` thì `invoke` bị từ chối bằng chuỗi lỗi như Rust. */
+let ipcResults: Record<string, unknown>;
+let streamCalls: StreamCall[];
+let wrapper: VueWrapper | null = null;
+
+const nativeCommands = () =>
+  tauri.invoke.mock.calls
+    .filter(([cmd]) => cmd === 'native_ipc_call')
+    .map(([, args]) => (args as { command: string }).command);
+
+const nativeCallArgs = (command: string) =>
+  tauri.invoke.mock.calls
+    .filter(([cmd, args]) => cmd === 'native_ipc_call' && (args as { command: string }).command === command)
+    .map(([, args]) => (args as { payload: unknown }).payload);
+
+/** Phát một mảnh lên `ipc-stream:<reqId>` như task chuyển tiếp của vỏ Tauri. */
+const emitChunk = (
+  reqId: string,
+  textChunk: string,
+  extra: { done?: boolean; isThought?: boolean } = {}
+) => {
+  const handler = tauri.listeners.get(`ipc-stream:${reqId}`);
+  if (!handler) throw new Error(`no listener for ipc-stream:${reqId}`);
+  handler({
+    payload: {
+      id: reqId,
+      status: 'ok',
+      data: { token: textChunk, textChunk, done: false, isThought: false, ...extra },
+    },
+  });
+};
+
+/** Chữ của bong bóng trợ lý cuối cùng (bỏ qua chấm "đang nghĩ" cũng mang lớp `chat-bubble-ai`). */
+const lastAssistantBubble = (w: VueWrapper) =>
+  w
+    .findAll('.chat-bubble-ai')
+    .filter((bubble) => !bubble.find('.thinking-dot').exists())
+    .at(-1)
+    ?.text() ?? '';
+
+async function mountTauriWidget() {
+  wrapper = mount(WidgetApp, {
+    global: {
+      provide: { platform: new TestTauriAdapter() },
+      stubs: {
+        Live2DEngine: true,
+        VRMEngine: AvatarEngineStub,
+        VisionSensor: true,
+        ResourceMeter: true,
+      },
+    },
+  });
+  // `voice_subscribe` xong thì transport gọi `onConnected`, và widget nạp dữ liệu.
+  await vi.waitFor(() => expect(nativeCommands()).toContain('message:pending'));
+  const vm = wrapper.vm as unknown as {
+    isCollapsed: boolean;
+    isThinking: boolean;
+    engineMode: string;
+    pendingDraft: { draft_id: string } | null;
+    draftBusy: boolean;
+    messages: { role: string; text: string; thinking?: string }[];
+  };
+  vm.isCollapsed = false;
+  await nextTick();
+  return { w: wrapper, vm };
+}
+
+async function typeAndSend(w: VueWrapper, text: string) {
+  const input = w.get('input[type="text"]');
+  await input.setValue(text);
+  await input.trigger('keyup.enter');
+  await vi.waitFor(() => expect(streamCalls).toHaveLength(1));
+  return streamCalls[0];
+}
+
+describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    ipcResults = {
+      get_config: {},
+      get_avatar_models: { models3d: [], models2d: [] },
+      get_user_profile: { name: 'User', language: 'vi-VN' },
+      'message:pending': { drafts: [] },
+    };
+    streamCalls = [];
+    tauri.listeners.clear();
+    tauri.unlisteners.clear();
+
+    tauri.invoke.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'native_ipc_call') {
+        const result = ipcResults[args.command as string];
+        if (result instanceof Error) return Promise.reject(result.message);
+        return Promise.resolve(result ?? {});
+      }
+      if (cmd === 'native_ipc_call_stream') {
+        return new Promise((resolve, reject) => {
+          streamCalls.push({
+            command: args.command as string,
+            reqId: args.reqId as string,
+            payload: args.payload,
+            resolve,
+            reject,
+          });
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    tauri.listen.mockImplementation(async (name: string, handler: StreamHandler) => {
+      tauri.listeners.set(name, handler);
+      const off = vi.fn(() => {
+        tauri.listeners.delete(name);
+      });
+      tauri.unlisteners.set(name, off);
+      return off;
+    });
+  });
+
+  afterEach(() => {
+    wrapper?.unmount();
+    wrapper = null;
+    // `createVoiceChannel` gắn một `__TAURI_INTERNALS__` giả khi thiếu.
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it('gõ chữ: chat:completion đi qua native_ipc_call_stream và câu trả lời tới bong bóng chat', async () => {
+    const { w, vm } = await mountTauriWidget();
+    const call = await typeAndSend(w, 'Xin chào');
+
+    // Payload thật của lõi: mảng `messages` kiểu OpenAI, không phải `{ text, session_id }`.
+    expect(call.command).toBe('chat:completion');
+    expect(call.payload).toEqual({
+      messages: [{ role: 'user', content: 'Xin chào' }],
+      stream: true,
+    });
+    expect(nativeCommands()).not.toContain('chat:completion');
+
+    // Nghe `ipc-stream:<reqId>` TRƯỚC khi gọi lệnh, nếu không mảnh đầu có thể mất.
+    const streamEvent = `ipc-stream:${call.reqId}`;
+    const listenIdx = tauri.listen.mock.calls.findIndex(([name]) => name === streamEvent);
+    const invokeIdx = tauri.invoke.mock.calls.findIndex(([cmd]) => cmd === 'native_ipc_call_stream');
+    expect(listenIdx).toBeGreaterThanOrEqual(0);
+    expect(tauri.listen.mock.invocationCallOrder[listenIdx]).toBeLessThan(
+      tauri.invoke.mock.invocationCallOrder[invokeIdx]
+    );
+    expect(vm.isThinking).toBe(true);
+
+    emitChunk(call.reqId, 'người dùng chào', { isThought: true });
+    emitChunk(call.reqId, '[happy]Chào ');
+    emitChunk(call.reqId, 'bạn!');
+
+    // Bong bóng hiện chữ ngay trong lúc stream, thẻ cảm xúc được tách và áp lên avatar.
+    await vi.waitFor(() => expect(lastAssistantBubble(w)).toContain('Chào bạn!'));
+    expect(lastAssistantBubble(w)).not.toContain('[happy]');
+    expect(avatarEngineMock.setExpression).toHaveBeenCalledWith('happy');
+    expect(vm.messages.at(-1)?.thinking).toContain('người dùng chào');
+    expect(vm.isThinking).toBe(false);
+
+    const lateHandler = tauri.listeners.get(streamEvent);
+    emitChunk(call.reqId, '', { done: true });
+    call.resolve({
+      text: '[happy]Chào bạn! Mình là Lyra.',
+      done: true,
+      usage: { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 },
+    });
+
+    // Giá trị trả về của `invoke` là câu trả lời cuối.
+    await vi.waitFor(() => expect(lastAssistantBubble(w)).toContain('Chào bạn! Mình là Lyra.'));
+    expect(lastAssistantBubble(w)).not.toContain('[happy]');
+    expect(tauri.unlisteners.get(streamEvent)).toHaveBeenCalledTimes(1);
+
+    // Vỏ chuyển mảnh bằng task riêng nên mảnh có thể tới sau `invoke`: phải bị bỏ.
+    lateHandler?.({
+      payload: { id: call.reqId, status: 'ok', data: { textChunk: ' TRÙNG', token: ' TRÙNG' } },
+    });
+    await nextTick();
+    expect(lastAssistantBubble(w)).not.toContain('TRÙNG');
+
+    // Xong lượt: hết "đang nghĩ", và widget hỏi lõi xem lượt vừa rồi có soạn bản nháp không.
+    expect(vm.isThinking).toBe(false);
+    await vi.waitFor(() =>
+      expect(nativeCommands().filter((c) => c === 'message:pending')).toHaveLength(2)
+    );
+  });
+
+  it('lõi trả lỗi: lỗi hiện trong bong bóng thay vì bị nuốt', async () => {
+    const { w, vm } = await mountTauriWidget();
+    const call = await typeAndSend(w, 'Có ai không?');
+
+    // `handle_chat_completion_scoped` không gửi mảnh `done` khi lỗi; `invoke` bị từ chối bằng chuỗi.
+    call.reject('No model loaded');
+
+    await vi.waitFor(() => expect(lastAssistantBubble(w)).toContain('No model loaded'));
+    expect(lastAssistantBubble(w)).toContain('⚠️');
+    expect(vm.isThinking).toBe(false);
+    expect(tauri.unlisteners.get(`ipc-stream:${call.reqId}`)).toHaveBeenCalledTimes(1);
+  });
+
+  it('kết quả lệnh khác tới đúng nhánh của widget: cấu hình avatar và thẻ xác nhận gửi tin', async () => {
+    ipcResults.get_config = {
+      ui: { avatarMode: '2D', activeModel: { filename: 'models/live2d/pio.json', type: '2d' } },
+    };
+    ipcResults['message:pending'] = {
+      drafts: [
+        {
+          draft_id: 'dr_tauri',
+          platform: 'telegram',
+          display_name: 'Minh',
+          handle: '123456789',
+          text: 'tối nay họp',
+        },
+      ],
+    };
+    ipcResults['message:confirm'] = { sent: true, detail: 'Đã gửi cho Minh qua telegram' };
+
+    const { w, vm } = await mountTauriWidget();
+
+    // `get_config` → `config_data` → `applyWidgetConfig`.
+    await vi.waitFor(() => expect(vm.engineMode).toBe('2D'));
+
+    // `message:pending` → `message:pending_response` → thẻ xác nhận hiện.
+    await vi.waitFor(() => expect(w.find('.draft-card').exists()).toBe(true));
+    expect(w.find('.draft-card').text()).toContain('Minh');
+    expect(w.find('.draft-card').text()).toContain('123456789');
+
+    await w.get('.draft-btn-send').trigger('click');
+    expect(nativeCallArgs('message:confirm')).toEqual([{ draftId: 'dr_tauri' }]);
+
+    // `message:confirm` → `message:confirm_response`: thẻ đóng, nút không kẹt, câu xác nhận hiện.
+    await vi.waitFor(() => expect(vm.pendingDraft).toBeNull());
+    expect(vm.draftBusy).toBe(false);
+    expect(lastAssistantBubble(w)).toContain('Đã gửi cho Minh qua telegram');
+  });
+
+  it('lệnh thất bại thành sự kiện <lệnh>_error, không khoá nút gửi', async () => {
+    ipcResults['message:pending'] = {
+      drafts: [
+        { draft_id: 'dr_old', platform: 'telegram', display_name: 'An', handle: '42', text: 'hi' },
+      ],
+    };
+    ipcResults['message:confirm'] = new Error('Draft dr_old not found or expired');
+
+    const { w, vm } = await mountTauriWidget();
+    await vi.waitFor(() => expect(w.find('.draft-card').exists()).toBe(true));
+
+    await w.get('.draft-btn-send').trigger('click');
+
+    await vi.waitFor(() => expect(lastAssistantBubble(w)).toContain('Draft dr_old not found or expired'));
+    expect(vm.draftBusy).toBe(false);
+    // Lỗi mạng thì bấm lại được: thẻ vẫn còn.
+    expect(vm.pendingDraft?.draft_id).toBe('dr_old');
+  });
+});

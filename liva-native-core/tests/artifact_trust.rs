@@ -128,7 +128,11 @@ fn canonicalization_chan_symlink_hoac_junction_escape() {
         "canonical target thoát root phải bị từ chối"
     );
 
+    // Windows: junction gỡ bằng remove_dir; Unix: symlink phải gỡ bằng remove_file.
+    #[cfg(windows)]
     fs::remove_dir(&link).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&link).unwrap();
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();
 }

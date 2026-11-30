@@ -460,7 +460,7 @@ onMounted(() => {
         <div class="flex justify-between items-center mb-3 flex-wrap gap-2">
           <div>
             <h2 class="section-subtitle mb-0">SQL Query Console & Schema Explorer</h2>
-            <span class="text-xs text-secondary">Execute analytical queries against LIVA WAL SQLite database</span>
+            <span class="text-xs text-secondary">Execute analytical queries against Lyra WAL SQLite database</span>
           </div>
 
           <div class="flex items-center gap-2">

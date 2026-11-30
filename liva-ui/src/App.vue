@@ -511,7 +511,7 @@ onUnmounted(() => {
           </div>
         </template>
         <div v-if="isThinking" class="self-start text-xs text-purple-300 px-3 py-1 animate-pulse">
-          LIVA đang suy nghĩ...
+          Lyra đang suy nghĩ...
         </div>
       </div>
 
@@ -520,7 +520,7 @@ onUnmounted(() => {
           v-model="inputText"
           @keyup.enter="sendMessage"
           type="text"
-          placeholder="Nhờ LIVA quét ổ đĩa, check email, tìm Google..."
+          placeholder="Nhờ Lyra quét ổ đĩa, check email, tìm Google..."
           class="w-full bg-white bg-opacity-10 border border-white border-opacity-20 text-white placeholder-white/50 px-5 py-3 pr-12 rounded-[18px] focus:outline-none focus:ring-2 focus:ring-white/40 transition-all font-medium"
         />
         <button

@@ -21,7 +21,8 @@ pub use decision::{
 };
 pub use embed::get_embedding;
 pub use engine::{
-    CompletionOutput, LlamaEngine, LlamaRouterManager, nen_sinh_tiep, nen_sinh_tiep_async,
+    CompletionOutput, LlamaEngine, LlamaRouterManager, StopReason, nen_sinh_tiep,
+    nen_sinh_tiep_async,
 };
 pub use expert_governor::{ExpertSwapGovernor, ModelRole, SwapDecision};
 pub use output_filter::{
@@ -29,10 +30,8 @@ pub use output_filter::{
 };
 pub use prompt::persona;
 pub use prompt::{
-    AssembledCompactPrompt, ChatMessage, CompactPromptAssembler, CompactPromptBudget,
-    DynamicPromptAssembler, MemoryFactEntry, PromptAssemblyError, PromptBudget, PromptSlice,
-    SkillDefinition, SkillIndexEntry, SlicePriority, compile_gemma_prompt, compile_prompt,
-    estimate_tokens,
+    ChatMessage, DynamicPromptAssembler, PromptAssemblyError, PromptBudget, PromptSlice,
+    SkillDefinition, SlicePriority, compile_gemma_prompt, compile_prompt,
 };
 pub use sampler::{create_greedy_sampler, create_sampler};
 pub use scoped_tool_registry::{

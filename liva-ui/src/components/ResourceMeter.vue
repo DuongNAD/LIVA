@@ -101,7 +101,7 @@ const hienThi = computed(() => {
       <span class="nhan">Máy</span><span class="so">{{ may }}</span>
     </span>
     <span class="o nhan-manh">
-      <span class="nhan">LIVA</span><span class="so">{{ liva }}</span>
+      <span class="nhan">Lyra</span><span class="so">{{ liva }}</span>
     </span>
     <span class="o">
       <span class="nhan">GPU</span><span class="so">{{ gpu }}</span>

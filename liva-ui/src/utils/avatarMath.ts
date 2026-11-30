@@ -4,7 +4,7 @@
  * Nội suy, đường cong ease, nhịp chớp mắt và bốc thăm có trọng số.
  *
  * Tách ra từ `use3DModel.ts` ngày 06/08/2026 (mục U25 trong
- * docs/03-danh-gia/05-nang-cap-toan-dien.md). Trước đó năm hàm này tồn tại
+ * docs/99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md). Trước đó năm hàm này tồn tại
  * **hai bản giống nhau từng byte**: một bản riêng trong `use3DModel.ts` và một
  * bản `export` trong một composable mồ côi đã bị xoá. Bộ test lại nhập từ bản
  * mồ côi, nên thứ được kiểm và thứ được chạy là hai bản khác nhau — chúng khớp

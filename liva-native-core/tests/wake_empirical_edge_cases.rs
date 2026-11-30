@@ -33,6 +33,30 @@ fn repo_root() -> PathBuf {
     }
 }
 
+/// Trả `true` (và in dòng SKIP) khi máy thiếu thứ test cần: classifier đánh thức
+/// (file ONNX bị gitignore) hoặc các file WAV trong `data/` (cũng bị gitignore).
+fn skip_if_missing(test_name: &str, need_classifier: bool, files: &[PathBuf]) -> bool {
+    if let Some(missing) = files.iter().find(|p| !p.exists()) {
+        let hint = if missing.to_string_lossy().contains("fleurs-vi") {
+            "corpus FLEURS-vi, tạo bằng scripts/prepare-fleurs-vi.py vào data/benchmarks/fleurs-vi/audio/"
+        } else {
+            "data/wake-enrollment/ chứa giọng người thật, bị .gitignore, phải tự thu âm"
+        };
+        eprintln!("SKIP {test_name}: thiếu {} ({hint})", missing.display());
+        return true;
+    }
+    if need_classifier {
+        let mut probe = WakeGate::from_env();
+        if probe.score_clip(&vec![0.0f32; 16_000]).is_none() {
+            eprintln!(
+                "SKIP {test_name}: thiếu classifier đánh thức models/wake_liva_en_v3.onnx cùng models/wakeword_melspec.onnx và models/wakeword_embedding.onnx (model tự huấn luyện, không tải tự động; xem docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)"
+            );
+            return true;
+        }
+    }
+    false
+}
+
 fn read_wav_pcm16_mono(path: &Path) -> Result<Vec<f32>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Read {:?}: {e}", path))?;
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -104,6 +128,13 @@ fn read_wav_pcm16_mono(path: &Path) -> Result<Vec<f32>, String> {
 
 #[test]
 fn test_edge_case_silence_feed_score_clip_and_streaming() {
+    if skip_if_missing(
+        "test_edge_case_silence_feed_score_clip_and_streaming",
+        true,
+        &[],
+    ) {
+        return;
+    }
     let mut gate = WakeGate::from_env();
 
     println!(
@@ -195,6 +226,9 @@ fn test_edge_case_silence_feed_score_clip_and_streaming() {
 
 #[test]
 fn test_edge_case_subnormal_and_numerical_extremes() {
+    if skip_if_missing("test_edge_case_subnormal_and_numerical_extremes", true, &[]) {
+        return;
+    }
     let mut gate = WakeGate::from_env();
 
     println!(
@@ -289,6 +323,21 @@ fn test_edge_case_subnormal_and_numerical_extremes() {
 #[test]
 fn test_edge_case_rapid_non_wake_phrases_streaming_rejection() {
     let root = repo_root();
+    let negatives: Vec<PathBuf> = (1..=20)
+        .map(|i| {
+            root.join("data")
+                .join("wake-enrollment")
+                .join("negative")
+                .join(format!("hey_liva_negative_{:02}.wav", i))
+        })
+        .collect();
+    if skip_if_missing(
+        "test_edge_case_rapid_non_wake_phrases_streaming_rejection",
+        true,
+        &negatives,
+    ) {
+        return;
+    }
     unsafe {
         std::env::set_var("LIVA_WAKE_MODE", "hybrid");
         std::env::set_var("LIVA_WAKE_THRESHOLD", "0.58");
@@ -479,6 +528,22 @@ fn test_edge_case_rapid_non_wake_phrases_streaming_rejection() {
 #[test]
 fn test_edge_case_rapid_fleurs_conversational_speech_streaming() {
     let root = repo_root();
+    let fleurs: Vec<PathBuf> = (0..20)
+        .map(|i| {
+            root.join("data")
+                .join("benchmarks")
+                .join("fleurs-vi")
+                .join("audio")
+                .join(format!("{:04}.wav", i))
+        })
+        .collect();
+    if skip_if_missing(
+        "test_edge_case_rapid_fleurs_conversational_speech_streaming",
+        true,
+        &fleurs,
+    ) {
+        return;
+    }
     unsafe {
         std::env::set_var("LIVA_WAKE_MODE", "hybrid");
         std::env::set_var("LIVA_WAKE_THRESHOLD", "0.58");

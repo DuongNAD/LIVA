@@ -385,6 +385,10 @@ pub fn build_pipeline_graph(
         let as_val = Arc::clone(&as3);
         let memory_scope = memory_scope_chat.clone();
         async move {
+            // Sổ lượt: mở ngay khi bắt đầu, đóng ở mọi lối ra bên dưới.
+            let turn_id = super::turn_record::next_turn_id();
+            let turn_opened = super::turn_record::spawn_open(&ss.db, turn_id.clone());
+
             // Lớp 1 của F2: cắt cửa sổ TRƯỚC khi dựng prompt. compile_prompt
             // nhét toàn bộ messages vào, còn prune_kv_cache chỉ chạy khi sinh
             // token chứ không chạy lúc prefill — không cắt ở đây thì decode()
@@ -462,9 +466,23 @@ pub fn build_pipeline_graph(
 
             let res: Result<(String, usize, usize), String> =
                 if as_val.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                    // Không còn ai gửi model_id: thả đầu gửi để `model_rx.await`
+                    // bên dưới trả về ngay thay vì treo.
+                    drop(model_tx);
                     Err("LLM cancelled before lock".to_string())
                 } else {
-                    let router = ss.llm.require_router()?;
+                    let router = match ss.llm.require_router() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = super::turn_record::build_close(
+                                &Err(e.clone()),
+                                "",
+                                super::turn_record::now_ms(),
+                            );
+                            super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
+                            return Err(e);
+                        }
+                    };
                     let (token_tx, mut token_rx) = tokio::sync::mpsc::channel::<String>(64);
                     let tx_stream = tx.clone();
                     let as_stream = Arc::clone(&as_val);
@@ -496,7 +514,11 @@ pub fn build_pipeline_graph(
                         let mut llm = router.blocking_lock();
                         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
                         // Thực hiện NGAY trong khi đang giữ lock, loại bỏ hoàn toàn race condition check-then-act.
-                        let _ = llm.maybe_auto_swap_blocking(do_kho);
+                        if let Err(e) = llm.maybe_auto_swap_blocking(do_kho) {
+                            tracing::warn!(
+                                "[AutoSwap] Tráo model thất bại, dùng model hiện có nếu còn: {e}"
+                            );
+                        }
                         let _ = model_tx.send(llm.current_model_path.to_string_lossy().to_string());
                         if as_gen.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                             return Err("LLM cancelled post-lock".to_string());
@@ -518,13 +540,33 @@ pub fn build_pipeline_graph(
 
                     match gen_res {
                         Ok(out) => {
-                            let final_text = finish_streamed_completion(
+                            match finish_streamed_completion(
                                 out.text,
                                 stream_err,
                                 as_val.as_ref(),
                                 session_id,
-                            )?;
-                            Ok((final_text, out.prompt_tokens, out.completion_tokens))
+                            ) {
+                                Ok(final_text) => {
+                                    Ok((final_text, out.prompt_tokens, out.completion_tokens))
+                                }
+                                Err(e) => {
+                                    // Giữ hành vi cũ: thoát node với lỗi nguyên văn,
+                                    // không ghi turn_telemetry; chỉ đóng sổ lượt.
+                                    let model_id = model_rx.await.unwrap_or_default();
+                                    let close = super::turn_record::build_close(
+                                        &Err(e.clone()),
+                                        &model_id,
+                                        super::turn_record::now_ms(),
+                                    );
+                                    super::turn_record::spawn_close(
+                                        &ss.db,
+                                        turn_id,
+                                        turn_opened,
+                                        close,
+                                    );
+                                    return Err(e);
+                                }
+                            }
                         }
                         Err(e) => Err(e),
                     }
@@ -532,6 +574,20 @@ pub fn build_pipeline_graph(
 
             let latency_ms = start_instant.elapsed().as_millis() as i64;
             let model_id = model_rx.await.unwrap_or_default();
+            {
+                let ledger_result = res
+                    .as_ref()
+                    .map(|(_, p, c)| super::turn_record::TurnTokens {
+                        prompt: *p,
+                        completion: *c,
+                    });
+                let close = super::turn_record::build_close(
+                    &ledger_result.map_err(|e| e.clone()),
+                    &model_id,
+                    super::turn_record::now_ms(),
+                );
+                super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
+            }
             let (final_text, prompt_tokens, completion_tokens, outcome, err_kind) = match &res {
                 Ok((text, p_tok, c_tok)) => {
                     (text.clone(), *p_tok as i64, *c_tok as i64, "ok", None)

@@ -38,6 +38,7 @@ import VoiceManagementView from "./components/dashboard/VoiceManagementView.vue"
 import OnboardingForm from "./components/dashboard/OnboardingForm.vue";
 import MemoryViewer from "./components/dashboard/MemoryViewer.vue";
 import VisionView from "./components/dashboard/VisionView.vue";
+import ReportsView from "./components/dashboard/ReportsView.vue";
 
 // Page mapping
 const pageMap: Record<string, Component> = {
@@ -52,6 +53,7 @@ const pageMap: Record<string, Component> = {
   skills: markRaw(SkillsView),
   system: markRaw(SystemView),
   vision: markRaw(VisionView),
+  reports: markRaw(ReportsView),
   profile: markRaw(UserProfile),
   settings: markRaw(SettingsView),
 };

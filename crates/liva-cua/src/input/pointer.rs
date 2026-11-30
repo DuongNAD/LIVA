@@ -9,6 +9,7 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::types::{CuaError, MouseButton};
+#[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]

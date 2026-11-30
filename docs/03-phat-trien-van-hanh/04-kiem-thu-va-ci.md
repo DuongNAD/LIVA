@@ -1,74 +1,144 @@
 ---
-title: "Hạ tầng Kiểm thử Tự động và Đường ống CI"
-updated: 2026-11-01
-commit: eadb605b
+title: "Kiểm thử tự động và CI"
+updated: 2026-11-30
+commit: ccd4df02
 status: living
 covers:
   - .github/workflows/test.yml
+  - .github/workflows/release.yml
   - liva-native-core/tests/harness.rs
+  - liva-native-core/Cargo.toml
+  - crates/liva-cua/Cargo.toml
+  - package.json
+  - scripts/e2e-gateway-ci.mjs
+  - scripts/llm-turn-bench.mjs
 ---
 
-# Hạ tầng Kiểm thử Tự động và Đường ống CI
+# Kiểm thử tự động và CI
 
-## 1. Chiến lược và Kiến trúc Kiểm thử
+Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh chạy tại máy, và hai workflow GitHub Actions (`test.yml`, `release.yml`) đúng như file cấu hình hiện tại. Điểm cần biết trước: CI được định nghĩa đầy đủ nhưng lần chạy gần nhất trên `main` đỏ ở cả ba job ubuntu, và `main` không có branch protection nên CI không chặn merge (mục 5). Các bản vá CI của nhánh `fix-ci-red` đã vào nhánh làm việc `liva-body` (merge `ac84ac27`, `bead06c8`); chưa có lần chạy `test.yml` nào trên một PR thật với cả 4 job xanh (mục 5).
 
-LIVA áp dụng chiến lược kiểm thử tự động đa cấp độ nhằm đảm bảo tính ổn định và tính đúng đắn của toàn bộ 7 crate mà không gây quá tải tài nguyên máy phát triển:
+## 1. Cách tổ chức kiểm thử
 
-- **Kiểm thử Đơn vị (Unit Tests)**: Viết kèm trong các tệp mã nguồn tương ứng (`#[cfg(test)]`), kiểm tra logic nội bộ của từng module (ví dụ: giải mã lệnh ngắt lượt trong `turn_taking.rs`, hàng đợi ưu tiên trong `actor.rs`, cây tiền tố `FactTrie`).
-- **Khung Kiểm thử Hợp nhất (Consolidated Single Test Harness)**: Thay vì tạo hàng chục tệp `tests/*.rs` riêng biệt (mỗi tệp khiến Rust compiler sinh ra một tệp thực thi `.exe` kiểm thử độc lập, làm phình thư mục `target/` lên tới hàng trăm GB tệp PDB debug), LIVA gom các bài kiểm thử tích hợp vào một điểm vào duy nhất:
-  - `liva-native-core/tests/harness.rs`
-  - `crates/liva-cua/tests/harness.rs`
-- **Rào chắn Tài nguyên**:
-  - Luôn truyền cờ biên dịch `-j 2`.
-  - Luôn truyền cờ chạy kiểm thử `-- --test-threads 2`.
-  - Tiền kiểm tra bộ nhớ RAM khả dụng $\ge 4\text{ GB}$ trước khi khởi chạy bộ kiểm thử toàn diện.
+**Kiểm thử đơn vị** nằm cùng file mã nguồn trong khối `#[cfg(test)]`, ví dụ bộ test lượt nói trong `liva-native-core/src/webrtc/turn_taking.rs#tests` và test của cây tiền tố `FactTrie` (`crates/liva-storage/src/lib.rs#FactTrie::search`) trong khối `#[cfg(test)]` cuối cùng file. Hàng đợi ưu tiên của actor LLM (`crates/liva-llm/src/actor.rs#PriorityQueue::push`) không có test trong file; nó được kiểm ở `crates/liva-llm/tests/actor_tests.rs`.
 
----
+**Kiểm thử tích hợp** — mỗi crate tổ chức khác nhau:
 
-## 2. Các Lệnh Kiểm thử Chuẩn
+| Crate | Cách tổ chức | Nguồn |
+|---|---|---|
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:137-139`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
+| `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
-| Mục tiêu kiểm tra | Lệnh thực thi trên PowerShell |
+Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
+
+**Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Thoát 1 nếu một mục trượt.
+
+**Kiểm thử giao diện** — Vitest trong `liva-ui` (`npm run test`, `npm run test:coverage`).
+
+## 2. Lệnh chạy tại máy
+
+Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (`AGENTS.md`, mục "RAM Guardrails"). Kiểm RAM trống trước khi chạy bộ test lớn bằng `scripts/ram-guard.ps1` (Windows, mặc định cần ≥ 4 GB trống và tải RAM ≤ 80%, `scripts/ram-guard.ps1:2-5`) hoặc `cargo run -p liva-tools -- doctor` (`crates/liva-tools/src/main.rs#DoctorArgs`). Không script npm hay job CI nào gọi hai công cụ này; chạy tay.
+
+| Mục tiêu | Lệnh | Có trong CI |
+|---|---|---|
+| Test lõi (unit + harness) | `cargo test -p liva-native-core -j 2 -- --test-threads 2` | Có (Windows) |
+| Chỉ test đơn vị của lõi | `cargo test -p liva-native-core --lib -j 2 -- --test-threads 2` | — |
+| Chỉ harness tích hợp | `cargo test -p liva-native-core --test harness -j 2 -- --test-threads 2` | — |
+| Test vỏ Tauri | `cargo test -p liva-desktop -j 2 -- --test-threads 2` | Có (Windows) |
+| Test `liva-storage` / `liva-llm` / `liva-cua` | `cargo test -p <crate> -j 2 -- --test-threads 2` | **Không** |
+| Đo `llm turn` nhiều lượt với model thật (token dùng lại, `prefill_ms`, `wall_ms`; kịch bản A: cùng hội thoại, B: hội thoại mới) | `node scripts/llm-turn-bench.mjs --bin target/debug/liva-native-core --turns 6` (thêm `--json`, `--timeout-s`; thoát 2 nếu không có model). Số đo mẫu ở [Harness §8](../01-kien-truc/05-harness-va-system-prompt.md#8-kv-prefix-warm-up-và-tái-sử-dụng) | **Không** (cần model thật) |
+| Test của chính script đo trên | `node --test scripts/llm-turn-bench.test.mjs` (không có script npm; kiểm bộ đọc dòng log, không cần model) | **Không** |
+| Kiểm biên dịch workspace | `cargo check --workspace -j 2` | Có |
+| Module `experimental` | `cd liva-native-core; cargo check --all-targets --features experimental` | Có |
+| Clippy | `cd liva-native-core; cargo clippy --all-targets -- -D warnings` | Có |
+| Định dạng Rust | `cargo fmt --all -- --check` | Có |
+| Giấy phép, lỗ hổng, nguồn crate | `cargo deny check -W unmaintained -W unsound advisories licenses sources` | Có |
+| Kiểu TypeScript/Vue | `cd liva-ui; npx vue-tsc --noEmit -p tsconfig.app.json` | Có |
+| Test giao diện + độ phủ | `npm run test:coverage -w liva-ui` | Có |
+| ESLint | `cd liva-ui; npx eslint . --max-warnings 0 --no-warn-ignored` | Có |
+| Bộ gom độ trễ lượt thoại | `npm run test:voice-turn` | Có |
+| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:49-50`) | Có |
+| Lỗ hổng npm | `npm audit --audit-level=high` | Có |
+| Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
+| Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
+| Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:40`) | Có |
+
+`npm run docs:check` (script `docs:check` trong `package.json` gốc) chạy thêm các test Node của script tài liệu nhưng gọi `docs-check.mjs` **không** có `--strict-stale`, nên kết quả có thể xanh trong khi CI đỏ. Muốn tái hiện CI thì dùng đúng lệnh trong bảng.
+
+## 3. Workflow `test.yml` — 4 job
+
+Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:157`).
+
+```
+lint-and-docs (ubuntu) ─┐
+web-and-ui    (ubuntu) ─┼──► native-core-and-tauri (windows)
+rust-check    (ubuntu) ─┘
+```
+
+| Job | Các bước theo thứ tự | Nguồn |
+|---|---|---|
+| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:10-61` |
+| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:63-95` |
+| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:97-153` |
+| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci` → build `liva-ui` → `cargo test -p liva-native-core` → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:155-213` |
+
+Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:56-57`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
+
+Phạm vi mà CI **không** phủ:
+
+- Test của `liva-storage`, `liva-llm`, `liva-cua`, `liva-tools`, `liva-core-types` không được chạy; `cargo check --workspace` không biên dịch mã test.
+- Job Windows không có model weights, không cài `espeak-ng`, và checkout không có dữ liệu bị `.gitignore` loại (mục 6).
+
+## 4. Workflow `release.yml`
+
+Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng tuần lúc 03:00 UTC thứ Hai (`.github/workflows/release.yml:3-9`). Một job trên `windows-latest`:
+
+1. `npm run check:installer` và `npm run test:installer`.
+2. `cargo build --release -j 2` trong `liva-native-core` (bản CPU, không bật `cuda`).
+3. `node scripts/e2e-gateway-ci.mjs --release` trên binary release.
+4. `npx tauri build` trong `liva-desktop`, kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
+
+Nguồn: `.github/workflows/release.yml:38-108`.
+
+## 5. Hiện trạng đo được
+
+**Đo ngày 28/11/2026.**
+
+GitHub Actions (`gh run list`, `gh run view`, `gh api`):
+
+- Lần chạy `test.yml` gần nhất trên `main` (01/11/2026, commit `3057d35c`, run 41273522790) đỏ ở cả ba job ubuntu: `lint-and-docs` dừng ở bước "Check Documentation", `web-and-ui` ở "Build Web Clients", `rust-check` ở "Audit Rust Dependencies (cargo-deny)". Job Windows bị bỏ qua.
+- `release.yml`: lần chạy định kỳ ngày 02/11 và 09/11 xanh, ngày 16/11 và 23/11 đỏ.
+- `main` không có branch protection (API trả "Branch not protected"), nên một commit đỏ vẫn vào được `main`.
+- Việc sửa CI làm ở nhánh `fix-ci-red`; lần chạy gần nhất của nhánh đó (run 46103133306, PR #3, sha `b320032f`, 28/11/2026) có ba job ubuntu `success` và job Windows đỏ ở bước "Run Native Core Tests" do một test của `liva-native-core/src/llm/trust_cache.rs` (`test_check_or_verify_artifact_file_lifecycle`) panic. Cập nhật 30/11/2026: nhánh đó đã vào `liva-body` (merge `ac84ac27`, `bead06c8`), nội dung gồm `cfg(windows)` ở `crates/liva-cua` (`976ee526`), clippy sạch ngoài Windows (`b2199abc`), xử lý lỗ hổng `cargo-deny` (`1e985adc`) và `npm audit` (`b320032f`, `aa1886ce`), cài thư viện hệ thống Linux cho job `rust-check` (`b64f3a43`), và bỏ feature `copy-dylibs` của `ort` (`8780714a`, xem `Cargo.toml` gốc: với Cargo từ 1.100, build script của `ort-sys` panic khi sao chép DLL; bản cài NSIS vốn không đóng DLL đó). Test Windows đỏ nói trên được sửa ở T5 (`76321872`: các test chạm cache toàn cục của `trust_cache` giữ chung một khoá). Chưa có lần chạy CI nào sau các commit này, nên chưa biết job Windows đã xanh chưa.
+
+Chạy tại máy (macOS, không có model, không có `espeak-ng`):
+
+| Lệnh | Kết quả |
 |---|---|
-| **Kiểm tra biên dịch toàn Workspace** | `cargo check --workspace -j 2` |
-| **Chạy toàn bộ bài test Workspace** | `cargo test --workspace -j 2 -- --test-threads 2` |
-| **Kiểm thử tích hợp Native Core** | `cargo test -p liva-native-core -j 2 -- --test-threads 2` |
-| **Kiểm thử bộ nhớ Storage & sqlite-vec**| `cargo test -p liva-storage -j 2 -- --test-threads 2` |
-| **Kiểm thử Actor Concurrency LLM** | `cargo test -p liva-llm -j 2 -- --test-threads 2` |
-| **Kiểm thử tự động hóa Desktop CUA** | `cargo test -p liva-cua -j 2 -- --test-threads 2` |
-| **Kiểm tra định dạng mã nguồn** | `cargo fmt --all -- --check` |
-| **Kiểm tra tĩnh Clippy** | `cargo clippy --all-targets -- -D warnings` |
-| **Kiểm toán giấy phép và lỗ hổng** | `cargo deny check -W unmaintained -W unsound advisories licenses sources` |
-| **Kiểm tra tính toàn vẹn tài liệu** | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-crates` |
-| **Kiểm tra trích dẫn mã nguồn** | `node scripts/docs-citations.mjs` |
+| Test đơn vị `liva-native-core` (`--lib`) | 833 đạt |
+| Harness `liva-native-core` | 786 đạt / 21 hỏng — phần lớn do thiếu dữ liệu (mục 6); **đo trước T1–T4, chưa đo lại** |
+| `liva-ui` Vitest | 57 tệp / 625 test đạt; độ phủ 72,49% câu lệnh / 60,01% nhánh |
+| `cargo clippy -- -D warnings` cho cả workspace | Hỏng: 20 lỗi trong `crates/liva-cua` (import chỉ dùng trong khối `cfg(windows)`); **đã sửa ở `976ee526`, chưa đo lại bằng lệnh này** |
 
----
+Các số trong hai bảng trên là số của ngày 28/11/2026, trước các commit T1–T5 và fix-ci-red; chưa được chạy lại trong đợt cập nhật 30/11/2026 nên không có số mới để ghi.
 
-## 3. Quy trình CI 4 Cổng Độc lập (GitHub Actions DAG)
+## 6. Hạn chế đã biết
 
-Đường ống tích hợp liên tục (CI) được định nghĩa trong `.github/workflows/test.yml` vận hành theo mô hình đồ thị có hướng không chu trình (DAG) gồm 4 công việc:
+- **[MỘT PHẦN]** Một số test trong harness cần dữ liệu không có trong repo. Từ T1–T4 (`815fc94d`, `9d078e90`, `c3c64db1`, `cf54773b`, 30/11/2026) các test của từ đánh thức (`liva-native-core/tests/wake_empirical_benchmark.rs`, `wake_empirical_edge_cases.rs`, `wake_stress_boundary.rs`), của `espeak-ng` và VieNeu (`m1_voice_pipeline_empirical_challenge.rs`, `m2_memory_idle_adversarial_challenge.rs`), của `artifact_trust` (ca symlink) và của `routellm`, benchmark, SQLite pragmas tự bỏ qua khi thiếu model, corpus hay binary trên macOS; chưa chạy lại cả bộ để đếm số test còn hỏng. Trước đó (đo 28/11/2026) chúng **hỏng hẳn** (assert/panic, không bỏ qua) khi thiếu. Mô tả dưới đây là hiện trạng trước T1–T4, chưa kiểm lại từng test: `data/wake-enrollment/` và `data/benchmarks/` bị `.gitignore` loại, cùng tệp `models/vieneu/*.npz`. Ví dụ `liva-native-core/tests/wake_empirical_benchmark.rs#benchmark_2a_standalone_short_human_voice_clips` assert tệp WAV tồn tại; `liva-native-core/tests/stt_latency_bench.rs#bench_parakeet_first_chunk_latency_budget` đọc `data/benchmarks/fleurs-vi/audio/`. Một số test TTS cần `espeak-ng` trên `PATH`. Trên checkout sạch các test này sẽ đỏ, kể cả trong job Windows của CI vì checkout ở đó cũng không có các tệp trên.
+- **[THIẾU]** CI không chạy test của `liva-storage`, `liva-llm`, `liva-cua`, `liva-tools`, `liva-core-types`.
+- **[THIẾU]** Không có branch protection trên `main`; CI chỉ báo, không chặn.
+- **[MỘT PHẦN]** Clippy `-D warnings` ngoài Windows: 20 lỗi ở `crates/liva-cua` (đo 28/11/2026 trên macOS) đã được sửa bằng `cfg(windows)` ở `976ee526`, và `b2199abc` xử lý lỗi clippy riêng của Linux; thân các commit N13c, N18, N19, N22a ghi `rust/clippy=ok`. Chưa có lần chạy `rust-check` trên CI sau các commit này, và chưa đo lại trên Windows.
+- **[MỘT PHẦN]** Build Windows phụ thuộc phiên bản Cargo: với Cargo từ 1.100, `ort-sys` (rc.11) panic vì build script tìm sai thư mục `target`; workspace tắt feature `copy-dylibs` của `ort` để tránh (xem chú thích ở `Cargo.toml` gốc, `8780714a`). Hệ quả: build không sao chép `DirectML.dll` cạnh binary; bộ cài NSIS vốn không đóng DLL đó (ứng dụng dùng `System32\DirectML.dll`, theo chú thích trong `Cargo.toml`).
+- **[THIẾU]** `npm run test:e2e` dùng gateway WebSocket đã xoá; kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`.
+- **Chạy e2e hay đo `llm turn` với model thật trên máy không phải Windows phải đổi tạm cấu hình.** `data/liva-config.json` đặt `ai.localModelsDir` là `E:\AI_Models` (cũng là `DEFAULT_MODELS_DIR` ở `liva-native-core/src/paths.rs`), và lõi đọc vị trí model chat từ file đó; grep `LIVA_MODELS_DIR` và `MODELS_DIR` trong `*.rs`, `*.mjs` không thấy biến môi trường nào ghi đè. Ngày 30/11/2026 trên macOS phải tạm đổi `ai.localModelsDir` sang thư mục chứa model rồi trả lại sau khi đo (ghi theo lời người điều phối, chưa dựng lại trong đợt này).
+- **macOS ghi file `._<tên>` (metadata AppleDouble) cạnh model trên ổ exFAT.** Quan sát ngày 30/11/2026 với model nằm trên SSD ngoài: vô hại với việc chạy, xoá được bằng `dot_clean`.
+- **Test vòng đời `trust_cache` ghi một dòng vào `data/db.sqlite` thật nếu máy có file đó.** Do phản biện của T5 nêu; đã chấp nhận vì không đổi kết quả test. Chưa kiểm lại bằng chạy.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                 GITHUB ACTIONS CI WORKFLOW                  │
-├─────────────────────────────────────────────────────────────┤
-│ Job 1: gate_hygiene (Vệ sinh mã nguồn & Kiểm toán tài liệu) │
-│   - actionlint kiểm tra tệp cấu hình workflow               │
-│   - cargo fmt kiểm tra chuẩn định dạng mã Rust              │
-│   - docs-check kiểm tra frontmatter YAML & liên kết tài liệu│
-│   - docs-citations kiểm tra các trích dẫn ký hiệu mã nguồn  │
-├─────────────────────────────────────────────────────────────┤
-│ Job 2: gate_cargo_deny (Kiểm toán bảo mật & Giấy phép)      │
-│   - Kiểm tra tương thích giấy phép nguồn mở (MIT / Apache)  │
-│   - Rà soát lỗ hổng bảo mật đã công bố của các thư viện phụ │
-├─────────────────────────────────────────────────────────────┤
-│ Job 3: gate_check (Biên dịch tĩnh & Phân tích tĩnh)         │
-│   - cargo check --workspace -j 2                            │
-│   - cargo clippy --all-targets -- -D warnings               │
-├─────────────────────────────────────────────────────────────┤
-│ Job 4: gate_test (Thực thi kiểm thử chức năng & tích hợp)   │
-│   - Chạy toàn bộ test suites trên môi trường Windows Server │
-│   - Thu thập báo cáo kiểm thử và xác nhận 100% PASS         │
-└─────────────────────────────────────────────────────────────┘
-```
+## Liên quan
 
-Mỗi nhánh commit khi đẩy lên GitHub đều phải vượt qua toàn bộ 4 cổng trên trước khi được phép nhập vào nhánh chính `master`.
+- [03-huong-dan-phat-trien-va-debug.md](./03-huong-dan-phat-trien-va-debug.md) — dựng môi trường, build và log
+- [05-sao-luu-va-xu-ly-su-co.md](./05-sao-luu-va-xu-ly-su-co.md) — sao lưu và xử lý sự cố
+- [../02-thanh-phan/01-liva-native-core.md](../02-thanh-phan/01-liva-native-core.md) — crate lõi và bộ test của nó
+- [../02-thanh-phan/05-liva-cua.md](../02-thanh-phan/05-liva-cua.md) — crate `liva-cua`
+- [../README.md](../README.md) — quy ước tài liệu và hai gate tài liệu

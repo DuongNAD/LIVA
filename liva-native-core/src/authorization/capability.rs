@@ -65,10 +65,7 @@ impl CapabilityGrant {
                     return true;
                 }
                 let prefix = parent_res.trim_end_matches('*');
-                if !prefix.is_empty() && child_res.starts_with(prefix) {
-                    return true;
-                }
-                false
+                !prefix.is_empty() && child_res.starts_with(prefix)
             });
             if !contained {
                 return Err(SecurityError::PrivilegeEscalationDetected(format!(

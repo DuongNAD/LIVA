@@ -4,6 +4,8 @@
 pub mod ai_router_integration_tests;
 #[path = "../budgeted_completion_entry_tests.rs"]
 pub mod budgeted_completion_entry_tests;
+#[path = "../chat_turn_ledger_tests.rs"]
+pub mod chat_turn_ledger_tests;
 #[path = "../completion_stream_tests.rs"]
 pub mod completion_stream_tests;
 #[path = "../complexity_adversarial_challenge.rs"]
@@ -21,8 +23,6 @@ pub mod empirical_m2_challenger_tests;
 pub mod llm_code_agent_tests;
 #[path = "../m1_llm_priority_actor_challenge.rs"]
 pub mod m1_llm_priority_actor_challenge;
-#[path = "../m2_compact_assembler_tests.rs"]
-pub mod m2_compact_assembler_tests;
 #[path = "../m2_prompt_invariance_and_hmac_challenge.rs"]
 pub mod m2_prompt_invariance_and_hmac_challenge;
 #[path = "../m2_sidecar_tests.rs"]

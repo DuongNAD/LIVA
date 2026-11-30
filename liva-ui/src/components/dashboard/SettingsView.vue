@@ -236,7 +236,7 @@ const cancelReset = () => {
                         <div class="flex flex-wrap gap-4">
                             <label class="toggle-label cursor-pointer text-sm" for="digestFocusDeliverUI">
                                 <input type="checkbox" id="digestFocusDeliverUI" name="digestFocusDeliverUI" v-model="digestFocusDeliverUI" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
-                                Liva UI
+                                Lyra UI
                             </label>
                             <label class="toggle-label cursor-pointer text-sm" for="digestFocusDeliverTelegram">
                                 <input type="checkbox" id="digestFocusDeliverTelegram" name="digestFocusDeliverTelegram" v-model="digestFocusDeliverTelegram" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
@@ -307,7 +307,7 @@ const cancelReset = () => {
                         <div class="flex flex-wrap gap-4">
                             <label class="toggle-label cursor-pointer text-sm" for="digestInterestsDeliverUI">
                                 <input type="checkbox" id="digestInterestsDeliverUI" name="digestInterestsDeliverUI" v-model="digestInterestsDeliverUI" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
-                                Liva UI
+                                Lyra UI
                             </label>
                             <label class="toggle-label cursor-pointer text-sm" for="digestInterestsDeliverTelegram">
                                 <input type="checkbox" id="digestInterestsDeliverTelegram" name="digestInterestsDeliverTelegram" v-model="digestInterestsDeliverTelegram" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />

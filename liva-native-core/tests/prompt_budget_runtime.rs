@@ -128,10 +128,8 @@ async fn runtime_exact_budget_inference_cancellation_and_recovery() {
     let keep_going = std::sync::atomic::AtomicBool::new(true);
     let cancelled = manager
         .generate_budgeted_completion(&short_dialogue(), 0.7, 0.9, |piece| {
-            if !piece.is_empty() && keep_going.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                return false;
-            }
-            true
+            // Continue until the first non-empty piece, then cancel exactly once.
+            piece.is_empty() || !keep_going.swap(false, std::sync::atomic::Ordering::SeqCst)
         })
         .expect("cancellation returns the partial output, not an error");
     assert!(

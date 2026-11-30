@@ -1,10 +1,13 @@
-use liva_native_core::llm::engine::{CompletionOutput, CompletionStream};
+use liva_native_core::llm::engine::{CompletionOutput, CompletionStream, StopReason};
 
 fn completion() -> CompletionOutput {
     CompletionOutput {
         text: "answer".into(),
         prompt_tokens: 10,
         completion_tokens: 1,
+        stop_reason: StopReason::EndOfTurn,
+        reused_prefix_tokens: 0,
+        prefill_ms: None,
     }
 }
 

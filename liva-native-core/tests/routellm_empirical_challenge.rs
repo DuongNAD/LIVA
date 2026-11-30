@@ -71,15 +71,20 @@ impl DeterministicSemanticEmbedder {
     }
 }
 
-fn get_test_embedder() -> Arc<dyn ToolEmbedder> {
+/// Nạp embedder ONNX thật. `Err` mang lý do khi thiếu file model;
+/// có đủ file mà nạp lỗi thì panic (lỗi thật, không được bỏ qua).
+fn try_load_real_embedder() -> Result<Arc<dyn ToolEmbedder>, String> {
     let model_dir = resolve_model_dir();
-    if model_dir.join("model.onnx").exists() && model_dir.join("tokenizer.json").exists() {
-        let load_res = EmbeddingEngine::load(&model_dir);
-        if let Ok(engine) = load_res {
-            return Arc::new(engine);
-        }
+    if !(model_dir.join("model.onnx").exists() && model_dir.join("tokenizer.json").exists()) {
+        return Err("thiếu model embedding (models/embedding/model.onnx + tokenizer.json; tải bản ONNX của intfloat/multilingual-e5-small vào đó hoặc đặt LIVA_EMBEDDING_MODEL_DIR)".to_string());
     }
-    Arc::new(DeterministicSemanticEmbedder)
+    let engine = EmbeddingEngine::load(&model_dir)
+        .unwrap_or_else(|e| panic!("model embedding có file nhưng nạp lỗi: {e}"));
+    Ok(Arc::new(engine))
+}
+
+fn get_test_embedder() -> Arc<dyn ToolEmbedder> {
+    try_load_real_embedder().unwrap_or_else(|_| Arc::new(DeterministicSemanticEmbedder))
 }
 
 struct FaultyEmbedder {
@@ -244,7 +249,13 @@ fn test_challenge_110_bilingual_classification_accuracy() {
     assert_eq!(COMPLEX_ENGLISH.len(), 25);
     assert_eq!(VISION_QUERIES.len(), 10);
 
-    let embedder = get_test_embedder();
+    let embedder = match try_load_real_embedder() {
+        Ok(e) => e,
+        Err(reason) => {
+            eprintln!("SKIP test_challenge_110_bilingual_classification_accuracy: {reason}");
+            return;
+        }
+    };
 
     // 1. Simple Vietnamese (25) -> DoKho::Thuong, RoutingTier::LocalSlm
     for &q in SIMPLE_VIETNAMESE {

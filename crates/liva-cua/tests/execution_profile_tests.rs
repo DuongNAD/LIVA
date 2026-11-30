@@ -28,11 +28,13 @@ use liva_cua::CuaEngine;
 use std::sync::Arc;
 
 fn create_test_engine(driver: Arc<MockCuaDriver>) -> Arc<CuaEngine> {
-    let mut config = CuaConfig::default();
-    config.permission_mode = PermissionMode::Bounded;
-    config.process_allowlist = vec!["test_app.exe".to_string(), "notepad.exe".to_string()];
-    config.audit_logging_enabled = true;
-    config.kill_switch_enabled = false; // headless tests disable esc polling thread
+    let config = CuaConfig {
+        permission_mode: PermissionMode::Bounded,
+        process_allowlist: vec!["test_app.exe".to_string(), "notepad.exe".to_string()],
+        audit_logging_enabled: true,
+        kill_switch_enabled: false, // headless tests disable esc polling thread
+        ..Default::default()
+    };
     Arc::new(CuaEngine::new_with_driver(config, driver))
 }
 

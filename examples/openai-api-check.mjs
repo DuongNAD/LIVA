@@ -7,7 +7,7 @@
 // phải tái lập được mà không bắt ai cài thêm gì, và repo không phải gánh một
 // dependency chỉ để chạy một bộ kiểm. Bản đo bằng SDK chính chủ đã chạy riêng
 // một lần (v7.4.0, 6/6) và ghi trong mục U28 của
-// `docs/03-danh-gia/05-nang-cap-toan-dien.md`.
+// `docs/99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md`.
 //
 // ## Chạy
 //

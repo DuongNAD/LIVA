@@ -26,7 +26,7 @@ describe("MemoryViewer extracted components", () => {
     expect(wrapper.emitted("consolidate")).toHaveLength(1);
     expect(wrapper.emitted("refresh")).toHaveLength(1);
     expect(wrapper.emitted("restart")).toHaveLength(1);
-    expect(wrapper.text()).toContain("LIVA vừa nhớ thêm 2 điều");
+    expect(wrapper.text()).toContain("Lyra vừa nhớ thêm 2 điều");
   });
 
   it("selects all five memory layers from the stats cards", async () => {

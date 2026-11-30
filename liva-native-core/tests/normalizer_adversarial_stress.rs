@@ -238,7 +238,13 @@ fn test_normalizer_zero_prefixed_and_phone_numbers() {
 // 7. MICROBENCHMARK & SUB-50µs LATENCY VERIFICATION
 // =========================================================================
 
+// Ngưỡng 50 µs là hợp đồng của bản release. Bản debug không tối ưu nên số đo phụ
+// thuộc hẳn vào máy: cùng code, P50 câu "medium" đo 234 µs trên Mac M5 nhưng
+// 666,6 µs trên runner Windows của CI (run 46367022896, 30/11/2026) — hệ số 10 cũ
+// không phủ được. Cùng cách T4 (`cf54773b`) làm với các benchmark khác: chỉ chạy ở
+// release (`cargo test --release`), không nới ngưỡng.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 fn test_normalizer_sub_50us_microbenchmark() {
     let test_cases = [
         ("short", "Giá 50k nhé bạn"),

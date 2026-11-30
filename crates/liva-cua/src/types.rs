@@ -267,16 +267,6 @@ impl Default for CuaConfig {
                 "calculatorapp.exe".into(),
                 "msedge.exe".into(),
                 "chrome.exe".into(),
-                "test.exe".into(),
-                "test2.exe".into(),
-                "app.exe".into(),
-                "app2.exe".into(),
-                "bank.exe".into(),
-                "low.exe".into(),
-                "med.exe".into(),
-                "high.exe".into(),
-                "sys.exe".into(),
-                "storm.exe".into(),
             ],
             protected_denylist: vec![
                 "taskmgr.exe".into(),
@@ -454,4 +444,45 @@ pub fn current_iso8601_utc() -> String {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     unix_ms_to_iso8601_utc(now_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_allowlist_khong_co_ten_tien_trinh_test() {
+        let mut actual = CuaConfig::default().process_allowlist;
+        actual.sort();
+        let mut expected: Vec<String> = [
+            "notepad.exe",
+            "calc.exe",
+            "calculatorapp.exe",
+            "msedge.exe",
+            "chrome.exe",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        expected.sort();
+        assert_eq!(actual, expected);
+
+        for fake in [
+            "test.exe",
+            "test2.exe",
+            "app.exe",
+            "app2.exe",
+            "bank.exe",
+            "low.exe",
+            "med.exe",
+            "high.exe",
+            "sys.exe",
+            "storm.exe",
+        ] {
+            assert!(
+                !actual.iter().any(|n| n.eq_ignore_ascii_case(fake)),
+                "allowlist mặc định không được chứa tên test {fake}"
+            );
+        }
+    }
 }

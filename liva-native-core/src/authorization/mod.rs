@@ -74,6 +74,8 @@ const WIDGET_COMMANDS: &[&str] = &[
 ];
 
 const DASHBOARD_COMMANDS: &[&str] = &[
+    "reports:list",
+    "reports:mark_read",
     "ping",
     "echo",
     "status",
@@ -206,6 +208,16 @@ mod tests {
         );
         assert!(authorize_command(CommandPrincipal::TauriWidget, "import_avatar_folder").is_err());
         assert!(authorize_command(CommandPrincipal::Telegram, "import_avatar_folder").is_err());
+    }
+
+    #[test]
+    fn reports_chi_mo_cho_dashboard() {
+        for cmd in ["reports:list", "reports:mark_read"] {
+            assert!(authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok());
+            assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());
+            assert!(authorize_command(CommandPrincipal::TauriSetup, cmd).is_err());
+            assert!(authorize_command(CommandPrincipal::Telegram, cmd).is_err());
+        }
     }
 
     #[test]

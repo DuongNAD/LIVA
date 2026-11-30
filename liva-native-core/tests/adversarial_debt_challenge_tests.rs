@@ -120,28 +120,57 @@ fn test_report_vulnerability_2_claim_contradiction() {
     );
 }
 
-/// EMPIRICAL TEST 2: Avatar Animations JSON Bloat in PERSONA_LIVA
+/// TEST HỒI QUY 2: persona không nhúng catalog avatar; một hệ thẻ tên duy nhất.
+///
+/// Mọi mục `modelSelectable: true` trong `avatar-animations.json` phải có thẻ
+/// `[<key>]` trong persona; mục `modelSelectable: false` không được quảng cáo.
 #[test]
-fn test_avatar_animations_bloat_in_persona() {
+fn test_avatar_animations_not_embedded_in_persona() {
     let json_str = include_str!("../../liva-ui/src/assets/avatar-animations.json");
+    println!("PERSONA_LIVA bytes: {}", PERSONA_LIVA.len());
+
     assert!(
-        PERSONA_LIVA.contains(json_str),
-        "PERSONA_LIVA embeds avatar-animations.json statically"
+        !PERSONA_LIVA.contains(json_str),
+        "persona nhúng nguyên văn JSON"
     );
+    assert!(!PERSONA_LIVA.contains("modelSelectable"));
+    assert!(!PERSONA_LIVA.contains("durationMs"));
 
-    // Measure raw sizes
-    let json_bytes = json_str.len();
-    let persona_bytes = PERSONA_LIVA.len();
-    let json_ratio = (json_bytes as f64) / (persona_bytes as f64);
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(json_str).expect("avatar-animations.json phải là mảng JSON hợp lệ");
+    assert!(!entries.is_empty());
 
-    println!("Avatar JSON bytes: {} bytes", json_bytes);
-    println!("Total PERSONA_LIVA bytes: {} bytes", persona_bytes);
-    println!("Avatar JSON byte percentage: {:.2}%", json_ratio * 100.0);
+    let mut selectable = 0usize;
+    for entry in &entries {
+        let key = entry["key"].as_str().expect("mục thiếu `key`");
+        let tag = format!("[{key}]");
+        match entry["modelSelectable"].as_bool() {
+            Some(true) => {
+                selectable += 1;
+                assert!(PERSONA_LIVA.contains(&tag), "persona thiếu thẻ {tag}");
+            }
+            Some(false) => assert!(
+                !PERSONA_LIVA.contains(&tag),
+                "persona quảng cáo thẻ không được chọn {tag}"
+            ),
+            None => panic!("mục `{key}` thiếu `modelSelectable`"),
+        }
+    }
+    assert!(selectable > 0);
+}
 
-    assert!(json_bytes > 4000, "avatar-animations.json is > 4KB");
+/// TEST TRẦN KÍCH THƯỚC: `PERSONA_LIVA` là tiền tố prefill ở MỌI lượt nguội,
+/// nên mỗi byte thừa là chi phí trả lại nhiều lần. Trần = số byte đo được sau
+/// N19 (`PERSONA_BYTES_SAU_N19`) cộng dư 10% làm tròn lên. Muốn tăng trần thì
+/// phải có lý do rõ ràng (ghi trong commit) chứ không chỉ nâng số cho test qua.
+#[test]
+fn test_persona_size_ceiling() {
+    const PERSONA_BYTES_SAU_N19: usize = 2275;
+    const TRAN: usize = (PERSONA_BYTES_SAU_N19 * 110).div_ceil(100);
     assert!(
-        json_ratio > 0.65,
-        "avatar-animations.json comprises > 65% of PERSONA_LIVA"
+        PERSONA_LIVA.len() <= TRAN,
+        "PERSONA_LIVA {} byte vượt trần {TRAN} byte",
+        PERSONA_LIVA.len()
     );
 }
 

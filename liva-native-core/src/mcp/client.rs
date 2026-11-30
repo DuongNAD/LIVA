@@ -4,7 +4,7 @@
 //! Chiều còn lại là một `ProcessWrapper` spawn + write-line + read-line, không
 //! handshake, không tương quan id, không đọc `mcp_config.json`, và **không nơi
 //! nào tham chiếu** — code mồ côi. Xem
-//! `docs/03-danh-gia/04-de-xuat-tich-hop-openspace.md` §3 (G0).
+//! `docs/99-luu-tru/bao-cao-lich-su/04-de-xuat-tich-hop-openspace.md` §3 (G0).
 //!
 //! Vì sao đáng làm trước mọi thứ khác: nó mở khoá *mọi* MCP server, không
 //! riêng một cái nào. `mcp_config.example.json` liệt kê postgres/redis/github

@@ -1,40 +1,36 @@
-# Kho Lưu trữ Lịch sử và Kế hoạch Đã hoàn thành (`docs/99-luu-tru/`)
-
-> ⚠️ **CẢNH BÁO QUAN TRỌNG DÀNH CHO CÁC NHÀ PHÁT TRIỂN VÀ AI AGENT**:  
-> Toàn bộ các tệp tin trong thư mục `docs/99-luu-tru/` là **ảnh chụp lịch sử (Historical Snapshots)** và **kế hoạch kỹ thuật đã hoàn thành**.  
-> **TUYỆT ĐỐI KHÔNG** sử dụng các hướng dẫn trong thư mục này để vận hành hay sửa đổi mã nguồn hiện tại của dự án LIVA. Dự án hiện đã di trú $100\%$ sang kiến trúc Native Rust Multi-Crate Workspace kết hợp Tauri v2. Mọi tàn dư liên quan đến máy chủ Node.js gateway, Python FastAPI, hay máy chủ loopback WebSocket cổng 8002 đã bị xóa bỏ hoàn toàn.
-
+---
+title: "Mục lục kho lưu trữ"
+updated: 2026-11-30
+commit: 445e30ca
+status: index
 ---
 
-## 1. Mục đích của Kho Lưu trữ
+# Kho lưu trữ (`docs/99-luu-tru/`)
 
-Dự án LIVA trải qua nhiều giai đoạn tiến hóa công nghệ:
-1. **Giai đoạn Node.js / Python (v29 trở về trước)**: Sử dụng kiến trúc microservices phân tán qua cổng mạng loopback.
-2. **Giai đoạn Rust Monolith (Tháng 07/2026)**: Hợp nhất toàn bộ logic vào thư viện `liva-native-core` duy nhất.
-3. **Giai đoạn Multi-Crate Workspace & SOTA 2026 (Tháng 09/2026 đến nay)**: Tái cấu trúc thành Rust Workspace 7 crate độc lập, tích hợp bộ nhớ đa tầng (Radix Trie + SQLite WAL + sqlite-vec C-FFI tĩnh + HippoRAG PPR), động cơ Actor LLM và CUA Win32.
+> **Mọi file trong thư mục này là ảnh chụp lịch sử, không phải nguồn sự thật.** Chúng mô tả code ở thời điểm được viết, nhiều chỗ nói về những thứ đã bị xoá (gateway Node.js, Python FastAPI cũ, cổng WebSocket 8002 đã xoá ở `f041c08` ngày 21/09/2026). Muốn biết hệ thống đang chạy thế nào thì đọc code và [bộ tài liệu đang duy trì](../README.md); muốn biết việc gì còn mở thì đọc [lộ trình](../04-ke-hoach/01-lo-trinh.md).
 
-Kho lưu trữ `docs/99-luu-tru/` được duy trì để lưu giữ bối cảnh ra quyết định kỹ thuật (ADR), các kết quả đo kiểm quá khứ và nhật ký khảo sát nghiên cứu mà không làm loãng hệ thống tài liệu sống (`docs/01-kien-truc/`, `docs/02-crates/`, `docs/03-phat-trien-van-hanh/`).
+Một số file ở đây vẫn ghi `status: living` trong front-matter. Đó là trạng thái lúc chúng còn được duy trì; nằm trong thư mục này nghĩa là đã đóng băng, bất kể front-matter nói gì. Hai gate tài liệu (`scripts/docs-check.mjs`, `scripts/docs-citations.mjs`) bỏ qua toàn bộ thư mục, nên toạ độ trích dẫn trong các file này được phép lệch so với code hiện tại.
 
----
+## 1. Nội dung
 
-## 2. Cấu trúc Các Thư mục Con Lưu trữ
-
-| Thư mục / Tệp | Nội dung lưu trữ | Ghi chú |
+| Thư mục / file | Nội dung | Lý do lưu trữ |
 |---|---|---|
-| `bao-cao-lich-su/` | Toàn bộ các báo cáo kiểm toán hệ thống, khảo sát nghiên cứu SOTA 2026, đánh giá nợ kỹ thuật và benchmark âm thanh/LLM. | Chứa các file `BAO_CAO_AUDIT_*`, `LIVA_SOTA_*`, `LIVA_COMPREHENSIVE_*`, `TEST_INFRA.md`, `TEST_READY.md`. |
-| `ke-hoach-da-hoan-thanh/` | Kế hoạch di trú lõi Rust (`LIVA_NATIVE_MIGRATION_PLAN.md`), kế hoạch Avatar 3D, kế hoạch xử lý lỗi 18/08, các mốc U1-U33 và M1-M4. | Các kế hoạch này đã thực thi xong $100\%$. |
-| `kien-truc-nodejs-v29/` | 16 tệp tài liệu kiến trúc, hướng dẫn khởi động và ngữ cảnh AI thời kỳ Node.js (`liva-gateway`) và Python (`liva-ai-engine`). | Lưu trữ tham khảo lịch sử. Không chạy lại. |
-| `ban-ve-va-khao-sat-2026-07/` | Toàn bộ 11 bản vẽ hệ thống thuộc `docs/01-ban-ve/` cũ và các tài liệu hệ thống con `docs/03-he-thong-con/` trước khi tách crate. | Chứa các tham chiếu lịch sử tới WebSocket 8002 đã bị khai tử. |
-| `thiet-ke-goc/` | Bản thiết kế client-server và yêu cầu ban đầu của dự án. | Lưu trữ nền tảng. |
-| `prompts-cu/` | Các mẫu prompt kỹ thuật từng dùng để sinh mã và audit tài liệu. | |
-| `registries-2026-07/` | Dữ liệu kiểm kê tài liệu cũ và ma trận năng lực giai đoạn 2026-07. | |
-| `meta-cu/` | Bản đồ code và hướng dẫn bảo trì metadata cũ. | |
-| `ai-devkit-pointers/` | Các tệp con tương thích cũ của `ai-devkit@0.47.0`. | |
-| `khao-sat-kiem-thu-va-ci-2026-07-22.md` | Báo cáo khảo sát hạ tầng kiểm thử và CI giai đoạn đầu di trú. | |
+| `bao-cao-lich-su/` | Báo cáo khảo sát, kiểm toán, đối chiếu tuyên bố với thực tế, nợ kỹ thuật, benchmark giọng nói và LLM, giai đoạn 07–09/2026. Gồm cả backlog cũ `05-nang-cap-toan-dien.md` (U1–U33, cập nhật lần cuối 16/08/2026) và lộ trình sửa lỗi `03-lo-trinh-sua-loi-va-nang-cap.md` (G0–G4) | Chuyển vào đây ở `d3f9598` (29/09/2026). Từ 30/11/2026 hai file backlog chỉ còn là lịch sử: từng mục đã được phân loại sang [lộ trình](../04-ke-hoach/01-lo-trinh.md) |
+| `ban-ve-va-khao-sat-2026-07/` | Bản vẽ hệ thống và tài liệu hệ thống con trước khi tách workspace nhiều crate | Mô tả kiến trúc cũ, có tham chiếu tới WebSocket 8002 |
+| `ke-hoach-da-hoan-thanh/` | Các kế hoạch đã đóng: di trú lõi sang Rust (`LIVA_NATIVE_MIGRATION_PLAN.md`), avatar 3D, xử lý lỗi 18/08, tích hợp Parakeet tiếng Việt, roadmap 08/2026 | Kế hoạch đã đóng; trạng thái từng mục xem trong chính file, không suy ra là đã làm xong hết |
+| `kien-truc-nodejs-v29/` | Tài liệu kiến trúc thời Node.js (`liva-gateway`) và Python (`liva-ai-engine`), kể cả `AI_CONTEXT.md` đã gộp vào `AGENTS.md` | Code tương ứng đã xoá; không chạy lại |
+| `thiet-ke-goc/` | Thiết kế client-server và yêu cầu ban đầu của dự án | Tư liệu nền |
+| `prompts-cu/` | Mẫu prompt từng dùng để sinh mã và rà tài liệu | Không còn dùng |
+| `registries-2026-07/` | Kiểm kê tài liệu và ma trận năng lực giai đoạn 07/2026, kèm dữ liệu JSON | Thay bằng front-matter `covers` và hai gate tài liệu |
+| `meta-cu/` | Bản đồ code ↔ tài liệu, sổ nguồn sự thật và hướng dẫn bảo trì metadata cũ | Thay bằng [`docs/README.md`](../README.md) |
+| `ai-devkit-pointers/` | File con tương thích cũ của `ai-devkit@0.47.0` | Không còn dùng |
+| `quy-hoach-tai-lieu-2026-07.md` | Quy hoạch tài liệu v2 (08/2026) | Bố cục hiện hành là của [`docs/README.md`](../README.md) |
+| `khao-sat-kiem-thu-va-ci-2026-07-22.md` | Khảo sát hạ tầng kiểm thử và CI đầu giai đoạn di trú | Thay bằng [Kiểm thử và CI](../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) |
+| `nhiem-vu-agent-cu/` | `PROJECT.md` (danh mục tính năng F01–… theo mốc M1–M4, thêm ở `7fdd97b` ngày 20/09/2026) và `ORIGINAL_REQUEST.md` (các yêu cầu giao cho một phiên agent, bắt đầu 14/08/2026) | Chuyển khỏi gốc repo ngày 30/11/2026: sản phẩm của phiên agent, không ai duy trì, một số mục không khớp code. Vài comment trong `liva-native-core` còn trích `PROJECT.md` làm "spec" và đã được trỏ sang đường dẫn mới |
+| `trinh-dien-innostart-2026-09/` | Hồ sơ trình diễn Demo Day InnoStart 16/09/2026 (tóm tắt, slide, kịch bản 5 phút, hỏi đáp 7 phút), trước đây ở `LIVA_extracted/` | Chuyển khỏi gốc repo ngày 30/11/2026: tài liệu trình diễn, không mô tả code |
 
----
+## 2. Quy tắc
 
-## 3. Quy tắc Bảo trì Kho Lưu trữ
-
-- Các tệp trong thư mục này được đánh dấu trạng thái đóng băng (`status: frozen` hoặc nằm ngoài phạm vi quét).
-- Bộ công cụ `scripts/docs-check.mjs` và `scripts/docs-citations.mjs` tự động bỏ qua toàn bộ thư mục `docs/99-luu-tru/` trong quy trình kiểm tra CI, cho phép lưu giữ nguyên vẹn tọa độ và trích dẫn mã nguồn lịch sử.
+- **Không sửa nội dung file nào trong thư mục này**, kể cả khi thấy sai. Sửa ở tài liệu đang duy trì, hoặc ghi việc vào [lộ trình](../04-ke-hoach/01-lo-trinh.md). Ngoại lệ duy nhất là trang mục lục này.
+- **Lưu trữ một tài liệu**: chuyển bằng `git mv` để giữ lịch sử, thêm một dòng vào bảng trên với ngày và lý do, sửa mọi liên kết tới nó từ tài liệu đang duy trì, rồi chạy hai gate với đúng cờ CI (xem [`docs/README.md`](../README.md) mục 5).
+- Dẫn một con số từ đây sang tài liệu đang duy trì thì phải ghi ngày đo, commit, và đo lại nếu dùng làm hiện trạng.

@@ -52,7 +52,7 @@ describe("ObsidianVaultView.vue", () => {
 
     expect(wrapper.text()).toContain("Obsidian PKM Knowledge Vault");
     expect(wrapper.text()).toContain("teamwork_projects/obsidian_llm_wiki/vault/");
-    expect(wrapper.text()).toContain("LIVA Unified Native Architecture");
+    expect(wrapper.text()).toContain("Lyra Unified Native Architecture");
     expect(wrapper.find(".reader-pane").exists()).toBe(true);
     expect(wrapper.text()).toContain("YAML FRONTMATTER");
   });

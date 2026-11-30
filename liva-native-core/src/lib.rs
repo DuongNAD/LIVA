@@ -26,6 +26,7 @@ pub mod passive;
 mod paths;
 pub mod persistence_backup;
 pub mod preflight;
+pub mod reports;
 pub mod setup;
 pub mod skills;
 pub mod stt;
@@ -572,13 +573,33 @@ pub async fn reload_llm_gpu_layers(state: Arc<AppState>, n_gpu_layers: u32) -> b
     true
 }
 
+/// Ghi một dòng `turn_telemetry` bất đồng bộ; lỗi ghi chỉ cảnh báo.
+fn spawn_chat_telemetry(db: &db::DatabasePool, record: db::TurnTelemetryRecord) {
+    let db = db.clone();
+    tokio::spawn(async move {
+        if let Err(e) = db
+            .spawn_writer(move |conn| db::record_turn_telemetry(conn, &record))
+            .await
+        {
+            tracing::warn!("Failed to record turn telemetry: {e}");
+        }
+    });
+}
+
+/// Điểm vào chung của đường chữ. `entry_path` là một trong
+/// `turn_record::{CHAT,TELEGRAM,OPENAI}_ENTRY_PATH`; được ghi vào cả
+/// `turn_telemetry` lẫn `turn_ledger`.
 pub async fn handle_chat_completion_scoped(
     state: Arc<AppState>,
     payload: serde_json::Value,
     tx: Option<tokio::sync::mpsc::Sender<String>>,
     req_id: Option<String>,
     memory_scope: agent::graph::ConversationMemoryScope,
+    entry_path: &'static str,
 ) -> Result<serde_json::Value, String> {
+    use agent::graph::turn_record::{ChatTurnGuard, chat_close, classify_error};
+    use db::turn_ledger::TurnOutcome;
+
     let raw_messages_val = payload["messages"]
         .as_array()
         .ok_or_else(|| "Missing or invalid 'messages' array".to_string())?;
@@ -757,7 +778,23 @@ pub async fn handle_chat_completion_scoped(
         return Ok(serde_json::json!({ "text": recall_reply }));
     }
 
-    let router = state.llm.require_router()?;
+    // Từ đây chắc chắn có lượt sinh: mở dòng sổ. Đường active-recall ở trên trả
+    // lời không qua LLM (0 token) nên không mở lượt. Mọi lối thoát bên dưới
+    // phải `finish`; guard bị drop sót sẽ tự đóng thành `aborted`.
+    let turn_guard = ChatTurnGuard::open(&state.db, entry_path);
+
+    let router = match state.llm.require_router() {
+        Ok(router) => router,
+        Err(err) => {
+            turn_guard.finish(chat_close(
+                TurnOutcome::Error,
+                Some(classify_error(&err)),
+                "",
+                None,
+            ));
+            return Err(err);
+        }
+    };
     let do_kho = crate::agent::graph::phan_loai_do_kho(&last_user_text);
 
     let start_instant = std::time::Instant::now();
@@ -771,18 +808,30 @@ pub async fn handle_chat_completion_scoped(
     let done_req_id = if stream { req_id.clone() } else { None };
     let slices_for_inference = prompt_slices;
     let selection_for_inference = prompt_selection;
+    // N14: Trần token sinh từ request (OpenAI API `max_tokens`).
+    let request_cap = payload["max_tokens"]
+        .as_u64()
+        .map(|n| n as usize)
+        .filter(|&n| n > 0);
+    // Vé huỷ theo lượt: cấp ngay khi nhận request, trước khi chờ khoá engine.
+    let turn_ticket = llm::engine::issue_turn_ticket();
     let completion_res = tokio::task::spawn_blocking(move || {
+        let _ticket_scope = llm::engine::adopt_turn_ticket(turn_ticket);
         let mut llm_manager = router.blocking_lock();
         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
         // Thực hiện NGAY trong khi đang giữ lock, loại bỏ hoàn toàn race condition check-then-act.
-        let _ = llm_manager.maybe_auto_swap_blocking(do_kho);
+        if let Err(e) = llm_manager.maybe_auto_swap_blocking(do_kho) {
+            tracing::warn!("[AutoSwap] Tráo model thất bại, dùng model hiện có nếu còn: {e}");
+        }
         let _ = model_tx.send(llm_manager.current_model_path.to_string_lossy().to_string());
-        if stream {
+        let result = if stream {
             let tx_inner =
                 tx.ok_or_else(|| "IPC output channel missing for streaming".to_string())?;
             let req_id_inner =
                 req_id.ok_or_else(|| "Request ID missing for streaming".to_string())?;
             let mut stream_state = llm::engine::CompletionStream::new(&tx_inner);
+            // N14: Đặt trần token sinh từ request ngay trước khi gọi generate.
+            llm_manager.request_max_tokens = request_cap;
             let completion = llm_manager.generate_budgeted_completion_from_slices_dual_channel(
                 &slices_for_inference,
                 &selection_for_inference,
@@ -804,6 +853,7 @@ pub async fn handle_chat_completion_scoped(
             );
             stream_state.finish(completion)
         } else {
+            llm_manager.request_max_tokens = request_cap;
             llm_manager.generate_budgeted_completion_from_slices_dual_channel(
                 &slices_for_inference,
                 &selection_for_inference,
@@ -811,7 +861,10 @@ pub async fn handle_chat_completion_scoped(
                 top_p,
                 |_, _| !llm::engine::is_cancel_requested(),
             )
-        }
+        };
+        // N14: dù lượt sinh có dừng sớm bằng lỗi, không để trần của request này rò sang người gọi sau.
+        llm_manager.request_max_tokens = None;
+        result
     })
     .await;
 
@@ -838,75 +891,89 @@ pub async fn handle_chat_completion_scoped(
         .as_secs() as i64;
     let completion_output = match completion_res {
         Ok(Ok(out)) => {
-            let record = crate::db::TurnTelemetryRecord {
-                id: None,
-                event_id: None,
-                ts: now_ts,
-                entry_path: "chat".to_string(),
-                model_id: model_id.clone(),
-                prompt_tokens: out.prompt_tokens as i64,
-                completion_tokens: out.completion_tokens as i64,
-                latency_ms,
-                outcome: "ok".to_string(),
-                err_kind: None,
+            // Không stream: huỷ theo vé làm callback dừng sớm và engine vẫn trả
+            // `Ok`, nên phải kiểm vé/`CallbackStopped` để sổ ghi `aborted`.
+            let outcome = if llm::engine::is_ticket_cancelled(turn_ticket)
+                || out.stop_reason == llm::engine::StopReason::CallbackStopped
+            {
+                TurnOutcome::Aborted
+            } else if out.stop_reason == llm::engine::StopReason::MaxTokens {
+                TurnOutcome::MaxTokens
+            } else {
+                TurnOutcome::Completed
             };
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if let Err(e) = db
-                    .spawn_writer(move |conn| crate::db::record_turn_telemetry(conn, &record))
-                    .await
-                {
-                    tracing::warn!("Failed to record turn telemetry: {e}");
-                }
-            });
+            turn_guard.finish(chat_close(outcome, None, &model_id, Some(&out)));
+            spawn_chat_telemetry(
+                &state.db,
+                db::TurnTelemetryRecord {
+                    id: None,
+                    event_id: None,
+                    ts: now_ts,
+                    entry_path: entry_path.to_string(),
+                    model_id: model_id.clone(),
+                    prompt_tokens: out.prompt_tokens as i64,
+                    completion_tokens: out.completion_tokens as i64,
+                    latency_ms,
+                    outcome: "ok".to_string(),
+                    err_kind: None,
+                },
+            );
             out
         }
         Ok(Err(err)) => {
-            let record = crate::db::TurnTelemetryRecord {
-                id: None,
-                event_id: None,
-                ts: now_ts,
-                entry_path: "chat".to_string(),
-                model_id: model_id.clone(),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                latency_ms,
-                outcome: "err".to_string(),
-                err_kind: Some("llm_error".to_string()),
+            // Lượt bị huỷ theo vé là "aborted", không lẫn với lỗi thật.
+            let aborted = llm::engine::is_ticket_cancelled(turn_ticket);
+            let close = if aborted {
+                chat_close(TurnOutcome::Aborted, None, &model_id, None)
+            } else {
+                chat_close(
+                    TurnOutcome::Error,
+                    Some(classify_error(&err)),
+                    &model_id,
+                    None,
+                )
             };
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if let Err(e) = db
-                    .spawn_writer(move |conn| crate::db::record_turn_telemetry(conn, &record))
-                    .await
-                {
-                    tracing::warn!("Failed to record turn telemetry: {e}");
-                }
-            });
+            turn_guard.finish(close);
+            let (outcome, err_kind) = err_turn_outcome(aborted);
+            spawn_chat_telemetry(
+                &state.db,
+                db::TurnTelemetryRecord {
+                    id: None,
+                    event_id: None,
+                    ts: now_ts,
+                    entry_path: entry_path.to_string(),
+                    model_id,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    latency_ms,
+                    outcome: outcome.to_string(),
+                    err_kind: err_kind.map(str::to_string),
+                },
+            );
             return Err(err);
         }
         Err(e) => {
-            let record = crate::db::TurnTelemetryRecord {
-                id: None,
-                event_id: None,
-                ts: now_ts,
-                entry_path: "chat".to_string(),
-                model_id,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                latency_ms,
-                outcome: "err".to_string(),
-                err_kind: Some(format!("panic: {e}")),
-            };
-            let db = state.db.clone();
-            tokio::spawn(async move {
-                if let Err(e) = db
-                    .spawn_writer(move |conn| crate::db::record_turn_telemetry(conn, &record))
-                    .await
-                {
-                    tracing::warn!("Failed to record turn telemetry: {e}");
-                }
-            });
+            turn_guard.finish(chat_close(
+                TurnOutcome::Error,
+                Some("panic"),
+                &model_id,
+                None,
+            ));
+            spawn_chat_telemetry(
+                &state.db,
+                db::TurnTelemetryRecord {
+                    id: None,
+                    event_id: None,
+                    ts: now_ts,
+                    entry_path: entry_path.to_string(),
+                    model_id,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    latency_ms,
+                    outcome: "err".to_string(),
+                    err_kind: Some(format!("panic: {e}")),
+                },
+            );
             return Err(format!("Blocking task panicked: {e}"));
         }
     };
@@ -922,6 +989,8 @@ pub async fn handle_chat_completion_scoped(
     Ok(serde_json::json!({
         "text": completion_output.text,
         "done": true,
+        "stop_reason": serde_json::to_value(&completion_output.stop_reason)
+            .unwrap_or(serde_json::Value::Null),
         "usage": {
             "prompt_tokens": completion_output.prompt_tokens,
             "completion_tokens": completion_output.completion_tokens,
@@ -1023,6 +1092,9 @@ pub async fn handle_command(
     if commands::integrations::owns(command) {
         return commands::integrations::handle(state, command, payload).await;
     }
+    if commands::reports::owns(command) {
+        return commands::reports::handle(state, command, payload).await;
+    }
     if commands::messaging::owns(command) {
         return commands::messaging::handle(state, command, payload).await;
     }
@@ -1037,5 +1109,26 @@ pub async fn handle_command(
     Err(format!("Unknown command: {}", command))
 }
 
+/// Telemetry cho lượt chat lỗi: huỷ theo vé → ("aborted", không err_kind); lỗi thật → ("err", "llm_error").
+/// Nhãn suy ra từ trạng thái huỷ lúc xử lý lỗi, không từ nguyên nhân lỗi (hiếm khi lệch).
+fn err_turn_outcome(aborted: bool) -> (&'static str, Option<&'static str>) {
+    if aborted {
+        ("aborted", None)
+    } else {
+        ("err", Some("llm_error"))
+    }
+}
+
 #[cfg(test)]
 mod lib_tests;
+
+#[cfg(test)]
+mod cancel_outcome_tests {
+    use super::err_turn_outcome;
+
+    #[test]
+    fn cancel_outcome_aborted_vs_err() {
+        assert_eq!(err_turn_outcome(true), ("aborted", None));
+        assert_eq!(err_turn_outcome(false), ("err", Some("llm_error")));
+    }
+}

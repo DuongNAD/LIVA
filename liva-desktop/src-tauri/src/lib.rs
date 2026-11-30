@@ -123,7 +123,7 @@ fn open_dashboard(handle: tauri::AppHandle) -> Result<(), String> {
             "dashboard",
             tauri::WebviewUrl::App("dashboard.html".into()),
         )
-        .title("LIVA Dashboard")
+        .title("Lyra Dashboard")
         .decorations(false)
         .min_inner_size(900.0, 600.0)
         .inner_size(1200.0, 800.0)
@@ -142,7 +142,7 @@ fn mo_cua_so_setup(handle: &tauri::AppHandle) -> Result<(), String> {
         return w.set_focus().map_err(|e| e.to_string());
     }
     tauri::WebviewWindowBuilder::new(handle, "setup", tauri::WebviewUrl::App("setup.html".into()))
-        .title("LIVA — Chuẩn bị lần đầu")
+        .title("Lyra — Chuẩn bị lần đầu")
         .inner_size(680.0, 620.0)
         .resizable(true)
         .center()
@@ -231,7 +231,7 @@ fn fail_soft_reset_vault(dir: &std::path::Path, snapshot: &std::path::Path) {
         let _ = std::fs::rename(&secret, dir.join(format!(".vault_secret.bak-{stamp}")));
     }
     liva_native_core::keystore::show_message_box(
-        "LIVA — kho bí mật được đặt lại",
+        "Lyra — kho bí mật được đặt lại",
         "Không mở được kho API key cũ (đổi/cài lại Windows?). Kho cũ đã được sao lưu; \
          hãy nhập lại API key trong phần Cài đặt. Ký ức (facts) KHÔNG bị ảnh hưởng.",
     );
@@ -251,8 +251,8 @@ fn die_tauri_boot(context: &str, err: impl std::fmt::Display) -> ! {
     } else {
         hint
     };
-    let msg = format!("LIVA không khởi động được.\n\n{context}:\n{e}{}", suffix);
-    liva_native_core::keystore::show_message_box("LIVA — lỗi khởi động", &msg);
+    let msg = format!("Lyra không khởi động được.\n\n{context}:\n{e}{}", suffix);
+    liva_native_core::keystore::show_message_box("Lyra — lỗi khởi động", &msg);
     eprintln!("{msg}");
     std::process::exit(1);
 }
@@ -689,6 +689,24 @@ async fn native_ipc_call_stream(
     .await
 }
 
+/// Dựng [`liva_native_core::boot::Boot`] cho vỏ Tauri.
+///
+/// `build_app_state()` gọi `tokio::spawn` (actor LLM, `boot.rs`), mà `run()`
+/// chạy trên luồng chính của một `fn main()` thường — NGOÀI mọi runtime Tokio.
+/// Gọi thẳng thì app panic ngay lúc khởi động:
+///
+///   boot.rs:348: there is no reactor running, must be called from the
+///   context of a Tokio 1.x runtime
+///
+/// Lõi không gặp vì nó nằm trong `#[tokio::main]`. Cùng cách với closure
+/// `.setup()` bên dưới: vào ngữ cảnh runtime của Tauri trong lúc dựng. Guard
+/// chỉ cần sống tới lúc `tokio::spawn` trả về; task đã spawn chạy trên worker
+/// của runtime đó. Test: `tests/boot_ngoai_runtime.rs`.
+pub fn build_boot() -> Result<liva_native_core::boot::Boot, liva_native_core::boot::BootError> {
+    let _rt_guard = tauri::async_runtime::handle().inner().enter();
+    liva_native_core::boot::build_app_state()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Without a subscriber every tracing::info!/error! from liva-native-core
@@ -706,8 +724,7 @@ pub fn run() {
     // Trước đây khối này là ~155 dòng chép gần nguyên từ
     // liva-native-core/src/main.rs, và hai bản sao đã trôi lệch — xem bảng ở
     // đầu `liva-native-core/src/boot.rs`.
-    let boot = liva_native_core::boot::build_app_state()
-        .unwrap_or_else(|e| die_tauri_boot(&e.context, e.detail));
+    let boot = build_boot().unwrap_or_else(|e| die_tauri_boot(&e.context, e.detail));
     let liva_native_core::boot::Boot {
         state,
         escrow_hex,
@@ -722,7 +739,7 @@ pub fn run() {
         // Vỏ Tauri không có console ⇒ escrow phải qua hộp thoại, nếu không
         // người dùng mất khoá mà không hề biết mình vừa được đưa cho một khoá.
         liva_native_core::keystore::show_message_box(
-            "LIVA — SAO LƯU khoá mã hoá",
+            "Lyra — SAO LƯU khoá mã hoá",
             &liva_native_core::escrow_message(hex),
         );
     }

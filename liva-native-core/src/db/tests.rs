@@ -1666,4 +1666,294 @@ mod tests {
         let conn = pool.read_conn();
         assert!(conn.is_ok(), "Reader connection checkout succeeds");
     }
+
+    // ---- N13a: turn_ledger ----
+    use super::turn_ledger::{TurnClose, TurnOutcome, close_turn, open_turn, repair_open_turns};
+
+    fn close_mau(outcome: TurnOutcome) -> TurnClose {
+        TurnClose {
+            ended_at_ms: 2_000,
+            outcome,
+            model_id: Some("m1".into()),
+            prompt_tokens: Some(100),
+            reused_prefix_tokens: Some(40),
+            completion_tokens: Some(20),
+            dropped_slices: Some("[\"a\",\"b\"]".into()),
+            partial_reply: Some("xin ch".into()),
+            err_kind: Some("boom".into()),
+        }
+    }
+
+    #[test]
+    fn turn_ledger_db_moi_co_bang_va_version_13() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        assert_eq!(SCHEMA_VERSION, 14);
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 14);
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_ledger'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' \
+                 AND name IN ('idx_turn_ledger_started','idx_turn_ledger_open')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 2);
+    }
+
+    #[test]
+    fn turn_ledger_nang_tu_v12_khong_mat_telemetry() {
+        let path = std::env::temp_dir().join(format!(
+            "liva_turn_ledger_v12_{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let pool = DatabasePool::new(&path).expect("tao db");
+            let conn = pool.writer.get().unwrap();
+            conn.execute(
+                "INSERT INTO turn_telemetry (ts, entry_path, model_id, prompt_tokens, \
+                 completion_tokens, latency_ms, outcome, err_kind) \
+                 VALUES (1, 'chat', 'm', 5, 6, 7, 'ok', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("DROP TABLE turn_ledger; PRAGMA user_version = 12;")
+                .unwrap();
+        }
+        {
+            let pool = DatabasePool::new(&path).expect("mo lai v12");
+            let conn = pool.writer.get().unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 14);
+            let (n, lat): (i64, i64) = conn
+                .query_row(
+                    "SELECT count(*), max(latency_ms) FROM turn_telemetry",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((n, lat), (1, 7));
+            open_turn(&conn, "t", "chat", 1).expect("bang turn_ledger dung duoc");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn lyra_reports_db_moi_co_bang_va_index() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='lyra_reports'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' \
+                 AND name IN ('idx_lyra_reports_created','idx_lyra_reports_unread')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 2);
+        // CHECK mức độ.
+        assert!(
+            super::reports::insert(&conn, 1, "k", "loud", "t", None, "s").is_err(),
+            "level ngoài tập cho phép phải bị CHECK chặn"
+        );
+        assert!(super::reports::insert(&conn, 1, "k", "info", "t", None, "s").is_ok());
+    }
+
+    #[test]
+    fn lyra_reports_nang_tu_v13_khong_mat_turn_ledger() {
+        let path = std::env::temp_dir().join(format!(
+            "liva_lyra_reports_v13_{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let pool = DatabasePool::new(&path).expect("tao db");
+            let conn = pool.writer.get().unwrap();
+            open_turn(&conn, "giu-lai", "chat", 5).unwrap();
+        }
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("DROP TABLE lyra_reports; PRAGMA user_version = 13;")
+                .unwrap();
+        }
+        {
+            let pool = DatabasePool::new(&path).expect("mo lai v13");
+            let conn = pool.writer.get().unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 14);
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM turn_ledger WHERE turn_id = 'giu-lai'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            super::reports::insert(&conn, 1, "k", "info", "t", None, "s")
+                .expect("bang lyra_reports dung duoc");
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn turn_ledger_mo_roi_dong_ghi_du_truong() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        open_turn(&conn, "t1", "voice", 1_000).unwrap();
+        let ended: Option<i64> = conn
+            .query_row(
+                "SELECT ended_at FROM turn_ledger WHERE turn_id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ended, None);
+        assert!(close_turn(&conn, "t1", &close_mau(TurnOutcome::MaxTokens)).unwrap());
+        let row = conn
+            .query_row(
+                "SELECT entry_path, started_at, ended_at, outcome, model_id, prompt_tokens, \
+                 reused_prefix_tokens, completion_tokens, dropped_slices, partial_reply, err_kind \
+                 FROM turn_ledger WHERE turn_id='t1'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "voice".to_string(),
+                1_000,
+                2_000,
+                "max_tokens".to_string(),
+                "m1".to_string(),
+                100,
+                40,
+                20,
+                "[\"a\",\"b\"]".to_string(),
+                "xin ch".to_string(),
+                "boom".to_string()
+            )
+        );
+        assert!(!close_turn(&conn, "khong-co", &close_mau(TurnOutcome::Completed)).unwrap());
+    }
+
+    #[test]
+    fn turn_ledger_repair_bien_luot_mo_thanh_interrupted() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        open_turn(&conn, "dong", "chat", 1).unwrap();
+        close_turn(&conn, "dong", &close_mau(TurnOutcome::Completed)).unwrap();
+        open_turn(&conn, "mo", "chat", 5).unwrap();
+        open_turn(&conn, "mo2", "voice", 6).unwrap();
+        assert_eq!(repair_open_turns(&conn, 9_999).unwrap(), 2);
+        let (ended, outcome): (i64, String) = conn
+            .query_row(
+                "SELECT ended_at, outcome FROM turn_ledger WHERE turn_id='mo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ended, outcome.as_str()), (9_999, "interrupted"));
+        let outcome_dong: String = conn
+            .query_row(
+                "SELECT outcome FROM turn_ledger WHERE turn_id='dong'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome_dong, "completed");
+        assert_eq!(repair_open_turns(&conn, 10_000).unwrap(), 0);
+    }
+
+    #[test]
+    fn turn_ledger_dong_hai_lan_lan_hai_false_khong_ghi_de() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        open_turn(&conn, "t", "chat", 1).unwrap();
+        assert!(close_turn(&conn, "t", &close_mau(TurnOutcome::Completed)).unwrap());
+        let mut lan2 = close_mau(TurnOutcome::Error);
+        lan2.ended_at_ms = 7_777;
+        lan2.partial_reply = Some("khac".into());
+        assert!(!close_turn(&conn, "t", &lan2).unwrap());
+        let (ended, outcome, partial): (i64, String, String) = conn
+            .query_row(
+                "SELECT ended_at, outcome, partial_reply FROM turn_ledger WHERE turn_id='t'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (ended, outcome.as_str(), partial.as_str()),
+            (2_000, "completed", "xin ch")
+        );
+    }
+
+    #[test]
+    fn turn_ledger_outcome_la_bi_check_tu_choi() {
+        let pool = DatabasePool::new_in_memory().expect("db");
+        let conn = pool.writer.get().unwrap();
+        let r = conn.execute(
+            "INSERT INTO turn_ledger (turn_id, entry_path, started_at, outcome) \
+             VALUES ('x', 'chat', 1, 'ok')",
+            [],
+        );
+        assert!(r.is_err(), "outcome lạ phải bị CHECK từ chối");
+        for o in [
+            TurnOutcome::Completed,
+            TurnOutcome::Aborted,
+            TurnOutcome::Error,
+            TurnOutcome::MaxTokens,
+            TurnOutcome::Interrupted,
+        ] {
+            conn.execute(
+                "INSERT INTO turn_ledger (turn_id, entry_path, started_at, outcome) \
+                 VALUES (?1, 'chat', 1, ?1)",
+                [o.as_str()],
+            )
+            .unwrap_or_else(|e| panic!("{} phải hợp lệ: {e}", o.as_str()));
+        }
+    }
 }

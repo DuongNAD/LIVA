@@ -1,107 +1,140 @@
 ---
-title: "Giao thức Giao tiếp Nội trình Tauri v2 IPC"
-updated: 2026-11-01
-commit: eadb605b
+title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
+updated: 2026-11-30
+commit: 750d3e1d
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
-  - crates/liva-core-types/src/lib.rs
-  - liva-ui/src/platform/TauriAdapter.ts
+  - liva-desktop/src-tauri/build.rs
+  - liva-desktop/src-tauri/tauri.conf.json
+  - liva-native-core/src/authorization/mod.rs
+  - liva-native-core/src/main.rs
+  - liva-native-core/src/webrtc/voice_coordinator.rs
+  - liva-ui/src/composables/useGateway.ts
+  - liva-ui/src/composables/useWidgetTransport.ts
 ---
 
-# Giao thức Giao tiếp Nội trình Tauri v2 IPC
+# Giao thức IPC Tauri v2 và giao thức stdin/stdout
 
-## 1. Khai tử WebSocket Loopback và Ưu thế của Native IPC
+Tài liệu này mô tả cách giao diện và các tiến trình khác gửi lệnh tới lõi `liva-native-core`: lệnh Tauri của vỏ desktop, phân quyền theo cửa sổ, luồng token, kênh sự kiện thoại, giao thức dòng JSON của binary độc lập và API HTTP tuỳ chọn. Dành cho người sửa `liva-desktop/src-tauri`, `liva-ui` hoặc viết công cụ gọi lõi. Từ `f041c08` (21/09/2026) không còn máy chủ WebSocket 8002; UI gọi lõi trong cùng tiến trình.
 
-Trong các phiên bản kiến trúc ban đầu, giao diện người dùng giao tiếp với lõi điều phối thông qua máy chủ WebSocket loopback cổng `8002`. Kiến trúc cũ này bộc lộ nhiều điểm yếu:
-- Chiếm dụng cổng TCP nội bộ, tiềm ẩn nguy cơ xung đột cổng với các phần mềm khác trên Windows.
-- Nguy cơ bảo mật khi các tiến trình không có thẩm quyền trên cùng máy tính có thể quét và gửi yêu cầu giả mạo vào cổng loopback.
-- Phải xử lý bổ sung lớp mã hóa gói tin và bắt tay xác thực (handshake token) làm tăng độ trễ giao tiếp.
+## 1. Cửa sổ của vỏ Tauri
 
-**Kiến trúc hiện tại của LIVA đã loại bỏ 100% WebSocket loopback**. Giao diện Vue 3 chạy trên WebView2 kết nối trực tiếp với lõi Rust `liva-native-core` thông qua cơ chế **In-Process IPC Channels** của Tauri v2.
-
-### Lợi ích cốt lõi:
-- **Zero Open Ports**: LIVA không mở bất kỳ cổng mạng TCP/UDP nào trên hệ điều hành. Tường lửa Windows không hiển thị cảnh báo chặn mạng.
-- **Tốc độ truyền dữ liệu bộ nhớ trực tiếp (Zero-Copy Transfer)**: Các gói tin âm thanh thoại, dữ liệu viseme điều khiển cơ mặt 3D avatar và chuỗi token suy luận được trao đổi trực tiếp qua bộ nhớ RAM giữa các luồng trong cùng một tiến trình.
-- **Kiểm soát ngữ cảnh chặt chẽ**: Mỗi lệnh gọi IPC gắn liền với nhãn cửa sổ (Window Label) của Tauri, cho phép hệ thống phân quyền tự động dựa trên vị trí phát sinh lệnh.
-
----
-
-## 2. Các Mẫu Lệnh IPC (IPC Command Patterns)
-
-Giao thức IPC giữa `liva-ui` và `liva-desktop/src-tauri` được chuẩn hóa thành 3 mẫu chính:
-
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                        CÁC MẪU LỆNH TAURI V2 IPC                       │
-├────────────────────────────────────────────────────────────────────────┤
-│ 1. REQUEST-RESPONSE ĐƠN NHẤT (invoke: native_ipc_call)                 │
-│    - Sử dụng cho các tác vụ ngắn: cấu hình, kiểm tra trạng thái,       │
-│      truy vấn thông tin bộ nhớ, lấy danh sách kỹ năng.                 │
-├────────────────────────────────────────────────────────────────────────┤
-│ 2. DÒNG SỰ KIỆN VĂN BẢN (invoke: native_ipc_call_stream)               │
-│    - Dành cho sinh văn bản từ LLM và tiến trình tác vụ nhiều bước.    │
-│    - Rust mở kênh mpsc và phát sự kiện window.emit("ipc-stream:<id>") │
-├────────────────────────────────────────────────────────────────────────┤
-│ 3. DÒNG THỜI GIAN THỰC NHỊ PHÂN (tauri::ipc::Channel<VoiceIpcEvent>)   │
-│    - Dành cho thoại hai chiều: viseme 3D Avatar, VAD state, audio.     │
-│    - Đăng ký qua lệnh voice_subscribe.                                │
-└────────────────────────────────────────────────────────────────────────┘
-```
-
-### 2.1. Request-Response qua `native_ipc_call`
-Frontend gửi yêu cầu đồng bộ:
-```typescript
-const response = await invoke('native_ipc_call', {
-  command: 'config:get',
-  payload: { key: 'audio.wake_word' }
-});
-```
-Tại tầng Rust (`liva-desktop/src-tauri/src/lib.rs`), hàm `authorize_tauri_principal` kiểm tra thẩm quyền của cửa sổ, sau đó điều phối tới `liva_native_core::handle_command_as`.
-
-### 2.2. Streaming LLM Token qua `native_ipc_call_stream`
-Khi người dùng gửi câu hỏi cần câu trả lời dài dạng streaming:
-1. Frontend sinh mã ngẫu nhiên `req_id = "req-" + uuid()`.
-2. Lắng nghe sự kiện: `listen("ipc-stream:" + req_id, (event) => { appendToken(event.payload); })`.
-3. Gọi lệnh: `invoke("native_ipc_call_stream", { command: "chat:completion", payload: {...}, req_id })`.
-4. Rust tạo kênh truyền `mpsc::channel(100)` gắn với `LlmActor`. Khi từng token được sinh ra, task chuyển tiếp phát trực tiếp vào cửa sổ qua `window.emit`.
-
-### 2.3. Dòng thoại hai chiều thời gian thực qua `voice_subscribe`
-Để đồng bộ khẩu hình 3D avatar (viseme) và phản hồi giọng nói với độ trễ thấp nhất:
-- Cửa sổ widget nổi (`liva-widget`) đăng ký kênh nhận sự kiện:
-  ```typescript
-  const channel = new Channel<VoiceIpcEvent>();
-  channel.onmessage = (event) => {
-    if (event.type === 'viseme') updateBlendShapes(event.visemes);
-    if (event.type === 'transcript') displayUserSpeech(event.text);
-  };
-  await invoke('voice_subscribe', { channel });
-  ```
-- Phía Rust lưu trữ `Channel` và bắn trực tiếp các sự kiện từ đường ống WebRTC/TTS vào UI mà không cần qua hàng đợi trung gian.
-
-### 2.4. Điều hướng Lệnh Widget Chuẩn hóa (`chat:completion` & `voice_interrupt`)
-Nhằm loại bỏ các lệnh IPC chung chung gây rủi ro bảo mật hoặc lỗi phân quyền:
-- **Nhập liệu văn bản từ Widget**: Cửa sổ widget gửi tin nhắn văn bản thông qua lệnh được định tuyến chuẩn xác `chat:completion` với payload `{ text: String, session_id: String }`, được xác thực thẩm quyền `CommandPrincipal::TauriWidget`.
-- **Ngắt lời thoại tức thì (`voice_interrupt`)**: Nút dừng âm thanh trên Widget gọi trực tiếp lệnh chuyên biệt `voice_interrupt` với payload `{ epoch_id: u32 }`, cho phép Native Core hủy ngay tiến trình TTS, xóa bộ đệm âm thanh và cập nhật trạng thái Avatar về IDLE trong dưới 10ms.
-
----
-
-## 3. Phân quyền và Xác thực Ngữ cảnh Gọi (Principal & Permissions)
-
-LIVA phân quyền lệnh dựa trên ngữ cảnh cửa sổ gốc:
-
-| Window Label | Principal | Phạm vi quyền hạn cho phép |
+| Nhãn | Nguồn | Vai trò |
 |---|---|---|
-| `widget` | `CommandPrincipal::TauriWidget` | Giao tiếp thoại, điều khiển avatar, hiển thị thông báo, nhận lệnh nhanh từ người dùng. Bị chặn truy cập các lệnh cấu hình nhạy cảm. |
-| `dashboard` | `CommandPrincipal::TauriDashboard` | Quản lý toàn diện: duyệt bộ nhớ, xem đồ thị tri thức, cấu hình tham số hệ thống, duyệt hành động HITL chờ phê duyệt, xem sổ cái kiểm toán. |
-| `setup` | `CommandPrincipal::TauriSetup` | Chỉ được phép chạy các lệnh cài đặt ban đầu: tải mô hình AI, thiết lập mật khẩu kho khóa Stronghold, kiểm tra phần cứng. |
+| `widget` | Khai báo trong `liva-desktop/src-tauri/tauri.conf.json:16` | Avatar trong suốt, luôn ở trên; nói chuyện, thoại |
+| `dashboard` | Khai báo trong `liva-desktop/src-tauri/tauri.conf.json:30`; tạo lại khi bị đóng (`liva-desktop/src-tauri/src/lib.rs#open_dashboard`) | Quản trị: bộ nhớ, cấu hình, kỹ năng, CUA |
+| `setup` | Tạo lúc chạy khi thiếu model bắt buộc (`liva-desktop/src-tauri/src/lib.rs#mo_cua_so_setup`) | Chuẩn bị model lần đầu |
 
-Nếu một cửa sổ cố tình gọi lệnh ngoài danh sách quyền hạn được gán (ví dụ: `widget` cố tình gọi lệnh xóa dữ liệu `db:delete`), hệ thống sẽ lập tức từ chối và trả về mã lỗi `PermissionDenied`.
+Chế độ "ghost" của widget không dùng hook chuột hệ thống: một luồng nền hỏi `cursor_position()` định kỳ, so với các vùng tương tác do UI gửi lên (`liva-desktop/src-tauri/src/lib.rs#check_cursor_in_zones`) rồi bật/tắt `set_ignore_cursor_events` cho cửa sổ `widget`.
 
----
+## 2. Mười bốn lệnh Tauri
 
-## 4. An toàn Kiểu Dữ liệu với Specta
+`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 14 lệnh, cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
 
-Để đảm bảo không xảy ra hiện tượng lệch định dạng dữ liệu (type mismatch) giữa frontend TypeScript và backend Rust:
-- Tất cả các cấu trúc thông điệp trong `crates/liva-core-types` được trang trí bằng thuộc tính `#[derive(specta::Type, Serialize, Deserialize)]`.
-- Quy trình kiểm thử và CI tự động xuất tệp định nghĩa TypeScript tương ứng, đảm bảo kiểm tra kiểu tĩnh (Static Type Checking) hoàn chỉnh từ khâu biên dịch.
+| Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
+|---|---|---|---|
+| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` | Gọi một lệnh lõi, trả kết quả |
+| `native_ipc_call_stream` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` | Như trên, kèm luồng mảnh trả lời (mục 4) |
+| `voice_subscribe` | widget | Có, chỉ `widget` | Đăng ký `Channel<VoiceIpcEvent>` (mục 5) |
+| `voice_mic_chunk` | widget | Có, chỉ `widget` | Đẩy khung micro `{ seq_id, samples }` vào bộ điều phối thoại |
+| `voice_wake_probe` | widget | Có, chỉ `widget` | Kiểm từ đánh thức trên một đoạn âm thanh |
+| `voice_interrupt` | widget | Có, chỉ `widget` | Ngắt lượt thoại đang phát; **không nhận tham số** |
+| `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones` | widget | Không | Điều khiển chế độ ghost, chế độ tiết kiệm, vùng tương tác |
+| `open_dashboard` | widget, setup | Không | Hiện hoặc tạo lại cửa sổ `dashboard` |
+| `open_setup` | dashboard | Không | Mở cửa sổ `setup` |
+| `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | dashboard | Không | Đọc/ghi/xoá bí mật trong kho Stronghold |
+
+## 3. Phân quyền theo principal
+
+`liva-desktop/src-tauri/src/lib.rs#authorize_tauri_principal` đổi nhãn cửa sổ thành `CommandPrincipal`, nhãn lạ thì từ chối; sau đó `liva-native-core/src/lib.rs#handle_command_as` gọi lại `liva-native-core/src/authorization/mod.rs#authorize_command` trước khi định tuyến.
+
+| Nguồn | Principal | Lệnh được phép |
+|---|---|---|
+| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và các lệnh `cua:*` gồm cả `cua:execute_action`, `cua:set_mode`; không có `update_config` hay lệnh xoá bộ nhớ |
+| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` (không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`)… |
+| Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
+| Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
+| CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |
+
+Lệnh ngoài danh sách bị từ chối bằng một chuỗi lỗi dạng `principal TauriWidget is not authorized for command '…'`; không có mã lỗi riêng. Thứ bậc `privilege_level` trong `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` tồn tại nhưng `authorize_command` dùng danh sách cho phép, không dùng thứ bậc.
+
+## 4. Gọi lệnh và luồng mảnh trả lời
+
+Gọi một lần:
+
+```typescript
+const res = await invoke('native_ipc_call', { command: 'get_config', payload: {} });
+```
+
+Gọi có luồng. Phía UI có hai nơi làm việc này: chat gõ chữ của widget (`streamChatTurn` trong `liva-ui/src/composables/useWidgetTransport.ts#useWidgetTransport`) và nhánh `stream: true` của dashboard (`liva-ui/src/composables/useGateway.ts#handleTauriStream`, hiện không có lời gọi nào, mục 8).
+
+1. UI nghe sự kiện `ipc-stream:<reqId>` trước khi gọi.
+2. UI gọi `invoke('native_ipc_call_stream', { command, payload, reqId })` — Tauri v2 đổi tham số Rust `req_id` thành `reqId` phía JS.
+3. Rust mở `mpsc::channel::<String>(100)` và một task chuyển tiếp: mỗi chuỗi nhận được được phân tích thành JSON rồi `emit` lên **chính cửa sổ gọi** dưới tên `ipc-stream:<req_id>`; chuỗi không phải JSON bị bỏ và ghi log; `emit` lỗi (cửa sổ đã đóng) thì dừng vòng chuyển tiếp (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`).
+4. Đầu kia của kênh là tham số `tx` của `handle_command_as`; với `chat:completion`, mỗi mảnh có dạng `{ id, status: "ok", data: { token, textChunk, done, isThought } }`. Mảnh cuối có `done: true` và chữ rỗng, và chỉ được gửi khi lượt thành công; lượt lỗi không có mảnh `done` (`liva-native-core/src/lib.rs#handle_chat_completion_scoped`).
+5. Kết quả cuối vẫn trả về qua giá trị của `invoke`: với `chat:completion` là `{ text, done, usage }`, trong đó `text` chỉ gồm phần chữ hiện cho người dùng, không gồm mảnh `isThought`; lỗi thì `invoke` bị từ chối bằng chuỗi lỗi. Task chuyển tiếp ở bước 3 chạy riêng, nên mảnh cuối có thể tới cửa sổ sau khi `invoke` đã trả về. Widget vì vậy lấy giá trị trả về làm câu trả lời cuối và bỏ mảnh tới muộn. Cả hai nơi gọi tự huỷ nghe sau 300 000 ms nếu lượt không kết thúc.
+
+Payload thật của `chat:completion` là danh sách tin nhắn kiểu OpenAI:
+
+```json
+{ "messages": [ { "role": "user", "content": "Xin chào" } ], "stream": true, "temperature": 0.7 }
+```
+
+Thiếu mảng `messages` thì lõi trả lỗi `Missing or invalid 'messages' array` (`liva-native-core/src/lib.rs#handle_chat_completion_scoped`). Phạm vi bộ nhớ của lệnh IPC này cố định là `local`/`default` (Telegram và API OpenAI dùng phạm vi riêng); không có trường `session_id` nào được đọc. Widget gửi đúng dạng trên, không kèm `temperature` và chỉ một tin `user` mỗi lượt (`liva-ui/src/composables/useWidgetTransport.ts#buildChatCompletionPayload`).
+
+## 5. Kênh sự kiện thoại
+
+`voice_subscribe` nhận một `tauri::ipc::Channel<VoiceIpcEvent>`, tạo `VoiceCoordinator` cho widget nếu chưa có, rồi gửi mọi sự kiện thoại qua kênh đó. `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceIpcEvent` được tuần tự hoá bằng serde với `tag = "type"`, `content = "data"`:
+
+| `type` | `data` |
+|---|---|
+| `Speaker` | `turn_epoch`, `sample_rate`, `samples` (mảng số thực — âm thanh TTS) |
+| `Viseme` | `turn_epoch`, `base_seq_id`, `visemes` |
+| `Flush` | `seq_id` |
+| `TextEvent` | `event` (ví dụ `voice:turn_arbitration`), `payload` |
+
+Mọi sự kiện, kể cả mẫu âm thanh, đi qua kênh dưới dạng JSON. Phía UI khai báo lại kiểu này bằng tay trong `liva-ui/src/composables/useWidgetTransport.ts#VoiceIpcEvent`.
+
+```typescript
+const channel = new Channel<VoiceIpcEvent>();
+channel.onmessage = (e) => {
+  if (e.type === 'Viseme') applyVisemes(e.data.visemes);
+  if (e.type === 'TextEvent') handleEvent(e.data.event, e.data.payload);
+};
+await invoke('voice_subscribe', { channel });
+```
+
+`voice_interrupt` gọi `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::interrupt`; độ trễ ngắt chưa đo.
+
+## 6. Ngoài Tauri: stdin/stdout và HTTP
+
+**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi thẳng `handle_command`, không qua `authorize_command`, nên tiến trình nào điều khiển được stdin có toàn quyền. Ví dụ:
+
+```text
+{"id":"1","command":"ping","payload":{}}
+```
+
+**API HTTP tương thích OpenAI** **[MỘT PHẦN]**. Chỉ mở khi đặt `LIVA_OPENAI_PORT`; bind `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`). Không có xác thực. Chi tiết ở [tổng quan](./01-tong-quan-va-tam-nhin.md).
+
+## 7. An toàn kiểu dữ liệu giữa Rust và TypeScript
+
+**[THIẾU]** Không có công cụ sinh kiểu tự động (không có Specta, ts-rs hay bước codegen trong CI). Kiểu TypeScript như `VoiceIpcEvent` được viết tay và có thể lệch khỏi Rust mà không có kiểm tra nào phát hiện; `liva-core-types` chỉ dùng `schemars` cho lược đồ tham số công cụ.
+
+## 8. Hạn chế đã biết
+
+- **Kênh thoại không mang chữ của lượt nói.** Chat gõ chữ của widget nhận chữ qua luồng mảnh (mục 4), nhưng lượt nói chỉ đẩy `Speaker`, `Viseme`, `Flush` và vài `TextEvent` về điều phối lượt, đánh thức và công cụ (mục 5): không sự kiện nào mang chữ câu trả lời hay thẻ điều khiển avatar của lượt thoại, nên widget không hiện được chữ của lượt đó. Chi tiết ở [liva-ui](../02-thanh-phan/08-liva-ui.md) mục 3.4 và 8.
+- **Nhánh luồng của `useGateway` không có lời gọi.** `liva-ui/src/composables/useGateway.ts#sendMsg` chỉ đi nhánh luồng khi payload có `stream: true`, và không nơi nào trong `liva-ui/src` gửi payload như vậy qua nó; chat của widget gọi `native_ipc_call_stream` thẳng từ `useWidgetTransport`. **[MỘT PHẦN]**
+- **Widget không huỷ được lượt chat đang sinh.** `voice_interrupt` không chạm tới cờ huỷ của engine; `liva-native-core/src/llm/engine.rs#request_cancel` chỉ được gọi từ lệnh `llm:cancel`, mà lệnh này không có trong `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`.
+- **`voice_interrupt` bỏ qua `epoch_id`.** UI gửi `{ epoch_id }` nhưng hàm Rust không có tham số nào; mọi lời gọi ngắt lượt hiện tại bất kể epoch.
+- **Lệnh `vault_*` không kiểm nhãn cửa sổ trong code Rust.** Lớp chặn duy nhất là capability `dashboard.json`; sửa nhầm file capability là mở kho bí mật cho cửa sổ khác. Các lệnh `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_*` cũng chỉ dựa vào capability.
+- **Widget được phép chạy CUA.** `cua:execute_action` và `cua:set_mode` nằm trong danh sách của widget, nên giao diện nổi có thể đổi chế độ quyền CUA.
+- Binary độc lập không kiểm quyền (mục 6); API HTTP không xác thực.
+
+## Liên quan
+
+- [Tổng quan kiến trúc](./01-tong-quan-va-tam-nhin.md) — ba bề mặt chạy của lõi
+- [Mô hình actor và vòng một lượt hội thoại](./02-nguyen-ly-cognitive-actor.md) — điều gì xảy ra sau khi lệnh tới lõi
+- [Crate liva-desktop (src-tauri)](../02-thanh-phan/07-liva-desktop-src-tauri.md)
+- [Crate liva-core-types](../02-thanh-phan/04-liva-core-types.md) — `CommandPrincipal`
+- [Kiểm thử và CI](../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) — e2e qua stdin

@@ -7,6 +7,7 @@
 //! 3. Synthetic Input Release Safety (0 stuck mouse buttons / modifier keys)
 //! 4. Audit Ring Buffer High-Concurrency Stress (0 corruption, slot wrapping, fast RAM queries)
 
+use crate::test_config;
 use liva_cua::audit::*;
 use liva_cua::kill_switch::*;
 use liva_cua::mock::MockCuaDriver;
@@ -690,10 +691,7 @@ async fn test_adversarial_m2_it2_real_engine_typing_abort_over_100_chars_sub_15m
     // 10ms per character delay in mock driver
     mock.set_typing_delay(Duration::from_millis(10));
 
-    let engine = Arc::new(CuaEngine::new_with_driver(
-        CuaConfig::default(),
-        mock.clone(),
-    ));
+    let engine = Arc::new(CuaEngine::new_with_driver(test_config(), mock.clone()));
     let engine_clone = Arc::clone(&engine);
 
     // Text with 225 characters (> 100 characters required)
@@ -772,7 +770,7 @@ async fn test_adversarial_m2_it2_resting_cursor_immunity_foreground_clicks() {
 
     let config = CuaConfig {
         kill_switch_enabled: true,
-        ..Default::default()
+        ..test_config()
     };
 
     let engine = CuaEngine::new_with_driver(config, mock);

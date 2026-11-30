@@ -2,7 +2,7 @@
 //! and Session Event Stream (Features F4, F5, F6).
 //!
 //! Authoritative references:
-//! - PROJECT.md (Features F4, F5, F6)
+//! - docs/99-luu-tru/nhiem-vu-agent-cu/PROJECT.md (Features F4, F5, F6)
 //! - TEST_INFRA.md (Tier 1..3 test specifications)
 //! - deepseek_harness_integration.md (RFC 1 & RFC 2 specifications)
 

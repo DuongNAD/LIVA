@@ -1,6 +1,7 @@
 //! Comprehensive Security Policy & Sandboxing Test Suite.
 //! Milestone M2: Sandboxing, Permission Modes & Emergency Kill-Switch.
 
+use crate::test_config;
 use liva_cua::mock::MockCuaDriver;
 use liva_cua::types::*;
 use liva_cua::CuaEngine;
@@ -29,7 +30,7 @@ async fn test_standard_mode_read_only_enforcement() {
 
     let config = CuaConfig {
         permission_mode: PermissionMode::Standard,
-        ..Default::default()
+        ..test_config()
     };
     let engine = CuaEngine::new_with_driver(config, mock);
 
@@ -74,7 +75,7 @@ async fn test_standard_mode_blocks_all_mutating_inputs() {
 
     let config = CuaConfig {
         permission_mode: PermissionMode::Standard,
-        ..Default::default()
+        ..test_config()
     };
     let engine = CuaEngine::new_with_driver(config, mock);
 
@@ -303,7 +304,7 @@ async fn test_bounded_mode_dangerous_hotkeys_filter() {
 
     let config = CuaConfig {
         permission_mode: PermissionMode::Bounded,
-        ..Default::default()
+        ..test_config()
     };
     let engine = CuaEngine::new_with_driver(config, mock);
 

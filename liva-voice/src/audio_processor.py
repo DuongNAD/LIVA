@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Optional, List, Tuple
 from dataclasses import dataclass
 
+from .safety import validate_audio_url
+
 # Constants
 TARGET_SAMPLE_RATE = 16000
 TARGET_CHANNELS = 1
@@ -156,7 +158,13 @@ class AudioProcessor:
             output_path = self.workspace / "raw" / "download.wav"
         
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        
+
+        # Kiểm tra URL trước khi đưa cho yt-dlp
+        try:
+            url = validate_audio_url(url)
+        except ValueError as e:
+            raise RuntimeError(f"Invalid audio URL: {e}")
+
         # Chuẩn bị command
         cmd = [
             "yt-dlp",
@@ -165,6 +173,7 @@ class AudioProcessor:
             "--postprocessor-args",         # FFmpeg args
             f"-ar {TARGET_SAMPLE_RATE} -ac {TARGET_CHANNELS}",  # 16kHz Mono
             "-o", str(output_path),
+            "--",                          # Kết thúc tuỳ chọn, URL là tham số
             url
         ]
         

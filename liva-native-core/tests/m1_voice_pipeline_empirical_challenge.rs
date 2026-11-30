@@ -58,6 +58,27 @@ unsafe fn extract_vec_ptr_by_len(
     None
 }
 
+/// `espeak-ng` có chạy được trên máy này không (PATH hoặc đường dẫn đóng gói).
+fn espeak_available() -> bool {
+    espeak_under_test::espeak_command()
+        .arg("--version")
+        .output()
+        .is_ok()
+}
+
+macro_rules! skip_without_espeak {
+    ($name:literal) => {
+        if !espeak_available() {
+            eprintln!(concat!(
+                "SKIP ",
+                $name,
+                ": thiếu espeak-ng (cài bằng `brew install espeak-ng` hoặc gói tương đương; cần có trên PATH)"
+            ));
+            return;
+        }
+    };
+}
+
 // =========================================================================
 // SECTION 1: G2P Caching & Persistent Daemon Adversarial Stress Tests
 // =========================================================================
@@ -98,6 +119,7 @@ fn challenge_espeak_empty_and_standard_whitespace_inputs() {
 
 #[test]
 fn challenge_espeak_single_clause_adversarial_strings() {
+    skip_without_espeak!("challenge_espeak_single_clause_adversarial_strings");
     let adversarial_inputs = [
         // Vietnamese single clause with full diacritics
         "trường Đại học Bách Khoa Hà Nội",
@@ -136,6 +158,7 @@ fn challenge_espeak_single_clause_adversarial_strings() {
 
 #[test]
 fn challenge_espeak_daemon_desynchronization_bug() {
+    skip_without_espeak!("challenge_espeak_daemon_desynchronization_bug");
     // Demonstration of CRITICAL BUG in EspeakDaemon:
     // When an input contains commas or clauses, espeak-ng outputs multiple lines.
     // EspeakDaemon::phonemize only reads ONE line via `read_line()`.
@@ -180,7 +203,9 @@ fn challenge_espeak_daemon_desynchronization_bug() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 fn challenge_g2p_cache_eviction_under_large_volume() {
+    skip_without_espeak!("challenge_g2p_cache_eviction_under_large_volume");
     // Stress test cache eviction with 10,000 distinct items
     const TOTAL_INSERTIONS: usize = 10_000;
 
@@ -204,7 +229,9 @@ fn challenge_g2p_cache_eviction_under_large_volume() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "ngưỡng hiệu năng chỉ đo trên bản release")]
 fn challenge_espeak_high_throughput_concurrency_and_latency() {
+    skip_without_espeak!("challenge_espeak_high_throughput_concurrency_and_latency");
     const NUM_THREADS: usize = 16;
     const REQUESTS_PER_THREAD: usize = 50;
 
@@ -279,6 +306,7 @@ fn challenge_espeak_high_throughput_concurrency_and_latency() {
 
 #[test]
 fn challenge_espeak_daemon_fault_recovery() {
+    skip_without_espeak!("challenge_espeak_daemon_fault_recovery");
     // 1. Initial healthy query
     let phrase1 = "kiểm thử daemon phục hồi lần một";
     let res1 = espeak_under_test::espeak_ipa("vi", phrase1);

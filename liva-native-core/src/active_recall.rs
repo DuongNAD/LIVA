@@ -726,10 +726,6 @@ mod tests {
             "cached_facts_version must be strictly greater than initial_ver"
         );
         assert!(
-            cached_ver >= initial_ver + 1,
-            "cached_facts_version must be at least initial_ver + 1"
-        );
-        assert!(
             get_facts_version() >= cached_ver,
             "global facts version must be at least cached version"
         );

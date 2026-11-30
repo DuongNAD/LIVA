@@ -46,7 +46,7 @@ defineEmits<{
           >
             <span v-if="isRestarting">⏳ {{ currentLang === "vi-VN" ? "Đang khởi động lại…" : "Restarting…" }}</span>
             <span v-else-if="isRestartArmed">⚠️ {{ currentLang === "vi-VN" ? "Bấm lần nữa để khởi động lại" : "Click again to restart" }}</span>
-            <span v-else>♻️ {{ currentLang === "vi-VN" ? "Khởi động lại LIVA" : "Restart LIVA" }}</span>
+            <span v-else>♻️ {{ currentLang === "vi-VN" ? "Khởi động lại Lyra" : "Restart Lyra" }}</span>
           </button>
         </div>
       </div>
@@ -54,11 +54,11 @@ defineEmits<{
 
     <div v-if="recentMemories > 0" class="vua-nho-banner">
       🧠
-      <strong>{{ currentLang === "vi-VN" ? `LIVA vừa nhớ thêm ${recentMemories} điều` : `LIVA just remembered ${recentMemories} more` }}</strong>
+      <strong>{{ currentLang === "vi-VN" ? `Lyra vừa nhớ thêm ${recentMemories} điều` : `Lyra just remembered ${recentMemories} more` }}</strong>
       <span class="vua-nho-hint">
         {{ currentLang === "vi-VN"
-          ? 'Bấm "Khởi động lại LIVA" rồi hỏi lại — ký ức nằm trong SQLite, không phải RAM.'
-          : 'Hit “Restart LIVA” then ask again — memory lives in SQLite, not RAM.' }}
+          ? 'Bấm "Khởi động lại Lyra" rồi hỏi lại — ký ức nằm trong SQLite, không phải RAM.'
+          : 'Hit “Restart Lyra” then ask again — memory lives in SQLite, not RAM.' }}
       </span>
     </div>
     <div v-if="restartError" class="vua-nho-banner loi">⚠️ {{ restartError }}</div>

@@ -38,7 +38,7 @@ const vieneuEnabled = computed(() => gateway.vieneuEnabled.value);
 const vieneuNotice = computed(() => gateway.vieneuNotice.value);
 const vieneuBusy = ref(false);
 
-const CAU_NGHE_THU = "Xin chào, mình là LIVA. Đây là giọng bạn vừa chọn.";
+const CAU_NGHE_THU = "Xin chào, mình là Lyra. Đây là giọng bạn vừa chọn.";
 
 // `sendMsg` là gửi-rồi-quên: đáp ứng về qua ref của useGateway chứ không phải
 // promise. Nên trạng thái "đang xử lý" tắt khi thông báo đổi, kèm hạn 20 giây

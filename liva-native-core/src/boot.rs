@@ -233,6 +233,19 @@ pub fn build_app_state() -> Result<Boot, BootError> {
         db::DatabasePool::new(&db_path).map_err(BootError::db)?
     };
 
+    // Đóng các lượt mở dở từ lần chạy trước (tiến trình chết giữa lượt). Chỉ làm
+    // ở đây, KHÔNG trong Database::new: công cụ khác mở cùng file DB lúc app
+    // chạy sẽ đóng nhầm lượt đang chạy thật. Lỗi không được làm hỏng khởi động.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    match db.with_writer(move |conn| db::turn_ledger::repair_open_turns(conn, now_ms)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("turn_ledger: đã đóng {n} lượt mở dở từ lần chạy trước"),
+        Err(e) => tracing::warn!("turn_ledger: không sửa được lượt mở dở: {e}"),
+    }
+
     // BỎ KHOÁ MẶC ĐỊNH: khoá thật từ env → khoá thiết bị DPAPI (sinh mới nếu
     // chưa có), rồi rekey facts về nó để cứu dữ liệu đang mã bằng khoá cũ.
     let boot_crypto = crate::resolve_and_rekey(&db, std::path::Path::new(&db_path), in_memory)
@@ -462,6 +475,40 @@ impl ServiceOptions {
     }
 }
 
+/// Sau lần tự nạp model lúc khởi động: nếu provider là local mà engine vẫn
+/// trống (nạp thất bại hoặc bị từ chối), ghi báo cáo `important` vào sổ Lyra.
+/// Tiêu đề không chứa đường dẫn; đường dẫn nằm trong `body` (mã hoá lúc lưu).
+/// Lỗi chi tiết nằm ở nhật ký (`load_configured_router_model` đã log).
+async fn report_if_router_model_missing(state: &Arc<AppState>) {
+    let Some(path) = crate::configured_router_model_path() else {
+        return; // provider không phải local: không có model để nạp
+    };
+    let Some(router) = state.llm.router() else {
+        return; // actor kiểm thử không có engine
+    };
+    if router.lock().await.engine.is_some() {
+        return;
+    }
+    let body = format!(
+        "Không nạp được model LLM lúc khởi động. Lõi vẫn chạy nhưng chat sẽ trả \
+         \"No model loaded\" cho tới khi nạp được model.\nĐường dẫn cấu hình: {}\n\
+         Chi tiết lỗi xem trong nhật ký khởi động.",
+        path.display()
+    );
+    if let Err(e) = crate::reports::record(
+        state,
+        "model_load_failed",
+        crate::reports::ReportLevel::Important,
+        "Lyra chưa nạp được model ngôn ngữ",
+        &body,
+        "boot",
+    )
+    .await
+    {
+        tracing::warn!("Không ghi được báo cáo model_load_failed: {e}");
+    }
+}
+
 /// Bật mọi dịch vụ nền và trả về handle để tắt sạch lúc thoát.
 ///
 /// Danh sách này là **nguồn sự thật duy nhất** cho câu hỏi "LIVA chạy những gì
@@ -492,7 +539,8 @@ pub fn spawn_background_services(
     {
         let state = state.clone();
         tasks.push(tokio::spawn(async move {
-            crate::load_configured_router_model(state, false).await;
+            crate::load_configured_router_model(state.clone(), false).await;
+            report_if_router_model_missing(&state).await;
         }));
     }
 

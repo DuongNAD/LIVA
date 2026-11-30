@@ -313,7 +313,9 @@ impl SecurityGovernor {
             .as_deref()
             .map(|p| extract_base_filename(p).to_ascii_lowercase());
 
-        // Check outer process name against allowlist
+        // Check outer process name against allowlist. Only the UWP child-process
+        // check below (Windows-only) reassigns it, hence the scoped allow.
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut is_allowed = target_base
             .as_ref()
             .map(|tb| {

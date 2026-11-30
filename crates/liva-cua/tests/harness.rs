@@ -1,6 +1,27 @@
 //! Consolidated Integration Test Harness for crates/liva-cua.
 //! Respects sequential execution: cargo test -j 2 -p liva-cua -- --test-threads 2.
 
+/// Cấu hình dùng riêng cho test: allowlist mặc định của bản phát hành chỉ có tên tiến
+/// trình thật, còn các test dùng mock cần thêm những tên giả (`test.exe`, `app.exe`…).
+pub fn test_config() -> liva_cua::types::CuaConfig {
+    let mut config = liva_cua::types::CuaConfig::default();
+    for name in [
+        "test.exe",
+        "test2.exe",
+        "app.exe",
+        "app2.exe",
+        "bank.exe",
+        "low.exe",
+        "med.exe",
+        "high.exe",
+        "sys.exe",
+        "storm.exe",
+    ] {
+        config.process_allowlist.push(name.to_string());
+    }
+    config
+}
+
 #[path = "suites/coordinate_math.rs"]
 pub mod coordinate_math;
 

@@ -26,6 +26,55 @@ fn repo_root() -> PathBuf {
     }
 }
 
+/// Trả `true` (và in dòng SKIP) khi máy thiếu thứ test cần: classifier đánh thức
+/// (file ONNX bị gitignore) hoặc các file WAV trong `data/` (cũng bị gitignore).
+fn skip_if_missing(test_name: &str, need_classifier: bool, files: &[PathBuf]) -> bool {
+    if let Some(missing) = files.iter().find(|p| !p.exists()) {
+        let hint = if missing.to_string_lossy().contains("fleurs-vi") {
+            "corpus FLEURS-vi, tạo bằng scripts/prepare-fleurs-vi.py vào data/benchmarks/fleurs-vi/audio/"
+        } else {
+            "data/wake-enrollment/ chứa giọng người thật, bị .gitignore, phải tự thu âm"
+        };
+        eprintln!("SKIP {test_name}: thiếu {} ({hint})", missing.display());
+        return true;
+    }
+    if need_classifier {
+        let mut probe = WakeGate::from_env();
+        if probe.score_clip(&vec![0.0f32; 16_000]).is_none() {
+            eprintln!(
+                "SKIP {test_name}: thiếu classifier đánh thức models/wake_liva_en_v3.onnx cùng models/wakeword_melspec.onnx và models/wakeword_embedding.onnx (model tự huấn luyện, không tải tự động; xem docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)"
+            );
+            return true;
+        }
+    }
+    false
+}
+
+fn enrollment_files(kind: &str, prefix: &str, nums: &[usize]) -> Vec<PathBuf> {
+    nums.iter()
+        .map(|n| {
+            repo_root()
+                .join("data")
+                .join("wake-enrollment")
+                .join(kind)
+                .join(format!("hey_liva_{prefix}_{:02}.wav", n))
+        })
+        .collect()
+}
+
+fn fleurs_files(nums: &[usize]) -> Vec<PathBuf> {
+    nums.iter()
+        .map(|n| {
+            repo_root()
+                .join("data")
+                .join("benchmarks")
+                .join("fleurs-vi")
+                .join("audio")
+                .join(format!("{:04}.wav", n))
+        })
+        .collect()
+}
+
 fn read_wav_pcm16_mono(path: &Path) -> Result<Vec<f32>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Read {:?}: {e}", path))?;
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -97,6 +146,17 @@ fn read_wav_pcm16_mono(path: &Path) -> Result<Vec<f32>, String> {
 
 #[test]
 fn benchmark_2a_standalone_short_human_voice_clips() {
+    if skip_if_missing(
+        "benchmark_2a_standalone_short_human_voice_clips",
+        true,
+        &enrollment_files(
+            "positive",
+            "positive",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 11, 13, 15, 16],
+        ),
+    ) {
+        return;
+    }
     let root = repo_root();
     let mut gate = WakeGate::from_env();
 
@@ -228,6 +288,15 @@ fn benchmark_2a_standalone_short_human_voice_clips() {
 
 #[test]
 fn benchmark_2b_continuous_speech_sentences() {
+    let mut required = enrollment_files(
+        "positive",
+        "positive",
+        &[3, 1, 4, 5, 6, 8, 11, 13, 15, 16, 18, 21],
+    );
+    required.extend(fleurs_files(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    if skip_if_missing("benchmark_2b_continuous_speech_sentences", true, &required) {
+        return;
+    }
     let root = repo_root();
     unsafe {
         std::env::set_var("LIVA_WAKE_MODE", "hybrid");
@@ -385,6 +454,15 @@ fn benchmark_2b_continuous_speech_sentences() {
 
 #[test]
 fn benchmark_2c_negative_background_and_conversation_rejection() {
+    let mut required = enrollment_files("negative", "negative", &[1, 2, 3, 4, 5, 6]);
+    required.extend(fleurs_files(&[0, 1, 2, 3, 4, 5]));
+    if skip_if_missing(
+        "benchmark_2c_negative_background_and_conversation_rejection",
+        true,
+        &required,
+    ) {
+        return;
+    }
     let root = repo_root();
     let mut gate = WakeGate::from_env();
 

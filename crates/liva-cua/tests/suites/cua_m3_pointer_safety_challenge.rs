@@ -10,7 +10,9 @@
 //! 4. Verify boundary coordinate injection safety (i32::MIN, i32::MAX, 0, negative).
 //! 5. Static AST / text oracle: verify zero instances of `.unwrap()` exist in pointer.rs.
 
+#[cfg(windows)]
 use liva_cua::input::pointer::{background_pointer_click, SyntheticPointerDevice};
+#[cfg(windows)]
 use liva_cua::types::{CuaError, MouseButton};
 
 // =========================================================================

@@ -6,6 +6,7 @@
 //! 3. Signed 16-bit LPARAM packing edge cases (-1, -32768, 32767) and Win32 sign-extension invariants.
 //! 4. Minimized window sentinel coordinates (-32000, -32000) and zero/negative dimension guards.
 
+use crate::test_config;
 use liva_cua::geometry::*;
 use liva_cua::guards::MinimizedWindowGuard;
 use liva_cua::mock::MockCuaDriver;
@@ -443,7 +444,7 @@ async fn test_adversarial_engine_fail_closed_on_sentinel_and_degenerate() {
         uwp_app_pid: None,
     });
 
-    let engine = CuaEngine::new_with_driver(CuaConfig::default(), mock);
+    let engine = CuaEngine::new_with_driver(test_config(), mock);
 
     // Attempt Click on Register 1
     let act1 = CuaAction::Click {

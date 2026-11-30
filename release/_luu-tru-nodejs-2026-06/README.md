@@ -1,6 +1,6 @@
 # Lưu trữ — artifact thời Node.js (25/06/2026)
 
-Hai file này được chuyển vào đây ngày 02/08/2026 theo [U2](../../docs/03-danh-gia/05-nang-cap-toan-dien.md).
+Hai file này được chuyển vào đây ngày 02/08/2026 theo [U2](../../99-luu-tru/bao-cao-lich-su/05-nang-cap-toan-dien.md).
 
 **Vì sao xác định là di sản:** `desktop-client.exe` chứa chuỗi **Electron** và
 **Node**, và **không** chứa `liva-native-core` — tức nó là bản trước khi lõi Rust

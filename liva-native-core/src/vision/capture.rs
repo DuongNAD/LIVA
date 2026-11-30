@@ -350,7 +350,7 @@ pub fn process_vision_frame(
         Ok(Some(patch)) if !patch.is_co_scaled => {
             // Changed area <= 35%: crop ROI patch
             let (cw, ch, crop_rgb) = crop_frame_bbox_rgb(curr, &patch.padded_bounding_box);
-            // Cap visual tokens strictly at <= 384 tokens across all aspect ratios (PROJECT.md SLA)
+            // Cap visual tokens strictly at <= 384 tokens across all aspect ratios (docs/99-luu-tru/nhiem-vu-agent-cu/PROJECT.md SLA)
             let (final_w, final_h, final_rgb) = clamp_to_visual_tokens(&crop_rgb, cw, ch, 384);
             Ok((final_w, final_h, final_rgb, Some(patch)))
         }

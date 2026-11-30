@@ -161,6 +161,8 @@ tests/screenshot.png
 liva-native-core/data/agents/
 data/temp_sandbox_test/
 data/skill_embeddings_cache.json
+# File KV của tiền tố persona (N16), ~16 MB mỗi file — sinh lại được khi chạy lõi
+data/kv_cache/
 # Audio samples / test fixtures — fetched out-of-band (see models/README.md)
 *.wav
 models/wake_fixtures/

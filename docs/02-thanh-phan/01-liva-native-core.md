@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-11-30
-commit: 186fb7f0
+commit: 365943cf
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -106,6 +106,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 
 - **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Đường stdin không đi qua bước này (mục 1).
 - **Trung hoà dấu phân cách prompt** — **[OK]**: `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` đổi ký tự `<` mở đầu của 14 chuỗi cấm (`liva-native-core/src/llm/prompt/persona.rs#FORBIDDEN_SEQUENCES`: dấu lượt ChatML, Gemma và các thẻ đóng dữ liệu) thành `&lt;`, giữ nguyên chữ để vẫn đọc được. Được gọi khi ráp tin nhắn không tin cậy vào prompt trong `liva-native-core/src/llm/prompt/mod.rs`.
+- **Tìm file qua SmartDrive-OS (N29)** — **[MỘT PHẦN]**: `liva-native-core/src/smart_drive.rs#find_file_tool` đưa vào catalog công cụ `find_file`, chỉ gọi `ssd_search` của SmartDrive-OS qua MCP client sẵn có; chỉ có mặt khi cấu hình MCP có server SmartDrive (xem [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Chỉ đọc và tự chạy; `ssd_clean` và `ssd_auto_organize` không được nối. Chưa chạy với SmartDrive-OS thật.
 - **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
 - **Actor phiên hội thoại** — **[THIẾU]**: `liva-native-core/src/agent/session_actor.rs#SessionMessage` có biến thể `ExecuteTurn { request: Box<SessionTurnRequest>, stream_tx, responder }`, hộp thư `DEFAULT_MAILBOX_CAPACITY` = 64 (`liva-native-core/src/agent/session_actor.rs#DEFAULT_MAILBOX_CAPACITY`). `SessionActor`/`SessionManager` chỉ được dùng trong test.
 - **Module thử nghiệm** — **[MỘT PHẦN]**: Cargo feature `experimental` (`liva-native-core/Cargo.toml:121`) mới đưa `evolution/`, `passive/` (hook bàn phím/chuột) và `agent/dispatcher.rs` vào build (`liva-native-core/src/lib.rs:13-14`, `liva-native-core/src/lib.rs:24-25`). Build mặc định không có chúng.

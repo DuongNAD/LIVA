@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
+import { vi, describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  Mocks for MediaPipe Tasks Vision & Web Worker Environment
@@ -132,23 +132,46 @@ describe("faceTrackingWorker", () => {
   let originalSelf: any;
   let postMessageMock: ReturnType<typeof vi.fn>;
   let closeMock: ReturnType<typeof vi.fn>;
+  let workerScope: {
+    postMessage: ReturnType<typeof vi.fn>;
+    close: ReturnType<typeof vi.fn>;
+    onmessage?: (e: any) => Promise<void> | void;
+  };
+  let onmessage: (e: any) => Promise<void> | void;
 
-  beforeEach(() => {
-    vi.resetModules();
+  beforeAll(async () => {
+    const savedSelf = globalThis.self;
+    globalThis.self = {
+      postMessage: vi.fn(),
+      close: vi.fn(),
+    } as any;
+    try {
+      await import("../../src/workers/faceTrackingWorker");
+    } finally {
+      globalThis.self = savedSelf;
+    }
+  });
+
+  beforeEach(async () => {
     originalSelf = globalThis.self;
+    vi.resetModules();
 
     postMessageMock = vi.fn();
     closeMock = vi.fn();
 
-    globalThis.self = {
+    workerScope = {
       postMessage: postMessageMock,
       close: closeMock,
-    } as any;
+    };
+    globalThis.self = workerScope as any;
 
     mockDetect.mockReset();
     mockCloseLandmarker.mockReset();
     mockCreateFromOptions.mockReset().mockResolvedValue(mockLandmarkerInstance);
     mockForVisionTasks.mockReset().mockResolvedValue({ dummyWasm: true });
+
+    await import("../../src/workers/faceTrackingWorker");
+    onmessage = (workerScope as any).onmessage;
   });
 
   afterEach(() => {
@@ -160,8 +183,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("1. Worker Initialization & Ready Handshake", () => {
     it("initializes MediaPipe FaceLandmarker with GPU delegate and emits 'ready'", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       expect(onmessage).toBeDefined();
 
       await onmessage({
@@ -191,8 +212,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("uses default paths when wasmPath and modelAssetPath are omitted", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       await onmessage({ data: { type: "init" } });
 
@@ -210,8 +229,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("prevents double initialization when already initialized", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       await onmessage({ data: { type: "init" } });
       expect(postMessageMock).toHaveBeenCalledTimes(1);
@@ -228,8 +245,6 @@ describe("faceTrackingWorker", () => {
         new Error("WebGL context not available")
       );
 
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       await onmessage({ data: { type: "init" } });
 
@@ -242,8 +257,6 @@ describe("faceTrackingWorker", () => {
     it("handles non-Error exceptions during initialization", async () => {
       mockCreateFromOptions.mockRejectedValueOnce("Primitive string failure");
 
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       await onmessage({ data: { type: "init" } });
 
@@ -259,8 +272,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("2. Video Frame Transfer via postMessage & Bitmap Cleanup", () => {
     it("passes transferred bitmap to landmarker.detect and closes bitmap immediately", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       const mockBitmap = createMockBitmap();
@@ -288,8 +299,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("handles transferred bitmap without close method in successful detection", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       const mockBitmap = createMockBitmap(false);
@@ -315,8 +324,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("safely closes bitmap and ignores detection if worker is not yet initialized", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       const mockBitmap = createMockBitmap();
 
@@ -334,8 +341,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("handles bitmap without close method before initialization gracefully", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       const mockBitmap = createMockBitmap(false);
 
@@ -358,8 +363,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("3. 60 FPS Throughput Simulation (16.6ms intervals)", () => {
     it("processes 60 consecutive frames at 16.6ms intervals with 100% throughput and closes all bitmaps", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
       postMessageMock.mockClear();
 
@@ -401,8 +404,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("4. 52 ARKit Blendshapes & Landmark Head Pose Parsing", () => {
     it("extracts and maps all 52 ARKit blendshapes into high-level avatar expressions", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       const blendshapes = createARKitBlendshapes({
@@ -472,8 +473,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("falls back to default expressions when faceBlendshapes are empty or omitted", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       mockDetect.mockReturnValue({
@@ -499,8 +498,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("falls back to default expressions when faceBlendshapes property is undefined", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       mockDetect.mockReturnValue({
@@ -529,8 +526,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("5. Graceful Handling of No-Face Detected Frames", () => {
     it("emits neutral face tracking data with isDetected: false when faceLandmarks is empty", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       mockDetect.mockReturnValue({
@@ -578,8 +573,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("6. Error Isolation & Fault Tolerance", () => {
     it("catches detection exception, closes bitmap, posts error, and stays alive", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       mockDetect.mockImplementationOnce(() => {
@@ -626,8 +619,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("handles non-Error exception and bitmap without close method on detection failure", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       mockDetect.mockImplementationOnce(() => {
@@ -650,8 +641,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("ignores null or empty message data without crashing", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       await expect(onmessage({ data: null as any })).resolves.not.toThrow();
       await expect(onmessage({ data: undefined as any })).resolves.not.toThrow();
@@ -663,8 +652,6 @@ describe("faceTrackingWorker", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("7. Worker Termination & Memory Cleanup (dispose)", () => {
     it("closes landmarker and calls self.close() on dispose message", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
       await onmessage({ data: { type: "init" } });
 
       await onmessage({ data: { type: "dispose" } });
@@ -687,8 +674,6 @@ describe("faceTrackingWorker", () => {
     });
 
     it("handles dispose cleanly even if init was never called", async () => {
-      await import("../../src/workers/faceTrackingWorker");
-      const onmessage = (globalThis.self as any).onmessage;
 
       await onmessage({ data: { type: "dispose" } });
 

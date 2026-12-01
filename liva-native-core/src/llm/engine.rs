@@ -289,6 +289,10 @@ pub struct CompletionOutput {
     /// Thời gian prefill phần đuôi (ms), đo bằng `Instant` quanh `decode`;
     /// `None` khi đường sinh không có bước prefill riêng (vision).
     pub prefill_ms: Option<u64>,
+    /// ID các lát ngữ cảnh bị ngân sách bỏ (nhãn do bộ dựng prompt đặt, dạng
+    /// `turn_N`/`msg_N`, không chứa lời người dùng). Rỗng = có ngân sách mà
+    /// không bỏ lát nào, hoặc đường sinh không đi qua ngân sách (vision).
+    pub dropped_slice_ids: Vec<String>,
 }
 
 /// Độ dài tiền tố chung của hai dãy token.
@@ -2401,8 +2405,9 @@ impl LlamaRouterManager {
             stop_reason,
             reused_prefix_tokens: common_len,
             prefill_ms,
+            dropped_slice_ids,
         };
-        log_llm_turn(&output, self.n_ctx, &dropped_slice_ids);
+        log_llm_turn(&output, self.n_ctx, &output.dropped_slice_ids);
         Ok(output)
     }
 
@@ -2609,8 +2614,9 @@ impl LlamaRouterManager {
             stop_reason,
             reused_prefix_tokens: common_len,
             prefill_ms,
+            dropped_slice_ids,
         };
-        log_llm_turn(&output, self.n_ctx, &dropped_slice_ids);
+        log_llm_turn(&output, self.n_ctx, &output.dropped_slice_ids);
         Ok(output)
     }
 
@@ -2850,6 +2856,7 @@ impl LlamaRouterManager {
             stop_reason: StopReason::EndOfTurn,
             reused_prefix_tokens: 0,
             prefill_ms: None,
+            dropped_slice_ids: Vec::new(),
         })
     }
 }
@@ -3031,6 +3038,7 @@ mod tests {
             stop_reason: StopReason::EndOfTurn,
             reused_prefix_tokens: 300,
             prefill_ms: None,
+            dropped_slice_ids: Vec::new(),
         };
         let dropped = vec!["history-3".to_string(), "history-4".to_string()];
         let f = llm_turn_fields(&out, 8192, &dropped);

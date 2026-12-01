@@ -8,6 +8,7 @@ fn completion() -> CompletionOutput {
         stop_reason: StopReason::EndOfTurn,
         reused_prefix_tokens: 0,
         prefill_ms: None,
+        dropped_slice_ids: Vec::new(),
     }
 }
 

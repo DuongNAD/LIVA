@@ -524,7 +524,7 @@ pub fn build_pipeline_graph_with_tracker(
             let start_instant = std::time::Instant::now();
             let (model_tx, model_rx) = tokio::sync::oneshot::channel();
 
-            let res: Result<(String, usize, usize, usize, bool), String> =
+            let res: Result<(String, usize, usize, usize, bool, Vec<String>), String> =
                 if as_val.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     // Không còn ai gửi model_id: thả đầu gửi để `model_rx.await`
                     // bên dưới trả về ngay thay vì treo.
@@ -601,6 +601,7 @@ pub fn build_pipeline_graph_with_tracker(
                     match gen_res {
                         Ok(out) => {
                             let reused = out.reused_prefix_tokens;
+                            let dropped = out.dropped_slice_ids;
                             let hit_max =
                                 out.stop_reason == crate::llm::engine::StopReason::MaxTokens;
                             match finish_streamed_completion(
@@ -615,6 +616,7 @@ pub fn build_pipeline_graph_with_tracker(
                                     out.completion_tokens,
                                     reused,
                                     hit_max,
+                                    dropped,
                                 )),
                                 Err(e) => {
                                     // Giữ hành vi cũ: thoát node với lỗi nguyên văn,
@@ -645,11 +647,12 @@ pub fn build_pipeline_graph_with_tracker(
             {
                 let ledger_result =
                     res.as_ref()
-                        .map(|(_, p, c, r, m)| super::turn_record::TurnTokens {
+                        .map(|(_, p, c, r, m, d)| super::turn_record::TurnTokens {
                             prompt: *p,
                             completion: *c,
                             reused_prefix_tokens: *r,
                             hit_max_tokens: *m,
+                            dropped_slice_ids: d.clone(),
                         });
                 let partial = if res.is_err() {
                     heard_partial_reply(&tracker, &ss_persist.crypto)
@@ -665,7 +668,7 @@ pub fn build_pipeline_graph_with_tracker(
                 super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
             }
             let (final_text, prompt_tokens, completion_tokens, outcome, err_kind) = match &res {
-                Ok((text, p_tok, c_tok, _, _)) => {
+                Ok((text, p_tok, c_tok, _, _, _)) => {
                     (text.clone(), *p_tok as i64, *c_tok as i64, "ok", None)
                 }
                 Err(err) => ("".to_string(), 0, 0, "err", Some(err.clone())),

@@ -2,7 +2,12 @@
 //! ánh xạ kết quả của node `chat_completion` sang `TurnClose`, và hai hàm ghi
 //! bất đồng bộ (mở/đóng lượt). Lỗi ghi chỉ cảnh báo, không làm hỏng lượt.
 //!
-//! `dropped_slices` luôn để trống. `partial_reply` chỉ có giá trị khi nút
+//! `dropped_slices` là mảng JSON các ID lát bị ngân sách bỏ, có ở cả hai
+//! đường cho lượt thành công: danh sách rỗng ghi `Some("[]")` (có ngân sách mà
+//! không bỏ lát nào); `None` = không biết (lượt lỗi/huỷ, chưa có kết quả sinh).
+//! ID là nhãn do bộ dựng prompt đặt (`turn_N`, `msg_N`, `p0_core_persona`,
+//! `p1_active_tool_schemas`), không chứa nội dung hội thoại.
+//! `partial_reply` chỉ có giá trị khi nút
 //! `chat_completion` bị huỷ sau khi người dùng đã nghe >= 1 mệnh đề
 //! ([`build_close_with_partial`], đã cắt độ dài và mã hoá); đường chữ
 //! (`chat_close`) vẫn để trống. `reused_prefix_tokens` có ở cả hai đường cho
@@ -47,7 +52,7 @@ pub fn now_ms() -> i64 {
 }
 
 /// Số liệu của một lượt thành công.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnTokens {
     pub prompt: usize,
     pub completion: usize,
@@ -55,6 +60,13 @@ pub struct TurnTokens {
     pub reused_prefix_tokens: usize,
     /// Lượt dừng vì chạm trần token sinh (`StopReason::MaxTokens`).
     pub hit_max_tokens: bool,
+    /// ID lát bị ngân sách bỏ (`CompletionOutput::dropped_slice_ids`).
+    pub dropped_slice_ids: Vec<String>,
+}
+
+/// Mã hoá danh sách ID lát thành mảng JSON. Rỗng → `"[]"`.
+fn encode_dropped_slices(ids: &[String]) -> Option<String> {
+    serde_json::to_string(ids).ok()
 }
 
 /// Phân loại lỗi của lượt thành nhãn ngắn, ổn định để ghi vào `err_kind`
@@ -122,8 +134,11 @@ pub fn build_close(
         prompt_tokens,
         reused_prefix_tokens,
         completion_tokens,
-        // Chưa có nguồn: bộ dựng prompt chưa trả danh sách lát bị bỏ về nơi gọi.
-        dropped_slices: None,
+        // Lượt thành công: danh sách lát bị bỏ (rỗng → "[]"); lượt lỗi/huỷ: không biết.
+        dropped_slices: result
+            .as_ref()
+            .ok()
+            .and_then(|t| encode_dropped_slices(&t.dropped_slice_ids)),
         partial_reply: None,
         err_kind,
     }
@@ -189,8 +204,9 @@ pub fn spawn_close(
 
 /// Dữ liệu đóng lượt cho đường chữ. `out` là kết quả sinh khi có.
 ///
-/// `partial_reply` và `dropped_slices` để trống: đường chữ chưa mã hoá/cắt
-/// phần trả lời dở và chưa nhận danh sách lát bị bỏ từ bộ dựng prompt.
+/// `partial_reply` để trống: đường chữ chưa mã hoá/cắt phần trả lời dở.
+/// `dropped_slices` lấy từ `out.dropped_slice_ids` (rỗng → `Some("[]")`);
+/// không có `out` (lỗi/huỷ trước khi có kết quả) → `None`.
 pub fn chat_close(
     outcome: TurnOutcome,
     err_kind: Option<&str>,
@@ -204,7 +220,7 @@ pub fn chat_close(
         prompt_tokens: out.map(|o| o.prompt_tokens as i64),
         reused_prefix_tokens: out.map(|o| o.reused_prefix_tokens as i64),
         completion_tokens: out.map(|o| o.completion_tokens as i64),
-        dropped_slices: None,
+        dropped_slices: out.and_then(|o| encode_dropped_slices(&o.dropped_slice_ids)),
         partial_reply: None,
         err_kind: err_kind.map(str::to_string),
     }
@@ -262,6 +278,17 @@ mod tests {
             completion: 4,
             reused_prefix_tokens: 7,
             hit_max_tokens: false,
+            dropped_slice_ids: Vec::new(),
+        })
+    }
+
+    fn ok_with_dropped(ids: &[&str]) -> Result<TurnTokens, String> {
+        Ok(TurnTokens {
+            prompt: 10,
+            completion: 4,
+            reused_prefix_tokens: 7,
+            hit_max_tokens: false,
+            dropped_slice_ids: ids.iter().map(|s| s.to_string()).collect(),
         })
     }
 
@@ -272,6 +299,7 @@ mod tests {
             completion: 4,
             reused_prefix_tokens: 0,
             hit_max_tokens: true,
+            dropped_slice_ids: Vec::new(),
         });
         assert_eq!(map_turn_result(&hit), (TurnOutcome::MaxTokens, None));
         assert_eq!(map_turn_result(&ok()).0, TurnOutcome::Completed);
@@ -403,15 +431,83 @@ mod tests {
         assert_eq!(c.prompt_tokens, Some(10));
         assert_eq!(c.completion_tokens, Some(4));
         assert_eq!(c.model_id.as_deref(), Some("m.gguf"));
-        // Đường thoại nay mang reused_prefix_tokens của lượt thành công; dropped_slices vẫn trống.
+        // Đường thoại mang reused_prefix_tokens và dropped_slices của lượt thành công.
         assert_eq!(c.reused_prefix_tokens, Some(7));
-        assert!(c.dropped_slices.is_none());
+        assert_eq!(c.dropped_slices.as_deref(), Some("[]"));
         assert!(c.partial_reply.is_none());
         let c = build_close(&Err("x".into()), "", 5);
         assert_eq!(c.reused_prefix_tokens, None);
+        assert_eq!(c.dropped_slices, None);
         assert_eq!(c.model_id, None);
         assert_eq!(c.prompt_tokens, None);
         assert_eq!(c.err_kind.as_deref(), Some("generation_failed"));
+    }
+
+    #[test]
+    fn build_close_ghi_dropped_slices_theo_ket_qua() {
+        let c = build_close(&ok_with_dropped(&["a", "b"]), "m", 5);
+        assert_eq!(c.dropped_slices.as_deref(), Some("[\"a\",\"b\"]"));
+        let c = build_close(&ok_with_dropped(&[]), "m", 5);
+        assert_eq!(c.dropped_slices.as_deref(), Some("[]"));
+        let c = build_close(&Err("decode failed".into()), "m", 5);
+        assert_eq!(c.dropped_slices, None);
+        let c = build_close_with_partial(&Err("decode failed".into()), "m", 5, None);
+        assert_eq!(c.dropped_slices, None);
+    }
+
+    #[test]
+    fn chat_close_ghi_dropped_slices_tu_completion_output() {
+        use crate::llm::engine::{CompletionOutput, StopReason};
+        let mut out = CompletionOutput {
+            text: String::new(),
+            prompt_tokens: 3,
+            completion_tokens: 2,
+            stop_reason: StopReason::EndOfTurn,
+            reused_prefix_tokens: 1,
+            prefill_ms: None,
+            dropped_slice_ids: vec!["turn_1".into(), "turn_2".into()],
+        };
+        let c = chat_close(TurnOutcome::Completed, None, "m", Some(&out));
+        assert_eq!(c.dropped_slices.as_deref(), Some("[\"turn_1\",\"turn_2\"]"));
+        out.dropped_slice_ids.clear();
+        let c = chat_close(TurnOutcome::Completed, None, "m", Some(&out));
+        assert_eq!(c.dropped_slices.as_deref(), Some("[]"));
+        let c = chat_close(TurnOutcome::Error, Some("generation_failed"), "m", None);
+        assert_eq!(c.dropped_slices, None);
+    }
+
+    #[tokio::test]
+    async fn dropped_slices_di_qua_db_o_ca_hai_duong() {
+        let db = Database::new_in_memory().expect("db");
+        let voice_id = next_turn_id();
+        let opened = spawn_open(&db, voice_id.clone());
+        let close = build_close(&ok_with_dropped(&["a", "b"]), "m", now_ms());
+        spawn_close(&db, voice_id.clone(), opened, close)
+            .await
+            .expect("close task");
+
+        let chat_id = next_turn_id();
+        let opened = spawn_open_with_path(&db, chat_id.clone(), CHAT_ENTRY_PATH);
+        let close = chat_close(TurnOutcome::Error, Some("generation_failed"), "m", None);
+        spawn_close(&db, chat_id.clone(), opened, close)
+            .await
+            .expect("close task");
+
+        let (v, c): (Option<String>, Option<String>) = db
+            .spawn_writer(move |conn| {
+                let get = |id: &str| {
+                    conn.query_row(
+                        "SELECT dropped_slices FROM turn_ledger WHERE turn_id = ?1",
+                        [id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                };
+                Ok((get(&voice_id)?, get(&chat_id)?))
+            })
+            .await
+            .expect("query");
+        assert_eq!(v.as_deref(), Some("[\"a\",\"b\"]"));
+        assert_eq!(c, None);
     }
 
     #[test]
@@ -430,6 +526,7 @@ mod tests {
                     completion: 4,
                     reused_prefix_tokens: 7,
                     hit_max_tokens: true,
+                    dropped_slice_ids: Vec::new(),
                 }),
                 "max_tokens",
                 Some(7),

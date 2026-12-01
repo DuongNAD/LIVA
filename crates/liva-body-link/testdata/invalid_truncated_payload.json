@@ -1,0 +1,7 @@
+{
+  "name": "invalid_truncated_payload",
+  "valid": false,
+  "expected_error": "incomplete",
+  "preserve_buffer": true,
+  "hex": "010300000100000005000000080000"
+}

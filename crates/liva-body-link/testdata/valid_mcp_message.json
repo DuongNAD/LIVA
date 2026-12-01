@@ -1,0 +1,22 @@
+{
+  "name": "valid_mcp_message",
+  "valid": true,
+  "seq_id": 17,
+  "frame_type": "MCP_MESSAGE",
+  "message": {
+    "type": "mcp_message",
+    "data": {
+      "payload": {
+        "id": "1",
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "mode": "thinking"
+          },
+          "name": "cup_set_led"
+        }
+      }
+    }
+  }
+}

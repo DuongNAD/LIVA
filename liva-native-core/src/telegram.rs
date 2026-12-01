@@ -6,6 +6,134 @@ use tracing::{error, info, warn};
 
 pub use command::TelegramCommand;
 
+/// Maximum compressed voice message size accepted from Telegram (20 MiB).
+const MAX_VOICE_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum decoded mono 16 kHz f32le PCM output size from ffmpeg (64 MiB).
+const MAX_VOICE_PCM_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Scrubs Telegram bot tokens from log/error strings (explicit secret and `/bot<id>:<token>` URL segments).
+pub(crate) fn redact_bot_token(input: &str, token: Option<&str>) -> String {
+    let scrubbed = match token.filter(|t| !t.is_empty()) {
+        Some(secret) => input.replace(secret, "[REDACTED]"),
+        None => input.to_string(),
+    };
+
+    let mut out = String::with_capacity(scrubbed.len());
+    let mut rest = scrubbed.as_str();
+    while let Some(idx) = rest.find("/bot") {
+        out.push_str(&rest[..idx + 4]);
+        let after_bot = &rest[idx + 4..];
+        let bytes = after_bot.as_bytes();
+        let digits_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 && bytes.get(digits_len) == Some(&b':') {
+            let secret_start = digits_len + 1;
+            let secret_len = bytes[secret_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
+                .count();
+            if secret_len > 0 {
+                out.push_str("[REDACTED]");
+                rest = &after_bot[secret_start + secret_len..];
+                continue;
+            }
+        }
+        rest = after_bot;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn format_reqwest_error_redacted(err: reqwest::Error, token: &str) -> String {
+    let without_url = err.without_url().to_string();
+    redact_bot_token(&without_url, Some(token))
+}
+
+fn authorize_telegram_sender(
+    allowed_ids: &std::collections::HashSet<String>,
+    user_id: &str,
+    is_private_chat: bool,
+) -> bool {
+    is_private_chat && !allowed_ids.is_empty() && allowed_ids.contains(user_id)
+}
+
+fn check_voice_declared_size(size_bytes: u64, max_bytes: usize) -> Result<(), String> {
+    if size_bytes > max_bytes as u64 {
+        return Err(format!(
+            "Voice payload size {size_bytes} bytes exceeds limit of {max_bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn append_bounded_chunk(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<(), String> {
+    let next_len = buf
+        .len()
+        .checked_add(chunk.len())
+        .ok_or_else(|| "Voice payload size overflowed buffer limit".to_string())?;
+    if next_len > max_bytes {
+        return Err(format!(
+            "Voice download stream exceeded limit of {max_bytes} bytes"
+        ));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn download_bounded_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    token: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length() {
+        check_voice_declared_size(len, max_bytes)?;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        format!(
+            "Đọc byte voice Telegram thất bại: {}",
+            format_reqwest_error_redacted(e, token)
+        )
+    })? {
+        append_bounded_chunk(&mut buf, &chunk, max_bytes)?;
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_pcm_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("Failed to stat decoded voice PCM file: {e}"))?;
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "Decoded voice PCM size {} bytes exceeds limit of {max_bytes} bytes",
+            metadata.len()
+        ));
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("Failed to read decoded voice PCM file: {e}"))
+}
+
+fn voice_temp_paths(base_dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let id = uuid::Uuid::new_v4();
+    (
+        base_dir.join(format!("tg_voice_{id}.ogg")),
+        base_dir.join(format!("tg_voice_{id}.raw")),
+    )
+}
+
+fn extract_latest_reply(turn_content: &str) -> Option<String> {
+    let reply = if let Some((_, after)) = turn_content.split_once("\nLIVA: ") {
+        after
+    } else if let Some(after) = turn_content.strip_prefix("LIVA: ") {
+        after
+    } else {
+        turn_content
+    };
+    let trimmed = reply.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Holds only the `BotCommands` derive. teloxide-macros 0.10.0 (latest) emits
 /// code that rustc >= 1.100 flags as `unreachable_code` inside the macro
 /// expansion. An `allow` on the enum does not reach the derived impl (checked),
@@ -100,15 +228,16 @@ impl TelegramBotManager {
             .await;
     }
 
-    fn is_authorized(&self, user_id: &str) -> bool {
-        if self.allowed_ids.is_empty() {
-            return false;
-        }
-        self.allowed_ids.contains(user_id)
+    fn is_private_chat_authorized(&self, user_id: &str, is_private_chat: bool) -> bool {
+        authorize_telegram_sender(&self.allowed_ids, user_id, is_private_chat)
     }
 }
 
-async fn load_latest_reply(db: crate::db::DatabasePool) -> Result<Option<String>, String> {
+async fn load_latest_reply(
+    db: crate::db::DatabasePool,
+    crypto: crate::crypto::EncryptionEngine,
+    scope: crate::agent::graph::ConversationMemoryScope,
+) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
         let conn = db
             .readers
@@ -116,14 +245,29 @@ async fn load_latest_reply(db: crate::db::DatabasePool) -> Result<Option<String>
             .map_err(|error| format!("failed to acquire database reader: {error}"))?;
         let mut statement = conn
             .prepare(
-                "SELECT aiReply FROM turn_layer_nodes \
-                 ORDER BY temporal_anchor DESC LIMIT 1",
+                "SELECT content FROM vectors_meta \
+                 WHERE type = 'conversation_turn' \
+                   AND domain = ?1 \
+                   AND category = ?2 \
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
             )
             .map_err(|error| format!("failed to prepare latest-reply query: {error}"))?;
-        statement
-            .query_row([], |row| row.get(0))
+        let raw: Option<String> = statement
+            .query_row(
+                rusqlite::params![scope.storage_domain(), scope.storage_category()],
+                |row| row.get(0),
+            )
             .optional()
-            .map_err(|error| format!("failed to query latest reply: {error}"))
+            .map_err(|error| format!("failed to query latest reply: {error}"))?;
+        match raw {
+            None => Ok(None),
+            Some(stored) => match crypto.read_fact(&stored) {
+                crate::crypto::FactRead::Ok(plain) => Ok(extract_latest_reply(&plain)),
+                crate::crypto::FactRead::Locked { reason } => {
+                    Err(format!("latest reply memory is locked ({reason})"))
+                }
+            },
+        }
     })
     .await
     .map_err(|error| format!("latest-reply database worker failed: {error}"))?
@@ -136,12 +280,19 @@ async fn handle_command(
     cmd: TelegramCommand,
     manager: Arc<TelegramBotManager>,
 ) -> ResponseResult<()> {
+    if !msg.chat.is_private() {
+        warn!(
+            chat_id = %msg.chat.id,
+            "⛔ [Telegram] Rejected command from non-private chat"
+        );
+        return Ok(());
+    }
     let user_id = msg
         .from
         .as_ref()
         .map(|u| u.id.to_string())
         .unwrap_or_default();
-    if !manager.is_authorized(&user_id) {
+    if !manager.is_private_chat_authorized(&user_id, msg.chat.is_private()) {
         bot.send_message(msg.chat.id, "⛔ Bạn không có quyền sử dụng bot này.")
             .await?;
         return Ok(());
@@ -214,27 +365,51 @@ async fn handle_command(
             )
             .await;
         }
-        TelegramCommand::Latest => match load_latest_reply(manager.state.db.clone()).await {
-            Ok(Some(reply)) => {
-                bot.send_message(
-                    msg.chat.id,
-                    format!("🤖 LIVA phản hồi mới nhất:\n\n{reply}"),
-                )
-                .await?;
-            }
-            Ok(None) => {
-                bot.send_message(msg.chat.id, "💬 LIVA chưa có phản hồi nào trong phiên này.")
+        TelegramCommand::Latest => {
+            let scope = match telegram_memory_scope(
+                &user_id,
+                &msg.chat.id.to_string(),
+                msg.chat.is_private(),
+            ) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    error!("Invalid Telegram memory scope for /latest: {error}");
+                    bot.send_message(
+                        msg.chat.id,
+                        "⚠️ Không thể xác định phạm vi hội thoại hiện tại.",
+                    )
                     .await?;
+                    return Ok(());
+                }
+            };
+            match load_latest_reply(
+                manager.state.db.clone(),
+                manager.state.crypto.clone(),
+                scope,
+            )
+            .await
+            {
+                Ok(Some(reply)) => {
+                    bot.send_message(
+                        msg.chat.id,
+                        format!("🤖 LIVA phản hồi mới nhất:\n\n{reply}"),
+                    )
+                    .await?;
+                }
+                Ok(None) => {
+                    bot.send_message(msg.chat.id, "💬 LIVA chưa có phản hồi nào trong phiên này.")
+                        .await?;
+                }
+                Err(error) => {
+                    error!("Failed to fetch latest Telegram reply: {error}");
+                    bot.send_message(
+                        msg.chat.id,
+                        "⚠️ Không thể đọc phản hồi mới nhất từ bộ nhớ LIVA.",
+                    )
+                    .await?;
+                }
             }
-            Err(error) => {
-                error!("Failed to fetch latest Telegram reply: {error}");
-                bot.send_message(
-                    msg.chat.id,
-                    "⚠️ Không thể đọc phản hồi mới nhất từ bộ nhớ LIVA.",
-                )
-                .await?;
-            }
-        },
+        }
         TelegramCommand::Stop => {
             manager.state.tts_player.stop().await;
             if let Some(ref tx) = manager.ipc_tx {
@@ -338,7 +513,13 @@ async fn handle_message(
         .as_ref()
         .map(|u| u.id.to_string())
         .unwrap_or_default();
-    if !manager.is_authorized(&user_id) {
+    if !manager.is_private_chat_authorized(&user_id, msg.chat.is_private()) {
+        if !msg.chat.is_private() {
+            warn!(
+                chat_id = %msg.chat.id,
+                "⛔ [Telegram] Ignored message from non-private chat"
+            );
+        }
         return Ok(());
     }
 
@@ -386,7 +567,8 @@ async fn handle_message(
                     .await;
                 }
                 Err(e) => {
-                    error!("Failed to process voice message: {}", e);
+                    let safe_err = redact_bot_token(&e.to_string(), Some(bot_clone.token()));
+                    error!("Failed to process voice message: {}", safe_err);
                     let _ = bot_clone
                         .send_message(chat_id, "⚠️ Đã xảy ra lỗi khi xử lý tin nhắn thoại.")
                         .await;
@@ -416,7 +598,15 @@ async fn process_voice_message(
         }
     }
 
-    let file = bot.get_file(file_id.clone()).await?;
+    let file = bot.get_file(file_id.clone()).await.map_err(|e| {
+        format!(
+            "Failed to fetch Telegram file metadata: {}",
+            redact_bot_token(&e.to_string(), Some(bot.token()))
+        )
+    })?;
+    if file.size != u32::MAX {
+        check_voice_declared_size(u64::from(file.size), MAX_VOICE_DOWNLOAD_BYTES)?;
+    }
     let file_url = format!(
         "https://api.telegram.org/file/bot{}/{}",
         bot.token(),
@@ -438,23 +628,29 @@ async fn process_voice_message(
     let response = match client.get(&file_url).send().await {
         Ok(resp) => resp,
         Err(e) => {
+            let safe_err = format_reqwest_error_redacted(e, bot.token());
             warn!(
                 "Tải tin nhắn thoại Telegram thất bại / quá hạn {}s: {}",
-                download_timeout_secs, e
+                download_timeout_secs, safe_err
             );
-            return Err(format!("Tải voice Telegram thất bại: {e}").into());
+            return Err(format!("Tải voice Telegram thất bại: {safe_err}").into());
         }
     };
-    let audio_bytes = match response.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            warn!("Đọc dữ liệu voice Telegram thất bại: {}", e);
-            return Err(format!("Đọc byte voice Telegram thất bại: {e}").into());
-        }
-    };
+    if !response.status().is_success() {
+        let status = response.status();
+        warn!("Tải tin nhắn thoại Telegram trả về mã HTTP {}", status);
+        return Err(format!("Tải voice Telegram thất bại: HTTP {status}").into());
+    }
+    let audio_bytes =
+        match download_bounded_response(response, MAX_VOICE_DOWNLOAD_BYTES, bot.token()).await {
+            Ok(b) => b,
+            Err(safe_err) => {
+                warn!("Đọc dữ liệu voice Telegram thất bại: {}", safe_err);
+                return Err(safe_err.into());
+            }
+        };
 
-    let temp_input_path = std::env::temp_dir().join(format!("tg_voice_{}.ogg", file_id));
-    let temp_output_path = std::env::temp_dir().join(format!("tg_voice_{}.raw", file_id));
+    let (temp_input_path, temp_output_path) = voice_temp_paths(&std::env::temp_dir());
     let _guard = TempFileGuard {
         input: temp_input_path.clone(),
         output: temp_output_path.clone(),
@@ -531,7 +727,7 @@ async fn process_voice_message(
         }
     }
 
-    let raw_bytes = tokio::fs::read(&temp_output_path).await?;
+    let raw_bytes = read_bounded_pcm_file(&temp_output_path, MAX_VOICE_PCM_BYTES).await?;
     let samples: Vec<f32> = raw_bytes
         .chunks_exact(4)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
@@ -671,7 +867,8 @@ async fn route_input_to_agent(
     // Cắt theo ranh giới ký tự (không phải byte) để không vỡ chữ có dấu.
     for chunk in split_for_telegram(&reply) {
         if let Err(e) = manager.bot.send_message(chat_id, chunk).await {
-            error!("[Telegram] gui tin nhan that bai: {}", e);
+            let safe_err = redact_bot_token(&e.to_string(), Some(manager.bot.token()));
+            error!("[Telegram] gui tin nhan that bai: {}", safe_err);
             break;
         }
     }
@@ -732,10 +929,12 @@ mod telegram_tests {
         pool.writer
             .get()
             .expect("writer")
-            .execute("DROP TABLE turn_layer_nodes", [])
+            .execute("DROP TABLE vectors_meta", [])
             .expect("remove source table");
 
-        let result = super::load_latest_reply(pool).await;
+        let scope = telegram_memory_scope("100", "100", true).expect("scope");
+        let crypto = crate::crypto::EncryptionEngine::new("test-key-secret");
+        let result = super::load_latest_reply(pool, crypto, scope).await;
         assert!(
             result.is_err(),
             "missing schema must not be reported as no reply"
@@ -850,5 +1049,289 @@ mod telegram_tests {
     #[test]
     fn chuoi_rong() {
         assert_eq!(split_for_telegram(""), vec!["".to_string()]);
+    }
+
+    #[test]
+    fn redact_bot_token_scrubs_explicit_token_and_url_pattern() {
+        let secret = "123456:ABCdef_secret-99";
+        let input = format!(
+            "error sending request for url (https://api.telegram.org/file/bot{secret}/voice.oga) and retry {secret}"
+        );
+        let cleaned = super::redact_bot_token(&input, Some(secret));
+        assert!(!cleaned.contains(secret));
+        assert!(!cleaned.contains("ABCdef_secret-99"));
+        assert!(cleaned.contains("https://api.telegram.org/file/bot[REDACTED]/voice.oga"));
+
+        let url_only = "GET https://api.telegram.org/bot998877:XYZ_TOKEN_01/getMe failed";
+        let scrubbed_pattern = super::redact_bot_token(url_only, None);
+        assert!(!scrubbed_pattern.contains("XYZ_TOKEN_01"));
+        assert_eq!(
+            scrubbed_pattern,
+            "GET https://api.telegram.org/bot[REDACTED]/getMe failed"
+        );
+
+        let benign = "/bottom/file and /bot123/path";
+        assert_eq!(super::redact_bot_token(benign, None), benign);
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_redacted_never_leaks_token_from_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let token = "123456:SECRET_TOKEN_ABC";
+        let url = format!("http://127.0.0.1:{port}/file/bot{token}/voice.oga");
+        let err = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        let rendered = super::format_reqwest_error_redacted(err, token);
+        assert!(
+            !rendered.contains("SECRET_TOKEN_ABC"),
+            "redacted reqwest error must not contain token: {rendered}"
+        );
+        assert!(
+            !rendered.contains(token),
+            "redacted reqwest error must not contain full bot token: {rendered}"
+        );
+    }
+
+    #[test]
+    fn authorize_telegram_sender_requires_private_chat_and_allowlist() {
+        let mut allowed = std::collections::HashSet::new();
+        assert!(!super::authorize_telegram_sender(&allowed, "100", true));
+
+        allowed.insert("100".to_string());
+        assert!(super::authorize_telegram_sender(&allowed, "100", true));
+        assert!(!super::authorize_telegram_sender(&allowed, "100", false));
+        assert!(!super::authorize_telegram_sender(&allowed, "999", true));
+    }
+
+    #[tokio::test]
+    async fn voice_download_size_caps_reject_oversized_declared_and_streamed_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(super::check_voice_declared_size(256, 256).is_ok());
+        assert!(super::check_voice_declared_size(257, 256).is_err());
+
+        let mut buf = Vec::new();
+        assert!(super::append_bounded_chunk(&mut buf, b"abcd", 5).is_ok());
+        assert!(super::append_bounded_chunk(&mut buf, b"ef", 5).is_err());
+
+        async fn serve_once(response: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://{addr}/voice.oga")
+        }
+
+        let client = reqwest::Client::new();
+
+        // 1. Oversized Content-Length rejected
+        let url_cl =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").await;
+        let resp_cl = client.get(&url_cl).send().await.expect("resp");
+        let err_cl = super::download_bounded_response(resp_cl, 64, "t")
+            .await
+            .expect_err("oversized Content-Length must fail");
+        assert!(err_cl.contains("exceeds limit"));
+
+        // 2. Chunked stream exceeding cap rejected
+        let url_chunked = serve_once(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             28\r\n0123456789012345678901234567890123456789\r\n\
+             28\r\n0123456789012345678901234567890123456789\r\n\
+             0\r\n\r\n",
+        )
+        .await;
+        let resp_chunked = client.get(&url_chunked).send().await.expect("resp");
+        let err_chunked = super::download_bounded_response(resp_chunked, 64, "t")
+            .await
+            .expect_err("oversized chunked stream must fail");
+        assert!(err_chunked.contains("exceeded limit"));
+
+        // 3. Within-cap body succeeds
+        let url_ok =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .await;
+        let resp_ok = client.get(&url_ok).send().await.expect("resp");
+        let bytes = super::download_bounded_response(resp_ok, 64, "t")
+            .await
+            .expect("within-cap response must succeed");
+        assert_eq!(bytes, b"hello");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_pcm_file_rejects_oversized_and_reads_within_cap() {
+        let dir = std::env::temp_dir();
+        let small = dir.join(format!("liva_pcm_ok_{}.raw", uuid::Uuid::new_v4()));
+        let big = dir.join(format!("liva_pcm_big_{}.raw", uuid::Uuid::new_v4()));
+        tokio::fs::write(&small, &[1u8; 16])
+            .await
+            .expect("write small");
+        tokio::fs::write(&big, &[2u8; 65]).await.expect("write big");
+
+        let ok_res = super::read_bounded_pcm_file(&small, 64).await;
+        let big_res = super::read_bounded_pcm_file(&big, 64).await;
+
+        let _ = tokio::fs::remove_file(&small).await;
+        let _ = tokio::fs::remove_file(&big).await;
+
+        assert_eq!(ok_res.expect("small must pass").len(), 16);
+        assert!(big_res.is_err(), "oversized PCM must fail");
+    }
+
+    #[test]
+    fn voice_temp_paths_uses_unique_uuid_filenames_inside_base_dir() {
+        let base = std::path::Path::new("/tmp/liva-voice-test");
+        let (in1, out1) = super::voice_temp_paths(base);
+        let (in2, out2) = super::voice_temp_paths(base);
+
+        assert_ne!(in1, in2);
+        assert_ne!(out1, out2);
+        assert_eq!(in1.parent(), Some(base));
+        assert_eq!(out1.parent(), Some(base));
+        let in_name = in1.file_name().unwrap().to_string_lossy();
+        let out_name = out1.file_name().unwrap().to_string_lossy();
+        assert!(in_name.starts_with("tg_voice_") && in_name.ends_with(".ogg"));
+        assert!(out_name.starts_with("tg_voice_") && out_name.ends_with(".raw"));
+    }
+
+    #[tokio::test]
+    async fn latest_reply_is_scoped_and_decrypted_and_ignores_other_scopes_and_legacy_table() {
+        let pool = crate::db::DatabasePool::new_in_memory().expect("in-memory database");
+        let crypto = crate::crypto::EncryptionEngine::new("test-key-secret");
+        let scope = telegram_memory_scope("100", "100", true).expect("scope");
+
+        let old_turn = crypto
+            .encrypt("Người dùng: chao\nLIVA: cau tra loi cu")
+            .expect("encrypt old");
+        let latest_turn = crypto
+            .encrypt("Người dùng: hom nay sao\nLIVA: cau tra loi moi nhat")
+            .expect("encrypt latest");
+        let local_turn = crypto
+            .encrypt("Người dùng: desktop\nLIVA: bi mat desktop")
+            .expect("encrypt local");
+        let other_user_turn = crypto
+            .encrypt("Người dùng: other\nLIVA: bi mat nguoi khac")
+            .expect("encrypt other user");
+        let other_chat_turn = crypto
+            .encrypt("Người dùng: group\nLIVA: bi mat nhom khac")
+            .expect("encrypt other chat");
+
+        {
+            let conn = pool.writer.get().expect("writer");
+            conn.execute(
+                "INSERT INTO turn_layer_nodes (turnId, temporal_anchor, userMsg, aiReply, createdAt) \
+                 VALUES ('legacy1', 999999999, 'hi', 'legacy global reply', '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .expect("insert legacy");
+
+            let insert_sql = "INSERT INTO vectors_meta (vec_id, type, content, domain, category, created_at) VALUES (?1, 'conversation_turn', ?2, ?3, ?4, ?5)";
+            conn.execute(
+                insert_sql,
+                rusqlite::params![
+                    "v_old",
+                    old_turn,
+                    scope.storage_domain(),
+                    scope.storage_category(),
+                    100i64
+                ],
+            )
+            .expect("insert v_old");
+            conn.execute(
+                insert_sql,
+                rusqlite::params![
+                    "v_new",
+                    latest_turn,
+                    scope.storage_domain(),
+                    scope.storage_category(),
+                    200i64
+                ],
+            )
+            .expect("insert v_new");
+            conn.execute(
+                insert_sql,
+                rusqlite::params![
+                    "v_local",
+                    local_turn,
+                    "memory_owner:local",
+                    "conversation:default",
+                    999i64
+                ],
+            )
+            .expect("insert v_local");
+            conn.execute(
+                insert_sql,
+                rusqlite::params![
+                    "v_other_user",
+                    other_user_turn,
+                    "memory_owner:telegram:999",
+                    scope.storage_category(),
+                    999i64
+                ],
+            )
+            .expect("insert v_other_user");
+            conn.execute(
+                insert_sql,
+                rusqlite::params![
+                    "v_other_chat",
+                    other_chat_turn,
+                    scope.storage_domain(),
+                    "conversation:telegram_chat:999",
+                    999i64
+                ],
+            )
+            .expect("insert v_other_chat");
+        }
+
+        let reply = super::load_latest_reply(pool.clone(), crypto.clone(), scope)
+            .await
+            .expect("query succeeds");
+        assert_eq!(reply.as_deref(), Some("cau tra loi moi nhat"));
+
+        let empty_scope = telegram_memory_scope("777", "777", true).expect("empty scope");
+        let none_reply = super::load_latest_reply(pool, crypto, empty_scope)
+            .await
+            .expect("empty scope query succeeds");
+        assert_eq!(none_reply, None);
+    }
+
+    #[tokio::test]
+    async fn latest_reply_fails_closed_when_ciphertext_locked() {
+        let pool = crate::db::DatabasePool::new_in_memory().expect("in-memory database");
+        let writer_crypto = crate::crypto::EncryptionEngine::new("correct-key-alpha");
+        let wrong_crypto = crate::crypto::EncryptionEngine::new("wrong-key-beta");
+        let scope = telegram_memory_scope("100", "100", true).expect("scope");
+        let encrypted = writer_crypto
+            .encrypt("Người dùng: test\nLIVA: secret")
+            .expect("encrypt");
+
+        pool.writer
+            .get()
+            .expect("writer")
+            .execute(
+                "INSERT INTO vectors_meta (vec_id, type, content, domain, category, created_at) \
+                 VALUES ('v_locked', 'conversation_turn', ?1, ?2, ?3, 500)",
+                rusqlite::params![encrypted, scope.storage_domain(), scope.storage_category()],
+            )
+            .expect("insert");
+
+        let res = super::load_latest_reply(pool, wrong_crypto, scope).await;
+        assert!(
+            res.is_err(),
+            "locked ciphertext must fail closed and never leak raw encrypted string"
+        );
     }
 }

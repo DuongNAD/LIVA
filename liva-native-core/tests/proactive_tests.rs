@@ -397,6 +397,16 @@ async fn governor_bao_qua_tai_thi_bo_tick_khong_ton_ngan_sach_va_log_co_truong()
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
         .finish();
+    // Giữ thêm một dispatcher rỗng còn sống TRƯỚC khi đặt subscriber của test.
+    // tracing-core (0.1.36, `callsite.rs`, `has_just_one`): khi chỉ có MỘT
+    // dispatcher sống, interest của một callsite được tính bằng dispatcher mặc
+    // định của luồng chạm callsite đó đầu tiên. Các test khác trong bộ chạy song
+    // song, không có subscriber, cũng gọi `tick_once` và chạm callsite
+    // `proactive_tick = "ran"` trước → interest bị lưu là `never` cho cả tiến
+    // trình và dòng log của test này biến mất (hỏng ổn định khi chạy cả bộ
+    // `agent::proactive_tests`, đạt khi chạy riêng). Có hai dispatcher sống thì
+    // interest được tính trên danh sách đã đăng ký, trong đó có subscriber này.
+    let _dispatcher_giu_cho = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _guard = tracing::subscriber::set_default(sub);
 
     let s = state();

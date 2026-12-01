@@ -1,0 +1,1 @@
+{"status": "applied", "cluster_size": 4096, "cluster_size_source": "detected", "result": {"moved": [{"src": "/bia/gia/Downloads/a.pdf", "dest": "/bia/gia/01_Documents/a.pdf"}, {"src": "/bia/gia/Downloads/b.jpg", "dest": "/bia/gia/02_Media/b.jpg"}]}, "protected_by_system": [], "relink": null, "shields_created": [], "index_sync": {}}

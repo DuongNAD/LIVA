@@ -12,26 +12,33 @@
 //!
 //! ## Ba quyết định thiết kế, và lý do
 //!
-//! **1. Cổng RIÊNG và mặc định TẮT.**
-//! Bề mặt này bật bằng `LIVA_OPENAI_PORT`; không đặt biến thì **không mở socket
-//! nào**. Nó không có xác thực, nên bật-mặc-định là mở thêm
-//! một cửa không khoá mà người dùng không yêu cầu.
+//! **1. Cổng RIÊNG, mặc định TẮT, và bắt buộc token.**
+//! Bề mặt này chỉ mở khi đặt cả `LIVA_OPENAI_PORT` lẫn `LIVA_OPENAI_TOKEN`
+//! (dài tối thiểu 32 ký tự). Thiếu token hoặc token ngắn hơn 32 ký tự thì API
+//! **không khởi động** và ghi một dòng `WARN` (không in token).
 //!
-//! **2. Đây là LIVA, không phải một proxy LLM trung tính.**
+//! **2. Rào trình duyệt và giới hạn thân request.**
+//! Mọi request đều phải qua kiểm tra header `Origin` (từ chối request từ trình
+//! duyệt với `403`), header `Host` loopback khi bind loopback (`403`), `Authorization: Bearer`
+//! so theo thời gian hằng (`401`), `Content-Type: application/json` (`415` cho
+//! endpoint POST), và cắt luồng đọc thân request ngay khi vượt `MAX_BODY_BYTES`
+//! kể cả với `Transfer-Encoding: chunked` (`413`).
+//!
+//! **3. Đây là LIVA, không phải một proxy LLM trung tính.**
 //! `handle_chat_completion_scoped` chèn `PERSONA_LIVA` khi request không có
 //! message `system`, có truy hồi RAG và có ghi lượt vào bộ nhớ. Đó là chủ đích:
 //! giá trị của endpoint này là *LIVA offline dùng được từ công cụ khác*, không
 //! phải *một máy chủ suy luận vô danh*. Ai muốn model trần thì gửi kèm message
 //! `system` của mình.
 //!
-//! **3. Bộ nhớ đi vào scope riêng `openai_api`.**
+//! **4. Bộ nhớ đi vào scope riêng `openai_api`.**
 //! Lưu lượng API không trộn vào hội thoại cục bộ (`local`/`default`) của người
 //! dùng. Đổi hằng số dưới đây là đổi ranh giới đó — đọc kỹ trước khi đụng.
 //!
 //! ## Cái này KHÔNG làm
 //!
-//! - **Không xác thực, không hạn mức, không đa phiên.** Bind mặc định
-//!   `127.0.0.1`. Đừng bind ra ngoài khi chưa có TLS + token.
+//! - **Không hạn mức, không đa phiên.** Bind mặc định `127.0.0.1`. Đừng bind ra
+//!   ngoài khi chưa đặt TLS ở reverse proxy phía trước.
 //! - **Không có `/v1/audio/transcriptions`.** Cần phân tích `multipart/form-data`
 //!   thủ công; để riêng một mục.
 //! - **Không tôn trọng trường `model` của request.** LIVA luôn dùng model router
@@ -39,12 +46,20 @@
 //!   vọng của SDK, chứ không phải vì nó chọn được model.
 
 use crate::{AppState, agent};
+use hyper::body::HttpBody as _;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::{info, warn};
+
+/// Tên biến môi trường chứa Bearer token cho bề mặt OpenAI HTTP.
+pub const OPENAI_TOKEN_ENV: &str = "LIVA_OPENAI_TOKEN";
+
+/// Độ dài tối thiểu (theo số ký tự) của `LIVA_OPENAI_TOKEN`.
+pub const MIN_TOKEN_LEN: usize = 32;
 
 /// Chủ sở hữu bộ nhớ cho lưu lượng đi qua bề mặt này. Tách khỏi `local` để API
 /// không trộn ký ức vào hội thoại cục bộ của người dùng.
@@ -58,34 +73,170 @@ const DEFAULT_MODEL_ID: &str = "liva-local";
 /// client hỏng không kéo được cả tiến trình vào chỗ hết bộ nhớ.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Địa chỉ bề mặt này sẽ bind, hoặc `None` khi chưa bật.
-///
-/// Bật bằng `LIVA_OPENAI_PORT`. Host dùng chung `LIVA_SERVER_HOST` với gateway
-/// (mặc định `127.0.0.1`) để hai bề mặt không lệch nhau về phạm vi mạng.
-pub fn configured_addr() -> Option<SocketAddr> {
-    let port: u16 = std::env::var("LIVA_OPENAI_PORT")
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let host = std::env::var("LIVA_SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    match format!("{host}:{port}").parse() {
-        Ok(addr) => Some(addr),
+/// Kiểm tra tính hợp lệ của `LIVA_OPENAI_TOKEN` (tách thuần để test không đụng env).
+fn validate_token(raw: Option<&str>) -> Result<String, &'static str> {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("thiếu biến môi trường LIVA_OPENAI_TOKEN (cần tối thiểu 32 ký tự)");
+    };
+    if token.chars().count() < MIN_TOKEN_LEN {
+        return Err("LIVA_OPENAI_TOKEN ngắn hơn 32 ký tự");
+    }
+    Ok(token.to_string())
+}
+
+fn configured_addr_from(
+    port_var: Option<&str>,
+    host_var: Option<&str>,
+    token_var: Option<&str>,
+) -> Option<SocketAddr> {
+    let port: u16 = port_var?.trim().parse().ok()?;
+    let host = host_var
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    let addr: SocketAddr = match format!("{host}:{port}").parse() {
+        Ok(addr) => addr,
         Err(error) => {
             warn!("LIVA_OPENAI_PORT đặt rồi nhưng địa chỉ không hợp lệ: {error}");
-            None
+            return None;
         }
+    };
+    if let Err(reason) = validate_token(token_var) {
+        warn!("LIVA_OPENAI_PORT đã đặt nhưng {reason}; không khởi động OpenAI API");
+        return None;
+    }
+    Some(addr)
+}
+
+/// Địa chỉ bề mặt này sẽ bind, hoặc `None` khi chưa bật hoặc thiếu token hợp lệ.
+///
+/// Bật bằng `LIVA_OPENAI_PORT` kèm `LIVA_OPENAI_TOKEN` (>= 32 ký tự). Host dùng
+/// chung `LIVA_SERVER_HOST` với gateway (mặc định `127.0.0.1`).
+pub fn configured_addr() -> Option<SocketAddr> {
+    let port = std::env::var("LIVA_OPENAI_PORT").ok();
+    let host = std::env::var("LIVA_SERVER_HOST").ok();
+    let token = std::env::var(OPENAI_TOKEN_ENV).ok();
+    configured_addr_from(port.as_deref(), host.as_deref(), token.as_deref())
+}
+
+/// So sánh hai chuỗi byte theo thời gian hằng bằng cách băm SHA-256 trước khi
+/// gập XOR toàn bộ 32 byte kèm XOR độ dài — tránh nhánh sớm theo nội dung token.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let da: [u8; 32] = Sha256::digest(a).into();
+    let db: [u8; 32] = Sha256::digest(b).into();
+    let mut diff: u8 = 0;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(*x ^ *y);
+    }
+    let len_diff = std::hint::black_box(a.len() ^ b.len());
+    std::hint::black_box(diff == 0) & std::hint::black_box(len_diff == 0)
+}
+
+fn verify_bearer_auth(headers: &hyper::HeaderMap, expected_token: &str) -> bool {
+    let mut all = headers.get_all(hyper::header::AUTHORIZATION).iter();
+    let Some(value) = all.next() else {
+        return false;
+    };
+    if all.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    if raw.len() <= 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
+        return false;
+    }
+    let provided = &raw[7..];
+    !provided.is_empty() && constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+}
+
+fn is_valid_port_suffix(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if inner != "::1" {
+            return false;
+        }
+        return after.is_empty() || after.strip_prefix(':').is_some_and(is_valid_port_suffix);
+    }
+    match host.split_once(':') {
+        Some((name, port)) => {
+            is_valid_port_suffix(port)
+                && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
+        }
+        None => host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"),
     }
 }
 
-/// Chạy máy chủ tới khi tiến trình dừng.
+fn has_valid_loopback_host(headers: &hyper::HeaderMap) -> bool {
+    let mut all = headers.get_all(hyper::header::HOST).iter();
+    let Some(value) = all.next() else {
+        return false;
+    };
+    if all.next().is_some() {
+        return false;
+    }
+    value.to_str().is_ok_and(is_loopback_host_header)
+}
+
+fn has_json_content_type(headers: &hyper::HeaderMap) -> bool {
+    let mut all = headers.get_all(hyper::header::CONTENT_TYPE).iter();
+    let Some(value) = all.next() else {
+        return false;
+    };
+    if all.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    raw.split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+}
+
+/// Chạy máy chủ tới khi tiến trình dừng (chỉ khởi động khi `LIVA_OPENAI_TOKEN` hợp lệ).
 pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> Result<(), String> {
+    let raw_token = std::env::var(OPENAI_TOKEN_ENV).ok();
+    let token = match validate_token(raw_token.as_deref()) {
+        Ok(token) => Arc::new(token),
+        Err(reason) => {
+            warn!("Không khởi động OpenAI API: {reason}");
+            return Err(format!("Không khởi động OpenAI API: {reason}"));
+        }
+    };
+    serve_with_token(state, addr, token).await
+}
+
+async fn serve_with_token(
+    state: Arc<AppState>,
+    addr: SocketAddr,
+    expected_token: Arc<String>,
+) -> Result<(), String> {
+    let enforce_loopback_host = addr.ip().is_loopback();
     let make_service = make_service_fn(move |_conn| {
         let state = Arc::clone(&state);
+        let expected_token = Arc::clone(&expected_token);
         async move {
             Ok::<_, Infallible>(service_fn(move |req| {
                 let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(route(state, req).await) }
+                let expected_token = Arc::clone(&expected_token);
+                async move {
+                    Ok::<_, Infallible>(
+                        route_with_policy(state, req, &expected_token, enforce_loopback_host).await,
+                    )
+                }
             }))
         }
     });
@@ -97,7 +248,32 @@ pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> Result<(), String>
         .map_err(|error| format!("OpenAI API server dừng: {error}"))
 }
 
-async fn route(state: Arc<AppState>, req: Request<Body>) -> Response<Body> {
+async fn route_with_policy(
+    state: Arc<AppState>,
+    req: Request<Body>,
+    expected_token: &str,
+    enforce_loopback_host: bool,
+) -> Response<Body> {
+    if req.headers().contains_key(hyper::header::ORIGIN) {
+        return loi(
+            StatusCode::FORBIDDEN,
+            "Không chấp nhận request có header Origin",
+            "invalid_request_error",
+        );
+    }
+
+    if enforce_loopback_host && !has_valid_loopback_host(req.headers()) {
+        return loi(
+            StatusCode::FORBIDDEN,
+            "Header Host không hợp lệ cho địa chỉ loopback",
+            "invalid_request_error",
+        );
+    }
+
+    if expected_token.is_empty() || !verify_bearer_auth(req.headers(), expected_token) {
+        return loi_unauthorized("Thiếu hoặc sai Authorization Bearer token");
+    }
+
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -122,39 +298,60 @@ async fn route(state: Arc<AppState>, req: Request<Body>) -> Response<Body> {
 // ─── Đọc thân request ───────────────────────────────────────────────────────
 
 async fn read_body(req: Request<Body>) -> Result<serde_json::Value, Response<Body>> {
+    read_body_with_limit(req, MAX_BODY_BYTES).await
+}
+
+async fn read_body_with_limit(
+    req: Request<Body>,
+    max_bytes: usize,
+) -> Result<serde_json::Value, Response<Body>> {
+    if !has_json_content_type(req.headers()) {
+        return Err(loi(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Yêu cầu Content-Type: application/json",
+            "invalid_request_error",
+        ));
+    }
+
     // Chặn theo Content-Length TRƯỚC khi đọc: từ chối sớm rẻ hơn nhiều so với
-    // gom hết vào bộ nhớ rồi mới đo.
+    // đọc từng chunk rồi mới ngắt.
     if let Some(len) = req
         .headers()
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok())
-        && len > MAX_BODY_BYTES
+        && len > max_bytes
     {
         return Err(loi(
             StatusCode::PAYLOAD_TOO_LARGE,
-            &format!("Thân request vượt {MAX_BODY_BYTES} byte"),
+            &format!("Thân request vượt {max_bytes} byte"),
             "invalid_request_error",
         ));
     }
 
-    let bytes = hyper::body::to_bytes(req.into_body()).await.map_err(|e| {
-        loi(
-            StatusCode::BAD_REQUEST,
-            &format!("Không đọc được thân request: {e}"),
-            "invalid_request_error",
-        )
-    })?;
-
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(loi(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &format!("Thân request vượt {MAX_BODY_BYTES} byte"),
-            "invalid_request_error",
-        ));
+    // Đọc từng chunk và kiểm ngưỡng tích luỹ ngay để `Transfer-Encoding: chunked`
+    // không thể bơm bộ nhớ vượt trần trước khi bị từ chối.
+    let mut body = req.into_body();
+    let mut buf = Vec::new();
+    while let Some(next) = body.data().await {
+        let chunk = next.map_err(|e| {
+            loi(
+                StatusCode::BAD_REQUEST,
+                &format!("Không đọc được thân request: {e}"),
+                "invalid_request_error",
+            )
+        })?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(loi(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("Thân request vượt {max_bytes} byte"),
+                "invalid_request_error",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
     }
 
-    serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(&buf).map_err(|e| {
         loi(
             StatusCode::BAD_REQUEST,
             &format!("JSON không hợp lệ: {e}"),
@@ -544,6 +741,18 @@ fn loi(status: StatusCode, message: &str, kind: &str) -> Response<Body> {
         .expect("khung lỗi tĩnh luôn hợp lệ")
 }
 
+fn loi_unauthorized(message: &str) -> Response<Body> {
+    let body = serde_json::json!({
+        "error": { "message": message, "type": "invalid_request_error", "param": null, "code": null }
+    });
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .header(hyper::header::WWW_AUTHENTICATE, "Bearer")
+        .body(Body::from(body.to_string()))
+        .expect("khung lỗi 401 tĩnh luôn hợp lệ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +879,282 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
         });
         assert_eq!(doc_tran_token(&body), None);
+    }
+
+    fn test_app_state() -> Arc<AppState> {
+        let db = crate::db::DatabasePool::new_in_memory().expect("in-memory database");
+        let stt_manager = crate::stt::SttManager::new("non-existent-model");
+        let mock_capturer = Arc::new(crate::vision::capture::MockScreenCapturer::new(
+            64,
+            64,
+            crate::vision::capture::PixelFormat::Rgba,
+        ));
+        Arc::new(AppState {
+            db,
+            crypto: crate::crypto::EncryptionEngine::new("00000000000000000000000000000000"),
+            stt: tokio::sync::Mutex::new(stt_manager),
+            tts: tokio::sync::Mutex::new(None),
+            tts_player: crate::tts::audio::TtsAudioPlayer::new(None),
+            llm: AppState::mock_llm(),
+            vad: tokio::sync::Mutex::new(None),
+            denoiser: tokio::sync::Mutex::new(None),
+            turn_shadow: tokio::sync::Mutex::new(None),
+            aec: tokio::sync::Mutex::new(None),
+            mcp_server: Arc::new(crate::mcp::server::NativeMcpServer::new("test_vault")),
+            embedder: AppState::empty_embedder(),
+            vision: tokio::sync::Mutex::new(crate::vision::VisionManager::new(
+                mock_capturer,
+                crate::vision::VisionConfig::default(),
+            )),
+            active_recall: Arc::new(crate::active_recall::ActiveRecallManager::new()),
+            cua: AppState::mock_cua(),
+        })
+    }
+
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn route_tu_choi_khong_co_bearer_token() {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .header(hyper::header::HOST, "127.0.0.1:8003")
+            .body(Body::empty())
+            .unwrap();
+        let resp = route_with_policy(test_app_state(), req, TEST_TOKEN, true).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(hyper::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+    }
+
+    #[tokio::test]
+    async fn route_tu_choi_header_origin() {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .header(hyper::header::HOST, "127.0.0.1:8003")
+            .header(hyper::header::ORIGIN, "https://example.com")
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = route_with_policy(test_app_state(), req, TEST_TOKEN, true).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn route_tu_choi_host_khong_phai_loopback() {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .header(hyper::header::HOST, "evil.example:8003")
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = route_with_policy(test_app_state(), req, TEST_TOKEN, true).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn route_tu_choi_content_type_khong_phai_json() {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(hyper::header::HOST, "127.0.0.1:8003")
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .header(hyper::header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = route_with_policy(test_app_state(), req, TEST_TOKEN, true).await;
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn read_body_ngat_som_chunked_vuot_tran_khong_doc_tiep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (mut tx, body) = Body::channel();
+        let sent_chunks = Arc::new(AtomicUsize::new(0));
+        let sent_clone = Arc::clone(&sent_chunks);
+
+        let producer = tokio::spawn(async move {
+            for _ in 0..10 {
+                let chunk = hyper::body::Bytes::from(vec![b'a'; 1024 * 1024]);
+                if tx.send_data(chunk).await.is_err() {
+                    break;
+                }
+                sent_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+
+        let err_resp = read_body(req)
+            .await
+            .expect_err("oversized chunked body must fail");
+        let _ = producer.await;
+
+        assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let total_sent = sent_chunks.load(Ordering::SeqCst);
+        assert!(
+            total_sent <= 5,
+            "streaming reader must abort immediately once > MAX_BODY_BYTES (sent {total_sent}/10 chunks)"
+        );
+    }
+
+    #[test]
+    fn configured_addr_bat_buoc_token_du_32_ky_tu() {
+        assert_eq!(
+            configured_addr_from(Some("8003"), None, None),
+            None,
+            "thiếu token không được mở cổng"
+        );
+        assert_eq!(
+            configured_addr_from(Some("8003"), None, Some("   ")),
+            None,
+            "token rỗng không được mở cổng"
+        );
+        assert_eq!(
+            configured_addr_from(Some("8003"), None, Some(&"a".repeat(31))),
+            None,
+            "token 31 ký tự không được mở cổng"
+        );
+        let expected: SocketAddr = "127.0.0.1:8003".parse().unwrap();
+        assert_eq!(
+            configured_addr_from(Some("8003"), None, Some(TEST_TOKEN)),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_kiem_dung_va_lech() {
+        assert!(constant_time_eq(
+            TEST_TOKEN.as_bytes(),
+            TEST_TOKEN.as_bytes()
+        ));
+        assert!(!constant_time_eq(
+            TEST_TOKEN.as_bytes(),
+            b"0123456789abcdef0123456789abcdee"
+        ));
+        assert!(!constant_time_eq(TEST_TOKEN.as_bytes(), b"short"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn kiem_host_loopback_va_content_type() {
+        for valid in [
+            "127.0.0.1",
+            "127.0.0.1:8003",
+            "localhost",
+            "LOCALHOST:8003",
+            "[::1]",
+            "[::1]:8003",
+        ] {
+            assert!(
+                is_loopback_host_header(valid),
+                "expected valid host: {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "evil.com",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "127.0.0.1:abc",
+            "[::1]:",
+            "[::1]:99999",
+            "::1",
+        ] {
+            assert!(
+                !is_loopback_host_header(invalid),
+                "expected invalid host: {invalid}"
+            );
+        }
+
+        let mut json_ct = hyper::HeaderMap::new();
+        json_ct.insert(
+            hyper::header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        assert!(has_json_content_type(&json_ct));
+
+        let mut plain_ct = hyper::HeaderMap::new();
+        plain_ct.insert(hyper::header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        assert!(!has_json_content_type(&plain_ct));
+    }
+
+    #[tokio::test]
+    async fn route_chap_nhan_token_hop_le_va_tu_choi_token_sai() {
+        let state = test_app_state();
+
+        let bad_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .header(hyper::header::HOST, "localhost:8003")
+            .header(
+                hyper::header::AUTHORIZATION,
+                "Bearer 0123456789abcdef0123456789abcdee",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let bad_resp = route_with_policy(Arc::clone(&state), bad_req, TEST_TOKEN, true).await;
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .header(hyper::header::HOST, "[::1]:8003")
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let ok_resp = route_with_policy(Arc::clone(&state), ok_req, TEST_TOKEN, true).await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Non-loopback listener permits custom Host when token + no Origin are valid
+        let non_loopback_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .header(hyper::header::HOST, "api.internal:8003")
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let ok_non_loopback = route_with_policy(state, non_loopback_req, TEST_TOKEN, false).await;
+        assert_eq!(ok_non_loopback.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn read_body_chunked_trong_gioi_han_doc_thanh_cong() {
+        let (mut tx, body) = Body::channel();
+        tokio::spawn(async move {
+            let _ = tx
+                .send_data(hyper::body::Bytes::from_static(b"{\"k\":"))
+                .await;
+            let _ = tx.send_data(hyper::body::Bytes::from_static(b"42}")).await;
+        });
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(
+                hyper::header::CONTENT_TYPE,
+                "application/json; charset=utf-8",
+            )
+            .body(body)
+            .unwrap();
+
+        let val = read_body_with_limit(req, 1024)
+            .await
+            .expect("chunked JSON under limit must succeed");
+        assert_eq!(val["k"], 42);
     }
 }

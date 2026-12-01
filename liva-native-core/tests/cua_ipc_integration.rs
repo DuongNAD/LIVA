@@ -245,8 +245,8 @@ async fn test_cua_execute_action_and_emergency_halt() {
 
     assert!(post_halt_res.is_err(), "Action must be blocked when halted");
 
-    // 4. Reset emergency halt
-    let reset_res = handle_command_as(
+    // 4. Widget must NOT be able to reset emergency halt; only Dashboard can via cua:reset_emergency_stop
+    let widget_reset_legacy = handle_command_as(
         CommandPrincipal::TauriWidget,
         state.clone(),
         "cua:emergency_stop",
@@ -254,8 +254,36 @@ async fn test_cua_execute_action_and_emergency_halt() {
         None,
         None,
     )
+    .await;
+    assert!(
+        widget_reset_legacy.is_err(),
+        "cua:emergency_stop must not allow reset"
+    );
+
+    let widget_reset_cmd = handle_command_as(
+        CommandPrincipal::TauriWidget,
+        state.clone(),
+        "cua:reset_emergency_stop",
+        json!({}),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        widget_reset_cmd.is_err(),
+        "TauriWidget must not be authorized to reset emergency halt"
+    );
+
+    let reset_res = handle_command_as(
+        CommandPrincipal::TauriDashboard,
+        state.clone(),
+        "cua:reset_emergency_stop",
+        json!({}),
+        None,
+        None,
+    )
     .await
-    .expect("reset emergency_stop succeeds");
+    .expect("Dashboard reset_emergency_stop succeeds");
 
     assert_eq!(reset_res["halted"], false);
     assert_eq!(reset_res["reset"], true);
@@ -674,7 +702,7 @@ async fn test_cua_mcp_native_tools_and_execution() {
     assert!(!halt_call.is_error);
     assert!(state.cua.kill_switch.is_halted());
 
-    // Reset emergency halt via MCP
+    // Attempting reset via MCP cua_emergency_halt must be rejected and remain halted
     let reset_call = state
         .mcp_server
         .call_tool(liva_native_core::mcp::protocol::CallToolRequest {
@@ -682,10 +710,10 @@ async fn test_cua_mcp_native_tools_and_execution() {
             arguments: json!({ "reset": true }),
         })
         .await
-        .expect("cua_emergency_halt reset succeeds");
+        .expect("cua_emergency_halt returns tool result");
 
-    assert!(!reset_call.is_error);
-    assert!(!state.cua.kill_switch.is_halted());
+    assert!(reset_call.is_error);
+    assert!(state.cua.kill_switch.is_halted());
 }
 
 #[tokio::test]

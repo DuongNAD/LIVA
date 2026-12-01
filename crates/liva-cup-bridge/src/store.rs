@@ -241,7 +241,10 @@ pub fn write_secret_file_atomic(
     Ok(())
 }
 
-fn ensure_parent_dir(dir: &Path, create_private_parent: bool) -> Result<(), BridgeError> {
+pub(crate) fn ensure_parent_dir(
+    dir: &Path,
+    create_private_parent: bool,
+) -> Result<(), BridgeError> {
     if !dir.as_os_str().is_empty() && !dir.exists() {
         fs::create_dir_all(dir)?;
         if create_private_parent {

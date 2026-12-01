@@ -1044,3 +1044,63 @@ async fn security_cup_html_not_starved_by_static_reads() {
     drop(stalled);
     bridge.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn security_rejects_symlink_parent_traversal_into_web_dir() {
+    let outer = tempfile::tempdir().unwrap();
+    let web_dir = outer.path().join("web");
+    let sub_dir = web_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(web_dir.join("cup.html"), "<html></html>").unwrap();
+    std::os::unix::fs::symlink(&sub_dir, outer.path().join("link")).unwrap();
+
+    // Case 1: state_dir đi qua symlink + .. quay ngược vào web_dir
+    let cfg_state = BridgeConfig {
+        ws_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        state_dir: outer.path().join("link/../state"),
+        web_dir: Some(web_dir.clone()),
+        ..BridgeConfig::default()
+    };
+    let err_state = match BridgeServer::start(cfg_state).await {
+        Ok(_) => panic!("phải từ chối link/../state nằm trong web_dir"),
+        Err(e) => e,
+    };
+    assert!(matches!(err_state, BridgeError::InvalidConfig(_)));
+    assert!(!web_dir.join("state").exists());
+
+    // Case 2: session_token_file đi qua symlink + .. quay ngược vào web_dir
+    let safe_state = outer.path().join("safe_state");
+    let cfg_token = BridgeConfig {
+        ws_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        state_dir: safe_state,
+        web_dir: Some(web_dir.clone()),
+        session_token_file: Some(outer.path().join("link/../state/session.token")),
+        ..BridgeConfig::default()
+    };
+    let err_token = match BridgeServer::start(cfg_token).await {
+        Ok(_) => panic!("phải từ chối link/../state/session.token nằm trong web_dir"),
+        Err(e) => e,
+    };
+    assert!(matches!(err_token, BridgeError::InvalidConfig(_)));
+    assert!(!web_dir.join("state").exists());
+    assert!(!web_dir.join("state/session.token").exists());
+
+    // Case 3: link/../../valid_outside_state thoát ra ngoài web_dir -> hợp lệ
+    let cfg_outside = BridgeConfig {
+        ws_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        state_dir: outer.path().join("link/../../valid_outside_state"),
+        web_dir: Some(web_dir),
+        ..BridgeConfig::default()
+    };
+    let bridge = BridgeServer::start(cfg_outside)
+        .await
+        .expect("đường dẫn ngoài web_dir phải được phép");
+    assert!(
+        outer
+            .path()
+            .join("valid_outside_state/cup_identity.json")
+            .exists()
+    );
+    bridge.shutdown().await;
+}

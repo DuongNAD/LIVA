@@ -40,7 +40,7 @@ impl StaticWebDir {
         &self.canonical_root
     }
 
-    /// Kiểm tra đường dẫn ứng viên (kể cả chưa tồn tại hoặc chứa `..` qua thư mục chưa tồn tại)
+    /// Kiểm tra đường dẫn ứng viên (kể cả chưa tồn tại, chứa `..`, hoặc đi qua symlink)
     /// có nằm bên trong `web_dir` đã chuẩn hoá không.
     ///
     /// Dùng để chặn khởi động khi `--state-dir` hoặc `--session-token-file` đặt bên trong `web_dir`.
@@ -50,30 +50,7 @@ impl StaticWebDir {
         } else {
             std::env::current_dir()?.join(candidate)
         };
-        let normalized = lexical_normalize(&abs);
-
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = normalized.as_path();
-        let canon_base = loop {
-            match fs::canonicalize(cursor) {
-                Ok(c) => break c,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(name) = cursor.file_name() {
-                        tail.push(name.to_os_string());
-                    }
-                    let Some(parent) = cursor.parent() else {
-                        return Ok(false);
-                    };
-                    cursor = parent;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        };
-
-        let mut resolved = canon_base;
-        for part in tail.into_iter().rev() {
-            resolved.push(part);
-        }
+        let resolved = resolve_path_preserving_symlinks(&abs)?;
         Ok(resolved.starts_with(&self.canonical_root))
     }
 
@@ -158,20 +135,33 @@ impl StaticWebDir {
     }
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
+fn resolve_path_preserving_symlinks(abs: &Path) -> Result<PathBuf, BridgeError> {
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
         match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
             }
-            Component::Normal(s) => out.push(s),
+            Component::Normal(part) => {
+                resolved.push(part);
+                match fs::canonicalize(&resolved) {
+                    Ok(canon) => resolved = canon,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
         }
     }
-    out
+    Ok(resolved)
 }
 
 fn check_parent_within_root(root: &Path, clean_rel: &Path) -> Result<(), StaticPathError> {
@@ -399,6 +389,30 @@ mod tests {
         assert_eq!(
             dir.resolve_safe_path("/escape_link.txt").unwrap_err(),
             StaticPathError::Traversal
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contains_path_resolves_symlink_before_parent_dir() {
+        let outer = tempfile::tempdir().expect("outer tempdir");
+        let web_dir = outer.path().join("web");
+        let sub_dir = web_dir.join("sub");
+        fs::create_dir_all(&sub_dir).expect("mkdir web/sub");
+        std::os::unix::fs::symlink(&sub_dir, outer.path().join("link")).expect("symlink");
+
+        let dir = StaticWebDir::open(&web_dir).expect("open web_dir");
+        assert!(
+            dir.contains_path(&outer.path().join("link/../state"))
+                .unwrap()
+        );
+        assert!(
+            dir.contains_path(&outer.path().join("link/../sub/deep"))
+                .unwrap()
+        );
+        assert!(
+            !dir.contains_path(&outer.path().join("link/../../outside_state"))
+                .unwrap()
         );
     }
 

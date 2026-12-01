@@ -15,7 +15,7 @@ pub mod store;
 pub mod upstream;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use liva_body_link::{CertFingerprint, DEFAULT_LOCAL_BRIDGE_PORT, SelfSignedIdentity};
@@ -218,10 +218,21 @@ impl BridgeServer {
             }
         }
 
-        let store = BridgeStore::new(cfg.state_dir.clone());
+        let verified_state_dir =
+            ensure_dir_and_verify_outside(&cfg.state_dir, static_web.as_ref(), true, "state_dir")?;
+        let verified_token_path = match &cfg.session_token_file {
+            Some(token_path) => Some(prepare_checked_file_path(
+                token_path,
+                static_web.as_ref(),
+                "session_token_file",
+            )?),
+            None => None,
+        };
+
+        let store = BridgeStore::new(verified_state_dir);
         let identity = store.load_or_generate_identity(&cfg.device_name)?;
         let session_token = generate_session_token();
-        if let Some(ref token_path) = cfg.session_token_file {
+        if let Some(ref token_path) = verified_token_path {
             write_session_token_file(token_path, &session_token)?;
         }
 
@@ -298,6 +309,58 @@ impl BridgeServer {
     }
 }
 
+fn ensure_dir_and_verify_outside(
+    dir: &Path,
+    static_web: Option<&StaticWebDir>,
+    create_private: bool,
+    label: &str,
+) -> Result<PathBuf, BridgeError> {
+    let existed_before = dir.exists();
+    store::ensure_parent_dir(dir, create_private)?;
+    let canon = std::fs::canonicalize(dir)?;
+    if !canon.is_dir() {
+        return Err(BridgeError::InvalidConfig(format!(
+            "{label} không phải thư mục"
+        )));
+    }
+    if let Some(web) = static_web
+        && canon.starts_with(web.root())
+    {
+        if !existed_before {
+            let _ = std::fs::remove_dir(&canon);
+        }
+        return Err(BridgeError::InvalidConfig(format!(
+            "{label} không được nằm bên trong web_dir"
+        )));
+    }
+    Ok(canon)
+}
+
+fn prepare_checked_file_path(
+    path: &Path,
+    static_web: Option<&StaticWebDir>,
+    label: &str,
+) -> Result<PathBuf, BridgeError> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| BridgeError::InvalidConfig(format!("{label} không có tên tệp hợp lệ")))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = ensure_dir_and_verify_outside(parent, static_web, false, label)?;
+    let final_path = canon_parent.join(file_name);
+    if let Some(web) = static_web
+        && let Ok(canon_file) = std::fs::canonicalize(&final_path)
+        && canon_file.starts_with(web.root())
+    {
+        return Err(BridgeError::InvalidConfig(format!(
+            "{label} không được nằm bên trong web_dir"
+        )));
+    }
+    Ok(final_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +373,22 @@ mod tests {
         assert!(is_blocked_log_target("hyper::proto::h1::conn"));
         assert!(!is_blocked_log_target("liva_cup_bridge::upstream"));
         assert!(!is_blocked_log_target("hyperion"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_and_verify_outside_catches_symlink_parent_escape() {
+        let outer = tempfile::tempdir().expect("outer tempdir");
+        let web_dir = outer.path().join("web");
+        let sub_dir = web_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir web/sub");
+        std::os::unix::fs::symlink(&sub_dir, outer.path().join("link")).expect("symlink");
+
+        let web = StaticWebDir::open(&web_dir).expect("open web_dir");
+        let escaped = outer.path().join("link/../state");
+        let err = ensure_dir_and_verify_outside(&escaped, Some(&web), true, "state_dir")
+            .expect_err("phải từ chối sau khi tạo thư mục và canonicalize");
+        assert!(matches!(err, BridgeError::InvalidConfig(_)));
+        assert!(!web_dir.join("state").exists());
     }
 }

@@ -9,8 +9,9 @@
 //!   lại `liva-cup-v1`, không bao giờ phản hồi subprotocol chứa token) hoặc `Authorization: Bearer <hex>`.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -18,8 +19,9 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::server::conn::Http;
 use hyper::service::service_fn;
 use hyper::{Body, Method, Request, Response, StatusCode};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -36,11 +38,27 @@ use crate::static_files::{StaticPathError, StaticWebDir, content_type_for, injec
 use crate::store::ct_eq_str;
 use crate::upstream::{DownstreamPacket, UpstreamCommand, ensure_loopback_bind};
 
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(20);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(500);
+const MAX_CONCURRENT_HTTP_CONNS: usize = 32;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_STATIC_READS: usize = 4;
+const STATIC_READ_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CUP_HTML_BYTES: u64 = 1024 * 1024;
+const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Chỉ cho phép địa chỉ peer là loopback cho mọi kết nối HTTP/WS nội bộ.
+pub fn is_allowed_peer_ip(ip: IpAddr) -> bool {
+    ip.is_loopback()
+}
+
 pub(crate) struct LocalAppState {
     bound_addr: SocketAddr,
     session_token: Zeroizing<String>,
     web_dir: Option<StaticWebDir>,
     client_semaphore: Arc<Semaphore>,
+    http_conn_semaphore: Arc<Semaphore>,
+    static_read_semaphore: Arc<Semaphore>,
     cmd_tx: mpsc::Sender<UpstreamCommand>,
     status_rx: watch::Receiver<BridgeControlEvent>,
     downstream_tx: broadcast::Sender<DownstreamPacket>,
@@ -72,6 +90,8 @@ pub(crate) async fn bind_and_prepare(
         session_token,
         web_dir,
         client_semaphore: Arc::new(Semaphore::new(max_clients)),
+        http_conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS)),
+        static_read_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STATIC_READS)),
         cmd_tx,
         status_rx,
         downstream_tx,
@@ -85,6 +105,7 @@ pub(crate) async fn run_local_server(
     state: Arc<LocalAppState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut accept_backoff = ACCEPT_BACKOFF_MIN;
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -94,28 +115,51 @@ pub(crate) async fn run_local_server(
             }
             accept_res = listener.accept() => {
                 let (stream, peer_addr) = match accept_res {
-                    Ok(pair) => pair,
+                    Ok(pair) => {
+                        accept_backoff = ACCEPT_BACKOFF_MIN;
+                        pair
+                    }
                     Err(err) => {
-                        warn!(error = %err, "lỗi accept trên HTTP/WS cục bộ");
+                        warn!(
+                            error = %err,
+                            backoff_ms = accept_backoff.as_millis() as u64,
+                            "lỗi accept trên HTTP/WS cục bộ; tạm nghỉ trước khi thử lại"
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(accept_backoff) => {}
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                        accept_backoff = accept_backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
                         continue;
                     }
                 };
-                if !peer_addr.ip().is_loopback() {
+                if !is_allowed_peer_ip(peer_addr.ip()) {
                     warn!(%peer_addr, "từ chối kết nối ngoài loopback");
                     drop(stream);
                     continue;
                 }
+                let Ok(http_permit) = Arc::clone(&state.http_conn_semaphore).try_acquire_owned() else {
+                    warn!("đạt trần kết nối HTTP cục bộ đồng thời; từ chối kết nối mới");
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
 
                 let conn_state = Arc::clone(&state);
                 let mut conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
+                    let _http_permit = http_permit;
                     let svc = service_fn(move |req| {
                         let req_state = Arc::clone(&conn_state);
                         async move { Ok::<_, Infallible>(handle_http_request(req, req_state).await) }
                     });
                     let conn = Http::new()
                         .http1_only(true)
+                        .http1_header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
                         .serve_connection(stream, svc)
                         .with_upgrades();
                     tokio::pin!(conn);
@@ -173,13 +217,32 @@ async fn handle_http_request(req: Request<Body>, state: Arc<LocalAppState>) -> R
         }
     };
 
+    let Ok(Ok(read_permit)) = tokio::time::timeout(
+        STATIC_READ_ACQUIRE_TIMEOUT,
+        Arc::clone(&state.static_read_semaphore).acquire_owned(),
+    )
+    .await
+    else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Quá tải đọc tệp tĩnh đồng thời",
+        );
+    };
+
     if is_cup_html {
+        let Ok(meta) = tokio::fs::metadata(&file_path).await else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Không đọc được cup.html");
+        };
+        if meta.len() > MAX_CUP_HTML_BYTES {
+            return text_response(StatusCode::PAYLOAD_TOO_LARGE, "cup.html vượt quá 1 MiB");
+        }
         let html = match tokio::fs::read_to_string(&file_path).await {
             Ok(s) => s,
             Err(_) => {
                 return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Không đọc được cup.html");
             }
         };
+        drop(read_permit);
         let rendered = match inject_cup_token_meta(&html, &state.session_token) {
             Ok(s) => s,
             Err(_) => {
@@ -207,24 +270,72 @@ async fn handle_http_request(req: Request<Body>, state: Arc<LocalAppState>) -> R
             });
     }
 
-    let bytes = match tokio::fs::read(&file_path).await {
-        Ok(b) => b,
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
         Err(_) => {
             return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Không đọc được tệp tĩnh");
         }
     };
-    let mime = content_type_for(&file_path);
-    let body = if req.method() == Method::HEAD {
-        Body::empty()
-    } else {
-        Body::from(bytes)
+    let Ok(meta) = file.metadata().await else {
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Không đọc được metadata tệp",
+        );
     };
+    let file_len = meta.len();
+    let mime = content_type_for(&file_path);
+    if req.method() == Method::HEAD {
+        drop(read_permit);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CONTENT_LENGTH, file_len.to_string())
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::empty())
+            .unwrap_or_else(|_| {
+                text_response(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi dựng phản hồi")
+            });
+    }
+
+    let (body_tx, body) = Body::channel();
+    spawn_static_file_stream(file, read_permit, body_tx);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, file_len.to_string())
         .header("X-Content-Type-Options", "nosniff")
         .body(body)
         .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi dựng phản hồi"))
+}
+
+fn spawn_static_file_stream(
+    mut file: tokio::fs::File,
+    read_permit: OwnedSemaphorePermit,
+    mut body_tx: hyper::body::Sender,
+) {
+    tokio::spawn(async move {
+        let _read_permit = read_permit;
+        let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if body_tx
+                        .send_data(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    debug!(error = %err, "lỗi đọc chunk tệp tĩnh");
+                    body_tx.abort();
+                    break;
+                }
+            }
+        }
+    });
 }
 
 async fn handle_ws_upgrade_request(
@@ -556,4 +667,21 @@ fn text_response(status: StatusCode, msg: &'static str) -> Response<Body> {
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(msg))
         .unwrap_or_else(|_| Response::new(Body::from(msg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    #[test]
+    fn peer_ip_allows_loopback_only() {
+        assert!(is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_allowed_peer_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10
+        ))));
+        assert!(!is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
 }

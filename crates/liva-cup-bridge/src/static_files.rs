@@ -40,6 +40,50 @@ impl StaticWebDir {
         &self.canonical_root
     }
 
+    /// Kiểm tra đường dẫn ứng viên (kể cả chưa tồn tại) có nằm bên trong `web_dir` đã chuẩn hoá không.
+    ///
+    /// Dùng để chặn khởi động khi `--state-dir` hoặc `--session-token-file` đặt bên trong `web_dir`.
+    pub fn contains_path(&self, candidate: &Path) -> Result<bool, BridgeError> {
+        let abs = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(candidate)
+        };
+
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = abs.as_path();
+        let canon_base = loop {
+            match fs::canonicalize(cursor) {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(name) = cursor.file_name() {
+                        tail.push(name.to_os_string());
+                    }
+                    let Some(parent) = cursor.parent() else {
+                        return Ok(false);
+                    };
+                    cursor = parent;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+
+        let mut resolved = canon_base;
+        for part in tail.into_iter().rev() {
+            let p = Path::new(&part);
+            for comp in p.components() {
+                match comp {
+                    Component::Normal(s) => resolved.push(s),
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+        }
+        Ok(resolved.starts_with(&self.canonical_root))
+    }
+
     /// Phân giải an toàn đường dẫn URL tới một tệp nằm hoàn toàn bên trong `canonical_root`.
     ///
     /// - `/` và `/cup.html` trả về `cup.html` kèm `is_cup_html = true`.
@@ -80,7 +124,12 @@ impl StaticWebDir {
         let mut clean_rel = PathBuf::new();
         for comp in rel_path.components() {
             match comp {
-                Component::Normal(part) => clean_rel.push(part),
+                Component::Normal(part) => {
+                    if part.to_string_lossy().starts_with('.') {
+                        return Err(StaticPathError::Traversal);
+                    }
+                    clean_rel.push(part);
+                }
                 Component::CurDir => return Err(StaticPathError::Traversal),
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(StaticPathError::Traversal);
@@ -311,6 +360,23 @@ mod tests {
             dir.resolve_safe_path("/missing.js").unwrap_err(),
             StaticPathError::NotFound
         );
+
+        assert_eq!(
+            dir.resolve_safe_path("/.env").unwrap_err(),
+            StaticPathError::Traversal
+        );
+        assert_eq!(
+            dir.resolve_safe_path("/assets/.secret").unwrap_err(),
+            StaticPathError::Traversal
+        );
+        assert_eq!(
+            dir.resolve_safe_path("/.git/config").unwrap_err(),
+            StaticPathError::Traversal
+        );
+
+        assert!(dir.contains_path(&web_dir.join("nested/state")).unwrap());
+        assert!(dir.contains_path(&web_dir).unwrap());
+        assert!(!dir.contains_path(&root_tmp.path().join("state")).unwrap());
 
         #[cfg(unix)]
         assert_eq!(

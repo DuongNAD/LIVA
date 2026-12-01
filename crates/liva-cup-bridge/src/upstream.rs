@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::{Bytes, BytesMut};
 use liva_body_link::{
     ALPN_PROTOCOL, BodyLinkMessage, CertFingerprint, ClientPairingSession,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, FrameType, HEADER_BYTES, HeartbeatPacket, Hello,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, FrameType, HEADER_BYTES, HeartbeatPacket, Hello,
     MAX_PAYLOAD_BYTES, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, RawFrame,
     SelfSignedIdentity, ServerCertPolicy, body_link_server_name, build_client_config,
     decode_envelope, encode_envelope, extract_peer_fingerprint, fingerprint_to_hex,
@@ -230,7 +230,10 @@ pub async fn run_upstream_manager(
                 attempt = 0;
                 next_backoff = cfg.initial_backoff;
             }
-            SessionOutcome::ResetAndUnpair => {
+            SessionOutcome::ResetAndUnpair | SessionOutcome::UnpairedByServer { .. } => {
+                if let SessionOutcome::UnpairedByServer { ref reason } = session_outcome {
+                    warn!(reason = %reason, "LIVA từ chối xác thực (token bị thu hồi); chuyển về trạng thái chưa ghép đôi");
+                }
                 if let Err(err) = store.delete_paired_server() {
                     warn!(error = %err, "không xoá được paired_server.json khi unpair");
                 }
@@ -296,14 +299,18 @@ pub async fn run_upstream_manager(
             }
             SessionOutcome::Disconnected {
                 had_handshake,
+                fatal,
                 reason,
             } => {
-                warn!(attempt, reason = %reason, "mất kết nối Body Link tới LIVA");
-                if had_handshake {
+                warn!(attempt, fatal, reason = %reason, "mất kết nối Body Link tới LIVA");
+                if had_handshake && !fatal {
                     attempt = 0;
                     next_backoff = cfg.initial_backoff;
+                } else if fatal {
+                    // Sau lỗi nghiêm trọng từ server, tăng bậc backoff ngay thay vì quay về mức khởi đầu.
+                    next_backoff = next_backoff.saturating_mul(2).min(cfg.max_backoff);
                 }
-                let wait = backoff_with_jitter(next_backoff, cfg.max_backoff);
+                let wait = compute_backoff_with_jitter(next_backoff, cfg.max_backoff);
                 next_backoff = next_backoff.saturating_mul(2).min(cfg.max_backoff);
 
                 publish_status(
@@ -397,6 +404,9 @@ enum SessionOutcome {
     Shutdown,
     ResetProgressReconnect,
     ResetAndUnpair,
+    UnpairedByServer {
+        reason: String,
+    },
     EnterPairing,
     ImmediatePairSubmit {
         host: String,
@@ -406,6 +416,7 @@ enum SessionOutcome {
     },
     Disconnected {
         had_handshake: bool,
+        fatal: bool,
         reason: String,
     },
 }
@@ -424,6 +435,7 @@ async fn run_pinned_session(
         Err(err) => {
             return SessionOutcome::Disconnected {
                 had_handshake: false,
+                fatal: false,
                 reason: format!("lỗi cấu hình TLS ghim vân tay: {err}"),
             };
         }
@@ -452,12 +464,14 @@ async fn run_pinned_session(
         Ok(Err(reason)) => {
             return SessionOutcome::Disconnected {
                 had_handshake: false,
+                fatal: false,
                 reason,
             };
         }
         Err(_) => {
             return SessionOutcome::Disconnected {
                 had_handshake: false,
+                fatal: false,
                 reason: "hết thời gian kết nối TLS 1.3".to_string(),
             };
         }
@@ -478,6 +492,7 @@ async fn run_pinned_session(
     if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &hello).await {
         return SessionOutcome::Disconnected {
             had_handshake: false,
+            fatal: false,
             reason: err.to_string(),
         };
     }
@@ -504,14 +519,24 @@ async fn run_pinned_session(
                                 fatal: err.fatal,
                             },
                         );
+                        if err.code == ErrorCode::ErrUnauthorized {
+                            return SessionOutcome::UnpairedByServer {
+                                reason: format!(
+                                    "HELLO bị từ chối ({:?}): {}",
+                                    err.code, err.message
+                                ),
+                            };
+                        }
                         return SessionOutcome::Disconnected {
                             had_handshake: false,
+                            fatal: err.fatal,
                             reason: format!("HELLO bị từ chối ({:?}): {}", err.code, err.message),
                         };
                     }
                     other => {
                         return SessionOutcome::Disconnected {
                             had_handshake: false,
+                            fatal: false,
                             reason: format!("chờ HELLO_ACK nhưng nhận {:?}", other.frame_type()),
                         };
                     }
@@ -519,6 +544,7 @@ async fn run_pinned_session(
                 Ok(None) => {
                     return SessionOutcome::Disconnected {
                         had_handshake: false,
+                        fatal: false,
                         reason: format!(
                             "khung {:?} không hoàn chỉnh khi chờ HELLO_ACK",
                             raw_frame.frame_type
@@ -528,6 +554,7 @@ async fn run_pinned_session(
                 Err(err) => {
                     return SessionOutcome::Disconnected {
                         had_handshake: false,
+                        fatal: false,
                         reason: format!("HELLO_ACK không hợp lệ: {err}"),
                     };
                 }
@@ -536,18 +563,21 @@ async fn run_pinned_session(
         Ok(Ok(None)) => {
             return SessionOutcome::Disconnected {
                 had_handshake: false,
+                fatal: false,
                 reason: "máy chủ đóng kết nối trước HELLO_ACK".to_string(),
             };
         }
         Ok(Err(err)) => {
             return SessionOutcome::Disconnected {
                 had_handshake: false,
+                fatal: false,
                 reason: err.to_string(),
             };
         }
         Err(_) => {
             return SessionOutcome::Disconnected {
                 had_handshake: false,
+                fatal: false,
                 reason: "hết thời gian chờ HELLO_ACK".to_string(),
             };
         }
@@ -582,6 +612,7 @@ async fn run_pinned_session(
                     let _ = tls_write.shutdown().await;
                     return SessionOutcome::Disconnected {
                         had_handshake: true,
+                        fatal: false,
                         reason: "quá hạn heartbeat PONG".to_string(),
                     };
                 }
@@ -593,6 +624,7 @@ async fn run_pinned_session(
                 if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &BodyLinkMessage::Ping(hb)).await {
                     return SessionOutcome::Disconnected {
                         had_handshake: true,
+                        fatal: false,
                         reason: err.to_string(),
                     };
                 }
@@ -611,12 +643,14 @@ async fn run_pinned_session(
                         if let Err(err) = tls_write.write_all(&raw_bytes).await {
                             return SessionOutcome::Disconnected {
                                 had_handshake: true,
+                                fatal: false,
                                 reason: format!("lỗi ghi khung lên LIVA: {err}"),
                             };
                         }
                         if let Err(err) = tls_write.flush().await {
                             return SessionOutcome::Disconnected {
                                 had_handshake: true,
+                                fatal: false,
                                 reason: format!("lỗi flush TLS tới LIVA: {err}"),
                             };
                         }
@@ -653,6 +687,7 @@ async fn run_pinned_session(
                                 {
                                     return SessionOutcome::Disconnected {
                                         had_handshake: true,
+                                        fatal: false,
                                         reason: err.to_string(),
                                     };
                                 }
@@ -686,6 +721,7 @@ async fn run_pinned_session(
                                     let _ = tls_write.shutdown().await;
                                     return SessionOutcome::Disconnected {
                                         had_handshake: true,
+                                        fatal: true,
                                         reason,
                                     };
                                 }
@@ -698,12 +734,14 @@ async fn run_pinned_session(
                     Ok(None) => {
                         return SessionOutcome::Disconnected {
                             had_handshake: true,
+                            fatal: false,
                             reason: "LIVA đóng stream TLS sạch".to_string(),
                         };
                     }
                     Err(err) => {
                         return SessionOutcome::Disconnected {
                             had_handshake: true,
+                            fatal: false,
                             reason: err.to_string(),
                         };
                     }
@@ -975,11 +1013,18 @@ fn emit_pairing_err(
     );
 }
 
-fn backoff_with_jitter(base: Duration, max: Duration) -> Duration {
+/// Tính khoảng chờ nối lại theo backoff mũ kèm jitter trong `[75%, 100%]` của `min(base, max)`.
+///
+/// Bảo toàn jitter ngay cả khi `base` đã chạm trần `max`.
+pub fn compute_backoff_with_jitter(base: Duration, max: Duration) -> Duration {
     let capped = base.min(max);
-    let max_jitter_ms = (capped.as_millis() as u64 / 4).max(1);
-    let jitter_ms = OsRng.gen_range(0..=max_jitter_ms);
-    (capped + Duration::from_millis(jitter_ms)).min(max)
+    let cap_ms = capped.as_millis().min(u128::from(u64::MAX)) as u64;
+    if cap_ms <= 1 {
+        return capped;
+    }
+    let low_ms = ((cap_ms.saturating_mul(3)) / 4).max(1);
+    let sampled_ms = OsRng.gen_range(low_ms..=cap_ms);
+    Duration::from_millis(sampled_ms)
 }
 
 fn now_ms() -> u64 {
@@ -995,4 +1040,25 @@ pub fn ensure_loopback_bind(addr: SocketAddr) -> Result<(), BridgeError> {
         return Err(BridgeError::NonLoopbackBind(addr));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn backoff_keeps_jitter_even_at_max_cap() {
+        let max = Duration::from_secs(30);
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let d = compute_backoff_with_jitter(max, max);
+            assert!(d >= Duration::from_millis(22_500));
+            assert!(d <= max);
+            seen.insert(d.as_millis());
+        }
+        // Với khoảng rộng 7500 ms qua 32 lần lấy mẫu ngẫu nhiên, xác suất trùng 1 giá trị gần như bằng 0.
+        assert!(seen.len() > 1);
+    }
 }

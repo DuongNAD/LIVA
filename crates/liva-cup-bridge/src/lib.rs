@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use zeroize::Zeroizing;
 
 pub use crate::error::BridgeError;
+pub use crate::local_ws::is_allowed_peer_ip;
 pub use crate::protocol::{
     BridgeControlEvent, ClientControlCommand, ConnectionState, DEFAULT_MAX_LOCAL_CLIENTS,
     MAX_CONTROL_TEXT_BYTES, MAX_STATIC_FILE_BYTES, MAX_WS_BINARY_FRAME_BYTES, WS_PATH,
@@ -32,7 +33,21 @@ use crate::static_files::StaticWebDir;
 pub use crate::store::{
     BridgeStore, PairedServerRecord, ct_eq_str, generate_session_token, write_session_token_file,
 };
+pub use crate::upstream::compute_backoff_with_jitter;
 use crate::upstream::{DownstreamPacket, UpstreamConfig, run_upstream_manager};
+
+/// Tạo bộ lọc log chuẩn cho `liva-cup-bridge`, luôn tắt `tungstenite`, `tokio_tungstenite` và `hyper`
+/// để tránh lọt mã ghép đôi SPAKE2 hay `liva-token.<hex>` qua cầu nối `log -> tracing` ở mức `TRACE`.
+pub fn build_env_filter(default_spec: &str) -> tracing_subscriber::EnvFilter {
+    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_spec));
+    for directive in ["tungstenite=off", "tokio_tungstenite=off", "hyper=off"] {
+        if let Ok(parsed) = directive.parse() {
+            filter = filter.add_directive(parsed);
+        }
+    }
+    filter
+}
 
 /// Cấu hình khởi chạy cầu nối `liva-cup-bridge`.
 #[derive(Debug, Clone)]
@@ -108,6 +123,20 @@ impl BridgeServer {
             Some(dir) => Some(StaticWebDir::open(dir)?),
             None => None,
         };
+        if let Some(ref web) = static_web {
+            if web.contains_path(&cfg.state_dir)? {
+                return Err(BridgeError::InvalidConfig(
+                    "state_dir không được nằm bên trong web_dir".to_string(),
+                ));
+            }
+            if let Some(ref token_path) = cfg.session_token_file
+                && web.contains_path(token_path)?
+            {
+                return Err(BridgeError::InvalidConfig(
+                    "session_token_file không được nằm bên trong web_dir".to_string(),
+                ));
+            }
+        }
 
         let store = BridgeStore::new(cfg.state_dir.clone());
         let identity = store.load_or_generate_identity(&cfg.device_name)?;

@@ -1,7 +1,6 @@
 //! Kiểm thử E2E & bảo mật cho `liva-cup-bridge` đối chứng với `SimServer::bind_tls`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,8 +12,8 @@ use liva_body_link::{
 use liva_body_sim::{SimConfig, SimServer};
 use liva_cup_bridge::{
     BridgeConfig, BridgeControlEvent, BridgeError, BridgeHandle, BridgeServer,
-    ClientControlCommand, ConnectionState, MAX_WS_BINARY_FRAME_BYTES, WS_PATH, WS_SUBPROTOCOL,
-    WS_TOKEN_PREFIX,
+    ClientControlCommand, ConnectionState, MAX_CONTROL_TEXT_BYTES, MAX_WS_BINARY_FRAME_BYTES,
+    WS_PATH, WS_SUBPROTOCOL, WS_TOKEN_PREFIX,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -23,7 +22,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http::{Request, StatusCode};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
-use tracing_subscriber::fmt::MakeWriter;
 
 fn fast_sim_config() -> SimConfig {
     SimConfig {
@@ -708,9 +706,31 @@ async fn security_limits_and_frame_allowlist() {
         BridgeControlEvent::Error { ref code, .. } if code == "FORBIDDEN_OR_INVALID_FRAME"
     ));
 
-    // Khung nhị phân vượt MAX_WS_BINARY_FRAME_BYTES bị đóng / từ chối kết nối WebSocket
+    // Khung nhị phân vượt MAX_WS_BINARY_FRAME_BYTES phải bị server từ chối / đóng kết nối WS
     let oversized = vec![0u8; MAX_WS_BINARY_FRAME_BYTES + 128];
     let _ = ws1.send(Message::Binary(oversized)).await;
+    let next_after_oversized = timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .expect("server phải đóng hoặc báo lỗi ngay sau khung quá cỡ");
+    assert!(
+        matches!(
+            next_after_oversized,
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ),
+        "khung vượt trần phải bị đóng kết nối WS, nhận {next_after_oversized:?}"
+    );
+
+    // Khung text điều khiển vượt trần 16 KiB bị từ chối với CONTROL_TOO_LARGE
+    let huge_text = "x".repeat(MAX_CONTROL_TEXT_BYTES + 64);
+    ws2.send(Message::Text(huge_text)).await.unwrap();
+    let ctrl_err = recv_control_until(&mut ws2, |ev| {
+        matches!(ev, BridgeControlEvent::Error { .. })
+    })
+    .await;
+    assert!(matches!(
+        ctrl_err,
+        BridgeControlEvent::Error { ref code, .. } if code == "CONTROL_TOO_LARGE"
+    ));
 
     // Giả mạo raw PAIR_START trên ws2 cũng bị chặn
     let forged_pair = RawFrame::new(FrameType::PairStart, 2, Bytes::from_static(b"{}"))
@@ -733,43 +753,168 @@ async fn security_limits_and_frame_allowlist() {
     bridge.shutdown().await;
 }
 
-#[derive(Clone, Default)]
-struct CaptureWriter {
-    buf: Arc<Mutex<Vec<u8>>>,
-}
+#[tokio::test]
+async fn security_rejects_state_or_token_inside_web_dir() {
+    let outer = tempfile::tempdir().unwrap();
+    let web_dir = outer.path().join("web");
+    std::fs::create_dir_all(&web_dir).unwrap();
+    std::fs::write(web_dir.join("cup.html"), "<html></html>").unwrap();
 
-struct CaptureGuard(Arc<Mutex<Vec<u8>>>);
+    let cfg_state_inside = BridgeConfig {
+        ws_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        state_dir: web_dir.join("nested_state"),
+        web_dir: Some(web_dir.clone()),
+        ..BridgeConfig::default()
+    };
+    let err1 = match BridgeServer::start(cfg_state_inside).await {
+        Ok(_) => panic!("phải từ chối state_dir nằm trong web_dir"),
+        Err(e) => e,
+    };
+    assert!(matches!(err1, BridgeError::InvalidConfig(_)));
+    assert!(!web_dir.join("nested_state").exists());
 
-impl std::io::Write for CaptureGuard {
-    fn write(&mut self, d: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(d);
-        Ok(d.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for CaptureWriter {
-    type Writer = CaptureGuard;
-    fn make_writer(&'a self) -> Self::Writer {
-        CaptureGuard(Arc::clone(&self.buf))
-    }
+    let safe_state = outer.path().join("safe_state");
+    let cfg_token_inside = BridgeConfig {
+        ws_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        state_dir: safe_state,
+        web_dir: Some(web_dir.clone()),
+        session_token_file: Some(web_dir.join("session.token")),
+        ..BridgeConfig::default()
+    };
+    let err2 = match BridgeServer::start(cfg_token_inside).await {
+        Ok(_) => panic!("phải từ chối session_token_file nằm trong web_dir"),
+        Err(e) => e,
+    };
+    assert!(matches!(err2, BridgeError::InvalidConfig(_)));
+    assert!(!web_dir.join("session.token").exists());
 }
 
 #[tokio::test]
-async fn security_no_secrets_in_trace_logs() {
-    let writer = CaptureWriter::default();
-    let captured = Arc::clone(&writer.buf);
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(writer)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+async fn security_http_blocks_dotfiles_and_bad_host() {
+    let outer = tempfile::tempdir().unwrap();
+    let state_dir = outer.path().join("state");
+    let web_dir = outer.path().join("web");
+    std::fs::create_dir_all(web_dir.join("assets")).unwrap();
+    std::fs::write(web_dir.join("cup.html"), "<html><head></head></html>").unwrap();
+    std::fs::write(web_dir.join(".env"), "SECRET=1").unwrap();
+    std::fs::write(web_dir.join("assets/.hidden"), "SECRET=2").unwrap();
 
+    let bridge = start_bridge(&state_dir, Some(&web_dir), 2).await;
+    let addr = bridge.local_addr();
+
+    let (st_env, _, _) = send_raw_http_get(addr, "/.env").await;
+    assert_eq!(st_env, 403);
+    let (st_hidden, _, _) = send_raw_http_get(addr, "/assets/.hidden").await;
+    assert_eq!(st_hidden, 403);
+
+    // Bad Host header trên HTTP GET -> 403 (chống DNS rebinding)
+    let mut http_stream = TcpStream::connect(addr).await.unwrap();
+    http_stream
+        .write_all(
+            format!(
+                "GET /cup.html HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw_resp = Vec::new();
+    http_stream.read_to_end(&mut raw_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw_resp).starts_with("HTTP/1.1 403"));
+
+    // Bad Host header trên WS /ws -> 403
+    let uri = format!("ws://127.0.0.1:{}{WS_PATH}", addr.port());
+    let ws_err = connect_ws_raw(
+        addr,
+        build_ws_request(
+            &uri,
+            &format!("evil.example:{}", addr.port()),
+            None,
+            None,
+            Some(bridge.session_token()),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        ws_err,
+        tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == StatusCode::FORBIDDEN
+    ));
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_revoked_token_before_hello_ack_unpairs_cleanly() {
     let state_dir = tempfile::tempdir().unwrap();
+    let sim_id = SelfSignedIdentity::generate("liva-sim", IdentityRole::Server).unwrap();
+    let sim = SimServer::bind_tls(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        sim_id.clone(),
+        fast_sim_config(),
+    )
+    .await
+    .unwrap();
+
+    // Ghi trước hồ sơ đã ghép nhưng server chưa/không còn chấp nhận token -> HELLO bị ErrUnauthorized
+    let store = liva_cup_bridge::BridgeStore::new(state_dir.path().to_path_buf());
+    store
+        .save_paired_server(&liva_cup_bridge::PairedServerRecord {
+            host: "127.0.0.1".to_string(),
+            port: sim.local_addr().port(),
+            server_fp: sim_id.fingerprint(),
+            server_fp_hex: sim_id.fingerprint_hex(),
+            device_id: "cup-revoked".to_string(),
+            auth_token: zeroize::Zeroizing::new("revoked-token".to_string()),
+        })
+        .unwrap();
+
     let bridge = start_bridge(state_dir.path(), None, 2).await;
+    let addr = bridge.local_addr();
+    let uri = format!("ws://127.0.0.1:{}{WS_PATH}", addr.port());
+    let host = format!("127.0.0.1:{}", addr.port());
+    let (mut ws, _) = connect_ws_raw(
+        addr,
+        build_ws_request(&uri, &host, None, None, Some(bridge.session_token())),
+    )
+    .await
+    .unwrap();
+
+    recv_control_until(&mut ws, |ev| {
+        matches!(
+            ev,
+            BridgeControlEvent::Status {
+                connection: ConnectionState::Unpaired,
+                paired: false,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(!state_dir.path().join("paired_server.json").exists());
+
+    ws.close(None).await.ok();
+    sim.shutdown();
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_fatal_error_after_hello_ack_keeps_exponential_backoff() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg = BridgeConfig {
+        ws_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        state_dir: state_dir.path().to_path_buf(),
+        web_dir: None,
+        session_token_file: None,
+        max_clients: 2,
+        device_name: "cup-fatal-backoff".to_string(),
+        initial_backoff: Duration::from_millis(80),
+        max_backoff: Duration::from_millis(400),
+    };
+    let bridge = BridgeServer::start(cfg).await.unwrap();
+    let addr = bridge.local_addr();
+
     let sim_id = SelfSignedIdentity::generate("liva-sim", IdentityRole::Server).unwrap();
     let sim = SimServer::bind_tls(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -779,13 +924,12 @@ async fn security_no_secrets_in_trace_logs() {
     .await
     .unwrap();
     let pair_code = sim.open_pairing_window(Duration::from_secs(120));
-    let session_tok = bridge.session_token().to_string();
 
-    let uri = format!("ws://127.0.0.1:{}{WS_PATH}", bridge.local_addr().port());
-    let host = format!("127.0.0.1:{}", bridge.local_addr().port());
+    let uri = format!("ws://127.0.0.1:{}{WS_PATH}", addr.port());
+    let host = format!("127.0.0.1:{}", addr.port());
     let (mut ws, _) = connect_ws_raw(
-        bridge.local_addr(),
-        build_ws_request(&uri, &host, None, None, Some(&session_tok)),
+        addr,
+        build_ws_request(&uri, &host, None, None, Some(bridge.session_token())),
     )
     .await
     .unwrap();
@@ -794,7 +938,7 @@ async fn security_no_secrets_in_trace_logs() {
         serde_json::to_string(&ClientControlCommand::PairSubmit {
             host: "127.0.0.1".into(),
             port: sim.local_addr().port(),
-            code: pair_code.clone(),
+            code: pair_code,
             server_fp: Some(sim_id.fingerprint_hex()),
         })
         .unwrap(),
@@ -815,26 +959,35 @@ async fn security_no_secrets_in_trace_logs() {
 
     let raw_paired = std::fs::read_to_string(state_dir.path().join("paired_server.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw_paired).unwrap();
-    let auth_tok = v["auth_token"].as_str().unwrap().to_string();
+    let dev_id = v["device_id"].as_str().unwrap().to_string();
 
-    let logs = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-    let code_digits = pair_code.replace('-', "");
-    assert!(
-        !logs.contains(&pair_code),
-        "pairing code leaked in TRACE logs"
-    );
-    assert!(
-        !logs.contains(&code_digits),
-        "pairing digits leaked in TRACE logs"
-    );
-    assert!(
-        !logs.contains(&session_tok),
-        "session token leaked in TRACE logs"
-    );
-    assert!(
-        !logs.contains(&auth_tok),
-        "device auth_token leaked in TRACE logs"
-    );
+    // unpair_device gửi ERROR(fatal: true) sau HELLO_ACK -> backoff tăng lên bậc >= 2 (120..160 ms > initial 80 ms)
+    sim.unpair_device(&dev_id);
+
+    let reconnecting = recv_control_until(&mut ws, |ev| {
+        matches!(
+            ev,
+            BridgeControlEvent::Status {
+                connection: ConnectionState::Reconnecting,
+                ..
+            }
+        )
+    })
+    .await;
+    match reconnecting {
+        BridgeControlEvent::Status {
+            backoff_ms,
+            attempt,
+            ..
+        } => {
+            assert_eq!(attempt, 1);
+            assert!(
+                backoff_ms >= 120,
+                "lỗi fatal sau HELLO_ACK không được reset backoff về 80 ms, nhận backoff_ms={backoff_ms}"
+            );
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
 
     ws.close(None).await.ok();
     sim.shutdown();

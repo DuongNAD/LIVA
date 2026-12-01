@@ -18,7 +18,7 @@ bytes = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
 hex = "0.4"
-hyper = { workspace = true }
+hyper = { workspace = true, features = ["runtime"] }
 rand = { workspace = true }
 rustls-pki-types = "1"
 serde = { workspace = true }

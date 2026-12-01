@@ -51,13 +51,12 @@ struct Cli {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(liva_cup_bridge::build_env_filter("info"))
         .init();
 
     let cli = Cli::parse();
+    let init_backoff_ms = cli.initial_backoff_ms.max(250);
+    let max_backoff_ms = cli.max_backoff_ms.max(init_backoff_ms);
     let cfg = BridgeConfig {
         ws_bind: cli.ws_bind,
         state_dir: cli.state_dir,
@@ -65,8 +64,8 @@ async fn main() {
         session_token_file: cli.session_token_file,
         max_clients: cli.max_clients,
         device_name: cli.device_name,
-        initial_backoff: Duration::from_millis(cli.initial_backoff_ms.max(10)),
-        max_backoff: Duration::from_millis(cli.max_backoff_ms.max(cli.initial_backoff_ms).max(10)),
+        initial_backoff: Duration::from_millis(init_backoff_ms),
+        max_backoff: Duration::from_millis(max_backoff_ms),
     };
 
     let handle = match BridgeServer::start(cfg).await {

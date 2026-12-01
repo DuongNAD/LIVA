@@ -107,7 +107,7 @@ impl BridgeStore {
             key_pkcs8_der_hex: key_hex.to_string(),
         };
         let json_bytes = Zeroizing::new(serde_json::to_vec_pretty(&payload)?);
-        write_secret_file_atomic(&path, &json_bytes)?;
+        write_secret_file_atomic(&path, &json_bytes, true)?;
         Ok(identity)
     }
 
@@ -152,7 +152,7 @@ impl BridgeStore {
             auth_token: record.auth_token.to_string(),
         };
         let json_bytes = Zeroizing::new(serde_json::to_vec_pretty(&payload)?);
-        write_secret_file_atomic(&path, &json_bytes)
+        write_secret_file_atomic(&path, &json_bytes, true)
     }
 
     /// Xoá hồ sơ máy chủ đã ghép (dùng khi `unpair`).
@@ -172,9 +172,9 @@ pub fn generate_session_token() -> Zeroizing<String> {
     Zeroizing::new(hex::encode(bytes))
 }
 
-/// Ghi token phiên ra tệp chỉ định với quyền `0600`.
+/// Ghi token phiên ra tệp chỉ định với quyền `0600` (không đổi quyền thư mục cha có sẵn).
 pub fn write_session_token_file(path: &Path, token: &str) -> Result<(), BridgeError> {
-    write_secret_file_atomic(path, token.as_bytes())
+    write_secret_file_atomic(path, token.as_bytes(), false)
 }
 
 /// So sánh hai chuỗi bí mật bằng hàm thời gian hằng `subtle::ConstantTimeEq`.
@@ -183,14 +183,21 @@ pub fn ct_eq_str(a: &str, b: &str) -> bool {
 }
 
 /// Ghi tệp nhạy cảm theo mẫu tạo tạm nguyên tử `0600` -> `sync_all` -> `rename`.
-pub fn write_secret_file_atomic(path: &Path, contents: &[u8]) -> Result<(), BridgeError> {
+///
+/// Chỉ tạo và `chmod 0700` thư mục cha mới khi `create_private_parent == true` và thư mục chưa
+/// tồn tại; tuyệt đối không `chmod` thư mục cha có sẵn (tránh làm hỏng quyền `/tmp` hay `/run`).
+pub fn write_secret_file_atomic(
+    path: &Path,
+    contents: &[u8],
+    create_private_parent: bool,
+) -> Result<(), BridgeError> {
     let parent = path.parent().ok_or_else(|| {
         BridgeError::Store(format!(
             "đường dẫn '{}' không có thư mục cha",
             path.display()
         ))
     })?;
-    ensure_private_dir(parent)?;
+    ensure_parent_dir(parent, create_private_parent)?;
 
     let file_name = path
         .file_name()
@@ -234,13 +241,15 @@ pub fn write_secret_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Brid
     Ok(())
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), BridgeError> {
-    if !dir.as_os_str().is_empty() {
+fn ensure_parent_dir(dir: &Path, create_private_parent: bool) -> Result<(), BridgeError> {
+    if !dir.as_os_str().is_empty() && !dir.exists() {
         fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if create_private_parent {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
     Ok(())
@@ -311,5 +320,21 @@ mod tests {
         assert!(ct_eq_str(&tok1, &tok1));
         assert!(!ct_eq_str(&tok1, &tok2));
         assert!(!ct_eq_str(&tok1, "short"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_does_not_chmod_preexisting_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        let token_path = dir.path().join("session.token");
+        write_session_token_file(&token_path, "abcdef").expect("write token");
+
+        let dir_mode = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        let tok_mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755);
+        assert_eq!(tok_mode, 0o600);
     }
 }

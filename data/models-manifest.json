@@ -37,6 +37,9 @@
     "Nguồn hash (thu 28/07/2026): 18 file lấy `lfs.oid` từ API HuggingFace —",
     "chính là SHA-256 nội dung, không phải tự băm; 8 file còn lại tải thật rồi",
     "băm. Cả 26 đều đã HEAD-check: 200 và content-length khớp `bytes`.",
+    "Bổ sung 30/11/2026: models/af_heart.bin lấy `lfs.oid` và `size` từ API HuggingFace",
+    "(tree/<commit>/voices) của repo onnx-community/Kokoro-82M-v1.0-ONNX — repo mà",
+    "kokoro-js tải voice từ đó. Người điều phối đã HEAD-check 30/11/2026: 200, content-length 522240 khớp; chưa tải thật.",
     "",
     "## URL ghim revision",
     "",
@@ -74,6 +77,12 @@
       "required": false,
       "broken": "Không có giọng tiếng Anh; tiếng Việt vẫn nói được.",
       "note": ""
+    },
+    "tts-kokoro": {
+      "name": "Voice Kokoro (af_heart)",
+      "required": false,
+      "broken": "Giọng Kokoro không có voice embedding; Piper vẫn nói được.",
+      "note": "Lõi đọc models/af_heart.bin (float32 thô, định dạng voice của kokoro-js). Override: xem tts_voice_path."
     },
     "tts-premium": {
       "name": "Giọng đẹp VieNeu (opt-in)",
@@ -247,6 +256,15 @@
       "url": "https://huggingface.co/rhasspy/piper-voices/resolve/0d907f158acc877ddeebcbf827659ee13bea8bcd/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
       "bytes": 63201294,
       "sha256": "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f"
+    },
+    {
+      "group": "tts-kokoro",
+      "profile": "full",
+      "dest": "models/af_heart.bin",
+      "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin",
+      "bytes": 522240,
+      "exactSize": true,
+      "sha256": "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"
     },
     {
       "group": "tts-premium",

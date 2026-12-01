@@ -1,5 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as THREE from 'three';
+
+function createSeededRandom(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 import { use3DModel } from '../../src/composables/use3DModel';
 import { useAvatarAnimation } from '../../src/composables/useAvatarAnimation';
 import {
@@ -59,8 +69,13 @@ vi.mock('@pixiv/three-vrm', () => ({
 describe('Challenger M2_2: Adversarial Stress Testing — Render Loop & Kinematics', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(Math, 'random').mockImplementation(createSeededRandom(0x20261201));
     resetVisemes();
     setVisemeClock(null);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   // Helper to build a fully instrumented VRM model mock

@@ -1,7 +1,7 @@
 ---
 title: "Mô hình AI và tài nguyên"
-updated: 2026-11-30
-commit: 158545ea
+updated: 2026-12-01
+commit: 84dac6a0
 status: living
 covers:
   - data/models-manifest.json
@@ -25,10 +25,10 @@ Lõi đọc tên model từ `liva-config.json` (mục `ai`) và đặt chúng d�
 
 | Vai trò | File | Kích thước (manifest) | Profile |
 |---|---|---|---|
-| Router (chat) | `gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` | 4,22 GB | `minimal` (`data/models-manifest.json:159`) |
-| Vision projector | `gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf` | 0,99 GB | `full` (`data/models-manifest.json:170`) |
+| Router (chat) | `gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` | 4,22 GB | `minimal` (`data/models-manifest.json:168`) |
+| Vision projector | `gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf` | 0,99 GB | `full` (`data/models-manifest.json:179`) |
 | Expert | `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf` | — | không có trong manifest |
-| Router/vision thay thế | `Qwen3-VL-2B-Instruct-Q4_K_M.gguf` + `mmproj-F16.gguf` | 1,11 GB + 0,82 GB | `none` — không tải mặc định (`data/models-manifest.json:138`, `data/models-manifest.json:148`) |
+| Router/vision thay thế | `Qwen3-VL-2B-Instruct-Q4_K_M.gguf` + `mmproj-F16.gguf` | 1,11 GB + 0,82 GB | `none` — không tải mặc định (`data/models-manifest.json:147`, `data/models-manifest.json:157`) |
 
 Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`liva-native-core/src/paths.rs#DEFAULT_ROUTER_MODEL`). Expert không có giá trị dự phòng: thiếu `ai.expertModel` (và `LIVA_EXPERT_MODEL_PATH`) thì không có expert. `ai.localModelsDir` trống thì thư mục LLM là `<cha của data_dir>/models/llm` (`liva-native-core/src/paths.rs#models_dir_fallback`).
 
@@ -42,6 +42,7 @@ Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`li
 | `stt-vi-hq` — Parakeet CTC 0.6B tiếng Việt (cả câu sau VAD) | không | `models/parakeet_vi.onnx`, `models/model.onnx_data`, `models/parakeet_vi_vocab.json` | 2,48 GB | `full` | Tiếng Việt lùi về Nemotron |
 | `tts-vi` — Piper tiếng Việt | có | `models/piper/vi_VN-vais1000-medium.onnx` | 63 MB | `minimal` | Không nói tiếng Việt |
 | `tts-en` — Piper tiếng Anh | không | `models/piper/en_US-lessac-medium.onnx` | 63 MB | `full` | |
+| `tts-kokoro` — voice Kokoro `af_heart` (từ U7t2, `4873af3b`) | không | `models/af_heart.bin` | 0,52 MB (522 240 byte) | `full` | Kokoro không có voice embedding; Piper vẫn nói được |
 | `tts-premium` — VieNeu | không | 8 file trong `models/vieneu/` | 0,57 GB | `full` | Opt-in `LIVA_TTS_VIENEU`; thiếu thì dùng Piper |
 | `rag` — multilingual-e5-small (ONNX, 384 chiều) | có | `models/embedding/model.onnx`, `tokenizer.json` | 0,49 GB | `minimal` | Bộ nhớ dài hạn không ghi/tìm được, phần còn lại vẫn chạy |
 | `vad` — Silero VAD v6 | có | `models/silero_vad_v6.onnx` | 2,3 MB | `minimal` | Lùi về `silero_vad.onnx` trong thư mục Nemotron |
@@ -49,9 +50,9 @@ Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`li
 | `turn-shadow` — Smart Turn v3.2 | không | `models/smart_turn_v3.2_cpu.onnx` | 8,7 MB | `full` | Lượt nói chỉ kết thúc theo VAD, không cắt sớm |
 | `wake` — wake-word | không | `models/wakeword_melspec.onnx`, `models/wakeword_embedding.onnx`, `models/wake_liva_en_v3.onnx` (+ v2, v1 dự phòng) | 4,5 MB | `full` | Chỉ ảnh hưởng khi bật `LIVA_WAKE_MODE` |
 
-Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:180`, Piper vi `data/models-manifest.json:238`, embedding `data/models-manifest.json:318`, Silero `data/models-manifest.json:334`, Parakeet `data/models-manifest.json:400`. File model embedding là bản ONNX gốc (FP32) của `intfloat/multilingual-e5-small`; phần `int8` chỉ là cột vector `vec_idx` trong SQLite. Manifest còn ghim SHA-256 cho `vec0.dll` (sqlite-vec) trong `runtimeArtifacts` (`data/models-manifest.json:3`).
+Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:189`, Piper vi `data/models-manifest.json:247`, embedding `data/models-manifest.json:336`, Silero `data/models-manifest.json:352`, Parakeet `data/models-manifest.json:418` (số dòng dịch +9 hoặc +18 sau U7t2, vì nhóm và mục `tts-kokoro` chèn thêm dòng ở phía trên). File model embedding là bản ONNX gốc (FP32) của `intfloat/multilingual-e5-small`; phần `int8` chỉ là cột vector `vec_idx` trong SQLite. Manifest còn ghim SHA-256 cho `vec0.dll` (sqlite-vec) trong `runtimeArtifacts` (`data/models-manifest.json:3`).
 
-**Kokoro không có trong manifest.** `LIVA_TTS_MODEL_PATH` mặc định trỏ `models/kokoro-v1.0.onnx` và voice embedding `models/af_heart.bin` (từ U7t, `ba1f183f`; trước đó trỏ vào `node_modules/kokoro-js/voices/`; `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state`), nhưng không có lệnh nào tải chúng (không có `af_heart` trong `scripts/`, grep 30/11/2026). Thiếu file thì chỉ Kokoro hỏng; Piper và VieNeu vẫn chạy (`liva-native-core/src/tts/mod.rs#TtsManager::from_bin`).
+**Kokoro có trong manifest một nửa: chỉ voice embedding, chưa có model.** `LIVA_TTS_MODEL_PATH` mặc định trỏ `models/kokoro-v1.0.onnx` và voice embedding `models/af_heart.bin` (từ U7t, `ba1f183f`; trước đó trỏ vào `node_modules/kokoro-js/voices/`; `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state`). Từ U7t2 (`4873af3b`) manifest có nhóm `tts-kokoro` (không bắt buộc, profile `full`) với đúng một mục `models/af_heart.bin`: lấy từ repo `onnx-community/Kokoro-82M-v1.0-ONNX`, URL ghim commit `1939ad2a8e416c0acfeecc08a694d14ef25f2231`, 522 240 byte (`exactSize`), SHA-256 `d583ccff…8f0b` (`data/models-manifest.json`, mục `"dest": "models/af_heart.bin"`; test `scripts/models.test.mjs`, ca "manifest có models/af_heart.bin ghim commit và sha256"). Chưa ai tải file này thật và chưa có log khởi động của bản cài cho thấy Kokoro có voice embedding (điều kiện còn lại của U7 (đuôi) ở [lộ trình](../04-ke-hoach/01-lo-trinh.md)). `models/kokoro-v1.0.onnx` vẫn không có trong manifest, nên Kokoro vẫn chưa chạy được chỉ bằng `npm run setup:models`. Thiếu file thì chỉ Kokoro hỏng; Piper và VieNeu vẫn chạy (`liva-native-core/src/tts/mod.rs#TtsManager::from_bin`).
 
 ## 2. Tải model
 
@@ -93,7 +94,7 @@ Lệch hash, hoặc GGUF không có hash trong manifest, thì lõi ghi log lỗi
 
 - Model ONNX (Nemotron, Parakeet, Piper, VieNeu, embedding, Silero, GTCRN, Smart Turn) không được kiểm SHA-256 lúc nạp; chỉ được kiểm lúc tải bằng `setup:models` hoặc cửa sổ setup.
 - Classifier wake-word chỉ định qua `LIVA_WAKE_MODEL_PATHS` không được kiểm hash.
-- Expert không có trong manifest. Đường tự đổi router ↔ expert gọi thẳng `swap_model_blocking`, không qua `verify_model_artifact` (`liva-native-core/src/llm/engine.rs#maybe_auto_swap_blocking`), trong khi nạp expert bằng `llm:swap_model` thì bị từ chối vì không có hash.
+- Expert không có trong manifest. Đường tự đổi router ↔ expert (từ U14a, `1b9c94fc`, mặc định **tắt**; bật bằng `LIVA_ENABLE_EXPERT_AUTOSWAP=1`) gọi thẳng `swap_model_blocking`, không qua `verify_model_artifact` (`liva-native-core/src/llm/engine.rs#maybe_auto_swap_blocking`), trong khi nạp expert bằng `llm:swap_model` thì bị từ chối vì không có hash.
 - GGUF do người dùng tự chọn mà không có trong manifest sẽ bị từ chối nạp làm router.
 - Profile `minimal` không có mmproj, nên `vision:ask` không dùng được cho tới khi tải profile `full`.
 

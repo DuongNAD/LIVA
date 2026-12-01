@@ -1,0 +1,7 @@
+{
+  "name": "invalid_reserved_opcode_0x05",
+  "valid": false,
+  "expected_error": "unknown_opcode",
+  "preserve_buffer": false,
+  "hex": "010500000700000000000000"
+}

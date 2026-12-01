@@ -1,0 +1,7 @@
+{
+  "name": "invalid_length_over_max",
+  "valid": false,
+  "expected_error": "payload_too_large",
+  "preserve_buffer": false,
+  "hex": "013000000800000001000400"
+}

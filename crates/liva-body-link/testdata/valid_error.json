@@ -1,0 +1,15 @@
+{
+  "name": "valid_error",
+  "valid": true,
+  "seq_id": 10,
+  "frame_type": "ERROR",
+  "message": {
+    "type": "error",
+    "data": {
+      "code": "ERR_DEVICE_BUSY",
+      "message": "LIVA đang kết nối với một cốc khác",
+      "fatal": true,
+      "ref_seq_id": 6
+    }
+  }
+}

@@ -215,6 +215,7 @@ fn dashboard_duoc_toan_quyen_cua() {
         "cua:list_windows",
         "cua:execute_action",
         "cua:emergency_stop",
+        "cua:reset_emergency_stop",
         "cua:set_mode",
         "cua:get_status",
         "cua:query_audit_logs",
@@ -228,23 +229,28 @@ fn dashboard_duoc_toan_quyen_cua() {
 }
 
 #[test]
-fn widget_duoc_dieu_khien_cua_nhung_khong_duoc_truy_van_audit_ledger() {
+fn widget_chi_duoc_doc_va_dung_khan_cap_cua() {
     for cmd in [
         "cua:list_windows",
-        "cua:execute_action",
         "cua:emergency_stop",
-        "cua:set_mode",
         "cua:get_status",
         "cua:inspect_ui_tree",
-        "cua:execute_som_action",
-        "cua:run_profile",
         "cua:list_devices",
     ] {
         duoc(CommandPrincipal::TauriWidget, cmd);
     }
 
-    // Fail-closed barrier: Widget cannot perform heavy historical ledger audits
-    bi_chan(CommandPrincipal::TauriWidget, "cua:query_audit_logs");
+    // Fail-closed barrier: Widget cannot mutate desktop state, change mode, reset halt, or query audit ledger
+    for cmd in [
+        "cua:execute_action",
+        "cua:reset_emergency_stop",
+        "cua:set_mode",
+        "cua:query_audit_logs",
+        "cua:execute_som_action",
+        "cua:run_profile",
+    ] {
+        bi_chan(CommandPrincipal::TauriWidget, cmd);
+    }
 }
 
 #[test]
@@ -253,6 +259,7 @@ fn setup_va_telegram_bi_chan_toan_bo_cua() {
         "cua:list_windows",
         "cua:execute_action",
         "cua:emergency_stop",
+        "cua:reset_emergency_stop",
         "cua:set_mode",
         "cua:get_status",
         "cua:query_audit_logs",
@@ -264,4 +271,93 @@ fn setup_va_telegram_bi_chan_toan_bo_cua() {
         bi_chan(CommandPrincipal::TauriSetup, cmd);
         bi_chan(CommandPrincipal::Telegram, cmd);
     }
+}
+
+#[tokio::test]
+async fn widget_khong_duoc_doi_che_do_hay_go_dung_khan_cap_cua() {
+    let state = test_state();
+
+    let set_mode_err = handle_command_as(
+        CommandPrincipal::TauriWidget,
+        state.clone(),
+        "cua:set_mode",
+        serde_json::json!({ "mode": "Unrestricted" }),
+        None,
+        None,
+    )
+    .await
+    .expect_err("widget cua:set_mode must fail");
+    assert!(set_mode_err.contains("not authorized"), "{set_mode_err}");
+
+    let run_profile_err = handle_command_as(
+        CommandPrincipal::TauriWidget,
+        state.clone(),
+        "cua:run_profile",
+        serde_json::json!({ "profile": "flash" }),
+        None,
+        None,
+    )
+    .await
+    .expect_err("widget cua:run_profile must fail");
+    assert!(
+        run_profile_err.contains("not authorized"),
+        "{run_profile_err}"
+    );
+
+    let stop_ok = handle_command_as(
+        CommandPrincipal::TauriWidget,
+        state.clone(),
+        "cua:emergency_stop",
+        serde_json::json!({}),
+        None,
+        None,
+    )
+    .await
+    .expect("widget emergency stop must succeed");
+    assert_eq!(stop_ok["halted"], true);
+    assert!(state.cua.kill_switch.is_halted());
+
+    let widget_reset_legacy = handle_command_as(
+        CommandPrincipal::TauriWidget,
+        state.clone(),
+        "cua:emergency_stop",
+        serde_json::json!({ "reset": true }),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        widget_reset_legacy.is_err(),
+        "widget reset via cua:emergency_stop must fail"
+    );
+    assert!(state.cua.kill_switch.is_halted());
+
+    let widget_reset_cmd = handle_command_as(
+        CommandPrincipal::TauriWidget,
+        state.clone(),
+        "cua:reset_emergency_stop",
+        serde_json::json!({}),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        widget_reset_cmd.is_err(),
+        "widget reset via cua:reset_emergency_stop must fail"
+    );
+    assert!(state.cua.kill_switch.is_halted());
+
+    let dashboard_reset = handle_command_as(
+        CommandPrincipal::TauriDashboard,
+        state.clone(),
+        "cua:reset_emergency_stop",
+        serde_json::json!({}),
+        None,
+        None,
+    )
+    .await
+    .expect("dashboard cua:reset_emergency_stop must succeed");
+    assert_eq!(dashboard_reset["halted"], false);
+    assert_eq!(dashboard_reset["reset"], true);
+    assert!(!state.cua.kill_switch.is_halted());
 }

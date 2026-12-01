@@ -107,9 +107,16 @@ test('bắt được licenseFile trỏ vào chỗ không có', () => {
 
 test('bắt được thiếu manifest model — màn hình chuẩn bị sẽ rỗng', () => {
   const { loi } = chay((c) => {
-    c.bundle.resources = { 'cuda-redist': './' }
+    c.bundle.resources = { 'cuda-redist': './', 'vc-runtime': './' }
   })
   assert.ok(cham(loi, 'models-manifest.json'), loi.join('\n'))
+})
+
+test('bắt được thiếu vc-runtime cạnh exe — máy Windows sạch không chạy được (QD-VCRT)', () => {
+  const { loi } = chay((c) => {
+    delete c.bundle.resources['vc-runtime']
+  })
+  assert.ok(cham(loi, 'vc-runtime'), loi.join('\n'))
 })
 
 // Đây là cái bẫy đắt nhất trong cả bộ: nó không làm build hỏng, không làm app

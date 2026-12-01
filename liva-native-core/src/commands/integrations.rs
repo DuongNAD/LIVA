@@ -50,7 +50,7 @@ pub async fn handle(state: Arc<AppState>, command: &str, payload: Value) -> Resu
     }
 }
 
-/// Gửi tin Telegram. **Fire-and-forget** — xem ghi chú đầu module.
+/// Gửi tin Telegram. **Fire-and-forget** — yêu cầu xác nhận tường minh (`confirmed: true`), xem ghi chú đầu module.
 fn send_text(payload: Value) -> Result<Value, String> {
     let chat_id_str = payload["chatId"]
         .as_str()
@@ -62,7 +62,19 @@ fn send_text(payload: Value) -> Result<Value, String> {
         .parse::<i64>()
         .map_err(|e| format!("Invalid chatId: {}", e))?;
 
-    let token = std::env::var("TELEGRAM_BOT_TOKEN").map_err(|_| "Bot token missing")?;
+    if payload.get("confirmed").and_then(Value::as_bool) != Some(true) {
+        return Err(
+            "telegram:send_text requires explicit confirmation (confirmed: true); \
+             prefer message:draft + message:confirm"
+                .to_string(),
+        );
+    }
+
+    let token = std::env::var("TELEGRAM_BOT_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or("Bot token missing")?;
+    let token_for_redact = token.clone();
     let bot = teloxide::prelude::Bot::new(token);
     tokio::spawn(async move {
         use teloxide::prelude::Requester;
@@ -70,13 +82,14 @@ fn send_text(payload: Value) -> Result<Value, String> {
         // `success` ngay, nghĩa là "đã nhận lệnh", không phải "Telegram đã nhận tin".
         // Nhưng "không chờ kết quả" khác với "vứt kết quả": token hết hạn, mất mạng,
         // chat_id sai hay bị rate-limit trước đây đều biến mất không dấu vết, nên khi
-        // tin không tới thì không có gì để lần. Ghi log rồi vẫn đi tiếp, giữ nguyên
-        // ngữ nghĩa cũ và chỉ thêm cái để truy.
+        // tin không tới thì không có gì để lần. Ghi log (đã xoá token nếu có) rồi vẫn đi tiếp.
         if let Err(error) = bot
             .send_message(teloxide::prelude::ChatId(chat_id), text)
             .await
         {
-            tracing::warn!("telegram:send_text tới chat {chat_id} thất bại: {error}");
+            let safe_err =
+                crate::telegram::redact_bot_token(&error.to_string(), Some(&token_for_redact));
+            tracing::warn!("telegram:send_text tới chat {chat_id} thất bại: {safe_err}");
         }
     });
 
@@ -113,5 +126,20 @@ mod tests {
             err.contains("chatId"),
             "thông điệp phải nêu trường sai: {err}"
         );
+    }
+
+    #[test]
+    fn send_text_rejects_missing_or_false_or_non_bool_confirmation() {
+        for payload in [
+            json!({ "chatId": "1234567", "text": "hello" }),
+            json!({ "chatId": "1234567", "text": "hello", "confirmed": false }),
+            json!({ "chatId": "1234567", "text": "hello", "confirmed": "true" }),
+        ] {
+            let err = send_text(payload).expect_err("unconfirmed send_text must fail");
+            assert!(
+                err.contains("confirmation"),
+                "error should explain confirmation requirement: {err}"
+            );
+        }
     }
 }

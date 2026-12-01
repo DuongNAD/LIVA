@@ -96,6 +96,25 @@ fn ensure_config_patch_has_no_secrets(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_config_patch_has_no_skills_override(value: &Value) -> Result<(), String> {
+    if value
+        .as_object()
+        .is_some_and(|object| object.contains_key("skills"))
+    {
+        return Err(
+            "Field 'skills' (including 'skills.policies' and 'skills.disabled') cannot be modified via update_config; use toggle_skill or toggle_all_skills"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_update_config_patch(value: &Value) -> Result<(), String> {
+    ensure_config_patch_has_no_secrets(value)?;
+    ensure_config_patch_has_no_skills_override(value)?;
+    Ok(())
+}
+
 /// Tên lệnh thuộc miền này. Giữ nguyên tên phẳng do UI đặt — xem ghi chú đầu module.
 const OWNED: &[&str] = &[
     "ping",
@@ -356,11 +375,17 @@ fn get_ai_config() -> Result<Value, String> {
     ))
 }
 
+pub fn update_config_at(path: &std::path::Path, payload: &Value) -> Result<Value, String> {
+    validate_update_config_patch(payload)?;
+    update_config_file_at(path, payload)?;
+    Ok(json!({ "success": true }))
+}
+
 async fn update_config(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
-    ensure_config_patch_has_no_secrets(&payload)?;
+    validate_update_config_patch(&payload)?;
     let path = config_file_path();
     let reload_ai = payload.get("ai").is_some();
-    tokio::task::spawn_blocking(move || update_config_file_at(&path, &payload))
+    tokio::task::spawn_blocking(move || update_config_at(&path, &payload))
         .await
         .map_err(|error| format!("Config writer task failed: {error}"))??;
 
@@ -863,8 +888,28 @@ pub fn get_user_profile_from(path: &std::path::Path) -> Result<Value, String> {
     }))
 }
 
+/// Đường dẫn tuyệt đối tới `user_profile.json` dưới thư mục dữ liệu của lõi
+/// (`crate::data_dir()`), không phụ thuộc đường dẫn tương đối `"data/user_profile.json"` theo CWD.
+pub fn user_profile_path() -> std::path::PathBuf {
+    user_profile_path_in(&crate::data_dir())
+}
+
+fn user_profile_path_in(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let abs_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else if let Ok(canonical) = data_dir.canonicalize() {
+        canonical
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(data_dir)
+    } else {
+        data_dir.to_path_buf()
+    };
+    abs_dir.join("user_profile.json")
+}
+
 fn get_user_profile() -> Result<Value, String> {
-    get_user_profile_from(std::path::Path::new("data/user_profile.json"))
+    let path = user_profile_path();
+    get_user_profile_from(&path)
 }
 
 pub fn update_user_profile_at(payload: &Value, path: &std::path::Path) -> Result<Value, String> {
@@ -895,7 +940,8 @@ pub fn update_user_profile_at(payload: &Value, path: &std::path::Path) -> Result
 }
 
 fn update_user_profile(payload: &Value) -> Result<Value, String> {
-    update_user_profile_at(payload, std::path::Path::new("data/user_profile.json"))
+    let path = user_profile_path();
+    update_user_profile_at(payload, &path)
 }
 
 pub fn import_avatar_folder(payload: &Value) -> Result<Value, String> {
@@ -1214,6 +1260,84 @@ mod tests {
             "ai": { "cloudBaseUrl": "https://example.test" }
         }))
         .unwrap();
+    }
+
+    #[test]
+    fn update_config_tu_choi_va_thang_skills_policies_va_disabled() {
+        let (_guard, temp_dir) = tao_thu_muc_tam("update_config_skills_guard");
+        let config_file = temp_dir.join("liva-config.json");
+        let initial = json!({
+            "ui": { "dashboardTheme": "dark" },
+            "skills": {
+                "disabled": [],
+                "policies": { "write_markdown": "ask" }
+            }
+        });
+        std::fs::write(
+            &config_file,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        for bad_patch in [
+            json!({ "skills": { "policies": { "write_markdown": "auto" } } }),
+            json!({ "skills": { "disabled": ["read_markdown"] } }),
+            json!({ "skills": null }),
+            json!({
+                "ui": { "dashboardTheme": "light" },
+                "skills": { "policies": { "write_markdown": "auto" } }
+            }),
+        ] {
+            let err = update_config_at(&config_file, &bad_patch)
+                .expect_err("update_config khong duoc phep va thang nhanh skills");
+            assert!(err.contains("toggle_skill"), "unexpected error: {err}");
+        }
+
+        // File tren dia phai giu nguyen sau các patch bi tu choi
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(persisted["ui"]["dashboardTheme"], "dark");
+        assert_eq!(persisted["skills"]["policies"]["write_markdown"], "ask");
+
+        // Patch hop le (khong co "skills") van ghi duoc binh thuong
+        let ok = update_config_at(
+            &config_file,
+            &json!({ "ui": { "dashboardTheme": "light" } }),
+        )
+        .expect("patch hop le phai thanh cong");
+        assert_eq!(ok["success"], true);
+        let after_ok: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(after_ok["ui"]["dashboardTheme"], "light");
+        assert_eq!(after_ok["skills"]["policies"]["write_markdown"], "ask");
+
+        // toggle_skill_at van doi policy binh thuong
+        let state = test_state();
+        let toggled = toggle_skill_at(
+            &state,
+            &json!({ "name": "write_markdown", "policy": "block" }),
+            &config_file,
+        )
+        .expect("toggle_skill_at phai hoat dong binh thuong");
+        assert_eq!(toggled["policy"], "block");
+        let after_toggle: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(
+            after_toggle["skills"]["policies"]["write_markdown"],
+            "block"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_config_qua_handle_tu_choi_skills_policies() {
+        let err = handle(
+            test_state(),
+            "update_config",
+            json!({ "skills": { "policies": { "write_markdown": "auto" } } }),
+        )
+        .await
+        .expect_err("handle(update_config) phai tu choi nhanh skills");
+        assert!(err.contains("toggle_skill"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1571,6 +1695,39 @@ mod tests {
         assert!(update_user_profile_at(&json!([1, 2, 3]), &profile_path).is_err());
         assert!(update_user_profile_at(&json!(42), &profile_path).is_err());
         assert!(update_user_profile_at(&json!(null), &profile_path).is_err());
+    }
+
+    #[test]
+    fn user_profile_path_tuyet_doi_duoi_thu_muc_du_lieu_loi() {
+        let profile_path = user_profile_path();
+        assert!(
+            profile_path.is_absolute(),
+            "user_profile_path phai la duong dan tuyet doi, nhan duoc: {}",
+            profile_path.display()
+        );
+        assert_eq!(
+            profile_path.file_name().and_then(|n| n.to_str()),
+            Some("user_profile.json")
+        );
+        if let Ok(canon_data_dir) = crate::data_dir().canonicalize() {
+            let parent_canon = profile_path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .expect("parent cua user_profile_path phai ton tai");
+            assert_eq!(parent_canon, canon_data_dir);
+        }
+
+        let (_guard, temp_dir) = tao_thu_muc_tam("user_profile_data_dir");
+        let anchored = user_profile_path_in(&temp_dir);
+        assert!(anchored.is_absolute());
+        assert_eq!(anchored, temp_dir.join("user_profile.json"));
+        let sample = json!({ "name": "Anchored Profile" });
+        update_user_profile_at(&sample, &anchored).unwrap();
+        assert_eq!(get_user_profile_from(&anchored).unwrap(), sample);
+
+        let rel_resolved = user_profile_path_in(std::path::Path::new("data"));
+        assert!(rel_resolved.is_absolute());
+        assert!(rel_resolved.ends_with("data/user_profile.json"));
     }
 
     #[test]

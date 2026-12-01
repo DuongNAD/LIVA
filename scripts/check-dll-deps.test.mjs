@@ -112,19 +112,43 @@ test('DLL trong danh sách (kể cả api-ms-win-) → mã 0', () => {
 test('DLL ngoài danh sách → mã 1 và in tên', () => {
   const d = thuMucTam()
   const f = path.join(d, 'a.exe')
-  fs.writeFileSync(f, dungPE(['KERNEL32.dll', 'vcruntime140.dll']))
+  fs.writeFileSync(f, dungPE(['KERNEL32.dll', 'khong_cho_phep.dll']))
   const r = chay(f)
   assert.equal(r.status, 1)
-  assert.match(r.stderr, /vcruntime140\.dll/)
+  assert.match(r.stderr, /khong_cho_phep\.dll/)
+})
+
+test('nhóm vc-runtime-dong-kem và directml.dll được cho phép; bản debug (*d.dll) vẫn bị chặn', () => {
+  const d = thuMucTam()
+  const okExe = path.join(d, 'ok.exe')
+  fs.writeFileSync(
+    okExe,
+    dungPE([
+      'KERNEL32.dll',
+      'directml.dll',
+      'MSVCP140.dll',
+      'MSVCP140_1.dll',
+      'VCRUNTIME140.dll',
+      'VCRUNTIME140_1.dll',
+    ]),
+  )
+  const rOk = chay(okExe)
+  assert.equal(rOk.status, 0, rOk.stderr)
+
+  const dbgExe = path.join(d, 'dbg.exe')
+  fs.writeFileSync(dbgExe, dungPE(['KERNEL32.dll', 'vcruntime140d.dll', 'msvcp140d.dll']))
+  const rDbg = chay(dbgExe)
+  assert.equal(rDbg.status, 1)
+  assert.match(rDbg.stderr, /vcruntime140d\.dll/i)
 })
 
 test('đệ quy vào DLL nằm cạnh binary', () => {
   const d = thuMucTam()
   const f = path.join(d, 'a.exe')
   fs.writeFileSync(f, dungPE(['kernel32.dll', 'cudart64_12.dll']))
-  fs.writeFileSync(path.join(d, 'cudart64_12.dll'), dungPE(['kernel32.dll', 'msvcp140.dll']))
+  fs.writeFileSync(path.join(d, 'cudart64_12.dll'), dungPE(['kernel32.dll', 'phu_thuoc_la.dll']))
   const kq = quetPhuThuoc(f, napDanhSach())
-  assert.deepEqual(kq.la, ['msvcp140.dll'])
+  assert.deepEqual(kq.la, ['phu_thuoc_la.dll'])
   assert.equal(chay(f).status, 1)
 })
 

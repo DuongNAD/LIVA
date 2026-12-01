@@ -1,8 +1,7 @@
 ---
 title: "Thành phần liva-ui: giao diện Vue 3"
-updated: 2026-11-30
-commit: 158545ea
-stale-ok: a5568cef
+updated: 2026-12-01
+commit: d1b69ede
 status: living
 covers:
   - liva-ui/package.json
@@ -36,12 +35,13 @@ covers:
 
 ## 2. Các trang HTML và cấu hình Vite
 
-Vite build hai lối vào, `widget` và `dashboard` (`liva-ui/vite.config.ts:33-36`). Mọi file trong `liva-ui/public/` được chép nguyên vào `dist/` mà không qua Vue.
+Vite build ba lối vào, `widget`, `dashboard` và `cup` (`liva-ui/vite.config.ts:33-37`). Mọi file trong `liva-ui/public/` được chép nguyên vào `dist/` mà không qua Vue.
 
 | Trang | Script khởi động → component gốc | Có trong bản build | Cửa sổ dùng nó |
 |---|---|---|---|
 | `liva-ui/widget.html` | `src/widget-main.ts` → `WidgetApp.vue`; nạp thêm `public/assets/live2d.min.js` (lõi Cubism 2 dạng biến toàn cục, cần cho engine Live2D) | Có | `widget` |
 | `liva-ui/dashboard.html` | `src/dashboard-main.ts` → `DashboardApp.vue`; khai báo `manifest.json` và các thẻ meta cho web app | Có | `dashboard` |
+| `liva-ui/cup.html` | `src/cup/cup-main.ts` → `CupApp.vue`; dùng lại `VRMEngine` qua import | Có | Trang web hiển thị avatar dọc `1080×2400` trên Cốc |
 | `liva-ui/index.html` | `src/main.ts` → `App.vue` | **Không** — không có trong `input` | Không cửa sổ nào; chỉ dev server phục vụ ở `/` |
 | `liva-ui/public/setup.html` | `public/setup.js`, JavaScript thuần, gọi `window.__TAURI__` (có vì `withGlobalTauri: true`, `liva-desktop/src-tauri/tauri.conf.json:13`) | Chép nguyên | `setup` — xem [liva-desktop](./07-liva-desktop-src-tauri.md) |
 | `liva-ui/public/wake-word-test.html` | `public/wake-word-test.js`, JavaScript thuần | Chép nguyên | Không cửa sổ nào; nội dung được kiểm bởi `scripts/wake-enrollment.test.mjs` và `scripts/wake-ux-copy.test.mjs` |

@@ -402,6 +402,21 @@ const speaker = useSpeakerPlayback({
       voice.setPassive();
     }
   },
+  onChunkEnded: ({ turnEpoch, seqId }) => {
+    if (!platform?.invokeBackend) return;
+    void platform
+      .invokeBackend('native_ipc_call', {
+        command: 'voice:ack_playing',
+        payload: { turn_epoch: turnEpoch, seq_id: seqId },
+      })
+      .catch((err: unknown) => {
+        logger.warn(
+          '[Widget]',
+          'Failed to send voice:ack_playing:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+  },
 });
 
 const avatarRimState = computed(() =>
@@ -797,9 +812,9 @@ const {
     });
     void cleanup;
   },
-  onSpeakerBinary: (payload, turnEpoch) => {
+  onSpeakerBinary: (payload, turnEpoch, seqId) => {
     if (speakerEpochGate.accepts(turnEpoch)) {
-      speaker.enqueueSpeakerPayload(payload);
+      speaker.enqueueSpeakerPayload(payload, seqId !== undefined ? { seqId } : undefined);
     }
   },
   onVisemeBinary: (payload) => {

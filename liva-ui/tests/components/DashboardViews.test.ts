@@ -593,12 +593,19 @@ describe("Dashboard Views", () => {
   });
 
   it("should mount and exercise TitleBar.vue", async () => {
+    localStorage.removeItem("dashboard_theme");
     const wrapper = mount(TitleBar);
     expect(wrapper.exists()).toBe(true);
     const btns = wrapper.findAll(".titlebar-btn");
     for (const btn of btns) {
       await btn.trigger("click");
+      await flushPromises();
     }
+    await flushPromises();
+    expect(mockMinimize).toHaveBeenCalledTimes(1);
+    expect(mockMaximize).toHaveBeenCalledTimes(1);
+    expect(mockHide).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
   });
 
   it("should mount and exercise VoiceManagementView.vue", async () => {

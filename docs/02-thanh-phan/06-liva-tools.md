@@ -96,7 +96,7 @@ Không kiểm CUDA/VRAM. Cờ `--check-models` được khai báo nhưng không 
 
 ## 4. Quan hệ với `liva-native-core/src/bin/`
 
-Thư mục `liva-native-core/src/bin/` vẫn còn 28 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_benchmark.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo năm `[[bin]]` — `liva-native-core`, `ttft_bench`, `kv_snapshot_probe` (thêm ở N27a, `5a02bc40`: công cụ đo chụp KV so với warm-up lại persona), `kv_side_call_probe` (thêm ở N27g, `195fb46c`: đo lượt chat sau lời gọi phụ) và `wer_bench` (`liva-native-core/Cargo.toml:127-145`) — 24 file còn lại **không được build** (28 file trong thư mục, trừ bốn file có khai báo). **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
+Thư mục `liva-native-core/src/bin/` vẫn còn 29 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_benchmark.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo sáu `[[bin]]` — `liva-native-core`, `ttft_bench`, `kv_snapshot_probe` (thêm ở N27a, `5a02bc40`: công cụ đo chụp KV so với warm-up lại persona), `kv_side_call_probe` (thêm ở N27g, `195fb46c`: đo lượt chat sau lời gọi phụ), `wer_bench` và `token_count` (thêm ở N32, `4d8324cc`: công cụ đo token/từ trên từ vựng GGUF) (`liva-native-core/Cargo.toml:126-148`) — 24 file còn lại **không được build** (29 file trong thư mục, trừ năm file có khai báo). **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
 
 ## 5. Hạn chế đã biết
 

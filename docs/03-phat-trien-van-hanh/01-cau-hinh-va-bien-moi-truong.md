@@ -78,7 +78,8 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_OPENAI_PORT` | (không đặt) → tắt | **[MỘT PHẦN]** Bật bề mặt HTTP tương thích OpenAI; không xác thực | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_OPENAI_PORT` | (không đặt) → tắt | **[MỘT PHẦN]** Bật bề mặt HTTP tương thích OpenAI; bắt buộc kèm `LIVA_OPENAI_TOKEN`, từ chối `Origin`, kiểm `Host` loopback khi bind loopback, đòi `Content-Type: application/json` và giới hạn thân request (kể cả chunked) ở `4 MiB` | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_OPENAI_TOKEN` | (không đặt; bắt buộc khi bật `LIVA_OPENAI_PORT`, tối thiểu `32` ký tự) | Bearer token xác thực `Authorization: Bearer …` (so sánh thời gian hằng) cho bề mặt HTTP OpenAI; thiếu biến hoặc ngắn hơn `MIN_TOKEN_LEN` (`32` ký tự) thì API không khởi động và ghi một dòng `WARN` (không in token) | `liva-native-core/src/openai_api.rs#OPENAI_TOKEN_ENV`, `liva-native-core/src/openai_api.rs#MIN_TOKEN_LEN` |
 | `LIVA_SERVER_HOST` | `127.0.0.1` | Địa chỉ bind của bề mặt trên | `liva-native-core/src/openai_api.rs#configured_addr` |
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
@@ -240,7 +241,7 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 
 ## 4. Biến không có tác dụng lúc chạy
 
-**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-145`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
+**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:126-148`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
 
 `LIVA_LLM_MODEL_DIR` (`router_stress.rs`), `LIVA_QWENVL_DIR`, `LIVA_QWENVL_LM`, `LIVA_QWENVL_MMPROJ`, `LIVA_QWENVL_NCTX`, `LIVA_QWENVL_NGL`, `LIVA_QWENVL_SKIP_VISION` (`qwen3vl_probe.rs`), `LIVA_GEMMA4_LM`, `LIVA_GEMMA4_MMPROJ`, `LIVA_GEMMA4_NCTX`, `LIVA_GEMMA4_NGL`, `LIVA_GEMMA4_SKIP_VISION` (`gemma4_probe.rs`), `LIVA_ROUTER_LM`, `LIVA_EXPERT_LM`, `LIVA_MMPROJ`, `LIVA_PROBE_NCTX`, `LIVA_PROBE_NGL`, `LIVA_PROBE_SKIP_VISION` (`router_gate_probe.rs`), `LIVA_CMP_A`, `LIVA_CMP_B`, `LIVA_CMP_NCTX`, `LIVA_CMP_NGL` (`model_compare.rs`), `LIVA_EVAL_API_BASE`, `LIVA_EVAL_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `DEEPSEEK_API_KEY` (`liva_eval.rs`). Các file trên nằm trong `liva-native-core/src/bin/`.
 

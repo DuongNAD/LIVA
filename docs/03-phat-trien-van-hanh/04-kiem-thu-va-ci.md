@@ -1,14 +1,14 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-11-30
-commit: cf9c5299
-stale-ok: 195fb46c
+updated: 2026-12-01
+commit: 3a259dd9
 status: living
 covers:
   - .github/workflows/test.yml
   - .github/workflows/release.yml
   - scripts/check-dll-deps.mjs
   - scripts/dll-allowlist.json
+  - scripts/stage-vc-runtime.mjs
   - liva-native-core/tests/harness.rs
   - liva-native-core/Cargo.toml
   - crates/liva-cua/Cargo.toml
@@ -29,7 +29,7 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:143-145`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:150-152`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
@@ -100,14 +100,15 @@ Phạm vi mà CI **không** phủ:
 
 Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng tuần lúc 03:00 UTC thứ Hai (`.github/workflows/release.yml:3-9`). Một job trên `windows-latest`:
 
-1. `npm run check:installer` và `npm run test:installer`.
+1. `npm run check:installer` và `npm run test:installer` (chạy `scripts/check-installer-config.test.mjs`, `scripts/stage-vc-runtime.test.mjs` và `scripts/check-dll-deps.test.mjs`).
 2. `cargo build --release -j 2` trong `liva-native-core` (bản CPU, không bật `cuda`).
 3. `node scripts/e2e-gateway-ci.mjs --release` trên binary release.
-4. `npx tauri build` trong `liva-desktop`.
-5. Từ R6-1 (`fac346da`): `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe` và `target/release/liva-desktop.exe` (cả DLL nằm cạnh chúng) rồi so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Danh sách cố ý không có `vcruntime140.dll`, `msvcp140.dll` và `webview2loader.dll` (máy sạch không có sẵn, bộ cài không đóng kèm). **Chưa có bằng chứng:** bước này chưa chạy trên CI Windows, danh sách DLL hệ thống dựng từ tên phổ biến và chưa đối chiếu với binary thật, nên lần chạy đầu có thể đỏ vì thiếu DLL hệ thống hoặc vì binary thật import VC++ runtime (khi đó phải bật `crt-static` hoặc cho bộ cài đóng kèm redist, người điều phối quyết). Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`. Test của script: `node --test scripts/check-dll-deps.test.mjs`.
-6. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
+4. **Đóng gói runtime VC++ app-local (`QD-VCRT`, phương án A):** `node scripts/stage-vc-runtime.mjs` (`scripts/stage-vc-runtime.mjs#timThuMucRedist`, `scripts/stage-vc-runtime.mjs#danDung`) dò thư mục redist chính thức mới nhất của Visual Studio / VS Build Tools (`VCToolsRedistDir` → `vswhere.exe` → đường dẫn mặc định, bỏ qua `debug_nonredist` và `onecore`) và chép 4 DLL retail x64 (`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) vào `liva-desktop/src-tauri/vc-runtime/`, rồi kiểm lại bằng `--verify-staged`. Trong `liva-desktop/src-tauri/tauri.conf.json`, `"vc-runtime": "./"` đặt 4 DLL cạnh `liva-desktop.exe`; `liva-desktop/src-tauri/build.rs#main` tạo sẵn thư mục rỗng và `.gitignore` loại trừ nó để `cargo check --workspace` trên hệ điều hành khác không lỗi và không commit nhầm DLL của Microsoft.
+5. `npx tauri build` trong `liva-desktop`.
+6. Từ R6-1 (`fac346da`) và C2 (`60c2fbcb`): kiểm tra `target/release/nsis/x64/installer.nsi` đã đóng đúng 4 DLL VC++ vào thư mục gốc `$INSTDIR` (`File /a "/oname=<dll>"`, không phụ thuộc `target/release/$dll` do lỗi `OUT_DIR` 4 tầng của `tauri-build` 2.6.3 trên Cargo 1.100), rồi `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe`, `target/release/liva-desktop.exe` và chính 4 DLL trong `liva-desktop/src-tauri/vc-runtime/` (quét đệ quy cả DLL nằm cạnh chúng) và so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Nhóm `vc-runtime-dong-kem` cho phép đúng 4 DLL retail bộ cài đóng kèm (bản debug `*d.dll` và `webview2loader.dll` vẫn bị chặn); `directml.dll` nằm trong nhóm `windows-he-thong` vì `ort-sys` / ONNX Runtime `ms@1.23.2` chỉ kéo tĩnh ký hiệu `DMLCreateDevice1` (LIVA chạy CPU EP), đã có sẵn trong `System32\DirectML.dll` từ DirectML 1.1.0 trên Windows 10 bản 2004 (Build 19041) trở lên. Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`.
+7. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
-Nguồn: `.github/workflows/release.yml:38-120`.
+Nguồn: `.github/workflows/release.yml:38-145`.
 
 ## 5. Hiện trạng đo được
 

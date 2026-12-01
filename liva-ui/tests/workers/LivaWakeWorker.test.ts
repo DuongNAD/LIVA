@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { vi, describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 
 /**
  * Worker này KHÔNG còn nhận dạng wake word — nó cắt câu để core xác minh.
@@ -26,11 +26,13 @@ describe('LivaWakeWorker', () => {
   let originalSelf: any;
   let postMessageMock: any;
   let closeMock: any;
+  let workerScope: any;
+  let onmessage: any;
 
-  const feed = async (onmessage: any, frames: Float32Array[]) => {
+  const feed = async (handler: any, frames: Float32Array[]) => {
     for (const frame of frames) {
       // Sao chép: worker nhận quyền sở hữu buffer trong môi trường thật.
-      await onmessage({ data: { type: 'audio', data: { audio: new Float32Array(frame).buffer } } });
+      await handler({ data: { type: 'audio', data: { audio: new Float32Array(frame).buffer } } });
     }
   };
 
@@ -39,29 +41,46 @@ describe('LivaWakeWorker', () => {
       .map((call: any[]) => call[0])
       .filter((msg: any) => msg?.type === 'candidate');
 
-  beforeEach(() => {
-    vi.resetModules();
+  beforeAll(async () => {
+    const savedSelf = globalThis.self;
+    globalThis.self = {
+      postMessage: vi.fn(),
+      close: vi.fn(),
+    } as any;
+    try {
+      await import('../../src/workers/LivaWakeWorker');
+    } finally {
+      globalThis.self = savedSelf;
+    }
+  });
+
+  beforeEach(async () => {
     originalSelf = globalThis.self;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+    vi.resetModules();
 
     postMessageMock = vi.fn();
     closeMock = vi.fn();
 
-    globalThis.self = {
+    workerScope = {
       postMessage: postMessageMock,
       close: closeMock,
-    } as any;
+    };
+    globalThis.self = workerScope as any;
+
+    await import('../../src/workers/LivaWakeWorker');
+    onmessage = workerScope.onmessage;
   });
 
   afterEach(() => {
     globalThis.self = originalSelf;
+    vi.useRealTimers();
   });
 
   it('báo loaded rồi ready sau init', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-
     expect(postMessageMock).toHaveBeenCalledWith({ type: 'loaded' });
 
-    const onmessage = (globalThis.self as any).onmessage;
     expect(onmessage).toBeDefined();
 
     await onmessage({ data: { type: 'init', data: { config: { speechFloor: 0.02 } } } });
@@ -72,8 +91,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('im lặng thuần thì không bao giờ phát cụm ứng viên', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     await feed(onmessage, Array.from({ length: 60 }, silentFrame));
@@ -82,8 +99,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('cụm nói ~640 ms rồi im thì phát ra đúng một ứng viên', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     await feed(onmessage, [
@@ -101,8 +116,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('tiếng động chớp nhoáng dưới minUtteranceMs bị loại', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     await feed(onmessage, [
@@ -114,8 +127,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('đoạn giọng quá ngắn 320 ms không được gửi sang STT', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     await feed(onmessage, [
@@ -127,8 +138,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('cắt phần mở đầu khi người dùng nói một mạch quá dài', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     // maxUtteranceMs nhỏ để test nhanh. Phải hạ minProbeMs theo, nếu không sàn
     // độ dài tối thiểu sẽ nới ngược lại đúng phần vừa cắt.
     await onmessage({
@@ -153,8 +162,6 @@ describe('LivaWakeWorker', () => {
    * ~0,7 s nên nếu không nới ngược thì cả hai tầng đều im lặng.
    */
   it('nới ngược vào vòng đệm cho đủ minProbeMs', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     await feed(onmessage, [
@@ -170,8 +177,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('cooldown chặn cụm thứ hai đến quá sớm', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     const utterance = [
@@ -185,8 +190,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('core từ chối probe thì mở cổng ngay cho câu Hey Liva kế tiếp', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
 
     const utterance = [
@@ -206,8 +209,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('xử lý pause, resume, reset, setThreshold, terminate', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
 
     await onmessage({ data: { type: 'pause' } });
     expect(postMessageMock).toHaveBeenCalledWith({ type: 'paused' });
@@ -227,8 +228,6 @@ describe('LivaWakeWorker', () => {
   });
 
   it('pause thì không cắt câu nữa', async () => {
-    await import('../../src/workers/LivaWakeWorker');
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({ data: { type: 'init' } });
     await onmessage({ data: { type: 'pause' } });
 

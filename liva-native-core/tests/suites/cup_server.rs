@@ -19,7 +19,8 @@ use liva_body_sim::SimClient;
 use liva_native_core::authorization::authorize_command;
 use liva_native_core::crypto::EncryptionEngine;
 use liva_native_core::cup::{
-    CupConfig, CupServer, CupStatus, configured_bind_addr_from, with_scoped_handle,
+    CupConfig, CupServer, CupStatus, configured_bind_addr_from, serve_global_with_config,
+    with_scoped_handle, with_scoped_startup_failure,
 };
 use liva_native_core::{AppState, CommandPrincipal, db, handle_command_as, stt, tts};
 use serde_json::json;
@@ -983,4 +984,514 @@ async fn cup_enforces_single_active_connection_and_same_device_supersede() {
     ));
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_unpair_terminates_stalled_non_reading_session_and_frees_slot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let server = CupServer::start(test_cup_config(&dir), state.crypto.clone())
+        .await
+        .expect("start CupServer");
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    // Ghép đôi 2 thiết bị: cup-stalled và cup-second.
+    let stalled_id = SelfSignedIdentity::generate("cup-stalled", IdentityRole::Client).unwrap();
+    let t1 = handle.pair_start(None).unwrap();
+    let creds1 = SimClient::pair_tls(
+        addr,
+        &stalled_id,
+        Some(fp_server),
+        "cup-stalled",
+        "Stalled Cup",
+        &t1.code,
+    )
+    .await
+    .unwrap();
+
+    let second_id = SelfSignedIdentity::generate("cup-second", IdentityRole::Client).unwrap();
+    let t2 = handle.pair_start(None).unwrap();
+    let creds2 = SimClient::pair_tls(
+        addr,
+        &second_id,
+        Some(fp_server),
+        "cup-second",
+        "Second Cup",
+        &t2.code,
+    )
+    .await
+    .unwrap();
+
+    // cup-stalled bắt tay TLS + gửi HELLO nhưng tuyệt đối không đọc socket,
+    // đồng thời dội PING liên tục để làm đầy bộ đệm ghi PONG phía server (B2).
+    let client_cfg = build_client_config(&stalled_id, ServerCertPolicy::Pinned(fp_server)).unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = TlsConnector::from(client_cfg)
+        .connect(body_link_server_name(), tcp)
+        .await
+        .unwrap();
+    let (_stalled_reader, mut stalled_writer) = tokio::io::split(tls);
+    let hello_raw = encode_envelope(
+        1,
+        &BodyLinkMessage::Hello(liva_body_link::Hello {
+            protocol_major: liva_body_link::PROTOCOL_VERSION_MAJOR,
+            protocol_minor: liva_body_link::PROTOCOL_VERSION_MINOR,
+            device_id: creds1.device_id.clone(),
+            device_name: "Stalled Cup".to_string(),
+            auth_token: creds1.device_token.clone(),
+            capabilities: Vec::new(),
+        }),
+    )
+    .unwrap();
+    stalled_writer.write_all(&hello_raw).await.unwrap();
+    stalled_writer.flush().await.unwrap();
+
+    // Đợi tới khi phiên xuất hiện trong active_session.
+    let started = std::time::Instant::now();
+    while !handle.status().connected {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cup-stalled phải vào active_session"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let ping_flood = tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(4096 * 48);
+        for seq in 2..=4097u32 {
+            let pkt = encode_envelope(
+                seq,
+                &BodyLinkMessage::Ping(HeartbeatPacket {
+                    nonce: u64::from(seq),
+                    timestamp_ms: 1000,
+                }),
+            )
+            .unwrap();
+            batch.extend_from_slice(&pkt);
+        }
+        // Dội liên tục không sleep để lấp đầy TCP send/recv buffer (trên macOS loopback ~1-2 MiB).
+        for _ in 0..200 {
+            match tokio::time::timeout(Duration::from_millis(50), stalled_writer.write_all(&batch))
+                .await
+            {
+                Ok(Ok(())) => {
+                    let _ = stalled_writer.flush().await;
+                    tokio::task::yield_now().await;
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        // Giữ nửa đọc & ghi sống để mô phỏng client kẹt hoàn toàn không đọc socket.
+        std::future::pending::<()>().await;
+    });
+
+    // Đợi tới khi phía server thực sự đầy bộ đệm và bị kẹt trong write_message(Pong).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let outcome = handle
+        .unpair(Some(&creds1.device_id))
+        .expect("unpair phải thành công");
+    assert!(outcome.disconnected_active);
+
+    // Sau unpair, trong thời hạn ngắn active_session phải trống và cup-second kết nối được.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while handle.status().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !handle.status().connected,
+        "sau unpair, phiên bị kẹt không được giữ connected=true mãi"
+    );
+
+    let mut c2 = SimClient::connect_tls_pinned(addr, &second_id, fp_server)
+        .await
+        .unwrap();
+    c2.handshake(&creds2.device_id, &creds2.device_token)
+        .await
+        .expect("cup-second phải kết nối được thay vì ErrDeviceBusy");
+
+    ping_flood.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_idle_session_times_out_and_clears_active_slot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let mut cfg = test_cup_config(&dir);
+    cfg.heartbeat_interval_ms = 80; // effective_idle_timeout() = 240 ms (N3)
+    assert_eq!(cfg.effective_idle_timeout(), Duration::from_millis(240));
+
+    let server = CupServer::start(cfg, state.crypto.clone()).await.unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let cup_id = SelfSignedIdentity::generate("cup-idle", IdentityRole::Client).unwrap();
+    let ticket = handle.pair_start(None).unwrap();
+    let creds = SimClient::pair_tls(
+        addr,
+        &cup_id,
+        Some(fp_server),
+        "cup-idle",
+        "Idle Cup",
+        &ticket.code,
+    )
+    .await
+    .unwrap();
+
+    let mut client = SimClient::connect_tls_pinned(addr, &cup_id, fp_server)
+        .await
+        .unwrap();
+    client
+        .handshake(&creds.device_id, &creds.device_token)
+        .await
+        .unwrap();
+    let _initial_state = client.recv_timeout(Duration::from_secs(2)).await.unwrap();
+    assert!(handle.status().connected);
+
+    // Client im lặng vượt quá 3 × heartbeat_interval_ms (240 ms) -> server phải đóng bằng ErrHeartbeatTimeout.
+    let err_env = client
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .expect("phải nhận ErrHeartbeatTimeout khi phiên rảnh quá hạn");
+    assert!(matches!(
+        err_env.message,
+        BodyLinkMessage::Error(e) if e.code == ErrorCode::ErrHeartbeatTimeout && e.fatal
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while handle.status().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !handle.status().connected,
+        "sau idle timeout active_session phải trống"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_unpair_disconnects_active_session_even_when_store_save_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let cfg = test_cup_config(&dir);
+    let trust_path = cfg.trust_store_path.clone();
+
+    let server = CupServer::start(cfg, state.crypto.clone()).await.unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let cup_id = SelfSignedIdentity::generate("cup-n4", IdentityRole::Client).unwrap();
+    let ticket = handle.pair_start(None).unwrap();
+    let creds = SimClient::pair_tls(
+        addr,
+        &cup_id,
+        Some(fp_server),
+        "cup-n4",
+        "N4 Cup",
+        &ticket.code,
+    )
+    .await
+    .unwrap();
+
+    let mut client = SimClient::connect_tls_pinned(addr, &cup_id, fp_server)
+        .await
+        .unwrap();
+    client
+        .handshake(&creds.device_id, &creds.device_token)
+        .await
+        .unwrap();
+    let _ = client.recv_timeout(Duration::from_secs(2)).await.unwrap();
+    assert!(handle.status().connected);
+
+    // Gây lỗi store.save() xác định trên mọi OS: thay thế file cup_trust.enc bằng thư mục.
+    std::fs::remove_file(&trust_path).unwrap();
+    std::fs::create_dir_all(&trust_path).unwrap();
+
+    let err = handle
+        .unpair(Some(&creds.device_id))
+        .expect_err("store.save thất bại phải trả Err");
+    assert!(!err.is_empty());
+
+    // N4: phiên đang chạy VẪN phải bị ngắt ngay bất chấp save() lỗi.
+    let err_env = client.recv_timeout(Duration::from_secs(2)).await.unwrap();
+    assert!(matches!(
+        err_env.message,
+        BodyLinkMessage::Error(e) if e.code == ErrorCode::ErrUnauthorized && e.fatal
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while handle.status().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!handle.status().connected);
+
+    let mut client_re = SimClient::connect_tls_pinned(addr, &cup_id, fp_server)
+        .await
+        .unwrap();
+    let err_re = client_re
+        .handshake(&creds.device_id, &creds.device_token)
+        .await
+        .expect_err("thiết bị đã xoá trong RAM không được phép nối lại");
+    assert!(err_re.contains("ErrUnauthorized"), "{err_re}");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_unpair_requires_explicit_device_id_or_all_true() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let server = CupServer::start(test_cup_config(&dir), state.crypto.clone())
+        .await
+        .unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let id1 = SelfSignedIdentity::generate("cup-n7-1", IdentityRole::Client).unwrap();
+    let t1 = handle.pair_start(None).unwrap();
+    let _c1 = SimClient::pair_tls(addr, &id1, Some(fp_server), "cup-n7-1", "N7 One", &t1.code)
+        .await
+        .unwrap();
+
+    let id2 = SelfSignedIdentity::generate("cup-n7-2", IdentityRole::Client).unwrap();
+    let t2 = handle.pair_start(None).unwrap();
+    let creds2 = SimClient::pair_tls(addr, &id2, Some(fp_server), "cup-n7-2", "N7 Two", &t2.code)
+        .await
+        .unwrap();
+
+    let mut active_c2 = SimClient::connect_tls_pinned(addr, &id2, fp_server)
+        .await
+        .unwrap();
+    active_c2
+        .handshake(&creds2.device_id, &creds2.device_token)
+        .await
+        .unwrap();
+    let _ = active_c2
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    with_scoped_handle(Some(handle.clone()), async {
+        // Thiếu deviceId, sai chính tả khoá, deviceId rỗng, all: false, hoặc cả 2 cùng lúc -> từ chối, giữ nguyên 2 thiết bị.
+        for bad_payload in [
+            json!({}),
+            json!({ "device_Id": "cup-n7-1" }),
+            json!({ "deviceId": "   " }),
+            json!({ "all": false }),
+            json!({ "all": "yes" }),
+            json!({ "deviceId": "cup-n7-1", "all": true }),
+        ] {
+            let err = handle_command_as(
+                CommandPrincipal::TauriDashboard,
+                state.clone(),
+                "cup:unpair",
+                bad_payload.clone(),
+                None,
+                None,
+            )
+            .await
+            .expect_err(&format!("payload {bad_payload} phải bị từ chối"));
+            assert!(!err.is_empty());
+        }
+        assert_eq!(handle.status().paired_devices.len(), 2);
+        assert!(handle.status().connected);
+
+        // Chỉ all: true mới gỡ toàn bộ thiết bị và ngắt phiên đang chạy.
+        let ok = handle_command_as(
+            CommandPrincipal::TauriDashboard,
+            state.clone(),
+            "cup:unpair",
+            json!({ "all": true }),
+            None,
+            None,
+        )
+        .await
+        .expect("cup:unpair all:true phải thành công");
+        assert_eq!(ok["unpaired"], true);
+        assert_eq!(ok["disconnectedActive"], true);
+        assert_eq!(handle.status().paired_devices.len(), 0);
+    })
+    .await;
+
+    let err_env = active_c2
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        err_env.message,
+        BodyLinkMessage::Error(e) if e.code == ErrorCode::ErrUnauthorized
+    ));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_pair_start_rejects_unspecified_bind_host_without_opening_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let mut cfg = test_cup_config(&dir);
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+    let server = CupServer::start(cfg, state.crypto.clone()).await.unwrap();
+    let handle = server.handle();
+
+    // Không có host_override / LIVA_CUP_ADVERTISE_HOST khi bind 0.0.0.0 -> từ chối và KHÔNG mở cửa sổ.
+    let err = handle
+        .pair_start(None)
+        .expect_err("pair_start trên 0.0.0.0 không có host phải từ chối");
+    assert!(err.contains("0.0.0.0"), "{err}");
+    assert!(!handle.status().pairing_open);
+
+    // Host chứa ký tự URI hay cổng phải bị từ chối trước khi mở cửa sổ.
+    assert!(handle.pair_start(Some("192.168.1.1&fp=abc")).is_err());
+    assert!(!handle.status().pairing_open);
+
+    // Khi có host cụ thể hợp lệ thì mở được và QR chứa đúng host đó.
+    let ok = handle.pair_start(Some("192.168.1.50")).unwrap();
+    assert!(ok.qr_uri.contains("host=192.168.1.50&"));
+    assert!(handle.status().pairing_open);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_rejects_tls13_client_without_body_link_alpn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let server = CupServer::start(test_cup_config(&dir), state.crypto.clone())
+        .await
+        .unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let cup_id = SelfSignedIdentity::generate("cup-no-alpn", IdentityRole::Client).unwrap();
+    let ticket = handle.pair_start(None).unwrap();
+
+    // Dựng client TLS 1.3 hợp lệ (có chứng chỉ + pin đúng fp_server) nhưng xoá ALPN.
+    let mut no_alpn_cfg =
+        (*build_client_config(&cup_id, ServerCertPolicy::Pinned(fp_server)).unwrap()).clone();
+    no_alpn_cfg.alpn_protocols.clear();
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = TlsConnector::from(Arc::new(no_alpn_cfg))
+        .connect(body_link_server_name(), tcp)
+        .await
+        .expect("bắt tay TLS vẫn hoàn tất để server kiểm ALPN");
+
+    let pair_start_raw = encode_envelope(
+        1,
+        &BodyLinkMessage::PairStart(liva_body_link::PairStart {
+            protocol_major: liva_body_link::PROTOCOL_VERSION_MAJOR,
+            device_id: "cup-no-alpn".to_string(),
+            device_name: "No ALPN".to_string(),
+            spake_msg_a: "00".repeat(33),
+        }),
+    )
+    .unwrap();
+    let _ = tls.write_all(&pair_start_raw).await;
+    let _ = tls.flush().await;
+
+    let mut buf = [0u8; 64];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+        .await
+        .expect("server phải đóng kết nối thiếu ALPN ngay");
+    match read_res {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("client thiếu ALPN không được nhận dữ liệu ({n} byte)"),
+    }
+    // Cửa sổ ghép đôi không bị tiêu hao lượt thử bởi kết nối sai ALPN.
+    assert!(
+        handle.status().pairing_open,
+        "cửa sổ ghép đôi vẫn phải còn mở ({} thiết bị)",
+        ticket.expires_in_secs
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_startup_failure_reports_enabled_not_running_with_error() {
+    let state = test_state();
+    // Chiếm trước một cổng loopback để buộc CupServer::start thất bại khi bind.
+    let occupied = tokio::net::TcpListener::bind(loopback_ephemeral())
+        .await
+        .unwrap();
+    let busy_addr = occupied.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cup_config(&dir);
+    cfg.bind_addr = busy_addr;
+
+    let err = CupServer::start(cfg, state.crypto.clone())
+        .await
+        .err()
+        .expect("bind vào cổng đang bận phải thất bại");
+
+    with_scoped_startup_failure(busy_addr, err.clone(), async {
+        let val = handle_command_as(
+            CommandPrincipal::TauriDashboard,
+            state.clone(),
+            "cup:status",
+            json!({}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let st: CupStatus = serde_json::from_value(val).unwrap();
+        assert!(
+            st.enabled,
+            "N14: enabled phải là true khi bật nhưng lỗi khởi động"
+        );
+        assert!(!st.running, "N14: running phải là false khi khởi động lỗi");
+        assert_eq!(
+            st.bind_addr.as_deref(),
+            Some(busy_addr.to_string()).as_deref()
+        );
+        assert_eq!(st.startup_error.as_deref(), Some(err.as_str()));
+
+        let pair_err = handle_command_as(
+            CommandPrincipal::TauriDashboard,
+            state.clone(),
+            "cup:pair_start",
+            json!({}),
+            None,
+            None,
+        )
+        .await
+        .expect_err("cup:pair_start khi khởi động lỗi phải trả thông báo lỗi khởi động");
+        assert!(pair_err.contains("thất bại"), "{pair_err}");
+    })
+    .await;
+
+    // Kiểm tra thêm đường serve_global_with_config ghi và dọn GLOBAL_CUP khi task bị huỷ (cô lập tempdir).
+    let mut cfg_global = test_cup_config(&dir);
+    cfg_global.bind_addr = busy_addr;
+    let task = tokio::spawn(serve_global_with_config(cfg_global, state.crypto.clone()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if liva_native_core::cup::active_status()
+            .startup_error
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let st_global = liva_native_core::cup::active_status();
+    assert!(st_global.enabled && !st_global.running);
+    assert!(st_global.startup_error.is_some());
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        liva_native_core::cup::active_status(),
+        CupStatus::disabled()
+    );
 }

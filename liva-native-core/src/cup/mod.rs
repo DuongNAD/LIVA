@@ -37,27 +37,51 @@ pub const CUP_BIND_ENV: &str = "LIVA_CUP_BIND";
 /// Biến môi trường tuỳ chọn chỉ định host quảng bá trong URI QR (`liva-pair://v1?host=...`).
 pub const CUP_ADVERTISE_HOST_ENV: &str = "LIVA_CUP_ADVERTISE_HOST";
 
-static GLOBAL_CUP: OnceLock<RwLock<Option<CupHandle>>> = OnceLock::new();
+static GLOBAL_CUP: OnceLock<RwLock<CupRuntimeSlot>> = OnceLock::new();
 
 tokio::task_local! {
-    static SCOPED_CUP_HANDLE: Option<CupHandle>;
+    static SCOPED_CUP_SLOT: CupRuntimeSlot;
 }
 
-fn global_slot() -> &'static RwLock<Option<CupHandle>> {
-    GLOBAL_CUP.get_or_init(|| RwLock::new(None))
+/// Trạng thái khe chạy Body Link trong tiến trình hiện tại.
+#[derive(Clone, Default)]
+enum CupRuntimeSlot {
+    #[default]
+    Disabled,
+    Running(CupHandle),
+    Failed {
+        bind_addr: SocketAddr,
+        error: String,
+    },
+}
+
+fn global_slot() -> &'static RwLock<CupRuntimeSlot> {
+    GLOBAL_CUP.get_or_init(|| RwLock::new(CupRuntimeSlot::Disabled))
+}
+
+fn write_global_slot(slot: CupRuntimeSlot) {
+    let mut guard = global_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = slot;
 }
 
 /// Cài hoặc thay thế handle toàn cục (dùng bởi `boot.rs` khi dịch vụ nền khởi động).
 pub fn install_global_handle(handle: Option<CupHandle>) {
-    let mut guard = global_slot()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = handle;
+    write_global_slot(match handle {
+        Some(h) => CupRuntimeSlot::Running(h),
+        None => CupRuntimeSlot::Disabled,
+    });
 }
 
-/// Đưa handle toàn cục về `None` (dùng khi dừng dịch vụ hoặc dọn dẹp test).
+/// Ghi nhận lỗi khởi động Body Link ở mức toàn cục để `cup:status` phản ánh đúng (`N14`).
+pub fn install_global_startup_error(bind_addr: SocketAddr, error: String) {
+    write_global_slot(CupRuntimeSlot::Failed { bind_addr, error });
+}
+
+/// Đưa slot toàn cục về `Disabled` (dùng khi dừng dịch vụ hoặc dọn dẹp test).
 pub fn reset_global_handle() {
-    install_global_handle(None);
+    write_global_slot(CupRuntimeSlot::Disabled);
 }
 
 /// Chạy future với một handle cô lập theo Tokio task (ưu tiên cao hơn `GLOBAL_CUP` để
@@ -66,18 +90,61 @@ pub async fn with_scoped_handle<F, T>(handle: Option<CupHandle>, fut: F) -> T
 where
     F: Future<Output = T>,
 {
-    SCOPED_CUP_HANDLE.scope(handle, fut).await
+    let slot = match handle {
+        Some(h) => CupRuntimeSlot::Running(h),
+        None => CupRuntimeSlot::Disabled,
+    };
+    SCOPED_CUP_SLOT.scope(slot, fut).await
 }
 
-/// Trả về handle Body Link đang hoạt động (ưu tiên scope của task hiện tại rồi mới tới toàn cục).
-pub fn active_handle() -> Option<CupHandle> {
-    if let Ok(scoped) = SCOPED_CUP_HANDLE.try_with(Clone::clone) {
+/// Chạy future với trạng thái lỗi khởi động Body Link cô lập theo Tokio task (dành cho test `N14`).
+pub async fn with_scoped_startup_failure<F, T>(bind_addr: SocketAddr, error: String, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    SCOPED_CUP_SLOT
+        .scope(CupRuntimeSlot::Failed { bind_addr, error }, fut)
+        .await
+}
+
+fn current_slot() -> CupRuntimeSlot {
+    if let Ok(scoped) = SCOPED_CUP_SLOT.try_with(Clone::clone) {
         return scoped;
     }
     global_slot()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// Trả về handle Body Link đang hoạt động (ưu tiên scope của task hiện tại rồi mới tới toàn cục).
+pub fn active_handle() -> Option<CupHandle> {
+    match current_slot() {
+        CupRuntimeSlot::Running(h) => Some(h),
+        CupRuntimeSlot::Disabled | CupRuntimeSlot::Failed { .. } => None,
+    }
+}
+
+/// Trả về handle hoặc thông báo lỗi cụ thể nếu khởi động Body Link thất bại (`N14`).
+pub fn active_handle_or_err() -> Result<CupHandle, String> {
+    match current_slot() {
+        CupRuntimeSlot::Running(h) => Ok(h),
+        CupRuntimeSlot::Failed { bind_addr, error } => Err(format!(
+            "Body Link server đã bật nhưng khởi động tại {bind_addr} thất bại: {error}"
+        )),
+        CupRuntimeSlot::Disabled => {
+            Err("Body Link server chưa bật (đặt LIVA_CUP_ENABLE=1 để bật)".to_string())
+        }
+    }
+}
+
+/// Trả về trạng thái đầy đủ của Body Link (gồm cả trường hợp bật nhưng khởi động lỗi `N14`).
+pub fn active_status() -> CupStatus {
+    match current_slot() {
+        CupRuntimeSlot::Running(h) => h.status(),
+        CupRuntimeSlot::Failed { bind_addr, error } => CupStatus::failed_start(bind_addr, error),
+        CupRuntimeSlot::Disabled => CupStatus::disabled(),
+    }
 }
 
 fn parse_enable_flag(raw: Option<&str>) -> bool {
@@ -134,7 +201,7 @@ pub fn configured_bind_addr() -> Option<SocketAddr> {
 }
 
 struct GlobalCupGuard {
-    _server: CupServer,
+    _server: Option<CupServer>,
 }
 
 impl Drop for GlobalCupGuard {
@@ -143,20 +210,27 @@ impl Drop for GlobalCupGuard {
     }
 }
 
+/// Khởi chạy máy chủ Body Link toàn cục với cấu hình chỉ định (`serve_global_until_cancelled` uỷ quyền vào đây).
+pub async fn serve_global_with_config(cfg: CupConfig, crypto: EncryptionEngine) {
+    let bind_addr = cfg.bind_addr;
+    let _guard = match CupServer::start(cfg, crypto).await {
+        Ok(srv) => {
+            install_global_handle(Some(srv.handle()));
+            GlobalCupGuard { _server: Some(srv) }
+        }
+        Err(err) => {
+            error!("Không khởi động được LIVA Body Link server: {err}");
+            install_global_startup_error(bind_addr, err);
+            GlobalCupGuard { _server: None }
+        }
+    };
+    std::future::pending::<()>().await;
+}
+
 /// Khởi chạy máy chủ Body Link toàn cục cho `boot::spawn_background_services` và tự dọn
 /// sạch `GLOBAL_CUP` + listener khi task bị `boot::stop_background_services` huỷ.
 pub async fn serve_global_until_cancelled(bind_addr: SocketAddr, crypto: EncryptionEngine) {
-    let cfg = CupConfig::for_bind(bind_addr);
-    let server = match CupServer::start(cfg, crypto).await {
-        Ok(srv) => srv,
-        Err(err) => {
-            error!("Không khởi động được LIVA Body Link server: {err}");
-            return;
-        }
-    };
-    install_global_handle(Some(server.handle()));
-    let _guard = GlobalCupGuard { _server: server };
-    std::future::pending::<()>().await;
+    serve_global_with_config(CupConfig::for_bind(bind_addr), crypto).await;
 }
 
 #[cfg(test)]

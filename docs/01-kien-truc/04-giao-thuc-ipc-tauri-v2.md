@@ -1,7 +1,7 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-11-30
-commit: cf9c5299
+updated: 2026-12-01
+commit: b1c1e707
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -43,7 +43,7 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 | `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones` | widget | Không | Điều khiển chế độ ghost, chế độ tiết kiệm, vùng tương tác |
 | `open_dashboard` | widget, setup | Không | Hiện hoặc tạo lại cửa sổ `dashboard` |
 | `open_setup` | dashboard | Không | Mở cửa sổ `setup` |
-| `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | dashboard | Không | Đọc/ghi/xoá bí mật trong kho Stronghold |
+| `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | dashboard | Không | Đọc/ghi/xoá bí mật trong kho Stronghold (kiểm `window.label() == "dashboard"` cả phía Rust) |
 
 ## 3. Phân quyền theo principal
 

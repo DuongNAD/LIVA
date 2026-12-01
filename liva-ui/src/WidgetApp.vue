@@ -56,6 +56,7 @@ import type { ToolPanelView } from './types/ui';
 import CoTAccordion from './components/CoTAccordion.vue';
 import { StreamBatcher } from './utils/streamBatcher';
 import { calculateClockOffset } from './composables/useAvatarWorkerBridge';
+import { deriveAvatarRimState, setAvatarRimState } from './composables/useAvatarRimState';
 
 const platform = inject<IPlatformAdapter>('platform');
 
@@ -255,6 +256,7 @@ const pipelineError = voice.pipelineError;
 const pipelineErrorKind = voice.pipelineErrorKind;
 const showDiagnostics = ref(false);
 const isListening = computed(() => voice.state.value === 'ACTIVE');
+const isSpeaking = ref(false);
 
 // Silence TS unused variable check for diagnosticsPanelRef (used in Vue template ref)
 void diagnosticsPanelRef;
@@ -367,6 +369,7 @@ const speaker = useSpeakerPlayback({
     engineRef.value?.scheduleChunk?.(startTimeSec, durationSec);
   },
   onPlaybackStarted: () => {
+    isSpeaking.value = true;
     // Mic đang mở nghe wake-word; giọng TTS vọng vào nó là nguồn dương-tính-giả
     // số một (xem khối "Chống tự nghe" trong useVoicePipeline.ts).
     voice.muteWakeWord();
@@ -387,9 +390,11 @@ const speaker = useSpeakerPlayback({
     }
   },
   onPlaybackFinished: () => {
+    isSpeaking.value = false;
     voice.unmuteWakeWord();
   },
   onQueueDrained: () => {
+    isSpeaking.value = false;
     if (engineRef.value?.stopAudioLipSync) {
       engineRef.value.stopAudioLipSync();
     }
@@ -398,6 +403,15 @@ const speaker = useSpeakerPlayback({
     }
   },
 });
+
+const avatarRimState = computed(() =>
+  deriveAvatarRimState({
+    isListening: isListening.value,
+    isThinking: isThinking.value || voice.state.value === 'PROCESSING',
+    isSpeaking: isSpeaking.value,
+  })
+);
+watch(avatarRimState, (state) => setAvatarRimState(state), { immediate: true });
 
 // ═══════════════════════════════════════════════════════
 //  Engine ref for triggering motions
@@ -1109,6 +1123,7 @@ onUnmounted(() => {
   clearToolPresentationTimer();
   engineRef.value?.setThinking?.(false);
   engineRef.value?.clearInspection?.();
+  setAvatarRimState('idle');
   // [Audit H-3, H-5] Clean zombie timers
   if (sensingTimeout) {
     clearTimeout(sensingTimeout);

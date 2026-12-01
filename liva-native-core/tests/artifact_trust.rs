@@ -136,3 +136,29 @@ fn canonicalization_chan_symlink_hoac_junction_escape() {
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();
 }
+
+#[test]
+fn verify_trusted_file_chay_an_toan_tren_luong_stack_1mib() {
+    let root = temp_dir();
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 13))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let expected = sha256(&payload);
+    let file_rel = PathBuf::from("artifact.bin");
+    let file_abs = root.join(&file_rel);
+    fs::write(&file_abs, &payload).unwrap();
+
+    let root_for_thread = root.clone();
+    let expected_for_thread = expected.clone();
+    let verified = std::thread::Builder::new()
+        .name("verify-trusted-1mib".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || verify_trusted_file(&root_for_thread, &file_rel, &expected_for_thread))
+        .expect("không tạo được luồng kiểm thử stack 1 MiB")
+        .join()
+        .expect("luồng kiểm thử stack 1 MiB bị sập")
+        .expect("verify_trusted_file phải xác minh thành công");
+
+    assert_eq!(verified, file_abs.canonicalize().unwrap());
+    fs::remove_dir_all(root).unwrap();
+}

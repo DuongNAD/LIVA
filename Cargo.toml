@@ -8,6 +8,7 @@ members = [
     "crates/liva-tools",
     "crates/liva-cua",
     "crates/liva-body-link",
+    "crates/liva-body-sim",
 ]
 resolver = "2"
 

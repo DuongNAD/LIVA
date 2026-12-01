@@ -55,7 +55,7 @@ pub fn cap_tool_result(text: &str) -> String {
 
 /// Vô hiệu hoá thẻ mở/đóng của khối ký ức (không phân biệt hoa thường) bằng
 /// cách thay `<` đầu thẻ thành `&lt;` — cùng cách `persona::sanitize_untrusted`.
-fn neutralize_block_tags(text: &str) -> String {
+pub(crate) fn neutralize_block_tags(text: &str) -> String {
     let mut out = text.to_string();
     for tag in [RECALLED_MEMORY_CLOSE, RECALLED_MEMORY_OPEN] {
         let escaped = tag.replacen('<', "&lt;", 1);

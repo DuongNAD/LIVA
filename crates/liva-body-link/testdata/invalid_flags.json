@@ -1,0 +1,7 @@
+{
+  "name": "invalid_flags",
+  "valid": false,
+  "expected_error": "non_zero_flags",
+  "preserve_buffer": false,
+  "hex": "0103010005000000050000000100000000"
+}

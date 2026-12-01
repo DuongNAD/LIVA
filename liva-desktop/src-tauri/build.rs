@@ -23,6 +23,27 @@ fn main() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vc-runtime"),
     );
 
+    // Chặn lỗi rust-lang/rust#165915 (QD-WAITONADDRESS) trên Rust 1.100+ Windows MSVC:
+    // `tauri-plugin-stronghold` -> `stronghold-runtime 2.0.1` kéo theo
+    // `windows_x86_64_msvc 0.36.1`, mà `windows.lib` của nó ánh xạ nhầm
+    // `WaitOnAddress` / `WakeByAddress*` vào `vertdll.dll` (gây `0xc0000005`).
+    // Cần CẢ `rustc-link-lib=synchronization` (đặt `synchronization.lib` ở đầu dòng
+    // lệnh `link.exe`, trước mọi `.rlib`/`windows.lib`) LẪN `/INCLUDE:__imp_*`
+    // (gieo sẵn 3 ký hiệu vào bảng unresolved trước Pass 1; nếu chỉ có `rustc-link-lib`
+    // thì `link.exe` bỏ qua `synchronization.lib` vì `libstd.rlib` chưa được đọc tới,
+    // rồi vẫn lấy nhầm từ `windows.lib` 0.36.1).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=synchronization");
+        if matches!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("x86_64" | "aarch64")
+        ) {
+            println!("cargo:rustc-link-arg=/INCLUDE:__imp_WaitOnAddress");
+            println!("cargo:rustc-link-arg=/INCLUDE:__imp_WakeByAddressSingle");
+            println!("cargo:rustc-link-arg=/INCLUDE:__imp_WakeByAddressAll");
+        }
+    }
+
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "toggle_ghost_mode",

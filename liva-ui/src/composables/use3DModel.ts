@@ -33,6 +33,7 @@ import {
 import { logger } from '../utils/logger';
 import { currentVisemeFromClock } from '../utils/phonemeLipSync';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { getAvatarRimState, setAvatarRimState, useAvatarRimState } from './useAvatarRimState';
 
 // ═══════════════════════════════════════════
 //  OpenSimplex 2D Noise (inline, zero-dep)
@@ -337,6 +338,7 @@ export function use3DModel(): Use3DModelReturn {
 
   // Tư thế thân thể (đi/chạy/nhảy/vẫy) — xem useAvatarAnimation.ts
   const animation: AvatarAnimationApi = useAvatarAnimation();
+  const rimState = useAvatarRimState();
 
   // FBX state
   let fbxModel: THREE.Group | null = null;
@@ -913,11 +915,14 @@ export function use3DModel(): Use3DModelReturn {
       //
       // Cửa sổ ẩn vẫn 66 ms: lúc đó không ai nhìn, và trình duyệt còn treo hẳn
       // requestAnimationFrame nên con số này phần lớn là lý thuyết.
+      rimState.setState(getAvatarRimState());
+
       const isAvatarIdle =
         !dangleActive &&
         !lipSyncActive &&
         !audioAnalyserActive &&
         !faceTrackingActive &&
+        !rimState.isTransitioning() &&
         animation.getState() === 'idle' &&
         (typeof animation.getMotionWeight !== 'function' || animation.getMotionWeight() <= 0.01) &&
         (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
@@ -1000,6 +1005,9 @@ export function use3DModel(): Use3DModelReturn {
 
         // Barge-in physical feedback (zero-mouth clamp + surprised expression flash)
         updateBargeIn(delta);
+
+        // Trạng thái viền sáng theo nghe / nghĩ / nói (no-op nếu model không có rim*)
+        rimState.update(vrm.value.expressionManager, delta);
 
         // ── 6. VRM secondary animation / spring bone physics update (F8) ──
         const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
@@ -1733,6 +1741,8 @@ export function use3DModel(): Use3DModelReturn {
     stopLipSync();
     stopAudioDrivenLipSync();
     animation.reset();
+    rimState.reset();
+    setAvatarRimState('idle');
     frameUpdate = null;
     facingTarget = 0;
     facingCurrent = 0;

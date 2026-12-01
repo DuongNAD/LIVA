@@ -1,0 +1,15 @@
+{
+  "name": "valid_pair_start",
+  "valid": true,
+  "seq_id": 11,
+  "frame_type": "PAIR_START",
+  "message": {
+    "type": "pair_start",
+    "data": {
+      "protocol_major": 1,
+      "device_id": "cup-01-a1b2c3",
+      "device_name": "Lyra Cup Desk",
+      "spake_msg_a": "deadbeef01020304"
+    }
+  }
+}

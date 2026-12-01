@@ -404,35 +404,67 @@ impl CuaDriverTrait for AdbCuaDriver {
             }
 
             CuaAction::TypeText { ref text, .. } => {
+                if let Some(bad_ch) = text
+                    .chars()
+                    .find(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return Err(CuaError::PermissionDenied(format!(
+                        "Disallowed control character U+{:04X} in ADB text input",
+                        bad_ch as u32
+                    )));
+                }
+                let tokens = tokenize_adb_text(text);
                 let delay_opt = *self.typing_delay.read();
                 if let Some(delay) = delay_opt {
                     let token_opt = self.cancel_token.read().clone();
-                    for ch in text.chars() {
-                        if let Some(ref token) = token_opt {
-                            if token.is_cancelled() {
-                                return Err(CuaError::EmergencyHalted);
+                    for tok in tokens {
+                        match tok {
+                            AdbTextToken::KeyEvent(kc) => {
+                                if let Some(ref token) = token_opt {
+                                    if token.is_cancelled() {
+                                        return Err(CuaError::EmergencyHalted);
+                                    }
+                                }
+                                let kc_str = kc.to_string();
+                                self.execute_adb(&["shell", "input", "keyevent", &kc_str])
+                                    .await?;
+                                wait_typing_delay(delay, token_opt.as_ref()).await?;
                             }
-                        }
-                        let escaped = escape_adb_text(&ch.to_string());
-                        self.execute_adb(&["shell", "input", "text", &escaped])
-                            .await?;
-
-                        if let Some(ref token) = token_opt {
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {}
-                                _ = token.cancelled() => {
-                                    return Err(CuaError::EmergencyHalted);
+                            AdbTextToken::Text(seg) => {
+                                for ch in seg.chars() {
+                                    if let Some(ref token) = token_opt {
+                                        if token.is_cancelled() {
+                                            return Err(CuaError::EmergencyHalted);
+                                        }
+                                    }
+                                    let escaped = escape_adb_text(&ch.to_string());
+                                    if !escaped.is_empty() {
+                                        self.execute_adb(&["shell", "input", "text", &escaped])
+                                            .await?;
+                                    }
+                                    wait_typing_delay(delay, token_opt.as_ref()).await?;
                                 }
                             }
-                        } else {
-                            tokio::time::sleep(delay).await;
                         }
                     }
                 } else {
-                    self.check_cancellation()?;
-                    let escaped = escape_adb_text(text);
-                    self.execute_adb(&["shell", "input", "text", &escaped])
-                        .await?;
+                    for tok in tokens {
+                        self.check_cancellation()?;
+                        match tok {
+                            AdbTextToken::KeyEvent(kc) => {
+                                let kc_str = kc.to_string();
+                                self.execute_adb(&["shell", "input", "keyevent", &kc_str])
+                                    .await?;
+                            }
+                            AdbTextToken::Text(seg) => {
+                                let escaped = escape_adb_text(&seg);
+                                if !escaped.is_empty() {
+                                    self.execute_adb(&["shell", "input", "text", &escaped])
+                                        .await?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -458,6 +490,11 @@ impl CuaDriverTrait for AdbCuaDriver {
             CuaAction::BringToFront { .. } => {
                 let pkg_opt = self.target_package.read().clone();
                 if let Some(pkg) = pkg_opt {
+                    if !is_valid_android_package_name(&pkg) {
+                        return Err(CuaError::PermissionDenied(format!(
+                            "Invalid Android target package name: {pkg}"
+                        )));
+                    }
                     self.execute_adb(&[
                         "shell",
                         "monkey",
@@ -493,11 +530,95 @@ impl CuaDriverTrait for AdbCuaDriver {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdbTextToken {
+    Text(String),
+    KeyEvent(u32),
+}
+
+async fn wait_typing_delay(
+    delay: Duration,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<(), CuaError> {
+    if let Some(token) = cancel_token {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => Ok(()),
+            _ = token.cancelled() => Err(CuaError::EmergencyHalted),
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+        Ok(())
+    }
+}
+
+fn tokenize_adb_text(text: &str) -> Vec<AdbTextToken> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if !current.is_empty() {
+                    tokens.push(AdbTextToken::Text(std::mem::take(&mut current)));
+                }
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                tokens.push(AdbTextToken::KeyEvent(66));
+            }
+            '\n' => {
+                if !current.is_empty() {
+                    tokens.push(AdbTextToken::Text(std::mem::take(&mut current)));
+                }
+                tokens.push(AdbTextToken::KeyEvent(66));
+            }
+            '\t' => {
+                if !current.is_empty() {
+                    tokens.push(AdbTextToken::Text(std::mem::take(&mut current)));
+                }
+                tokens.push(AdbTextToken::KeyEvent(61));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(AdbTextToken::Text(current));
+    }
+    tokens
+}
+
+/// Validates Android application package identifiers (`[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+`).
+pub fn is_valid_android_package_name(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 255 {
+        return false;
+    }
+    let mut segments = pkg.split('.');
+    let mut count = 0usize;
+    for seg in &mut segments {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 /// Escapes a text string for safe transmission via `adb shell input text <escaped>`.
-/// Spaces are substituted with `%s`, and shell-special characters are escaped with `\`.
+/// Spaces are substituted with `%s`, shell-special characters are escaped with `\`,
+/// and control characters are stripped.
 pub fn escape_adb_text(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len() * 2);
     for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
         match ch {
             ' ' => escaped.push_str("%s"),
             '\\' => escaped.push_str("\\\\"),
@@ -518,6 +639,9 @@ pub fn escape_adb_text(text: &str) -> String {
             ']' => escaped.push_str("\\]"),
             '{' => escaped.push_str("\\{"),
             '}' => escaped.push_str("\\}"),
+            '#' => escaped.push_str("\\#"),
+            '~' => escaped.push_str("\\~"),
+            '!' => escaped.push_str("\\!"),
             _ => escaped.push(ch),
         }
     }

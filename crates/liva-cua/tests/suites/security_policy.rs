@@ -555,3 +555,196 @@ async fn test_engine_level_uipi_blocks_scroll_and_hotkey() {
     let move_res = engine.execute_action(move_cursor).await;
     assert!(matches!(move_res, Err(CuaError::UipiBlocked(_))));
 }
+
+#[tokio::test]
+async fn test_liva_desktop_blocked_in_all_modes() {
+    use liva_cua::security::KERNEL_PROCESS_DENYLIST;
+    assert!(KERNEL_PROCESS_DENYLIST.contains(&"liva-desktop.exe"));
+    assert!(KERNEL_PROCESS_DENYLIST.contains(&"liva-native-core.exe"));
+
+    let mock = Arc::new(MockCuaDriver::new());
+    for (idx, proc_name) in ["liva-desktop.exe", "liva-native-core.exe"]
+        .iter()
+        .enumerate()
+    {
+        let hwnd = 0x8100 + idx as u64;
+        mock.insert_window(CuaWindowInfo {
+            hwnd,
+            pid: 810 + idx as u32,
+            title: "LIVA".into(),
+            class_name: "TauriWindow".into(),
+            process_name: Some((*proc_name).into()),
+            bounds: CuaRect::new(100, 100, 800, 600),
+            is_on_screen: true,
+            is_minimized: false,
+            z_index: 0,
+            is_uwp_frame: false,
+            uwp_app_pid: None,
+        });
+
+        for mode in [
+            PermissionMode::Standard,
+            PermissionMode::Bounded,
+            PermissionMode::Unrestricted,
+        ] {
+            let engine = CuaEngine::new_with_driver(
+                CuaConfig {
+                    permission_mode: mode,
+                    process_allowlist: vec![(*proc_name).into()],
+                    kill_switch_enabled: false,
+                    ..Default::default()
+                },
+                mock.clone(),
+            );
+            let res = engine
+                .execute_action(CuaAction::BringToFront { target_hwnd: hwnd })
+                .await;
+            assert!(
+                matches!(res, Err(CuaError::PermissionDenied(_))),
+                "{proc_name} must be denied in {mode:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_standard_mode_enforces_protected_denylist() {
+    let mock = Arc::new(MockCuaDriver::new());
+    for (idx, (proc_name, class_name, title)) in [
+        ("consent.exe", "#32770", "User Account Control"),
+        ("bitwarden.exe", "Chrome_WidgetWin_1", "Bitwarden"),
+        ("lsass.exe", "Hidden", "LSA"),
+        ("liva-desktop.exe", "TauriWindow", "LIVA Dashboard"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let hwnd = 0x8200 + idx as u64;
+        mock.insert_window(CuaWindowInfo {
+            hwnd,
+            pid: 820 + idx as u32,
+            title: (*title).into(),
+            class_name: (*class_name).into(),
+            process_name: Some((*proc_name).into()),
+            bounds: CuaRect::new(0, 0, 800, 600),
+            is_on_screen: true,
+            is_minimized: false,
+            z_index: 0,
+            is_uwp_frame: false,
+            uwp_app_pid: None,
+        });
+
+        let engine = CuaEngine::new_with_driver(
+            CuaConfig {
+                permission_mode: PermissionMode::Standard,
+                kill_switch_enabled: false,
+                ..Default::default()
+            },
+            mock.clone(),
+        );
+        for action in [
+            CuaAction::BringToFront { target_hwnd: hwnd },
+            CuaAction::RestoreWindow { target_hwnd: hwnd },
+        ] {
+            assert!(
+                matches!(
+                    engine.execute_action(action).await,
+                    Err(CuaError::PermissionDenied(_))
+                ),
+                "Standard mode must deny protected window {proc_name}"
+            );
+        }
+    }
+
+    // Normal allowlisted/non-protected app (notepad.exe) remains permitted for RestoreWindow in Standard
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0x8299,
+        pid: 899,
+        title: "Notepad".into(),
+        class_name: "Notepad".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 800, 600),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 0,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+    let engine = CuaEngine::new_with_driver(
+        CuaConfig {
+            permission_mode: PermissionMode::Standard,
+            kill_switch_enabled: false,
+            ..Default::default()
+        },
+        mock,
+    );
+    assert!(engine
+        .execute_action(CuaAction::RestoreWindow {
+            target_hwnd: 0x8299
+        })
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn test_press_key_sequence_blocks_dangerous_modifier_combinations() {
+    let mock = Arc::new(MockCuaDriver::new());
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0x8300,
+        pid: 830,
+        title: "Notepad".into(),
+        class_name: "Notepad".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 800, 600),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 0,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    let engine = CuaEngine::new_with_driver(
+        CuaConfig {
+            permission_mode: PermissionMode::Bounded,
+            process_allowlist: vec!["notepad.exe".into()],
+            kill_switch_enabled: false,
+            ..Default::default()
+        },
+        mock,
+    );
+
+    let press = |key: &str, down: bool| CuaAction::PressKey {
+        target_hwnd: 0x8300,
+        key: key.to_string(),
+        down,
+        delivery_mode: CuaDeliveryMode::Background,
+    };
+
+    // 1. Win down + r down -> DangerousHotkeyRejected; releasing Win allows 'r'
+    assert!(engine.execute_action(press("Win", true)).await.is_ok());
+    assert!(matches!(
+        engine.execute_action(press("r", true)).await,
+        Err(CuaError::DangerousHotkeyRejected(_))
+    ));
+    assert!(engine.execute_action(press("Win", false)).await.is_ok());
+    assert!(engine.execute_action(press("r", true)).await.is_ok());
+    assert!(engine.execute_action(press("r", false)).await.is_ok());
+
+    // 2. Alt down + F4 down -> DangerousHotkeyRejected
+    assert!(engine.execute_action(press("Alt", true)).await.is_ok());
+    assert!(matches!(
+        engine.execute_action(press("F4", true)).await,
+        Err(CuaError::DangerousHotkeyRejected(_))
+    ));
+    assert!(engine.execute_action(press("Alt", false)).await.is_ok());
+
+    // 3. Ctrl down + Alt down + Delete down -> DangerousHotkeyRejected
+    assert!(engine.execute_action(press("Ctrl", true)).await.is_ok());
+    assert!(engine.execute_action(press("Alt", true)).await.is_ok());
+    assert!(matches!(
+        engine.execute_action(press("Delete", true)).await,
+        Err(CuaError::DangerousHotkeyRejected(_))
+    ));
+    assert!(engine.execute_action(press("Alt", false)).await.is_ok());
+    assert!(engine.execute_action(press("Ctrl", false)).await.is_ok());
+}

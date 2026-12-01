@@ -551,9 +551,140 @@ async fn test_adversarial_foreground_escalation_blocked_in_standard_mode() {
 // 3. Emergency Kill-Switch Mid-Plan Abort Latency (< 15ms SLA)
 // =========================================================================
 
+/// Deterministic driver wrapper that notifies the test harness once a target
+/// dispatch index starts and then stays pending so `CuaEngine::execute_action`'s
+/// `tokio::select!` cancels it deterministically via `cancel_token.cancelled()`,
+/// eliminating wall-clock sleep races on Windows (~15.6ms timer tick).
+struct HaltGateDriver {
+    inner: Arc<MockCuaDriver>,
+    dispatch_counter: std::sync::atomic::AtomicUsize,
+    gate_at_dispatch: usize,
+    step_entered: Arc<tokio::sync::Notify>,
+}
+
+impl HaltGateDriver {
+    fn new(
+        inner: Arc<MockCuaDriver>,
+        gate_at_dispatch: usize,
+        step_entered: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            inner,
+            dispatch_counter: std::sync::atomic::AtomicUsize::new(0),
+            gate_at_dispatch,
+            step_entered,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CuaDriverTrait for HaltGateDriver {
+    async fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<CuaWindowInfo>, CuaError> {
+        self.inner.list_windows(filter_pid).await
+    }
+
+    async fn inspect_window(
+        &self,
+        hwnd: u64,
+    ) -> Result<liva_cua::types::WindowStateVerdict, CuaError> {
+        self.inner.inspect_window(hwnd).await
+    }
+
+    async fn dispatch_action(
+        &self,
+        action: CuaAction,
+    ) -> Result<liva_cua::types::CuaActionResult, CuaError> {
+        let count = self
+            .dispatch_counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if count == self.gate_at_dispatch {
+            self.step_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.inner.dispatch_action(action).await
+    }
+
+    async fn restore_window(&self, hwnd: u64) -> Result<(), CuaError> {
+        self.inner.restore_window(hwnd).await
+    }
+
+    async fn scroll_container(
+        &self,
+        hwnd: u64,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<(), CuaError> {
+        self.inner.scroll_container(hwnd, delta_x, delta_y).await
+    }
+
+    fn check_simulated_uipi(&self, hwnd: u64) -> Option<(u32, u32)> {
+        self.inner.check_simulated_uipi(hwnd)
+    }
+
+    fn set_cancellation_token(&self, token: liva_cua::kill_switch::CancellationToken) {
+        self.inner.set_cancellation_token(token);
+    }
+
+    async fn inspect_ui_tree(&self, hwnd: u64) -> Result<liva_cua::perception::UiTree, CuaError> {
+        self.inner.inspect_ui_tree(hwnd).await
+    }
+}
+
 #[tokio::test]
 async fn test_adversarial_kill_switch_mid_plan_abort_latency_and_cancellation() {
-    let (router, driver, capturer, engine) = create_test_router(PermissionMode::Bounded, true);
+    let cua_config = CuaConfig {
+        permission_mode: PermissionMode::Bounded,
+        process_allowlist: vec!["notepad.exe".into(), "app.exe".into()],
+        ..Default::default()
+    };
+
+    let driver = Arc::new(MockCuaDriver::new());
+    driver.insert_window(CuaWindowInfo {
+        hwnd: 0x1234,
+        pid: 1000,
+        title: "Test Application".into(),
+        class_name: "TestClass".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 800, 600),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 0,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    let step_entered = Arc::new(tokio::sync::Notify::new());
+    // Park deterministically when Step 2 (3rd dispatch) enters the driver so the
+    // kill-switch cancels Step 2 mid-flight after Steps 0 and 1 have completed.
+    let gated_driver = Arc::new(HaltGateDriver::new(driver.clone(), 3, step_entered.clone()));
+
+    let engine = Arc::new(CuaEngine::new_with_driver(cua_config, gated_driver.clone()));
+    let capturer = Arc::new(MockScreenCapturer::new(
+        1920,
+        1080,
+        CuaPixelFormat::Rgba,
+        128,
+    ));
+    let verifier = Arc::new(DefaultVisualVerifier::new(
+        capturer.clone(),
+        RoiDiffConfig {
+            redraw_micro_tick_ms: 1,
+            ..Default::default()
+        },
+    ));
+    let router_config = System1RouterConfig {
+        max_step_retries: 2,
+        allow_foreground_escalation: true,
+        redraw_micro_tick_ms: 1,
+        step_timeout_ms: 1000,
+    };
+    let router = Arc::new(System1ActionRouter::new(
+        engine.clone(),
+        gated_driver,
+        verifier,
+        router_config,
+    ));
 
     // Enqueue frame pairs so Steps 0 and 1 succeed normally
     let base = capturer.create_uniform_frame(128);
@@ -630,16 +761,20 @@ async fn test_adversarial_kill_switch_mid_plan_abort_latency_and_cancellation() 
         allow_foreground_escalation: true,
     };
 
-    // Spawn concurrent trigger: wait 15ms (after Step 0 & 1 execute) and trigger kill-switch
+    // Deterministically arm kill-switch once Step 2 enters dispatch (no wall-clock sleep).
     let engine_clone = engine.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(15)).await;
+    let step_entered_clone = step_entered.clone();
+    let halt_task = tokio::spawn(async move {
+        step_entered_clone.notified().await;
         let _ = engine_clone.trigger_emergency_halt();
     });
 
     let macro_start = Instant::now();
     let result = router.execute_macro_plan(plan).await;
     let _macro_duration = macro_start.elapsed();
+    halt_task
+        .await
+        .expect("deterministic kill-switch trigger task must complete");
 
     // Verify plan aborted
     assert!(
@@ -664,6 +799,11 @@ async fn test_adversarial_kill_switch_mid_plan_abort_latency_and_cancellation() 
     );
 
     // Verify cancellation of all downstream steps
+    assert_eq!(
+        result.completed_steps, 2,
+        "Steps 0 and 1 must complete before Step 2 aborts on kill-switch (observed: {})",
+        result.completed_steps
+    );
     assert!(
         result.completed_steps < 6,
         "Completed steps must be less than total (observed: {})",
@@ -673,6 +813,11 @@ async fn test_adversarial_kill_switch_mid_plan_abort_latency_and_cancellation() 
 
     // Verify driver dispatches match completed steps (no dangling downstream steps executed)
     let dispatched_count = driver.get_dispatched_actions().len();
+    assert_eq!(
+        dispatched_count, 2,
+        "Only Steps 0 and 1 may be dispatched before kill-switch halts Step 2 (observed: {})",
+        dispatched_count
+    );
     assert!(
         dispatched_count <= result.completed_steps + 1,
         "Downstream steps must not be dispatched"

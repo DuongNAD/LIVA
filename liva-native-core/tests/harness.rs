@@ -27,3 +27,6 @@ pub mod security;
 
 #[path = "suites/adversarial.rs"]
 pub mod adversarial;
+
+#[path = "suites/token_count.rs"]
+pub mod token_count;

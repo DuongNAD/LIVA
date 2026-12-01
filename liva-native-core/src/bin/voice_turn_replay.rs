@@ -696,17 +696,30 @@ fn main() {
         );
     let _ = tracing::subscriber::set_global_default(subscriber);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Không dựng được Tokio runtime");
-
-    let json_out = rt.block_on(async {
-        match args.mode {
-            ReplayMode::Turn => run_turn_mode(&args, &clips).await,
-            ReplayMode::Wake => run_wake_mode(&args, &clips).await,
-        }
-    });
+    // Windows chỉ cấp 1 MiB stack cho luồng `main`, trong khi khởi tạo AEC3/DSP
+    // bên trong `VoiceCoordinator` cần khung stack lớn hơn (gây `0xC00000FD`
+    // STATUS_STACK_OVERFLOW nếu gọi thẳng `rt.block_on` trên luồng `main`).
+    const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+    let args_for_thread = args.clone();
+    let json_out = std::thread::Builder::new()
+        .name("voice-turn-replay".to_string())
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(WORKER_STACK_BYTES)
+                .enable_all()
+                .build()
+                .expect("Không dựng được Tokio runtime");
+            rt.block_on(async {
+                match args_for_thread.mode {
+                    ReplayMode::Turn => run_turn_mode(&args_for_thread, &clips).await,
+                    ReplayMode::Wake => run_wake_mode(&args_for_thread, &clips).await,
+                }
+            })
+        })
+        .expect("Không tạo được luồng voice-turn-replay với stack 8 MiB")
+        .join()
+        .unwrap_or_else(|_| Err("Luồng voice-turn-replay panic".to_string()));
 
     match json_out {
         Ok(text) => {

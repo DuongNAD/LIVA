@@ -1,0 +1,14 @@
+{
+  "name": "valid_state",
+  "valid": true,
+  "seq_id": 15,
+  "frame_type": "STATE",
+  "message": {
+    "type": "state",
+    "data": {
+      "state": "speaking",
+      "turn_epoch": 7,
+      "detail": "tts_streaming"
+    }
+  }
+}

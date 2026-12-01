@@ -1,0 +1,12 @@
+{
+  "name": "valid_pair_confirm",
+  "valid": true,
+  "seq_id": 13,
+  "frame_type": "PAIR_CONFIRM",
+  "message": {
+    "type": "pair_confirm",
+    "data": {
+      "client_confirm": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  }
+}

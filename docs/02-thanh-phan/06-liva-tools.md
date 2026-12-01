@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá"
-updated: 2026-12-01
-commit: ff2e8020
+updated: 2026-12-02
+commit: 798ce0b5
 status: living
 covers:
   - crates/liva-tools/Cargo.toml

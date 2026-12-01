@@ -1,5 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as THREE from "three";
+
+function createSeededRandom(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 import { use3DModel } from "../../src/composables/use3DModel";
 import {
   MAX_SACCADE_AMPLITUDE_DEG,
@@ -122,6 +132,11 @@ vi.mock("@pixiv/three-vrm", () => ({
 describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(Math, "random").mockImplementation(createSeededRandom(0x5eed1234));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -404,9 +419,11 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
         0.0001,     // sub-millisecond tick
       ];
 
+      let simNow = 1000.0;
       for (const deltaVal of adversarialDeltas) {
         currentDelta = deltaVal;
-        rafCallback!(performance.now());
+        simNow += 16.6667;
+        rafCallback!(simNow);
 
         const offset = model.getSaccadeOffset();
         expect(Number.isFinite(offset.yaw)).toBe(true);

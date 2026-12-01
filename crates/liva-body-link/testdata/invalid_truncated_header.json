@@ -1,0 +1,7 @@
+{
+  "name": "invalid_truncated_header",
+  "valid": false,
+  "expected_error": "incomplete",
+  "preserve_buffer": true,
+  "hex": "0103000001"
+}

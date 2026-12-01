@@ -1,0 +1,13 @@
+{
+  "name": "valid_ack_playing",
+  "valid": true,
+  "seq_id": 4,
+  "frame_type": "ACK_PLAYING",
+  "message": {
+    "type": "ack_playing",
+    "data": {
+      "turn_epoch": 7,
+      "played_seq_id": 0
+    }
+  }
+}

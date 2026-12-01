@@ -1,0 +1,13 @@
+{
+  "name": "valid_flush",
+  "valid": true,
+  "seq_id": 3,
+  "frame_type": "FLUSH",
+  "message": {
+    "type": "flush",
+    "data": {
+      "min_turn_epoch": 8,
+      "reason": "barge_in"
+    }
+  }
+}

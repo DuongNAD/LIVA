@@ -1,6 +1,12 @@
 <div align="center">
 
-  # Lyra
+  <h1>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/lyra-logo-dark.svg">
+      <img src="docs/assets/brand/lyra-logo-light.svg" width="300" alt="Lyra">
+    </picture>
+  </h1>
+
   *A local-first desktop assistant for Windows*
 
   [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)

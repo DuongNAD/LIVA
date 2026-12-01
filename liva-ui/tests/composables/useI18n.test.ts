@@ -11,7 +11,7 @@
  * Because useI18n reads useGateway().userProfile (module-level singleton),
  * we must vi.resetModules() + dynamic import() for tests that switch language.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll } from 'vitest';
 
 // ─── Helpers ───
 async function loadI18nWithLang(lang: string | undefined) {
@@ -27,6 +27,11 @@ async function loadI18nWithLang(lang: string | undefined) {
   const mod = await import('../../src/composables/useI18n');
   return mod.useI18n();
 }
+
+// ─── Pre-warm Vite/Istanbul module transform so test #1 doesn't absorb cold-start latency ───
+beforeAll(async () => {
+  await loadI18nWithLang('vi-VN');
+});
 
 // ─── Tests ───
 describe('useI18n — Language Defaults', () => {

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
 import { ref } from 'vue';
 
@@ -81,6 +81,11 @@ describe('VRMEngine.vue', () => {
     vi.useFakeTimers();
     faceDataRef.value = { isDetected: false, head: { yaw: 0, pitch: 0 }, expressions: {} };
     isTrackingRef.value = false;
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
   });
 
   it('should mount and initialize the 3D engine and load the default model', async () => {

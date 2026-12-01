@@ -288,10 +288,10 @@ async fn test_adb_action_dispatch_type_text_escaping() {
 
     let dispatched = transport.dispatched_commands();
     assert_eq!(dispatched.len(), 1);
-    // Verifies spaces -> %s, & -> \&, < -> \<, > -> \>
+    // Verifies spaces -> %s, ! -> \!, & -> \&, < -> \<, > -> \>
     assert_eq!(
         dispatched[0].1,
-        vec!["shell", "input", "text", "Hello%sWorld!%s\\&%s\\<More\\>"]
+        vec!["shell", "input", "text", "Hello%sWorld\\!%s\\&%s\\<More\\>"]
     );
 }
 
@@ -827,4 +827,111 @@ async fn test_adb_cua_engine_inspect_ui_tree_and_som_resolution() {
     // 1st command was uiautomator dump, 2nd was input tap 929 890
     assert_eq!(dispatched.len(), 2);
     assert_eq!(dispatched[1].1, vec!["shell", "input", "tap", "929", "890"]);
+}
+
+#[tokio::test]
+async fn test_adb_escape_text_handles_shell_meta_and_control_chars() {
+    let escaped = escape_adb_text("a\nb\rc\0d#e~f!g");
+    assert!(!escaped.contains('\n') && !escaped.contains('\r') && !escaped.contains('\0'));
+    assert_eq!(escaped, "abcd\\#e\\~f\\!g");
+
+    // Without typing_delay: \n/\r\n -> keyevent 66, \t -> keyevent 61
+    let transport = Arc::new(MockAdbTransport::new());
+    let driver = AdbCuaDriver::new(transport.clone());
+    driver
+        .dispatch_action(CuaAction::TypeText {
+            target_hwnd: driver.synthetic_hwnd(),
+            text: "line1\r\nline2\tok".to_string(),
+            delivery_mode: CuaDeliveryMode::Background,
+        })
+        .await
+        .expect("dispatch multiline text");
+
+    let cmds: Vec<Vec<String>> = transport
+        .dispatched_commands()
+        .into_iter()
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        cmds,
+        vec![
+            vec!["shell", "input", "text", "line1"],
+            vec!["shell", "input", "keyevent", "66"],
+            vec!["shell", "input", "text", "line2"],
+            vec!["shell", "input", "keyevent", "61"],
+            vec!["shell", "input", "text", "ok"],
+        ]
+    );
+
+    // With typing_delay: also emits keyevent 66 for \n cleanly
+    transport.clear_dispatched();
+    driver.set_typing_delay(Some(Duration::from_millis(1)));
+    driver
+        .dispatch_action(CuaAction::TypeText {
+            target_hwnd: driver.synthetic_hwnd(),
+            text: "a\nb".to_string(),
+            delivery_mode: CuaDeliveryMode::Background,
+        })
+        .await
+        .expect("dispatch delayed newline text");
+    let delayed_cmds: Vec<Vec<String>> = transport
+        .dispatched_commands()
+        .into_iter()
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        delayed_cmds,
+        vec![
+            vec!["shell", "input", "text", "a"],
+            vec!["shell", "input", "keyevent", "66"],
+            vec!["shell", "input", "text", "b"],
+        ]
+    );
+
+    // Disallowed control character (NUL) must fail closed before transport
+    transport.clear_dispatched();
+    let bad = driver
+        .dispatch_action(CuaAction::TypeText {
+            target_hwnd: driver.synthetic_hwnd(),
+            text: "bad\x00cmd".to_string(),
+            delivery_mode: CuaDeliveryMode::Background,
+        })
+        .await;
+    assert!(matches!(bad, Err(CuaError::PermissionDenied(_))));
+    assert_eq!(transport.count_dispatched(), 0);
+}
+
+#[tokio::test]
+async fn test_adb_target_package_validation() {
+    use liva_cua::adb::driver::is_valid_android_package_name;
+
+    assert!(is_valid_android_package_name("com.android.settings"));
+    assert!(is_valid_android_package_name("org.liva.app_2"));
+
+    for bad in [
+        "",
+        "single",
+        "com.example;id",
+        "../foo.bar",
+        "com.123bad",
+        "com..empty",
+    ] {
+        assert!(
+            !is_valid_android_package_name(bad),
+            "should reject invalid package: {bad}"
+        );
+
+        let transport = Arc::new(MockAdbTransport::new());
+        let driver = AdbCuaDriver::new(transport.clone()).with_target_package(bad);
+        let res = driver
+            .dispatch_action(CuaAction::BringToFront {
+                target_hwnd: driver.synthetic_hwnd(),
+            })
+            .await;
+        assert!(
+            matches!(res, Err(CuaError::PermissionDenied(_))),
+            "BringToFront should reject invalid package {bad}"
+        );
+        assert_eq!(transport.count_dispatched(), 0);
+    }
 }

@@ -16,6 +16,12 @@ fn main() {
     let _ = std::fs::create_dir_all(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cuda-redist"),
     );
+    // Tương tự cho 4 DLL runtime VC++ app-local (QD-VCRT, phương án A): tạo sẵn
+    // thư mục rỗng để `cargo check --workspace` (kể cả trên Linux/macOS) không lỗi
+    // `ResourcePathNotFound` khi chưa chạy `scripts/stage-vc-runtime.mjs`.
+    let _ = std::fs::create_dir_all(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vc-runtime"),
+    );
 
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[

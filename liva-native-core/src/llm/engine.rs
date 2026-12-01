@@ -716,6 +716,29 @@ pub fn should_snapshot(enabled: bool, vocab_only: bool, last_tokens_len: usize) 
     enabled && !vocab_only && last_tokens_len > 0
 }
 
+/// N27/N16: dãy token dựng khoá — `warm` token đầu (persona), hoặc toàn bộ
+/// `tokens` khi `warm == 0`.
+pub fn snapshot_key_tokens(tokens: &[LlamaToken], warm: usize) -> &[LlamaToken] {
+    if warm == 0 {
+        tokens
+    } else {
+        &tokens[..warm.min(tokens.len())]
+    }
+}
+
+/// N27/N16: bản chụp còn dùng được không. Hai khoá cùng có thì phải bằng nhau;
+/// thiếu khoá (không đọc được metadata model) thì theo `same_path_and_ctx`.
+pub fn snapshot_still_valid(
+    before: Option<&super::kv_cache_file::KvCacheKey>,
+    after: Option<&super::kv_cache_file::KvCacheKey>,
+    same_path_and_ctx: bool,
+) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) => b == a,
+        _ => same_path_and_ctx,
+    }
+}
+
 /// Chụp KV; lỗi chụp chỉ `warn` và trả `None` (lời gọi phụ vẫn chạy như cũ).
 pub fn take_kv_snapshot<C: KvSeqOps>(
     ctx: &mut C,
@@ -1877,8 +1900,9 @@ impl LlamaRouterManager {
     /// N27: Chạy lời gọi phụ `f` (làm đổi KV chuỗi chính) rồi đưa KV, `last_tokens`
     /// và `warm_up_token_count` về như trước khi gọi, kể cả khi `f` trả lỗi hay panic.
     /// Không chụp khi `LIVA_KV_SNAPSHOT=0`, model vocab-only hoặc KV chính đang rỗng.
-    /// Model/`n_ctx` đổi giữa chừng (không xảy ra khi giữ khoá) → bỏ bản chụp, xoá KV.
+    /// Khôi phục chỉ khi khoá N16 (`KvCacheKey`) trước/sau bằng nhau; khác → bỏ bản chụp, xoá KV.
     pub fn with_kv_snapshot<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut key_tokens: Vec<LlamaToken> = Vec::new();
         let saved = if should_snapshot(
             kv_snapshot_enabled(),
             self.vocab_only,
@@ -1886,6 +1910,7 @@ impl LlamaRouterManager {
         ) {
             let warm = self.warm_up_token_count;
             let tokens = self.last_tokens.clone();
+            key_tokens = snapshot_key_tokens(&tokens, warm).to_vec();
             self.engine
                 .as_mut()
                 .and_then(|e| take_kv_snapshot(&mut e.context, &tokens, warm))
@@ -1897,10 +1922,15 @@ impl LlamaRouterManager {
         };
         let model_path = self.current_model_path.clone();
         let n_ctx = self.n_ctx;
+        let key_before = super::kv_cache_file::key_for_model(&model_path, &key_tokens, n_ctx);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
-        let same_model = self.current_model_path == model_path && self.n_ctx == n_ctx;
+        let same_path_and_ctx = self.current_model_path == model_path && self.n_ctx == n_ctx;
+        let key_after =
+            super::kv_cache_file::key_for_model(&self.current_model_path, &key_tokens, self.n_ctx);
+        let valid =
+            snapshot_still_valid(key_before.as_ref(), key_after.as_ref(), same_path_and_ctx);
         match self.engine.as_mut() {
-            Some(engine) if same_model => restore_kv_snapshot(
+            Some(engine) if valid => restore_kv_snapshot(
                 &mut engine.context,
                 saved,
                 &mut self.last_tokens,

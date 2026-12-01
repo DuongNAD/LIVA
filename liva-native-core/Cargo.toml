@@ -137,6 +137,10 @@ name = "kv_snapshot_probe"
 path = "src/bin/kv_snapshot_probe.rs"
 
 [[bin]]
+name = "kv_side_call_probe"
+path = "src/bin/kv_side_call_probe.rs"
+
+[[bin]]
 name = "wer_bench"
 path = "src/bin/wer_bench.rs"
 

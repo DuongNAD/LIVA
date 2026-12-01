@@ -1,8 +1,10 @@
 //! N27: quyết định và guard chụp/khôi phục KV chuỗi chính (ngữ cảnh giả, không cần model).
 
 use liva_native_core::llm::engine::{
-    KvSeqOps, kv_snapshot_enabled_from, restore_kv_snapshot, should_snapshot, take_kv_snapshot,
+    KvSeqOps, kv_snapshot_enabled_from, restore_kv_snapshot, should_snapshot, snapshot_key_tokens,
+    snapshot_still_valid, take_kv_snapshot,
 };
+use liva_native_core::llm::kv_cache_file::KvCacheKey;
 use llama_cpp_2::token::LlamaToken;
 
 fn toks(v: &[i32]) -> Vec<LlamaToken> {
@@ -99,6 +101,58 @@ fn khoi_phuc_loi_xoa_kv_va_last_tokens() {
     assert!(ctx.kv.is_empty());
     assert!(last.is_empty());
     assert_eq!(warm, 0);
+}
+
+// ---- N27g: quyết định khôi phục dùng chung khoá N16 ----
+
+fn khoa() -> KvCacheKey {
+    KvCacheKey {
+        model_path: "/m/a.gguf".into(),
+        model_size: 100,
+        model_mtime_secs: 5,
+        persona_hash: "h1".into(),
+        kv_type: "f16".into(),
+        n_ctx: 4096,
+        crate_version: "0.0.0".into(),
+    }
+}
+
+#[test]
+fn khoa_bang_nhau_thi_khoi_phuc() {
+    let k = khoa();
+    // Khoá bằng nhau thắng cả khi cờ đường dẫn/n_ctx nói khác.
+    assert!(snapshot_still_valid(Some(&k), Some(&k.clone()), false));
+}
+
+#[test]
+fn khoa_khac_thi_bo() {
+    let k = khoa();
+    let mut size = k.clone();
+    size.model_size += 1;
+    let mut ctx = k.clone();
+    ctx.n_ctx = 8192;
+    let mut persona = k.clone();
+    persona.persona_hash = "h2".into();
+    for khac in [size, ctx, persona] {
+        assert!(!snapshot_still_valid(Some(&k), Some(&khac), true));
+    }
+}
+
+#[test]
+fn thieu_khoa_thi_theo_duong_dan_va_n_ctx() {
+    let k = khoa();
+    for (b, a) in [(None, Some(&k)), (Some(&k), None), (None, None)] {
+        assert!(snapshot_still_valid(b, a, true));
+        assert!(!snapshot_still_valid(b, a, false));
+    }
+}
+
+#[test]
+fn token_khoa_theo_warm() {
+    let t = toks(&[1, 2, 3, 4]);
+    assert_eq!(snapshot_key_tokens(&t, 0), &t[..]);
+    assert_eq!(snapshot_key_tokens(&t, 2), &t[..2]);
+    assert_eq!(snapshot_key_tokens(&t, 9), &t[..]);
 }
 
 #[test]

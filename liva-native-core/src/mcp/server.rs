@@ -5,6 +5,50 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Trần kích thước đọc/ghi cho `read_markdown` và `write_markdown` (4 MiB).
+/// Lý do: ghi chú Markdown cá nhân hiếm khi vượt vài trăm KiB (cả cuốn sách
+/// văn bản thuần ~1–2 MiB); ngưỡng 4 MiB khớp `openai_api::MAX_BODY_BYTES`, đủ
+/// rộng cho tài liệu dài nhưng chặn cấp phát RAM / ghi đĩa không giới hạn
+/// (đặc biệt vì `read_markdown` nằm trong `NATIVE_AUTOEXEC`).
+pub const MAX_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
+
+enum ReadMarkdownError {
+    TooLarge { limit: usize, actual: Option<u64> },
+    ReadFailed(String),
+}
+
+async fn read_markdown_bounded(path: &Path, max_bytes: usize) -> Result<String, ReadMarkdownError> {
+    use tokio::io::AsyncReadExt;
+
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| ReadMarkdownError::ReadFailed(e.to_string()))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(ReadMarkdownError::TooLarge {
+            limit: max_bytes,
+            actual: Some(meta.len()),
+        });
+    }
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ReadMarkdownError::ReadFailed(e.to_string()))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| ReadMarkdownError::ReadFailed(e.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(ReadMarkdownError::TooLarge {
+            limit: max_bytes,
+            actual: None,
+        });
+    }
+
+    String::from_utf8(buf).map_err(|e| ReadMarkdownError::ReadFailed(e.to_string()))
+}
+
 pub struct NativeMcpServer {
     vault_path: PathBuf,
     cua: std::sync::RwLock<Option<Arc<liva_cua::CuaEngine>>>,
@@ -81,10 +125,7 @@ struct CuaRunProfileArgs {
 }
 
 #[derive(JsonSchema, Deserialize)]
-struct CuaEmergencyHaltArgs {
-    #[serde(default)]
-    reset: Option<bool>,
-}
+struct CuaEmergencyHaltArgs {}
 
 // Tham số của tool `control_smarthome`.
 //
@@ -379,15 +420,14 @@ impl NativeMcpServer {
     /// đọc được `.env`, vault, khoá **qua Internet** (lộ trình mục 0.7).
     pub fn resolve_path(&self, rel_path: &str) -> Result<PathBuf, String> {
         let p = Path::new(rel_path);
-        // Windows drive prefix ("C:", "C:\...", "C:file"): trên Windows `join`
-        // sẽ THAY THẾ cả path vì mang prefix ổ đĩa; trên Unix nó trông như tên
-        // file bình thường nhưng là ý định thoát vault rõ ràng — chặn ở cả hai.
-        let b = rel_path.as_bytes();
-        let la_drive_prefix = b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+        // Từ chối `:` ở bất kỳ vị trí nào (gồm cả Windows drive prefix `C:...`
+        // lẫn NTFS Alternate Data Streams `note.md:stream` / `::$DATA`) và NUL `\0`
+        // để hành vi nhất quán giữa Windows và Unix.
         if p.is_absolute()
             || p.has_root()
             || p.components().any(|c| c == std::path::Component::ParentDir)
-            || la_drive_prefix
+            || rel_path.contains(':')
+            || rel_path.contains('\0')
             // Nợ cross-platform: `\` là phân cách trên Windows nhưng là ký tự
             // thường trên Unix, nên `..\env` lọt qua các kiểm tra bên dưới khi
             // chạy trên macOS/Linux. Vault không có lý do chính đáng chứa tên
@@ -422,12 +462,18 @@ impl NativeMcpServer {
                 let args: ReadMarkdownArgs =
                     serde_json::from_value(req.arguments).map_err(|e| e.to_string())?;
                 let path = self.resolve_path(&args.path)?;
-                match tokio::fs::read_to_string(&path).await {
+                match read_markdown_bounded(&path, MAX_MARKDOWN_BYTES).await {
                     Ok(content) => Ok(CallToolResult {
                         content: vec![ToolContent::Text { text: content }],
                         is_error: false,
                     }),
-                    Err(e) => Ok(CallToolResult {
+                    Err(ReadMarkdownError::TooLarge { limit, actual }) => Err(format!(
+                        "File '{}' exceeds {} byte markdown read limit{}",
+                        args.path,
+                        limit,
+                        actual.map(|n| format!(" ({n} bytes)")).unwrap_or_default()
+                    )),
+                    Err(ReadMarkdownError::ReadFailed(e)) => Ok(CallToolResult {
                         content: vec![ToolContent::Text {
                             text: format!("Error reading file {}: {}", args.path, e),
                         }],
@@ -439,6 +485,13 @@ impl NativeMcpServer {
                 let args: WriteMarkdownArgs =
                     serde_json::from_value(req.arguments).map_err(|e| e.to_string())?;
                 let path = self.resolve_path(&args.path)?;
+                if args.content.len() > MAX_MARKDOWN_BYTES {
+                    return Err(format!(
+                        "Markdown content exceeds {} byte limit (got {} bytes)",
+                        MAX_MARKDOWN_BYTES,
+                        args.content.len()
+                    ));
+                }
                 if let Some(parent) = path.parent()
                     && let Err(e) = tokio::fs::create_dir_all(parent).await
                 {
@@ -962,7 +1015,22 @@ impl NativeMcpServer {
                 }
             }
             "cua_emergency_halt" => {
-                let args: CuaEmergencyHaltArgs =
+                if req
+                    .arguments
+                    .get("reset")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(CallToolResult {
+                        content: vec![ToolContent::Text {
+                            text: "Resetting CUA emergency halt is not permitted via MCP; reset is restricted to Dashboard."
+                                .to_string(),
+                        }],
+                        is_error: true,
+                    });
+                }
+
+                let _args: CuaEmergencyHaltArgs =
                     serde_json::from_value(req.arguments).map_err(|e| e.to_string())?;
                 let cua = match self.cua() {
                     Some(c) => c,
@@ -976,37 +1044,20 @@ impl NativeMcpServer {
                     }
                 };
 
-                if args.reset.unwrap_or(false) {
-                    match cua.reset_emergency_halt() {
-                        Ok(_) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: "CUA emergency halt successfully reset".to_string(),
-                            }],
-                            is_error: false,
-                        }),
-                        Err(e) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: format!("Failed to reset emergency halt: {}", e),
-                            }],
-                            is_error: true,
-                        }),
-                    }
-                } else {
-                    match cua.trigger_emergency_halt() {
-                        Ok(_) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: "CUA emergency halt triggered successfully (<15ms SLA)"
-                                    .to_string(),
-                            }],
-                            is_error: false,
-                        }),
-                        Err(e) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: format!("Failed to trigger emergency halt: {}", e),
-                            }],
-                            is_error: true,
-                        }),
-                    }
+                match cua.trigger_emergency_halt() {
+                    Ok(_) => Ok(CallToolResult {
+                        content: vec![ToolContent::Text {
+                            text: "CUA emergency halt triggered successfully (<15ms SLA)"
+                                .to_string(),
+                        }],
+                        is_error: false,
+                    }),
+                    Err(e) => Ok(CallToolResult {
+                        content: vec![ToolContent::Text {
+                            text: format!("Failed to trigger emergency halt: {}", e),
+                        }],
+                        is_error: true,
+                    }),
                 }
             }
             _ => Err(format!("Tool '{}' not found", req.name)),
@@ -1272,5 +1323,191 @@ mod sandbox_tests {
         } else {
             panic!("Expected Text content");
         }
+    }
+
+    #[test]
+    fn chan_dau_hai_cham_va_nul_trong_duong_dan() {
+        let s = NativeMcpServer::new("vault_test_goc");
+        for xau in [
+            "note.md:hidden",
+            "note.md::$DATA",
+            "sub:dir/note.md",
+            ":stream",
+            "dir/file.md:Zone.Identifier",
+            "D:relative.md",
+            "D:/abs.md",
+            "note\0.md",
+        ] {
+            assert!(
+                s.resolve_path(xau).is_err(),
+                "duong dan co ':' hoac NUL phai bi TU CHOI: {xau}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_markdown_tu_choi_noi_dung_vuot_tran_va_cho_phep_dung_tran() {
+        use std::fs;
+        const LIMIT: usize = 4 * 1024 * 1024;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("liva_md_write_cap_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp vault");
+        let server = NativeMcpServer::new(temp_dir.to_str().unwrap());
+
+        let over = server
+            .call_tool(CallToolRequest {
+                name: "write_markdown".to_string(),
+                arguments: serde_json::json!({
+                    "path": "nested/oversize.md",
+                    "content": "a".repeat(LIMIT + 1),
+                }),
+            })
+            .await;
+        let nested_created = temp_dir.join("nested").exists();
+
+        let exact = server
+            .call_tool(CallToolRequest {
+                name: "write_markdown".to_string(),
+                arguments: serde_json::json!({
+                    "path": "exact.md",
+                    "content": "b".repeat(LIMIT),
+                }),
+            })
+            .await;
+        let exact_len = fs::metadata(temp_dir.join("exact.md"))
+            .ok()
+            .map(|m| m.len());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(over.is_err(), "noi dung vuot 4 MiB phai bi tu choi");
+        assert!(
+            !nested_created,
+            "khong duoc tao thu muc cha khi vuot tran ghi"
+        );
+        let ok_res = exact.expect("dung tran 4 MiB phai ghi thanh cong");
+        assert!(!ok_res.is_error);
+        assert_eq!(exact_len, Some(LIMIT as u64));
+    }
+
+    #[tokio::test]
+    async fn read_markdown_tu_choi_tep_vuot_tran_va_doc_duoc_dung_tran() {
+        use crate::mcp::protocol::ToolContent;
+        use std::fs;
+        const LIMIT: usize = 4 * 1024 * 1024;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("liva_md_read_cap_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp vault");
+        fs::write(temp_dir.join("exact.md"), "x".repeat(LIMIT)).expect("write exact");
+        fs::write(temp_dir.join("too_big.md"), "x".repeat(LIMIT + 1)).expect("write too_big");
+
+        let server = NativeMcpServer::new(temp_dir.to_str().unwrap());
+        let over = server
+            .call_tool(CallToolRequest {
+                name: "read_markdown".to_string(),
+                arguments: serde_json::json!({ "path": "too_big.md" }),
+            })
+            .await;
+        let exact = server
+            .call_tool(CallToolRequest {
+                name: "read_markdown".to_string(),
+                arguments: serde_json::json!({ "path": "exact.md" }),
+            })
+            .await;
+
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(over.is_err(), "tep vuot 4 MiB phai bi tu choi doc");
+        let ok_res = exact.expect("tep dung 4 MiB phai doc duoc");
+        assert!(!ok_res.is_error);
+        if let ToolContent::Text { text } = &ok_res.content[0] {
+            assert_eq!(text.len(), LIMIT);
+        } else {
+            panic!("Expected Text content");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_write_markdown_tu_choi_duong_dan_chua_hai_cham() {
+        let temp_dir = std::env::temp_dir().join(format!("liva_md_colon_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp vault");
+        let server = NativeMcpServer::new(temp_dir.to_str().unwrap());
+
+        let r = server
+            .call_tool(CallToolRequest {
+                name: "read_markdown".to_string(),
+                arguments: serde_json::json!({ "path": "note.md:stream" }),
+            })
+            .await;
+        let w = server
+            .call_tool(CallToolRequest {
+                name: "write_markdown".to_string(),
+                arguments: serde_json::json!({ "path": "note.md:stream", "content": "hi" }),
+            })
+            .await;
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(r.is_err(), "read_markdown phai tu choi dau ':'");
+        assert!(w.is_err(), "write_markdown phai tu choi dau ':'");
+    }
+
+    #[tokio::test]
+    async fn cua_emergency_halt_khong_cho_reset_qua_mcp() {
+        use std::sync::Arc;
+        let driver = Arc::new(liva_cua::MockCuaDriver::new());
+        let config = liva_cua::types::CuaConfig {
+            kill_switch_enabled: false,
+            ..Default::default()
+        };
+        let cua = Arc::new(liva_cua::CuaEngine::new_with_driver(config, driver));
+        cua.kill_switch.stop_poller();
+
+        let server = NativeMcpServer::new_with_cua("/tmp/liva-m11a-test", Arc::clone(&cua));
+        let tool_list = server.list_tools();
+        let halt_tool = tool_list
+            .tools
+            .iter()
+            .find(|t| t.name == "cua_emergency_halt")
+            .expect("cua_emergency_halt tool registered");
+        let props = halt_tool
+            .input_schema
+            .schema
+            .object
+            .as_ref()
+            .map(|o| o.properties.clone())
+            .unwrap_or_default();
+        assert!(
+            !props.contains_key("reset"),
+            "cua_emergency_halt schema must not expose reset"
+        );
+
+        let halt_res = server
+            .call_tool(CallToolRequest {
+                name: "cua_emergency_halt".to_string(),
+                arguments: serde_json::json!({}),
+            })
+            .await
+            .expect("halt call succeeds");
+        assert!(!halt_res.is_error);
+        assert!(cua.kill_switch.is_halted());
+
+        let reset_res = server
+            .call_tool(CallToolRequest {
+                name: "cua_emergency_halt".to_string(),
+                arguments: serde_json::json!({ "reset": true }),
+            })
+            .await
+            .expect("reset call returns tool result");
+        assert!(
+            reset_res.is_error,
+            "MCP cua_emergency_halt with reset=true must be rejected"
+        );
+        assert!(
+            cua.kill_switch.is_halted(),
+            "kill switch must stay halted after MCP reset attempt"
+        );
     }
 }

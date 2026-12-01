@@ -119,7 +119,7 @@ const STRETCH_2D = (Math.sqrt(3) - 1) / 2;
 const SQUISH_2D = (1 / Math.sqrt(3) - 1) / 2;
 const GRADIENTS_2D = [5, 2, 2, 5, -5, 2, -2, 5, 5, -2, 2, -5, -5, -2, -2, -5];
 
-function buildPerm(seed: number): Int16Array {
+export function buildPerm(seed: number): Int16Array {
   const perm = new Int16Array(256);
   const source = new Int16Array(256);
   for (let i = 0; i < 256; i++) source[i] = i;
@@ -136,12 +136,12 @@ function buildPerm(seed: number): Int16Array {
 
 const PERM = buildPerm(42);
 
-function extrapolate(xsb: number, ysb: number, dx: number, dy: number): number {
+export function extrapolate(xsb: number, ysb: number, dx: number, dy: number): number {
   const index = (PERM[(PERM[xsb & 0xff] + ysb) & 0xff] % 8) * 2;
   return GRADIENTS_2D[index] * dx + GRADIENTS_2D[index + 1] * dy;
 }
 
-function simplex2D(x: number, y: number): number {
+export function simplex2D(x: number, y: number): number {
   const stretchOffset = (x + y) * STRETCH_2D;
   const xs = x + stretchOffset;
   const ys = y + stretchOffset;
@@ -290,13 +290,13 @@ function ensureLighting() {
 }
 
 // Projection math
-function getViewSize(): { width: number; height: number } {
+export function getViewSize(): { width: number; height: number } {
   const distance = Math.abs(camera.position.z);
   const height = 2 * distance * Math.tan((camera.fov * Math.PI) / 360);
   return { width: height * camera.aspect, height };
 }
 
-function applyScreenPosition() {
+export function applyScreenPosition() {
   const view = getViewSize();
   const worldX = (avatarScreenX - 0.5) * view.width;
   const topY = camera.position.y + view.height / 2;
@@ -661,7 +661,7 @@ function updateBargeIn(delta: number) {
 // 6. Interactive Screen Bounds Calculation
 // ─────────────────────────────────────────────────────────────────────────────
 
-function computeScreenBounds(): ScreenBoundsRect | null {
+export function computeScreenBounds(): ScreenBoundsRect | null {
   if (!vrm?.scene) return null;
   avatarRoot.updateMatrixWorld(true);
 
@@ -909,7 +909,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
   });
 }
 
-function deepDispose(root: THREE.Object3D) {
+export function deepDispose(root: THREE.Object3D) {
   root.traverse((object) => {
     const obj = object as THREE.Object3D & {
       geometry?: { dispose: () => void };

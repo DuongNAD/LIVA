@@ -140,6 +140,10 @@ path = "src/bin/kv_snapshot_probe.rs"
 name = "wer_bench"
 path = "src/bin/wer_bench.rs"
 
+[[bin]]
+name = "token_count"
+path = "src/bin/token_count.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

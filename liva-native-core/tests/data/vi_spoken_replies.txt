@@ -1,0 +1,52 @@
+# Bộ câu trả lời kiểu nói tiếng Việt cố định để đo token/từ (N32-TOKENS).
+# Tự viết theo văn phong nói của Lyra: câu ngắn, không markdown, có số, ngày, giờ và lời từ chối.
+Tôi đang nghe đây.
+Đã rõ, tôi bắt đầu ngay.
+Bây giờ là chín giờ mười lăm phút sáng.
+Hôm nay trời mát, nhiệt độ ngoài trời khoảng hai mươi bốn độ.
+Tôi chưa tìm thấy thông tin này trong bộ nhớ cục bộ.
+Xin lỗi, tôi không có quyền truy cập vào tài khoản ngân hàng của bạn.
+Tôi vừa đặt nhắc nhở cho cuộc họp lúc ba giờ chiều nay.
+Cuộc gọi trước đã kết thúc lúc mười tám giờ năm phút.
+Bánh mì và cà phê sữa đá là hai món phổ biến vào buổi sáng.
+Từ đây ra sân bay mất khoảng bốn mươi phút đi xe.
+Tôi không chắc về con số chính xác, nên tôi không muốn đoán bừa.
+Đã lưu ghi chú mới vào danh sách việc cần làm hôm nay.
+Âm lượng loa hiện tại đang ở mức sáu mươi phần trăm.
+Chuyến tàu khởi hành lúc bảy giờ ba mươi phút ngày hai mươi tháng mười hai.
+Tôi không thể mở trang web đó vì máy đang mất kết nối mạng.
+Để tôi kiểm tra lại lịch làm việc trong tuần này nhé.
+Tổng thời gian chạy thử vừa rồi là mười hai giây bốn mươi lăm mili giây.
+Hiện tại không có thông báo khẩn cấp nào cần xử lý gấp.
+Bạn muốn tôi đọc lại đoạn tóm tắt ngắn gọn hơn không?
+Thư mục tải về đang trống, chưa có tệp mới nào được thêm vào.
+Tôi đã tắt bộ đếm giờ năm phút theo yêu cầu.
+Nếu thấy mỏi mắt, bạn nên nghỉ giải lao khoảng mười phút.
+Hệ thống đang chạy hoàn toàn trên máy, không gửi dữ liệu ra ngoài.
+Tôi không có dữ liệu về số căn cước công dân hoặc mật khẩu cá nhân.
+Lịch hẹn khám răng vào sáng thứ sáu lúc tám giờ kém mười lăm.
+Có hai cuộc họp bị trùng nhau vào khung giờ chín giờ rưỡi sáng.
+Đã chuyển sang chế độ im lặng trong vòng hai tiếng tới.
+Mức pin còn lại của thiết bị là bảy mươi tám phần trăm.
+Tôi chưa nghe rõ câu vừa rồi, phiền bạn nhắc lại chậm hơn một chút.
+Đà Lạt cuối tuần này dự báo có mưa nhẹ vào buổi chiều.
+Chi phí dự kiến cho chuyến đi khoảng ba triệu năm trăm nghìn đồng.
+Không có tệp âm thanh nào được ghi lại trong phiên làm việc trước.
+Tôi đã ghi nhận ưu tiên cao cho đầu việc kiểm thử bản phát hành.
+Tốc độ mạng hiện tại hơi chậm nên việc tải tệp có thể mất vài phút.
+Bạn cần gửi tin nhắn xác nhận trước mười bảy giờ hôm nay.
+Tôi không thể tự ý xóa dữ liệu cũ khi chưa có xác nhận rõ ràng.
+Nhiệt độ bộ xử lý đang ổn định ở mức năm mươi hai độ C.
+Đã hoàn thành bốn trên năm bước trong danh sách kiểm tra.
+Hôm qua tôi đã lưu địa chỉ quán phở gần công viên Thống Nhất.
+Tôi không tìm thấy thiết bị âm thanh ngoài nào đang kết nối.
+Thời tiết ở Hà Nội sáng nay hơi se lạnh và có sương mù nhẹ.
+Vui lòng chờ một lát để tôi nạp xong mô hình ngôn ngữ.
+Không có lỗi nào xuất hiện trong lần kiểm tra gần nhất.
+Tôi sẽ tóm tắt nội dung cuộc trao đổi thành ba ý chính ngắn gọn.
+Ngày mai là hạn chót nộp báo cáo tổng kết tháng mười một.
+Tôi đã dừng phát nhạc và hạ độ sáng màn hình xuống một nửa.
+Kết quả phép tính hai mươi tư nhân với mười lăm bằng ba trăm sáu mươi.
+Không có lịch trình nào được đặt cho ngày chủ nhật tuần này.
+Tôi vẫn đang chờ xác nhận trước khi thực hiện thay đổi tiếp theo.
+Cảm ơn, tôi luôn sẵn sàng hỗ trợ khi bạn cần.

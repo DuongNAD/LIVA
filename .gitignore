@@ -185,6 +185,10 @@ tools/wakeword/reports-archive/
 # rỗng thì bundler bỏ qua. Nội dung là bản phát hành lại của NVIDIA, không phải
 # nguồn của dự án.
 liva-desktop/src-tauri/cuda-redist/
+# 4 DLL runtime VC++ bản retail x64 (msvcp140, msvcp140_1, vcruntime140, vcruntime140_1)
+# do `scripts/stage-vc-runtime.mjs` chép từ redist chính thức của Visual Studio / Build Tools
+# trước khi `tauri build` (QD-VCRT, phương án A). Không phải mã nguồn dự án, không commit.
+liva-desktop/src-tauri/vc-runtime/
 docs/99-luu-tru/bao-cao-lich-su/vieneu_poc_samples/
 # VieNeu-TTS large weights (.onnx/.bin already covered above; these are not).
 # Fetched out-of-band — see models/README.md. The small config/tokenizer/voices

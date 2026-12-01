@@ -72,7 +72,8 @@
     ],
     "resources": {
       "../../data/models-manifest.json": "data/models-manifest.json",
-      "cuda-redist": "./"
+      "cuda-redist": "./",
+      "vc-runtime": "./"
     },
     "windows": {
       "webviewInstallMode": {

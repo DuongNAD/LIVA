@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
-updated: 2026-11-30
-commit: cf9c5299
+updated: 2026-12-01
+commit: 5c839189
 status: living
 covers:
   - .env.example
@@ -78,7 +78,8 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_OPENAI_PORT` | (không đặt) → tắt | **[MỘT PHẦN]** Bật bề mặt HTTP tương thích OpenAI; không xác thực | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_OPENAI_PORT` | (không đặt) → tắt | **[MỘT PHẦN]** Bật bề mặt HTTP tương thích OpenAI; bắt buộc kèm `LIVA_OPENAI_TOKEN`, từ chối `Origin`, kiểm `Host` loopback khi bind loopback, đòi `Content-Type: application/json` và giới hạn thân request (kể cả chunked) ở `4 MiB` | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_OPENAI_TOKEN` | (không đặt; bắt buộc khi bật `LIVA_OPENAI_PORT`, tối thiểu `32` ký tự) | Bearer token xác thực `Authorization: Bearer …` (so sánh thời gian hằng) cho bề mặt HTTP OpenAI; thiếu biến hoặc ngắn hơn `MIN_TOKEN_LEN` (`32` ký tự) thì API không khởi động và ghi một dòng `WARN` (không in token) | `liva-native-core/src/openai_api.rs#OPENAI_TOKEN_ENV`, `liva-native-core/src/openai_api.rs#MIN_TOKEN_LEN` |
 | `LIVA_SERVER_HOST` | `127.0.0.1` | Địa chỉ bind của bề mặt trên | `liva-native-core/src/openai_api.rs#configured_addr` |
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |

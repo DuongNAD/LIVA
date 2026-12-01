@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-01
-commit: 3a259dd9
+updated: 2026-12-02
+commit: c4138b40
 status: living
 covers:
   - .github/workflows/test.yml
@@ -74,7 +74,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 
 ## 3. Workflow `test.yml` — 4 job
 
-Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:157`).
+Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`, giữ nguyên lượt `push` lên `main`). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:157`).
 
 ```
 lint-and-docs (ubuntu) ─┐

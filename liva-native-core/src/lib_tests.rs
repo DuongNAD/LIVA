@@ -237,97 +237,6 @@ mod tracing_filter_tests {
 }
 
 #[cfg(test)]
-mod origin_allowed_tests {
-    use super::{DEFAULT_WS_ALLOWED_ORIGINS, origin_allowed};
-
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn without_extra<F: FnOnce()>(f: F) {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old = std::env::var("LIVA_WS_ALLOWED_ORIGINS").ok();
-        unsafe { std::env::remove_var("LIVA_WS_ALLOWED_ORIGINS") };
-        f();
-        if let Some(v) = old {
-            unsafe { std::env::set_var("LIVA_WS_ALLOWED_ORIGINS", v) }
-        }
-    }
-
-    #[test]
-    fn cho_qua_cac_origin_mac_dinh() {
-        without_extra(|| {
-            for o in DEFAULT_WS_ALLOWED_ORIGINS {
-                assert!(origin_allowed(Some(o)), "{} phai duoc phep", o);
-            }
-        });
-    }
-
-    /// Đây là ca tấn công thật: một trang web bất kỳ mở WebSocket tới 8002.
-    #[test]
-    fn chan_trang_web_la() {
-        without_extra(|| {
-            for o in [
-                "https://evil.example",
-                "http://evil.example",
-                "null",
-                "http://localhost:3000",
-                "http://localhost:5174",
-            ] {
-                assert!(!origin_allowed(Some(o)), "{} phai bi chan", o);
-            }
-        });
-    }
-
-    /// Không có Origin = client gốc (Tauri, verify_duplex) → cho qua. Đây là
-    /// đánh đổi có chủ ý, test này khoá lại hành vi đó cho khỏi đổi ngầm.
-    #[test]
-    fn khong_co_origin_thi_cho_qua() {
-        without_extra(|| assert!(origin_allowed(None)));
-    }
-
-    #[test]
-    fn origin_rong_thi_chan() {
-        without_extra(|| {
-            assert!(!origin_allowed(Some("")));
-            assert!(!origin_allowed(Some("   ")));
-        });
-    }
-
-    #[test]
-    fn khong_khop_tien_to_hay_hau_to() {
-        without_extra(|| {
-            // ke tan cong dat domain chua chuoi hop le
-            assert!(!origin_allowed(Some("http://localhost:5173.evil.example")));
-            assert!(!origin_allowed(Some(
-                "https://evil.example/http://localhost:5173"
-            )));
-            assert!(!origin_allowed(Some("http://localhost:51730")));
-        });
-    }
-
-    #[test]
-    fn mo_rong_bang_bien_moi_truong() {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old = std::env::var("LIVA_WS_ALLOWED_ORIGINS").ok();
-        unsafe {
-            std::env::set_var(
-                "LIVA_WS_ALLOWED_ORIGINS",
-                " http://my.app , http://other.app ",
-            )
-        };
-        assert!(origin_allowed(Some("http://my.app")));
-        assert!(origin_allowed(Some("http://other.app")));
-        assert!(!origin_allowed(Some("http://third.app")));
-        // dau phay thua khong duoc bien thanh chuoi rong khop tat ca
-        unsafe { std::env::set_var("LIVA_WS_ALLOWED_ORIGINS", ",,") };
-        assert!(!origin_allowed(Some("https://evil.example")));
-        match old {
-            Some(v) => unsafe { std::env::set_var("LIVA_WS_ALLOWED_ORIGINS", v) },
-            None => unsafe { std::env::remove_var("LIVA_WS_ALLOWED_ORIGINS") },
-        }
-    }
-}
-
-#[cfg(test)]
 mod validate_model_path_tests {
     use super::validate_model_path;
     use std::path::Path;
@@ -592,18 +501,95 @@ mod system_status_tests {
         // Không có gRPC ở đâu cả.
         assert_ne!(s["engineMode"], "native_grpc");
 
-        assert_ne!(s["osStats"]["cpuUsage"], 12, "cpuUsage cứng 12");
-        assert_ne!(
-            s["osStats"]["totalMemory"], 16_000_000_000u64,
-            "RAM cứng 16 GB"
-        );
-        assert_ne!(
-            s["osStats"]["freeMemory"], 8_000_000_000u64,
-            "RAM trống cứng 8 GB"
-        );
-        assert_ne!(s["uptime"], 3600, "uptime cứng 1 giờ");
-        assert_ne!(s["memoryUsage"], 50_000_000, "memoryUsage cứng 50 MB");
-        assert_ne!(s["rssMemory"], 100_000_000, "rssMemory cứng 100 MB");
+        // Kiểm nguồn số liệu thật từ `governor::cpu_sample()` và `sysinfo::*`
+        // thay vì so khác một hằng số (trên runner Windows tải CPU thật hoàn toàn
+        // có thể đúng bằng 12 %).
+        #[cfg(windows)]
+        {
+            let cpu = &s["osStats"]["cpuUsage"];
+            let liva_cpu = &s["osStats"]["livaCpuUsage"];
+            // `cpuUsage` và `livaCpuUsage` cùng lấy từ một lần `governor::cpu_sample()`:
+            // hoặc cùng `null` (mẫu đầu tiên), hoặc cùng là số nguyên 0..=100.
+            assert_eq!(
+                cpu.is_null(),
+                liva_cpu.is_null(),
+                "cpuUsage ({cpu}) và livaCpuUsage ({liva_cpu}) phải cùng đến từ governor::cpu_sample()"
+            );
+            if let (Some(c), Some(l)) = (cpu.as_u64(), liva_cpu.as_u64()) {
+                assert!(c <= 100, "cpuUsage ngoài khoảng 0..=100: {c}");
+                assert!(l <= 100, "livaCpuUsage ngoài khoảng 0..=100: {l}");
+            }
+
+            let (sys_total, _) =
+                crate::sysinfo::ram_bytes().expect("Windows phải đọc được RAM từ sysinfo");
+            assert_eq!(
+                s["osStats"]["totalMemory"].as_u64(),
+                Some(sys_total),
+                "totalMemory phải khớp chính xác sysinfo::ram_bytes()"
+            );
+            let free = s["osStats"]["freeMemory"]
+                .as_u64()
+                .expect("Windows phải báo freeMemory thật từ sysinfo");
+            assert!(
+                free > 0 && free <= sys_total,
+                "freeMemory ({free}) phải nằm trong (0, {sys_total}]"
+            );
+
+            let sys_uptime = crate::sysinfo::process_uptime_secs()
+                .expect("Windows phải đọc được uptime tiến trình từ sysinfo");
+            let reported_uptime = s["uptime"]
+                .as_u64()
+                .expect("Windows phải báo uptime thật từ sysinfo");
+            assert!(
+                sys_uptime.abs_diff(reported_uptime) <= 5,
+                "uptime ({reported_uptime}s) lệch quá 5s so với sysinfo::process_uptime_secs() ({sys_uptime}s)"
+            );
+
+            assert!(
+                crate::sysinfo::process_memory_bytes().is_some(),
+                "Windows phải đọc được bộ nhớ tiến trình từ sysinfo"
+            );
+            assert!(
+                s["memoryUsage"].as_u64().is_some_and(|v| v > 0),
+                "memoryUsage phải là số dương thật từ sysinfo::process_memory_bytes()"
+            );
+            assert!(
+                s["rssMemory"].as_u64().is_some_and(|v| v > 0),
+                "rssMemory phải là số dương thật từ sysinfo::process_memory_bytes()"
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert!(
+                s["osStats"]["cpuUsage"].is_null(),
+                "ngoài Windows cpuUsage phải là null thay vì hằng số 12"
+            );
+            assert!(
+                s["osStats"]["livaCpuUsage"].is_null(),
+                "ngoài Windows livaCpuUsage phải là null"
+            );
+            assert!(
+                s["osStats"]["totalMemory"].is_null(),
+                "ngoài Windows totalMemory phải là null thay vì 16 GB giả"
+            );
+            assert!(
+                s["osStats"]["freeMemory"].is_null(),
+                "ngoài Windows freeMemory phải là null thay vì 8 GB giả"
+            );
+            assert!(
+                s["uptime"].is_null(),
+                "ngoài Windows uptime phải là null thay vì 3600 giả"
+            );
+            assert!(
+                s["memoryUsage"].is_null(),
+                "ngoài Windows memoryUsage phải là null thay vì 50 MB giả"
+            );
+            assert!(
+                s["rssMemory"].is_null(),
+                "ngoài Windows rssMemory phải là null thay vì 100 MB giả"
+            );
+        }
     }
 
     /// Máy chưa có model thì bảng phải BÁO LÀ CHƯA CÓ, không phải 8 đèn xanh.

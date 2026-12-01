@@ -89,7 +89,7 @@ pub fn format_pairing_qr_uri(
     Ok(format!(
         "liva-pair://v1?host={host}&port={port}&fp={}&code={}",
         fingerprint_to_hex(fp_liva),
-        &*normalized
+        normalized.as_str()
     ))
 }
 
@@ -463,7 +463,7 @@ mod tests {
 
         let uri = format_pairing_qr_uri("192.168.1.50", 9443, &fake_fp(0xAB), &code).unwrap();
         assert!(uri.starts_with("liva-pair://v1?host=192.168.1.50&port=9443&fp="));
-        assert!(uri.ends_with(&format!("&code={}", &*digits)));
+        assert!(uri.ends_with(&format!("&code={}", digits.as_str())));
     }
 
     #[test]
@@ -478,8 +478,8 @@ mod tests {
         let code = win
             .open_with_code("482-910", Duration::from_secs(120))
             .unwrap();
-        assert_eq!(&*code, "482-910");
-        assert_eq!(&*win.claim_attempt(now).unwrap(), "482910");
+        assert_eq!(code.as_str(), "482-910");
+        assert_eq!(win.claim_attempt(now).unwrap().as_str(), "482910");
         // Lần rút thứ 2 lập tức bị khoá (MAX_PAIR_ATTEMPTS = 1)
         assert_eq!(
             win.claim_attempt(now).unwrap_err(),

@@ -13,7 +13,7 @@ covers:
 
 # Đặc tả giao thức Body Link v1 (Lyra trong cốc — giai đoạn 2)
 
-Tài liệu này là bản đặc tả dây dẫn (wire protocol) cho **Body Link v1** — giao thức hai chiều giữa **Cốc phần cứng ("thân thể" của Lyra)** và **LIVA ("bộ não" trên máy Windows)** qua Wi-Fi LAN trong giai đoạn 2 của dự án "Lyra trong cốc" (`QD-CUP-P2`). Đây là đầu ra của bước **B1**; các bước **B2–B5** (crate giao thức, `liva-sim`, CI 3 hệ điều hành, TLS 1.3 và ghép đôi) sẽ hiện thực đúng đặc tả này sau khi các **Câu hỏi mở** ở [Mục 9](#9-câu-hỏi-mở-dành-cho-lead--chủ-dự-án) được chốt.
+Tài liệu này là bản đặc tả dây dẫn (wire protocol) cho **Body Link v1** — giao thức hai chiều giữa **Cốc phần cứng ("thân thể" của Lyra)** và **LIVA ("bộ não" trên máy Windows)** qua Wi-Fi LAN trong giai đoạn 2 của dự án "Lyra trong cốc" (`QD-CUP-P2`). Đây là đầu ra của bước **B1** (đã chốt toàn bộ các điểm thiết kế Q1–Q8 theo **`QD-BODYLINK`** ngày 01/12/2026 ở [Mục 9](#9-các-quyết-định-đã-chốt-theo-qd-bodylink)); các bước **B2–B5** (crate giao thức, `liva-sim`, CI 3 hệ điều hành, TLS 1.3 và ghép đôi SPAKE2) sẽ hiện thực đúng đặc tả này.
 
 > **Ranh giới thiết kế:** Đặc tả này chỉ mô tả giao thức và các giao diện biên; **không sửa** mã nguồn trong `liva-native-core` ở đợt M15. Các tham chiếu tới mã nguồn LIVA hiện tại dùng để bảo đảm hợp đồng dây dẫn ánh xạ thẳng 1-1 khi nối vào lõi ở thẻ sau.
 
@@ -66,8 +66,9 @@ flowchart LR
 | **ALPN** | `"liva-body-link/1"` | Chuẩn v1 | Từ chối sớm kết nối nhầm giao thức ngay ở bước TLS handshake |
 | **Socket flag** | `TCP_NODELAY = true` | Bắt buộc | Tránh thuật toán Nagle giữ gói audio `20 ms` / `FLUSH` thêm tới `40–200 ms` |
 | **Cổng mặc định phía LIVA** | **`TCP 9443`** (`LIVA_BODY_LINK_PORT`) | **`[Đề xuất]`** | Không đụng các cổng cũ/hiện có (`8000` `liva_eval`, `8002` WS cũ bỏ ở `f041c08`, `8765` `liva-voice`, `9222` CDP, `5173` Vite, `1420` Tauri) và không cần quyền root/admin trên Linux/macOS |
-| **Trạng thái mặc định** | Tắt cho tới khi người dùng bật ghép đôi/server | Chuẩn v1 | Giữ nguyên bề mặt mạng tối giản mặc định của LIVA |
-| **Số kết nối hoạt động** | **1 kết nối/phiên LIVA** (mặc định) | **`[Đề xuất]`** | Khớp mô hình `1 người nói - 1 cốc`; kết nối mới đã xác thực từ cùng `device_id` sẽ thay thế kết nối cũ (`ERR_SESSION_SUPERSEDED`) để phục hồi nhanh sau rớt Wi-Fi |
+| **Trạng thái mặc định** | Tắt cho tới khi người dùng bật tính năng Cốc (`QD-BODYLINK` Q8) | Đã chốt v1 | Giữ nguyên bề mặt mạng tối giản mặc định của LIVA; Windows Firewall chỉ mở Private và gỡ khi tắt |
+| **Số kết nối hoạt động** | **1 kết nối hoạt động/phiên LIVA** (`QD-BODYLINK` Q2) | Đã chốt v1 | Cùng `device_id` thì kết nối mới thay kết nối cũ (`ERR_SESSION_SUPERSEDED`); thiết bị khác bị từ chối khi đang bận (`ERR_DEVICE_BUSY`) |
+| **Chế độ phát triển B3** | TCP thuần **chỉ** `loopback` (`127.0.0.1`/`::1`) sau feature/cờ dev (`QD-BODYLINK` Q5) | Đã chốt B3 | Phải từ chối mọi địa chỉ khác loopback (có test); sản phẩm chính thức & B5 luôn bắt buộc TLS 1.3 + SPAKE2 |
 
 ### 2.1 Vì sao dùng khung nhị phân trên TLS thay vì WebSocket hay QUIC
 
@@ -81,7 +82,7 @@ Bên gửi (cả LIVA và cốc) phải dùng bộ lập lịch gửi theo **3 m
 
 1. **Mức 1 — Điều khiển khẩn (cao nhất):** `FLUSH`, `PING`, `PONG`, `ERROR`. Không bao giờ bị nghẽn sau hàng đợi PCM hay JSON-RPC lớn.
 2. **Mức 2 — Thời gian thực (thoại):** `MIC_IN`, `VISEME`, `SPEAKER_OUT`, `ACK_PLAYING`. Bắt buộc giữ nguyên thứ tự FIFO giữa `VISEME` và `SPEAKER_OUT` trong cùng `turn_epoch`. Khi hàng đợi mức 2 đầy ở phía phát, ngắt lượt và phát `ERR_BACKPRESSURE` hoặc `FLUSH` thay vì để trễ tích luỹ nhiều giây.
-3. **Mức 3 — Trạng thái & MCP:** `HELLO`, `HELLO_ACK`, `PAIR_REQUEST`, `PAIR_RESPONSE`, `STATE`, `PRESENCE`, `MCP_MESSAGE`.
+3. **Mức 3 — Trạng thái & MCP:** `HELLO`, `HELLO_ACK`, `PAIR_START`, `PAIR_CHALLENGE`, `PAIR_CONFIRM`, `PAIR_RESULT`, `STATE`, `PRESENCE`, `MCP_MESSAGE`.
 
 ---
 
@@ -124,7 +125,7 @@ Mọi thông điệp trên Body Link đều được bọc trong cấu trúc **F
   - `FLUSH`: cố định **đúng `5` byte**.
   - `ACK_PLAYING`: cố định **đúng `8` byte**.
   - `PING`, `PONG`: cố định **đúng `16` byte**.
-  - Các khung JSON (`VISEME`, `HELLO`, `HELLO_ACK`, `ERROR`, `PAIR_REQUEST`, `PAIR_RESPONSE`, `STATE`, `PRESENCE`, `MCP_MESSAGE`): `2..=262_144` byte và phải là JSON hợp lệ.
+  - Các khung JSON (`VISEME`, `HELLO`, `HELLO_ACK`, `ERROR`, `PAIR_START`, `PAIR_CHALLENGE`, `PAIR_CONFIRM`, `PAIR_RESULT`, `STATE`, `PRESENCE`, `MCP_MESSAGE`): `2..=262_144` byte và phải là JSON hợp lệ.
 - **Bất biến bộ giải mã (Decoder invariants):**
   1. **Khung cụt không được ăn buffer:** Khi buffer có `< 12` byte hoặc `< 12 + payload_len` byte, `decode` phải trả `Ok(None)` và giữ nguyên vị trí đọc của buffer (đúng bất biến trong `liva-native-core/src/webrtc/frame.rs#VoiceFrame::decode`).
   2. **Kiểm tra độ dài và trường header trước khi cấp phát:** Nếu `payload_len > MAX_PAYLOAD_BYTES` (hoặc vượt trần riêng của `frame_type`), từ chối **trước** khi sao chép/cấp phát payload.
@@ -158,8 +159,10 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
 | `0x12` | `PING` | Hai chiều | Nhị phân (16 B) | Keepalive / đo RTT |
 | `0x13` | `PONG` | Hai chiều | Nhị phân (16 B) | Hồi đáp keepalive |
 | `0x14` | `ERROR` | Hai chiều | JSON UTF-8 | Báo lỗi có cấu trúc |
-| `0x15` | `PAIR_REQUEST` | Cốc → LIVA | JSON UTF-8 | Ghép đôi lần đầu (xem [Mục 6](#6-ghép-đôi-tin-chứng-chỉ-tự-ký--bảo-mật)) |
-| `0x16` | `PAIR_RESPONSE` | LIVA → Cốc | JSON UTF-8 | Kết quả ghép đôi & cấp `device_token` |
+| `0x15` | `PAIR_START` | Cốc → LIVA | JSON UTF-8 | Bắt đầu ghép đôi SPAKE2 gửi `spake_msg_a` (xem [Mục 6](#6-ghép-đôi-spake2-tin-chứng-chỉ-tự-ký--bảo-mật)) |
+| `0x16` | `PAIR_CHALLENGE` | LIVA → Cốc | JSON UTF-8 | LIVA trả `spake_msg_b` (chưa gửi bằng chứng khoá) |
+| `0x17` | `PAIR_CONFIRM` | Cốc → LIVA | JSON UTF-8 | Cốc gửi `client_confirm` chứng minh cùng nắm mã 6 số |
+| `0x18` | `PAIR_RESULT` | LIVA → Cốc | JSON UTF-8 | Kết quả ghép đôi, `server_confirm` & cấp `device_token` |
 | `0x20` | `STATE` | LIVA → Cốc | JSON UTF-8 | `liva-native-core/src/webrtc/pipeline.rs#PipelineState` |
 | `0x21` | `PRESENCE` | Cốc → LIVA | JSON UTF-8 | Cảm biến có người / người rời đi trên cốc |
 | `0x30` | `MCP_MESSAGE` | Hai chiều | JSON UTF-8 (JSON-RPC 2.0) | `liva-native-core/src/mcp/protocol.rs#JsonRpcRequest::new` |
@@ -174,7 +177,7 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
   [timestamp_ms: u64 LE (8 B)][pcm_s16le: [i16 LE]...]
   ```
 - **Ràng buộc:**
-  - Chuẩn âm thanh cố định: **16 000 Hz, 1 kênh (mono), signed 16-bit Little-Endian (`i16 LE`)** — khớp tuyệt đối đầu vào 16 kHz của DSP/AEC (`liva-native-core/src/webrtc/aec.rs`) và Silero VAD (`liva-native-core/src/webrtc/vad.rs`).
+  - Chuẩn âm thanh cố định (**đã chốt v1 theo `QD-BODYLINK` Q4**): **chỉ `pcm_s16le`** — **16 000 Hz, 1 kênh (mono), signed 16-bit Little-Endian (`i16 LE`)** — khớp tuyệt đối đầu vào 16 kHz của DSP/AEC (`liva-native-core/src/webrtc/aec.rs`) và Silero VAD (`liva-native-core/src/webrtc/vad.rs`). Trường phiên bản trong `HELLO` để dành nếu các bản giao thức tương lai cần định dạng khác.
   - Dùng `i16 LE` trên Wi-Fi thay vì `f32 LE` giảm 50% băng thông mic (từ `512 kbps` xuống `256 kbps`) và khớp chuẩn PCM phần cứng I2S từ XVF3800.
   - Phần `pcm_s16le` phải có độ dài **chia hết cho 2** và `>= 2 byte` (tối thiểu 1 mẫu).
   - **Kích thước chunk khuyến nghị `[Đề xuất]`:** **20 ms = 320 mẫu = 640 byte PCM** (tổng payload 648 byte, 50 gói/giây). Lý do: `320` mẫu là bội số nguyên của khung AEC `10 ms` (`160` mẫu @ 16 kHz trong `liva-native-core/src/webrtc/aec.rs`), nạp chẵn vào bộ đệm Silero VAD (`160` / `256` / `512` mẫu tại `liva-native-core/src/webrtc/vad.rs`), và cho độ trễ gói hoá ≤ `20 ms`.
@@ -191,7 +194,7 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
   - `turn_epoch`: số thứ tự lượt nói của LIVA; cốc dùng để đối chiếu `FLUSH` và `ACK_PLAYING`.
   - `chunk_seq`: đánh số lại từ `0` trong mỗi `turn_epoch`, khớp `seq_id` từng chunk của `liva-native-core/src/webrtc/frame.rs#speaker_frames` và dùng làm neo cho `ACK_PLAYING` / `VISEME.base_seq_id`.
   - `sample_rate`: tần số lấy mẫu (Hz), **bắt buộc `> 0`** (TTS của LIVA hiện phát `22_050 Hz` với Piper hoặc `24_000 Hz` với VieNeu/Kokoro).
-  - `pcm_s16le`: mono `i16 LE`, độ dài phần PCM chia hết cho `2` và `>= 2 byte` (LIVA lượng tử hoá `f32` ở `[-1.0, 1.0]` sang `i16` có bão hoà; cốc có bộ resample nội bộ ra DAC loa nếu phần cứng chạy 16/48 kHz).
+  - `pcm_s16le`: **chỉ mono `i16 LE`** (đã chốt theo `QD-BODYLINK` Q4), độ dài phần PCM chia hết cho `2` và `>= 2 byte` (LIVA lượng tử hoá `f32` ở `[-1.0, 1.0]` sang `i16` có bão hoà; cốc có bộ resample nội bộ ra DAC loa nếu phần cứng chạy 16/48 kHz).
   - **Kích thước chunk khuyến nghị `[Đề xuất]`:** `~100 ms` mỗi gói (khớp `SPEAKER_FRAME_DURATION_MS = 100` trong `liva-native-core/src/webrtc/frame.rs#speaker_frames`).
 
 ### 4.3 `0x03` — `FLUSH` (ngắt lời / huỷ phát tức thì)
@@ -243,7 +246,7 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
 
 ### 4.6 `0x10` `HELLO` & `0x11` `HELLO_ACK` (bắt tay phiên làm việc)
 
-- Sau khi TLS 1.3 thành công, khung đầu tiên cốc gửi **phải** là `HELLO` (trừ khi mở phiên chỉ để ghép đôi bằng `PAIR_REQUEST`). Mọi khung khác (`MIC_IN`, `MCP_MESSAGE`, …) gửi trước khi `HELLO`/`HELLO_ACK` hoàn tất phải bị từ chối bằng `ERROR(ERR_HANDSHAKE_REQUIRED, fatal: true)` và đóng kết nối.
+- Sau khi TLS 1.3 thành công, khung đầu tiên cốc gửi **phải** là `HELLO` (trừ khi mở phiên chỉ để ghép đôi bằng `PAIR_START`). Mọi khung khác (`MIC_IN`, `MCP_MESSAGE`, …) gửi trước khi `HELLO`/`HELLO_ACK` hoàn tất phải bị từ chối bằng `ERROR(ERR_HANDSHAKE_REQUIRED, fatal: true)` và đóng kết nối.
 - **Payload `HELLO` (Cốc → LIVA, JSON UTF-8):**
   ```json
   {
@@ -266,7 +269,9 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
     "capabilities": ["audio_s16le", "viseme_v1", "mcp_2024_11_05", "presence_v1"]
   }
   ```
-- **Xác thực:** LIVA băm `SHA-256(auth_token)` và so sánh thời gian hằng với bản băm đã lưu của `device_id`. Sai, thiếu, chưa ghép đôi hoặc đã thu hồi → trả `ERROR(ERR_UNAUTHORIZED, fatal: true)` rồi đóng kết nối.
+- **Xác thực & năng lực (`QD-BODYLINK` Q6):**
+  - LIVA băm `SHA-256(auth_token)` và so sánh thời gian hằng với bản băm đã lưu của `device_id`. Sai, thiếu, chưa ghép đôi hoặc đã thu hồi → trả `ERROR(ERR_UNAUTHORIZED, fatal: true)` rồi đóng kết nối.
+  - Cốc gửi luồng `MIC_IN` 16 kHz, LIVA chạy `WakeGate`. Khi `HELLO.capabilities` mang cờ `"hardware_aec"`, LIVA **tắt AEC3 phần mềm cho riêng phiên đó** (tránh xử lý chồng hai lớp khử vọng khi XVF3800 đã khử vọng phần cứng).
 
 ### 4.7 `0x12` `PING` & `0x13` `PONG` (Heartbeat)
 
@@ -298,9 +303,10 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
   - `ERR_INVALID_FRAME`: `flags != 0`, `frame_type` không xác định, `payload_len` vượt trần hoặc payload sai khuôn (`fatal: true` với lỗi phá vỡ khung dòng byte; có thể `false` nếu chỉ sai nội dung khung JSON rời).
   - `ERR_HANDSHAKE_REQUIRED`: gửi gói nghiệp vụ trước khi hoàn tất `HELLO`/`HELLO_ACK` (`fatal: true`).
   - `ERR_UNAUTHORIZED`: `device_id` lạ hoặc `auth_token` sai/bị thu hồi (`fatal: true`).
-  - `ERR_PAIR_DISABLED`: gửi `PAIR_REQUEST` khi LIVA không mở cửa sổ ghép đôi (`fatal: true`).
-  - `ERR_PAIR_INVALID`: `pair_proof` sai nhưng vẫn còn lượt thử trong TTL (`fatal: false` cho phép gửi lại nếu còn trong giới hạn; hoặc `true` nếu đóng kết nối).
-  - `ERR_PAIR_LOCKED`: vượt quá 5 lần nhập sai hoặc mã hết TTL; phiên ghép đôi bị huỷ (`fatal: true`).
+  - `ERR_PAIR_DISABLED`: gửi `PAIR_START`/`PAIR_CONFIRM` khi LIVA không mở cửa sổ ghép đôi (`fatal: true`).
+  - `ERR_PAIR_INVALID`: khung ghép đôi sai khuôn hoặc `client_confirm` sai (`fatal: true` ở v1 vì **một lần sai huỷ mã ngay lập tức**).
+  - `ERR_PAIR_LOCKED`: mã ghép đôi đã bị huỷ/hết TTL 120 s (hoặc vừa sai một lần — bắt buộc tạo mã mới trên LIVA; `fatal: true`).
+  - `ERR_DEVICE_BUSY`: một cốc khác (`device_id` khác) đang giữ phiên hoạt động duy nhất của LIVA (`fatal: true`, theo `QD-BODYLINK` Q2).
   - `ERR_SESSION_SUPERSEDED`: cùng `device_id` vừa xác thực từ một kết nối mới (`fatal: true` gửi về kết nối cũ trước khi đóng).
   - `ERR_HEARTBEAT_TIMEOUT`: quá hạn giữ kết nối (`fatal: true`).
   - `ERR_BACKPRESSURE`: hàng đợi âm thanh/lệnh đầy (`fatal: false` hoặc kèm `FLUSH`).
@@ -339,6 +345,7 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
     "timestamp_ms": 1764590400123
   }
   ```
+- **Hành vi phía LIVA (`QD-BODYLINK` Q3 — đã chốt):** `PRESENCE` chỉ cập nhật trạng thái hiện diện và mức sẵn sàng của đường mic/VAD; **tuyệt đối không** tự kích một lượt LLM hay phát âm thanh chào chủ động (lời chào chủ động thuộc vòng lặp chủ động U29 làm sau).
 - **Quy tắc chống nhiễu phía cốc `[Đề xuất]`:** Cốc phải khử rung (debounce) cảm biến trước khi bắn gói qua Wi-Fi: chuyển `away → present` sau **500 ms** xác nhận ổn định; chuyển `present → away` sau **15 000 ms (15 s)** liên tục không thấy người (tránh người ngồi yên đọc sách bị báo `away` rồi `present` liên tục).
 - `source` thuộc một trong `{"mmwave", "pir", "vision", "manual"}`; `confidence` (`0.0..=1.0`) là tuỳ chọn.
 
@@ -350,6 +357,11 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
   1. Ngay sau khi nhận `HELLO_ACK` (và hai bên cùng có capability `"mcp_2024_11_05"`), LIVA gửi `initialize` với `"protocolVersion": "2024-11-05"` (khớp `liva-native-core/src/mcp/client.rs#CLIENT_PROTOCOL_VERSION`).
   2. Cốc trả kết quả `initialize` (khai báo `serverInfo`, `capabilities: { "tools": {} }`).
   3. LIVA gửi notification `notifications/initialized`, sau đó gọi `tools/list` và `tools/call` theo lượt hội thoại.
+- **Chính sách tool phía Cốc & `ExecPolicy` (`QD-BODYLINK` Q7 — đã chốt):**
+  - Mọi tool MCP của cốc dùng tiền tố **`cup_*`**, tách biệt hoàn toàn khỏi các tool trong `liva-native-core/src/mcp/server.rs`.
+  - **Tự chạy (không cần hỏi):** `cup_set_led`, `cup_set_expression`, `cup_get_status`.
+  - **Luôn hỏi người dùng (`ask`):** bất kỳ tool nào chạm camera, micro hoặc âm lượng.
+  - **Không có ở v1:** bản 1 **không có** tool chụp ảnh từ camera.
 - **Giới hạn vận hành `[Đề xuất]`:**
   - Số request MCP đang chờ song song tối đa: **`16`** (`in-flight` mỗi chiều).
   - Timeout mỗi request MCP: **`30 000 ms` (`30 s`)**, khớp `DEFAULT_TIMEOUT_MS` trong `liva-native-core/src/mcp/client.rs`.
@@ -402,68 +414,83 @@ sequenceDiagram
 
 ---
 
-## 6. Ghép đôi, tin chứng chỉ tự ký & bảo mật
+## 6. Ghép đôi SPAKE2, tin chứng chỉ tự ký & bảo mật
 
-Mạng Wi-Fi gia đình không có CA công cộng đáng tin cho địa chỉ IP LAN động, và trình duyệt web (UI 3D chạy trên màn hình AMOLED của cốc) sẽ chặn kết nối WSS/TLS tới chứng chỉ tự ký nếu không cài đặt phức tạp. Do đó thiết kế dùng kiến trúc **tiến trình cầu nối + ghim vân tay chứng chỉ**:
+Mạng Wi-Fi gia đình không có CA công cộng đáng tin cho địa chỉ IP LAN động, và trình duyệt web (UI 3D chạy trên màn hình AMOLED của cốc) sẽ chặn kết nối WSS/TLS tới chứng chỉ tự ký nếu không cài đặt phức tạp. Do đó thiết kế dùng kiến trúc **tiến trình cầu nối + ghim vân tay chứng chỉ hai chiều + PAKE (`SPAKE2`)**:
 
 ### 6.1 Vai trò tiến trình cầu nối trên cốc (`liva-cup-bridge`)
 
-- **Chiều ra mạng (Cốc → LIVA):** `liva-cup-bridge` giữ duy nhất 1 kết nối TLS 1.3 tới `host:9443`. Thay vì kiểm tra tên miền CA công cộng (vốn gãy mỗi khi router DHCP cấp IP mới cho máy Windows), trình kiểm tra chứng chỉ `ServerCertVerifier` tuỳ biến trong `rustls` tính `SHA-256` của chứng chỉ lá định dạng DER (`peer_cert_sha256`) và đối chiếu khớp chặt với `pinned_cert_sha256` đã lưu lúc ghép đôi.
+- **Chiều ra mạng (Cốc → LIVA):** `liva-cup-bridge` giữ duy nhất 1 kết nối TLS 1.3 tới `host:9443`. Thay vì kiểm tra tên miền CA công cộng (vốn gãy mỗi khi router DHCP cấp IP mới cho máy Windows), trình kiểm tra chứng chỉ `ServerCertVerifier` tuỳ biến trong `rustls` tính `SHA-256` của chứng chỉ lá định dạng DER bên LIVA (`fp_liva = peer_cert_sha256`) và đối chiếu khớp chặt với `pinned_cert_sha256` đã lưu lúc ghép đôi. Đồng thời cốc cũng trình chứng chỉ TLS tự ký của chính nó (vân tay `fp_cup`) trong TLS handshake để ghép đôi và xác thực hai chiều.
 - **Chiều nội bộ (`localhost` trên cốc):** UI web 3D (chạy trong Chromium/WebView cục bộ trên Pi 5) **không** kết nối thẳng qua Wi-Fi tới LIVA mà nối tới `liva-cup-bridge` qua **`http://127.0.0.1:9444`** / **`ws://127.0.0.1:9444`** (`[Đề xuất]`), xác thực bằng một secret token ngẫu nhiên chỉ dùng trong phiên khởi động cục bộ đó. Nhờ vậy UI web không bao giờ dính cảnh báo chứng chỉ tự ký và không thể tự ý mở port ra ngoài máy cốc.
 
-### 6.2 Chứng chỉ tự ký phía LIVA (không phụ thuộc IP LAN)
+### 6.2 Chứng chỉ tự ký hai bên (không phụ thuộc IP LAN)
 
-- Lần đầu bật Body Link Server trên LIVA, máy tạo 1 cặp khoá & chứng chỉ tự ký **ECDSA P-256** (hoặc **Ed25519**) thời hạn dài và lưu riêng khoá bí mật qua trait OS (`KeyStore` ở [Mục 7](#7-ranh-giới-os-luật-3--lộ-trình-b2b5)).
-- Định danh mật mã của máy LIVA là `cert_sha256 = SHA-256(cert_der)` (32 byte / 64 ký tự hex), **không** cột vào IP `192.168.x.y`. Cốc tìm IP mới của LIVA qua cấu hình mới hoặc mDNS/gợi ý người dùng nhưng vẫn phải kiểm khớp đúng `cert_sha256` đã ghim.
+- Lần đầu bật Body Link Server trên LIVA (hoặc lần đầu chạy `liva-cup-bridge` trên cốc), mỗi bên tự tạo 1 cặp khoá & chứng chỉ tự ký **ECDSA P-256** (hoặc **Ed25519**) thời hạn dài và lưu riêng khoá bí mật qua trait OS (`KeyStore` ở [Mục 7](#7-ranh-giới-os-luật-3--lộ-trình-b2b5)).
+- Định danh mật mã của LIVA là `fp_liva = SHA-256(liva_cert_der)` và của cốc là `fp_cup = SHA-256(cup_cert_der)` (mỗi cái 32 byte / 64 ký tự hex), **không** cột vào IP `192.168.x.y`. Cốc tìm IP mới của LIVA qua cấu hình mới hoặc mDNS/gợi ý người dùng nhưng vẫn phải kiểm khớp đúng `fp_liva` đã ghim.
 
-### 6.3 Luồng ghép đôi qua cổng `9443` với mã ngắn chống đoán & chống MiTM
+### 6.3 Luồng ghép đôi SPAKE2 qua cổng `9443` ràng buộc chứng chỉ hai chiều (`QD-BODYLINK` Q1)
+
+> **Vì sao bỏ `HMAC(code, fp)` và chuyển sang PAKE (`SPAKE2`, crate `spake2`):** Nếu chỉ gửi `HMAC-SHA256(mã_6_số, ...)` qua dây, bất kỳ ai bắt được gói tin đều có thể thử ngoại tuyến $10^6$ mã trong vài giây. Dùng **SPAKE2** (PAKE cân bằng với nhóm `Ed25519Group`) ép mọi lần đoán phải thực hiện một vòng trao đổi trực tiếp với máy bên kia; chỉ 1 lần sai là mã bị huỷ ngay.
 
 Cả ghép đôi lần đầu lẫn phiên thường đều chạy qua **cùng một cổng TCP `9443`** để không vi phạm Luật 4 ("máy LIVA chỉ mở một cổng"):
 
-1. **Mở cửa sổ ghép đôi (bên LIVA):** Mặc định server **tắt** ghép đôi (`ERR_PAIR_DISABLED`). Chỉ khi người dùng chủ động bấm "Ghép đôi Cốc mới" trên LIVA, LIVA mới sinh bằng CSPRNG một **mã ghép đôi ngắn `[Đề xuất]` 6 chữ số (`XXX-XXX`)** (hoặc hiển thị kèm QR `liva-pair://v1?host=<ip>&port=9443&fp=<cert_sha256>&code=<code6>`):
-   - **Thời hạn sống (TTL) `[Đề xuất]`:** **`120 s`**.
-   - **Giới hạn đoán sai `[Đề xuất]`:** tối đa **`5` lần sai liên tiếp** trong một cửa sổ; sai lần thứ 5 thì **huỷ ngay lập tức** mã hiện tại và khoá chế độ ghép đôi (`ERR_PAIR_LOCKED`), buộc người dùng bấm mở mã mới trên LIVA.
-   - **Trễ bắt buộc `[Đề xuất]`:** chậm tối thiểu **`1 000 ms`** trước khi trả lời một lần thử sai để triệt tiêu brute-force trong 120 s.
+1. **Mở cửa sổ ghép đôi (bên LIVA):** Mặc định server **tắt** ghép đôi (`ERR_PAIR_DISABLED`). Chỉ khi người dùng chủ động bấm "Ghép đôi Cốc mới" trên LIVA, LIVA mới sinh bằng CSPRNG một **mã ghép đôi 6 chữ số (`XXX-XXX`)** (cộng mã QR tuỳ chọn `liva-pair://v1?host=<ip>&port=9443&fp=<fp_liva>&code=<code6>`):
+   - **Thời hạn sống (TTL — đã chốt):** **`120 s`**.
+   - **Giới hạn đoán sai (đã chốt theo `QD-BODYLINK`):** **một lần sai là huỷ mã ngay lập tức** (`MAX_PAIR_ATTEMPTS = 1`). Sai → LIVA huỷ mã, trả `ERROR(ERR_PAIR_LOCKED, fatal: true)` và đóng socket; người dùng phải bấm tạo mã mới trên LIVA.
    - **Dùng một lần:** Ghép đôi thành công là vô hiệu hoá mã ngay.
 
-2. **Chống nghe lén và đánh tráo chứng chỉ lúc ghép đôi (Channel Binding):**
-   - Cốc kết nối TLS 1.3 tới LIVA ở chế độ ghép đôi: nếu không có sẵn `pinned_cert_sha256` (trường hợp nhập tay `host + mã 6 số`, không quét QR), cốc đọc `peer_cert_sha256` trực tiếp từ TLS handshake của phiên đang mở, và hiển thị 8 ký tự hex đầu (`SAS` / fingerprint rút gọn) lên màn hình AMOLED của cốc để người dùng có thể đối chiếu mắt thường với màn hình LIVA nếu muốn kiểm tra thêm.
-   - **Cốc KHÔNG gửi `pair_code` dạng rõ qua dây.** Cốc tự sinh `client_nonce` (16 byte ngẫu nhiên) và gửi khung **`PAIR_REQUEST` (`0x15`)**:
+2. **Vòng 1 SPAKE2 + ràng buộc dấu vân tay chứng chỉ hai chiều (`PAIR_START` `0x15` ↔ `PAIR_CHALLENGE` `0x16`):**
+   - Trong phiên TLS 1.3 ghép đôi, cả hai bên lấy dấu vân tay chứng chỉ lá DER trực tiếp từ TLS handshake hiện tại: `fp_cup` (32 B) và `fp_liva` (32 B).
+   - Thiết lập phiên SPAKE2 (`Ed25519Group`) với mật khẩu là mã 6 số chuẩn hoá (`password = utf8(code6)`), danh tính hai phía gắn cứng dấu vân tay chứng chỉ của **cả hai bên**:
+     - `id_a = b"liva-cup:" || fp_cup`
+     - `id_b = b"liva-brain:" || fp_liva`
+   - Cốc sinh thông điệp SPAKE2 vòng 1 (`spake_msg_a`) và gửi **`PAIR_START` (`0x15`)**:
      ```json
      {
        "protocol_major": 1,
        "device_id": "cup-01-a1b2c3",
        "device_name": "Lyra Cup Bàn Làm Việc",
-       "client_nonce": "<32 hex chars>",
-       "pair_proof": "<64 hex chars>"
+       "spake_msg_a": "<hex>"
      }
      ```
-     Trong đó:
-     ```text
-     pair_proof = HMAC-SHA256(
-       key = utf8_bytes(canonical_pair_code),
-       msg = "liva-body-link-pair-v1" || 0x00 || peer_cert_sha256_bytes(32B) || utf8_bytes(device_id) || 0x00 || client_nonce_bytes(16B)
-     )
-     ```
-   - **Vì sao chặn được kẻ tấn công đứng giữa (MiTM):** Nếu có kẻ đứng giữa thay chứng chỉ TLS giả khi cốc nhập mã 6 số, giá trị `peer_cert_sha256` cốc thấy sẽ khác `server_cert_sha256` của LIVA; `HMAC` tính trên máy cốc sẽ **không bao giờ khớp** với `HMAC` mà LIVA kiểm chứng bằng chứng chỉ thật của chính nó! Đồng thời `client_nonce` chống phát lại.
-
-3. **Cấp phát & ghim token (`PAIR_RESPONSE` `0x16`):**
-   - LIVA kiểm tra cửa sổ ghép đôi còn hiệu lực, tính `expected_proof` bằng chứng chỉ TLS thật của LIVA, so sánh thời gian hằng (`subtle::ConstantTimeEq`).
-   - Nếu khớp: LIVA sinh `device_token` ngẫu nhiên **256-bit (32 byte hex = 64 ký tự)** bằng CSPRNG, lưu `{device_id, device_name, token_sha256 = SHA-256(device_token), paired_at}` vào kho an toàn phía LIVA, đóng cửa sổ ghép đôi, và trả về **`PAIR_RESPONSE` (`0x16`)**:
+   - LIVA kiểm cửa sổ ghép đôi còn hiệu lực trong TTL 120 s và còn 1 lượt thử, tự sinh vòng SPAKE2 phía server cho ra `(spake_msg_b, K_pake)` rồi trả **`PAIR_CHALLENGE` (`0x16`)**:
      ```json
      {
-       "accepted": true,
-       "device_id": "cup-01-a1b2c3",
-       "device_token": "<64 hex chars>",
-       "pinned_cert_sha256": "<64 hex chars>",
-       "expires_in_secs": null
+       "spake_msg_b": "<hex>"
      }
      ```
-   - Cốc lưu `{host, port, pinned_cert_sha256, device_id, device_token}` xuống cấu hình cục bộ (quyền đọc chỉ chủ sở hữu file `0600`). Từ kết nối tiếp theo trở đi, cốc chỉ nối bằng `HELLO` + `pin cert_sha256` + `auth_token`.
+     *(Lưu ý an toàn: `PAIR_CHALLENGE` **chỉ** chứa `spake_msg_b`, chưa gửi giá trị kiểm chứng khoá của server — nếu server gửi tag kiểm chứng trước thì kẻ tấn công đóng vai cốc chọn vô hướng $x$ có thể dò mật khẩu ngoại tuyến sau khi nhận `PAIR_CHALLENGE`.)*
+
+3. **Vòng 2 xác nhận khoá & cấp phát token (`PAIR_CONFIRM` `0x17` ↔ `PAIR_RESULT` `0x18`):**
+   - Cốc kết thúc SPAKE2 lấy `K_pake`, dựng `transcript`:
+     ```text
+     transcript = "liva-body-link-pake-v1" || 0x00 || fp_cup(32B) || fp_liva(32B) || msg_a || msg_b || utf8(device_id)
+     client_confirm = HMAC-SHA256(K_pake, "client-confirm" || 0x00 || transcript)
+     server_confirm = HMAC-SHA256(K_pake, "server-confirm" || 0x00 || transcript)
+     ```
+   - Cốc gửi **`PAIR_CONFIRM` (`0x17`)**:
+     ```json
+     {
+       "client_confirm": "<64 hex chars>"
+     }
+     ```
+   - LIVA so sánh thời gian hằng (`subtle::ConstantTimeEq`) `client_confirm` nhận được với `expected_client_confirm` tính từ `K_pake` của chính LIVA.
+     - **Nếu sai:** lập tức **huỷ mã ghép đôi hiện tại** (hết hiệu lực vĩnh viễn), trả `ERROR(ERR_PAIR_LOCKED, fatal: true)` và đóng kết nối.
+     - **Nếu đúng:** LIVA vô hiệu hoá mã ghép đôi, sinh `device_token` ngẫu nhiên **256-bit (64 hex chars)** bằng CSPRNG, lưu `{device_id, device_name, token_sha256 = SHA-256(device_token), client_cert_sha256 = fp_cup, paired_at}` qua `KeyStore`, và trả về **`PAIR_RESULT` (`0x18`)**:
+       ```json
+       {
+         "accepted": true,
+         "device_id": "cup-01-a1b2c3",
+         "device_token": "<64 hex chars>",
+         "pinned_cert_sha256": "<64 hex chars>",
+         "server_confirm": "<64 hex chars>"
+       }
+       ```
+   - Cốc kiểm tra `server_confirm` khớp thời gian hằng (xác nhận LIVA cũng nắm đúng mã 6 số và không bị MiTM ở đầu kia), rồi lưu `{host, port, pinned_cert_sha256 = fp_liva, device_id, device_token}` xuống cấu hình cục bộ (quyền đọc chỉ chủ sở hữu `0600`). Từ kết nối tiếp theo trở đi, cốc chỉ nối bằng `HELLO` + `pin fp_liva` + `auth_token` (cùng chứng chỉ cốc `fp_cup`).
 
 4. **Thu hồi (Unpair) & Thiết bị lạ:**
-   - Thiết bị lạ không biết `pair_code` hợp lệ hoặc không có `auth_token` khớp `token_sha256` trên LIVA đều bị từ chối ở `HELLO` (`ERR_UNAUTHORIZED`) hoặc `PAIR_REQUEST` (`ERR_PAIR_DISABLED` / `ERR_PAIR_INVALID`).
-   - Người dùng bấm "Gỡ cốc" trên LIVA → xoá bản ghi `token_sha256` của `device_id` đó; nếu đang nối thì LIVA gửi `ERROR(ERR_UNAUTHORIZED, fatal: true)` và đóng socket tức thì.
+   - Thiết bị lạ không biết mã ghép đôi hợp lệ hoặc không có `auth_token` khớp `token_sha256` trên LIVA đều bị từ chối ở `HELLO` (`ERR_UNAUTHORIZED`) hoặc `PAIR_START`/`PAIR_CONFIRM` (`ERR_PAIR_DISABLED` / `ERR_PAIR_LOCKED`).
+   - Người dùng bấm "Gỡ cốc" trên LIVA → xoá bản ghi `token_sha256` & `client_cert_sha256` của `device_id` đó; nếu đang nối thì LIVA gửi `ERROR(ERR_UNAUTHORIZED, fatal: true)` và đóng socket tức thì.
 
 ---
 
@@ -475,63 +502,53 @@ Cả ghép đôi lần đầu lẫn phiên thường đều chạy qua **cùng m
 
 | Trait | Nhiệm vụ | Bản Windows (tích hợp sau) | Bản macOS / Linux (M15) |
 |---|---|---|---|
-| `KeyStore` | Lưu/đọc khoá riêng TLS & bảng `token_sha256` | DPAPI + ACL thư mục người dùng | Ở bản lõi desktop trả `Err(OsUnsupported)` theo Luật 3; với `liva-sim` dùng kho tạm trong bộ nhớ / thư mục test chỉ rõ bởi cờ CLI |
-| `FirewallGuard` | Kiểm tra/mở rule TCP port cho profile mạng Private | `netsh` / COM Windows Firewall | Trả `Err(OsUnsupported)` |
+| `KeyStore` | Lưu/đọc khoá riêng TLS, `client_cert_sha256` & bảng `token_sha256` | DPAPI + ACL thư mục người dùng | Ở bản lõi desktop trả `Err(OsUnsupported)` theo Luật 3; với `liva-sim` dùng kho tạm trong bộ nhớ / thư mục test chỉ rõ bởi cờ CLI |
+| `FirewallGuard` | Mở rule TCP port chỉ cho mạng **Private**, và **gỡ** khi tắt tính năng Cốc (`QD-BODYLINK` Q8) | `netsh` / COM Windows Firewall | Trả `Err(OsUnsupported)` |
 | `SleepInhibitor` | Giữ máy không ngủ khi đang giữ phiên cốc hoạt động | `SetThreadExecutionState` | Trả `Err(OsUnsupported)` |
 
 ### 7.2 Bốn bước triển khai tiếp theo (tổng quan từ M15)
 
-| Bước | Thành phần chính | Đầu ra / Cổng kiểm chính | Phụ thuộc câu hỏi mở |
+| Bước | Thành phần chính | Đầu ra / Cổng kiểm chính | Trạng thái chốt spec (`QD-BODYLINK`) |
 |---|---|---|---|
-| **B2** | `crates/liva-body-link` thêm vào `Cargo.toml` gốc | Codec đầy đủ mọi frame, `testdata/*.bin` + `*.json` dùng chung Rust/TS, test round-trip + từ chối khung cụt/dài sai/loại lạ/version lạ; 0 `unsafe`, 0 dep OS | Phụ thuộc Q4 (chốt PCM), Q1 (khổ trường `PAIR_REQUEST`) |
-| **B3** | Binary `liva-sim` (hoặc `crates/liva-body-sim`) | Server giả lập phát WAV mẫu + `VISEME`, nhận mic, mô phỏng `STATE`, đáp `PING`, ngắt ngay khi nhận `FLUSH`, test E2E trong `cargo test` chạy trên Windows/macOS/Linux | Phụ thuộc Q5 (mode loopback không TLS cho test nhanh nếu tách TLS sang B5), Q7 |
-| **B4** | `.github/workflows/body-link.yml` | Chạy `cargo fmt --check`, `clippy -D warnings`, `cargo test` trên `windows-latest`, `macos-latest`, `ubuntu-latest` khi đổi crate hoặc workflow | Không |
-| **B5** | TLS 1.3 + ghép đôi + pin vân tay | Chứng minh thiết bị lạ không nối được, dấu vân tay chứng chỉ sai bị TLS verifier từ chối, đoán sai 5 lần bị khoá | Phụ thuộc Q1, Q2, Q8 |
+| **B2** | `crates/liva-body-link` thêm vào `Cargo.toml` gốc | Codec đầy đủ mọi frame, `testdata/*.bin` + `*.json` dùng chung Rust/TS, test round-trip + từ chối khung cụt/dài sai/loại lạ/version lạ; 0 `unsafe`, 0 dep OS | Đã mở khoá theo Q1 (`PAIR_START..RESULT`), Q4 (`i16 LE`) |
+| **B3** | Binary `liva-sim` (hoặc `crates/liva-body-sim`) | Server giả lập phát WAV mẫu + `VISEME`, nhận mic, mô phỏng `STATE`, đáp `PING`, ngắt ngay khi nhận `FLUSH`, test E2E trong `cargo test` trên 3 OS; chế độ TCP thuần nằm sau feature/cờ dev và **phải từ chối** mọi địa chỉ ngoài loopback (có test) | Đã mở khoá theo Q5, Q7 (`cup_*`) |
+| **B4** | `.github/workflows/body-link.yml` | Chạy `cargo fmt --check`, `clippy -D warnings`, `cargo test` trên `windows-latest`, `macos-latest`, `ubuntu-latest` khi đổi crate hoặc workflow | Độc lập |
+| **B5** | TLS 1.3 + ghép đôi SPAKE2 + pin vân tay | Chứng minh thiết bị lạ không nối được, dấu vân tay chứng chỉ sai bị TLS verifier từ chối, đoán sai **1 lần** là huỷ mã ngay | Đã mở khoá theo Q1, Q2, Q8 |
 
 ---
 
-## 8. Bảng tổng hợp các thông số đề xuất (`[Đề xuất]`)
+## 8. Bảng tổng hợp các thông số giao thức
 
-Mọi con số dưới đây đều có thể điều chỉnh trước khi chốt B2:
-
-| Thông số | Giá trị đề xuất | Lý do chọn |
-|---|---|---|
-| Cổng Body Link phía LIVA | `TCP 9443` (`LIVA_BODY_LINK_PORT`) | Tránh xung đột các cổng cũ/hiện hành (`8000`, `8002`, `8765`, `9222`, `5173`, `1420`); không cần quyền admin |
-| Cổng cầu nối nội bộ trên cốc | `127.0.0.1:9444` | Tách biệt UI web khỏi TLS tự ký ngoài Wi-Fi; chỉ bind loopback |
-| Header khung | `12 byte` Little-Endian | Đủ `version` + `frame_type` + `flags` + `seq_id` + `payload_len`, căn biên 4 byte |
-| Trần `payload_len` chung | `262_144 B` (`256 KiB`) | Đủ lớn cho `MCP_MESSAGE` `tools/list` và audio chunk; an toàn RAM cho thiết bị nhúng |
-| Chunk `MIC_IN` | `20 ms` (`320` mẫu `i16` = `640 B`) | Chia hết khung AEC `10 ms` (`160` mẫu), trễ gói hoá thấp |
-| Chunk `SPEAKER_OUT` | `~100 ms` | Khớp `SPEAKER_FRAME_DURATION_MS = 100` trong `liva-native-core/src/webrtc/frame.rs` |
-| Chu kỳ / timeout `PING` | Chu kỳ `10 s`, timeout `5 s`, chết sau `3` lần (`30 s`) | Phát hiện đứt Wi-Fi trong ≤ 30 s mà không tạo nhiễu lưu lượng khi rỗi |
-| Backoff kết nối lại | `500 ms` → `10 000 ms`, jitter `±20%` | Phục hồi dưới 1 s với rớt Wi-Fi chớp nhoáng, không bão handshake khi LIVA khởi động lại |
-| Mã ghép đôi ngắn | 6 chữ số (`XXX-XXX`), TTL `120 s`, tối đa `5` lần sai, trễ `1 s` | Gõ nhanh trên UI hoặc quét QR; xác suất đoán trúng trước khi khoá ≤ 5 / 10⁶ |
-| `PRESENCE` debounce | `500 ms` (`present`), `15 000 ms` (`away`) | Chống chớp trạng thái khi người ngồi yên trước cảm biến mmWave/PIR |
-| Trần MCP lồng kênh | `16` in-flight, timeout `30 000 ms` | Khớp `DEFAULT_TIMEOUT_MS` ở `liva-native-core/src/mcp/client.rs` |
+| Thông số | Giá trị | Trạng thái | Lý do chọn |
+|---|---|---|---|
+| Cổng Body Link phía LIVA | `TCP 9443` (`LIVA_BODY_LINK_PORT`) | `[Đề xuất]` | Tránh xung đột các cổng cũ/hiện hành (`8000`, `8002`, `8765`, `9222`, `5173`, `1420`); không cần quyền admin |
+| Cổng cầu nối nội bộ trên cốc | `127.0.0.1:9444` | `[Đề xuất]` | Tách biệt UI web khỏi TLS tự ký ngoài Wi-Fi; chỉ bind loopback |
+| Header khung | `12 byte` Little-Endian | Chuẩn v1 | Đủ `version` + `frame_type` + `flags` + `seq_id` + `payload_len`, căn biên 4 byte |
+| Trần `payload_len` chung | `262_144 B` (`256 KiB`) | `[Đề xuất]` | Đủ lớn cho `MCP_MESSAGE` `tools/list` và audio chunk; an toàn RAM cho thiết bị nhúng |
+| Định dạng PCM & chunk `MIC_IN` | Chỉ `i16 LE` mono (`20 ms` = `320` mẫu = `640 B` mic) | **Đã chốt Q4** (`20 ms` `[Đề xuất]`) | Giảm 50% băng thông Wi-Fi, chia hết khung AEC `10 ms` (`160` mẫu) |
+| Chunk `SPEAKER_OUT` | `~100 ms`, `i16 LE` | **Đã chốt Q4** (`~100 ms` `[Đề xuất]`) | Khớp `SPEAKER_FRAME_DURATION_MS = 100` trong `liva-native-core/src/webrtc/frame.rs` |
+| Chu kỳ / timeout `PING` | Chu kỳ `10 s`, timeout `5 s`, chết sau `3` lần (`30 s`) | `[Đề xuất]` | Phát hiện đứt Wi-Fi trong ≤ 30 s mà không tạo nhiễu lưu lượng khi rỗi |
+| Backoff kết nối lại | `500 ms` → `10 000 ms`, jitter `±20%` | `[Đề xuất]` | Phục hồi dưới 1 s với rớt Wi-Fi chớp nhoáng, không bão handshake khi LIVA khởi động lại |
+| Ghép đôi SPAKE2 | 6 chữ số (`XXX-XXX`) + QR, TTL `120 s`, **sai 1 lần huỷ mã** | **Đã chốt Q1** | Chống dò ngoại tuyến $10^6$ mã, ràng buộc dấu vân tay TLS hai phía |
+| `PRESENCE` debounce & hành vi | `500 ms` (`present`), `15 000 ms` (`away`), không kích LLM | **Đã chốt Q3** (ms `[Đề xuất]`) | Chống chớp trạng thái cảm biến; không tự phát sinh lượt thoại ngoài U29 |
+| Trần MCP lồng kênh | `16` in-flight, timeout `30 000 ms` | `[Đề xuất]` | Khớp `DEFAULT_TIMEOUT_MS` ở `liva-native-core/src/mcp/client.rs` |
 
 ---
 
-## 9. Câu hỏi mở (dành cho Lead / Chủ dự án)
+## 9. Các quyết định đã chốt theo `QD-BODYLINK`
 
-Theo quy định của bước **B1**, các điểm mang tính quyết định sản phẩm / vận hành được liệt kê dưới đây kèm phương án đề xuất để lead chốt trước khi sang **B2**:
+Toàn bộ 8 câu hỏi mở ở bản nháp đầu đã được lead chốt trong `QD-BODYLINK` (01/12/2026) để mở khoá ngay bước **B2–B5**:
 
-1. **Q1 — Hình thức mã ghép đôi & QR:** Dùng **6 chữ số (`XXX-XXX`, kèm QR `liva-pair://v1?...`)** như đề xuất, hay dùng mã chữ-số dài hơn (ví dụ 8 ký tự Base32 không dấu dễ nhầm) để tăng entropy khi không có camera quét QR?
-   - *Đề xuất:* Giữ **6 chữ số (`XXX-XXX`)** + giới hạn 5 lần sai / TTL 120 s + QR tuỳ chọn + HMAC `peer_cert_sha256` chống MiTM.
-2. **Q2 — Số kết nối đồng thời:** Ở v1 **chỉ cho phép 1 cốc nối tới 1 LIVA tại một thời điểm** (kết nối mới cùng `device_id` đá kết nối cũ, `device_id` khác bị từ chối khi đang bận), hay cần hỗ trợ sẵn nhiều cốc/thiết bị song song ngay từ đầu?
-   - *Đề xuất:* **1 kết nối hoạt động tại một thời điểm** trong v1; kiến trúc giữ map `device_id → token_sha256` vẫn cho phép lưu danh sách nhiều thiết bị từng ghép đôi.
-3. **Q3 — Hành vi của LIVA khi nhận `PRESENCE` (`away` / `present`):** `PRESENCE` chỉ là tín hiệu kích hoạt/tạm nghỉ luồng mic-VAD và hiển thị chào nhẹ (không tự phát sinh lời nói LLM chủ động), hay có tự kích một lượt chào / báo cáo ngắn khi `away → present`?
-   - *Đề xuất:* V1 chỉ lưu trạng thái hiện diện và bật/giảm mức sẵn sàng nghe; **không** tự phát sinh lượt thoại chủ động trừ khi người dùng bật cấu hình riêng ở thẻ sau.
-4. **Q4 — Chốt duy nhất định dạng `pcm_s16le` ở v1:** Chốt `MIC_IN` và `SPEAKER_OUT` đều dùng `i16 LE` (giảm một nửa băng thông Wi-Fi so với `f32 LE`), hay cần hỗ trợ `f32` tuỳ chọn qua capability?
-   - *Đề xuất:* Chốt duy nhất **`i16 LE`** cho cả `MIC_IN` và `SPEAKER_OUT` trong Body Link v1 để đơn giản hoá codec và test B2.
-5. **Q5 — Chế độ chạy của `liva-sim` ở bước B3 trước khi làm B5:** Bước B3 đi trước bước B5 (TLS và ghép đôi). Ở B3, `liva-sim` và bài test E2E trong `cargo test` được phép dùng **TCP thuần chỉ bind `127.0.0.1` (`loopback`)**, rồi B5 bọc `TLS 1.3 + pairing` lên trên, đúng với tiến trình B3 → B5 của thẻ?
-   - *Đề xuất:* **Có** — B3 chạy khung Body Link trên `127.0.0.1:0` loopback để chứng minh audio/viseme/FLUSH/MCP E2E trên 3 OS, và `liva-body-link` chỉ mở cổng ra LAN khi có TLS 1.3 ở B5.
-6. **Q6 — Vị trí xử lý từ đánh thức (`Wake word`) & AEC phần cứng XVF3800:** XVF3800 trên cốc có khả năng tự khử vọng (AEC) và DOA phần cứng. Cốc gửi mic thô đã qua AEC phần cứng và nhờ **LIVA** chạy `WakeGate` + `AEC3` kiểm chứng, hay cốc tự chốt wake word cục bộ? Trong `HELLO.capabilities`, giữ cờ `"hardware_aec"` để LIVA biết có thể tắt bớt AEC3 phần mềm cho cốc không?
-   - *Đề xuất:* Cốc gửi `MIC_IN` 16 kHz liên tục (hoặc sau gate cục bộ nếu muốn tiết kiệm Wi-Fi) kèm cờ `"hardware_aec"` trong `HELLO` để LIVA tự quyết định bật/tắt `SelfEchoCanceller` ở thẻ nối lõi sau này.
-7. **Q7 — Bộ tool MCP khởi đầu phía Cốc & mức xác nhận (`ExecPolicy`):** Những tool MCP nào của cốc được coi là an toàn tự động (ví dụ `cup_set_led`, `cup_set_expression`, `cup_get_status`) so với tool cần xác nhận?
-   - *Đề xuất:* Định nghĩa rõ tên không gian `cup_*` cho LED/biểu cảm/cảm biến đọc chỉ số trong B3 `liva-sim` để không đụng 4 tool nội bộ của `mcp/server.rs`; việc gắn vào `ExecPolicy` thuộc thẻ nối vào `liva-native-core` sau M15.
-8. **Q8 — Chính sách bật server Body Link & Firewall trên Windows:** Mặc định Body Link Server **tắt** cho tới khi người dùng bật trong cài đặt "Lyra trong cốc", và rule Windows Firewall (bước tích hợp sau M15) chỉ mở cho mạng **Private**, không mở trên mạng **Public**?
-   - *Đề xuất:* **Có** — tắt mặc định, chỉ mở cấu hình khi người dùng bật tính năng Cốc, và giới hạn rule ở Windows Firewall Private profile.
+1. **Q1 — Ghép đôi (`SPAKE2` + dấu vân tay hai phía, sai 1 lần huỷ mã):** Giữ mã 6 chữ số `XXX-XXX` cộng QR, nhưng xác nhận bằng **PAKE (`SPAKE2`, crate `spake2`)** ràng buộc dấu vân tay chứng chỉ của **cả hai bên**; mã sống `120 s`; **một lần sai là huỷ mã ngay lập tức** (bỏ đề xuất `HMAC` và giới hạn 5 lần thử vì `HMAC` dễ bị dò ngoại tuyến $10^6$ mã).
+2. **Q2 — Một kết nối hoạt động:** V1 chỉ cho **1 kết nối hoạt động**. Cùng `device_id` thì kết nối mới thay kết nối cũ (`ERR_SESSION_SUPERSEDED`); thiết bị khác bị từ chối khi đang bận (`ERR_DEVICE_BUSY`).
+3. **Q3 — Hành vi `PRESENCE`:** Chỉ cập nhật trạng thái hiện diện và mức sẵn sàng của mic/VAD; **không** tự kích lượt LLM (lời chào chủ động thuộc U29 làm sau).
+4. **Q4 — Định dạng PCM:** Chỉ dùng **`i16 LE` (`pcm_s16le`)** ở v1; trường phiên bản trong `HELLO` để dành nếu sau này cần định dạng khác.
+5. **Q5 — Chế độ B3 trước B5:** B3 được dùng TCP thuần chỉ trên loopback; chế độ không mã hoá **phải từ chối mọi địa chỉ không phải loopback** (có test chứng minh), và nằm sau feature hoặc cờ dành cho phát triển. B5 bọc TLS 1.3 + SPAKE2.
+6. **Q6 — Wake word & `hardware_aec`:** Cốc gửi `MIC_IN` 16 kHz, LIVA chạy `WakeGate`. `HELLO` mang cờ `"hardware_aec"`; khi cờ bật, LIVA tắt AEC3 phần mềm **cho riêng phiên đó**.
+7. **Q7 — Bộ tool MCP cốc & `ExecPolicy`:** Dùng tiền tố **`cup_*`** tách khỏi `mcp/server.rs`. `cup_set_led`, `cup_set_expression`, `cup_get_status` được tự chạy; tool chạm camera, micro hay âm lượng luôn hỏi người dùng; **bản 1 không có tool chụp ảnh từ camera**.
+8. **Q8 — Server mặc định & Firewall Windows:** Server Body Link **tắt mặc định**, chỉ bật khi người dùng bật tính năng Cốc; rule Windows Firewall chỉ mở cho mạng **Private** và **gỡ khi tắt tính năng**.
 
-> *Lưu ý ngoài phạm vi dây dẫn:* Theo `DECISIONS.md` (`QD-CUP-P2`), việc **chọn nhân vật VRM** cho màn hình AMOLED thuộc quyết định của chủ dự án (`OWNER-GATE`), không nằm trong đặc tả giao thức này.
+> *Lưu ý ngoài phạm vi dây dẫn:* Theo `DECISIONS.md` (`QD-CUP-P2`), việc **chọn nhân vật VRM** cho màn hình AMOLED vẫn thuộc quyết định của chủ dự án (`OWNER-GATE`).
 
 ---
 

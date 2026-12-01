@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
 updated: 2026-12-01
-commit: 84dac6a0
+commit: 195fb46c
 status: living
 covers:
   - liva-native-core/src/logging.rs
@@ -87,7 +87,7 @@ npm run build:ui
 cargo run -p liva-native-core --bin liva-native-core -j 2
 ```
 
-Phải ghi `--bin` vì gói `liva-native-core` có bốn binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `wer_bench`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-141`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`).
+Phải ghi `--bin` vì gói `liva-native-core` có năm binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-145`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`). Hai công cụ đo KV cần model thật: `cargo run -p liva-native-core --bin kv_snapshot_probe` (N27a–N27d, chụp KV so với warm-up lại) và `cargo run -p liva-native-core --bin kv_side_call_probe -- --model <file.gguf> [--n-ctx 4096]` (N27g, ba kịch bản A/B/C: lượt chat sau lời gọi phụ có và không có `with_kv_snapshot`; in số token dùng lại, `prompt_tokens` và `prefill_ms`). Đối số đầy đủ của `kv_snapshot_probe` (có `--repeat`, `--no-check`) xem đầu file nguồn của nó.
 
 ## 4. Kiểm tra máy
 

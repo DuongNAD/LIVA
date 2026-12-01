@@ -1,6 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-12-01
+stale-ok: 195fb46c
 commit: 84dac6a0
 status: living
 covers:

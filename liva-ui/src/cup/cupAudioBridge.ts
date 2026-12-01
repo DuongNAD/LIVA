@@ -3,10 +3,10 @@
  * =================================================================================
  * - Chuyển `SPEAKER_OUT` (`i16 LE`) của Body Link sang payload `f32 LE` cho `useSpeakerPlayback`.
  * - Chuyển `VISEME` (`t_ms`, `visemes`) sang `VisemeCue[]` (`tMs`) cho `phonemeLipSync`/`VRMEngine`.
- * - Ánh xạ `BrainState` (`STATE`) sang trạng thái viền sáng cục bộ để nối `useAvatarRimState` khi #35 vào main.
+ * - Ánh xạ `BrainState` (`STATE`) sang `AvatarRimState` để nối trực tiếp vào `useAvatarRimState`.
  */
 
-import { ref } from 'vue';
+import type { AvatarRimState } from '../composables/useAvatarRimState';
 import type { VisemeCue } from '../utils/speakerFrame';
 import type {
   BodyLinkVisemeCue,
@@ -14,13 +14,8 @@ import type {
   SpeakerOutData,
 } from './bodyLinkCodec';
 
-export type CupRimState = 'idle' | 'listen' | 'think' | 'speak';
-
-const cupRimStateRef = ref<CupRimState>('idle');
-const rimListeners = new Set<(state: CupRimState) => void>();
-
-/** Ánh xạ trạng thái pipeline từ khung `STATE` Body Link v1 sang trạng thái viền sáng avatar. */
-export function mapBrainStateToRimState(state: BrainState): CupRimState {
+/** Ánh xạ trạng thái pipeline từ khung `STATE` Body Link v1 sang `AvatarRimState`. */
+export function mapBrainStateToRimState(state: BrainState): AvatarRimState {
   switch (state) {
     case 'listening':
       return 'listen';
@@ -32,26 +27,6 @@ export function mapBrainStateToRimState(state: BrainState): CupRimState {
     case 'interrupted':
       return 'idle';
   }
-}
-
-/**
- * Cập nhật trạng thái viền sáng cục bộ cho chế độ Cốc.
- * Khi PR #35 (`useAvatarRimState`) vào `main`, chuyển hook này nối thẳng sang `setAvatarRimState`.
- */
-export function setCupRimState(next: CupRimState): void {
-  cupRimStateRef.value = next;
-  for (const listener of rimListeners) {
-    listener(next);
-  }
-}
-
-export function getCupRimState(): CupRimState {
-  return cupRimStateRef.value;
-}
-
-export function onCupRimStateChange(listener: (state: CupRimState) => void): () => void {
-  rimListeners.add(listener);
-  return () => rimListeners.delete(listener);
 }
 
 /** Chuyển danh sách viseme Body Link (`t_ms`) sang định dạng `VisemeCue` (`tMs`) của `liva-ui`. */

@@ -8,6 +8,7 @@
  */
 import { onMounted, onUnmounted, ref } from 'vue';
 import VRMEngine from '../components/VRMEngine.vue';
+import { setAvatarRimState } from '../composables/useAvatarRimState';
 import { calculateClockOffset } from '../composables/useAvatarWorkerBridge';
 import { useSpeakerPlayback } from '../composables/useSpeakerPlayback';
 import type { VisemeCue } from '../utils/speakerFrame';
@@ -34,7 +35,6 @@ import {
   encodeSpeakerPayloadFromBodyLink,
   mapBodyLinkVisemes,
   mapBrainStateToRimState,
-  setCupRimState,
 } from './cupAudioBridge';
 
 interface CupAvatarEngineApi {
@@ -168,7 +168,7 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
     case 'state': {
       const { state } = message.data;
-      setCupRimState(mapBrainStateToRimState(state));
+      setAvatarRimState(mapBrainStateToRimState(state));
       engineRef.value?.setThinking?.(state === 'thinking');
       if (state === 'interrupted') {
         speaker.flush();
@@ -234,7 +234,7 @@ onUnmounted(() => {
   activeTransport.disconnect();
   resetVisemes();
   speaker.close();
-  setCupRimState('idle');
+  setAvatarRimState('idle');
 });
 
 defineExpose({

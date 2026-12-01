@@ -1,15 +1,16 @@
-import { defineComponent, h, nextTick } from 'vue';
+import { defineComponent, h, nextTick, watch } from 'vue';
 import { mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSpeakerPayload } from '../../src/utils/speakerFrame';
 import { currentVisemeFromClock, resetVisemes, setVisemeClock } from '../../src/utils/phonemeLipSync';
-import { MockCupTransport } from '../../src/cup/CupTransport';
 import {
-  encodeSpeakerPayloadFromBodyLink,
-  getCupRimState,
-  onCupRimStateChange,
-  type CupRimState,
-} from '../../src/cup/cupAudioBridge';
+  avatarRimState,
+  getAvatarRimState,
+  setAvatarRimState,
+  type AvatarRimState,
+} from '../../src/composables/useAvatarRimState';
+import { MockCupTransport } from '../../src/cup/CupTransport';
+import { encodeSpeakerPayloadFromBodyLink } from '../../src/cup/cupAudioBridge';
 import CupApp from '../../src/cup/CupApp.vue';
 
 const mockAnalyser = { fftSize: 256 } as unknown as AnalyserNode;
@@ -61,6 +62,7 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
     vi.clearAllMocks();
     resetVisemes();
     setVisemeClock(null);
+    setAvatarRimState('idle');
   });
 
   it('encodeSpeakerPayloadFromBodyLink chuyển PCM i16 LE sang payload f32 LE cho useSpeakerPlayback', () => {
@@ -82,8 +84,12 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
 
   it('render nền đen dọc 1080×2400, gửi get_status và hiển thị status, nối VISEME, STATE, SPEAKER_OUT, FLUSH', async () => {
     const transport = new MockCupTransport();
-    const observedRimStates: CupRimState[] = [];
-    const unsubRim = onCupRimStateChange((st) => observedRimStates.push(st));
+    const observedRimStates: AvatarRimState[] = [];
+    const stopRimWatch = watch(
+      avatarRimState,
+      (next) => observedRimStates.push(next),
+      { flush: 'sync' }
+    );
 
     const wrapper = mount(CupApp, {
       props: { transport },
@@ -129,17 +135,17 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
     expect(statusEl.attributes('data-connection')).toBe('reconnecting');
     expect(statusEl.text()).toBe('reconnecting');
 
-    // 1. STATE → trạng thái nghe / nghĩ / nói & viền sáng
+    // 1. STATE → trạng thái nghe / nghĩ / nói & viền sáng (useAvatarRimState)
     transport.emitEnvelope(1, { type: 'state', data: { state: 'listening', turn_epoch: 4 } });
-    expect(getCupRimState()).toBe('listen');
+    expect(getAvatarRimState()).toBe('listen');
     expect(engineMock.setThinking).toHaveBeenLastCalledWith(false);
 
     transport.emitEnvelope(2, { type: 'state', data: { state: 'thinking', turn_epoch: 4 } });
-    expect(getCupRimState()).toBe('think');
+    expect(getAvatarRimState()).toBe('think');
     expect(engineMock.setThinking).toHaveBeenLastCalledWith(true);
 
     transport.emitEnvelope(3, { type: 'state', data: { state: 'speaking', turn_epoch: 4 } });
-    expect(getCupRimState()).toBe('speak');
+    expect(getAvatarRimState()).toBe('speak');
     expect(engineMock.setThinking).toHaveBeenLastCalledWith(false);
 
     // 2. VISEME → nối vào VRMEngine & phonemeLipSync
@@ -226,11 +232,22 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
 
     expect(observedRimStates).toEqual(['listen', 'think', 'speak']);
 
+    // STATE interrupted → idle + flush, sau đó về listen trước unmount để kiểm reset idle
+    speakerMock.flush.mockClear();
+    engineMock.flush.mockClear();
+    transport.emitEnvelope(10, { type: 'state', data: { state: 'interrupted', turn_epoch: 5 } });
+    expect(getAvatarRimState()).toBe('idle');
+    expect(speakerMock.flush).toHaveBeenCalledTimes(1);
+    expect(engineMock.flush).toHaveBeenCalledTimes(1);
+
+    transport.emitEnvelope(11, { type: 'state', data: { state: 'listening', turn_epoch: 5 } });
+    expect(getAvatarRimState()).toBe('listen');
+
     wrapper.unmount();
     expect(transport.state).toBe('disconnected');
     expect(speakerMock.close).toHaveBeenCalledTimes(1);
-    expect(getCupRimState()).toBe('idle');
-    unsubRim();
+    expect(getAvatarRimState()).toBe('idle');
+    stopRimWatch();
   });
 
   it('CupApp đọc token từ <meta name="liva-cup-token">, bỏ qua ?token= trên URL và mở WebSocket qua subprotocol', async () => {

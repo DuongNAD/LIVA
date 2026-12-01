@@ -136,8 +136,9 @@ pub fn verify_trusted_file(
         sha256_file,
     )?;
     if !actual.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "SHA-256 artifact không khớp: mong đợi {expected_sha256}, nhận {actual}"
+        return Err(crate::llm::trust_cache::format_sha256_mismatch_error(
+            expected_sha256,
+            &actual,
         ));
     }
     Ok(canonical_file)
@@ -177,4 +178,37 @@ pub fn verify_model_artifact(models_root: &Path, candidate: &Path) -> Result<Pat
     let manifest_path = relative.to_string_lossy().replace('\\', "/");
     let hash = embedded_model_hash(&manifest_path)?;
     verify_trusted_file(&canonical_root, &canonical_file, &hash)
+}
+
+/// Phiên bản bất đồng bộ của [`verify_model_artifact`], đẩy việc đọc và băm đĩa sang
+/// `tokio::task::spawn_blocking` để không chặn luồng worker async.
+pub async fn verify_model_artifact_async(
+    models_root: PathBuf,
+    candidate: PathBuf,
+) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || verify_model_artifact(&models_root, &candidate))
+        .await
+        .map_err(|err| format!("lỗi luồng nền khi xác minh model: {err}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn verify_model_artifact_async_preserves_errors_without_blocking_worker() {
+        let dir = std::env::temp_dir();
+        let bg = tokio::spawn(async { 42usize });
+
+        let sync_parent = verify_model_artifact(&dir, Path::new("../evil.gguf"));
+        let async_parent =
+            verify_model_artifact_async(dir.clone(), PathBuf::from("../evil.gguf")).await;
+        assert_eq!(async_parent, sync_parent);
+
+        let sync_ext = verify_model_artifact(&dir, Path::new("model.bin"));
+        let async_ext = verify_model_artifact_async(dir, PathBuf::from("model.bin")).await;
+        assert_eq!(async_ext, sync_ext);
+
+        assert_eq!(bg.await.unwrap(), 42);
+    }
 }

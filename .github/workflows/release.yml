@@ -67,6 +67,13 @@ jobs:
     - name: E2E gateway over a real socket (release binary)
       run: node scripts/e2e-gateway-ci.mjs --release
 
+    # QD-VCRT (phương án A): chép 4 DLL retail VC++ vào liva-desktop/src-tauri/vc-runtime/
+    # trước khi Tauri đóng gói NSIS để chạy được trên máy Windows sạch.
+    - name: Stage VC++ runtime DLLs (app-local)
+      run: |
+        node scripts/stage-vc-runtime.mjs
+        node scripts/stage-vc-runtime.mjs --verify-staged
+
     # Build Tauri desktop installer. Note: redundant manual UI build is eliminated
     # because tauri.conf.json already executes "beforeBuildCommand": "npm run build:ui --prefix .."
     - name: Build desktop installer (Tauri)
@@ -78,6 +85,11 @@ jobs:
       shell: pwsh
       run: |
         $bad = 0
+        foreach ($dll in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+          if (-not (Test-Path "target/release/$dll")) {
+            throw "Thiếu $dll cạnh binary trong target/release/ sau tauri build"
+          }
+        }
         foreach ($f in 'target/release/liva-native-core.exe', 'target/release/liva-desktop.exe') {
           if (-not (Test-Path $f)) { throw "Không thấy $f để kiểm phụ thuộc DLL" }
           node scripts/check-dll-deps.mjs $f

@@ -1,9 +1,9 @@
 {
-  "ghiChu": "QUYẾT ĐỊNH VỀ VC++ RUNTIME: vcruntime140.dll, msvcp140.dll cố ý KHÔNG có trong danh sách, vì máy sạch không có sẵn và bộ cài không đóng kèm. Repo không bật crt-static (không có rustflags trong .cargo hay workflow), nên nếu binary MSVC thật import chúng thì bước CI đỏ — đó là điều R6-1 muốn bắt. Cách xử lý khi gặp: bật crt-static (+crt-static cho target x86_64-pc-windows-msvc) hoặc cho bộ cài đóng kèm VC++ redist rồi mới thêm tên vào đây (cần người điều phối quyết). Danh sách hệ thống dựng từ tên phổ biến, CHƯA đối chiếu với binary Windows thật (không có trên máy phát triển này); lần chạy CI đầu có thể báo thêm DLL hệ thống cần bổ sung. Danh sách DLL được phép xuất hiện trong bảng import của binary release (R6-1). So khớp không phân biệt hoa thường. Thêm tên mới chỉ sau khi quyết định rõ DLL đó có sẵn trên máy sạch hay được bộ cài đóng kèm. webview2loader.dll cố ý KHÔNG có trong danh sách: nó không nằm trong System32 và bundle.resources không đóng kèm; nếu binary import nó như DLL rời thì phải bị báo là lạ. Giới hạn: hai nhóm CUDA (driver-nvidia, dong-kem-bo-cai) được cho phép cho mọi bản build, kể cả bản không có --features cuda, và CI chỉ quét DLL nằm cạnh binary trong target/release nên phụ thuộc của DLL trong cuda-redist (chép vào bộ cài ở bước khác, ví dụ msvcp140.dll) không được quét.",
+  "ghiChu": "Danh sách DLL được phép xuất hiện trong bảng import của binary release (R6-1). So khớp không phân biệt hoa thường. QUYẾT ĐỊNH VỀ VC++ RUNTIME (QD-VCRT, 01/12/2026): chọn phương án A — bộ cài NSIS đóng kèm 4 DLL retail x64 (msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll) ngay cạnh .exe qua `scripts/stage-vc-runtime.mjs` và `bundle.resources` (`vc-runtime` → `./`). Bản debug (*d.dll) vẫn bị chặn. QUYẾT ĐỊNH VỀ DirectML (C1, 01/12/2026): `ort-sys 2.0.0-rc.11` (ONNX Runtime ms@1.23.2) link tĩnh `-lDirectML` trên Windows và binary chỉ import đúng 1 ký hiệu `DMLCreateDevice1` (LIVA chỉ chạy CPU EP, không gọi DirectML lúc chạy); `C:\\Windows\\System32\\DirectML.dll` có sẵn `DMLCreateDevice1` từ DirectML 1.1.0 trên Windows 10 bản 2004 (OS Build 19041) trở lên và mọi Windows 11. `webview2loader.dll` cố ý KHÔNG có trong danh sách: nó không nằm trong System32 và `bundle.resources` không đóng kèm; nếu binary import nó như DLL rời thì phải bị báo là lạ. Hai nhóm CUDA (`driver-nvidia`, `dong-kem-bo-cai`) được cho phép cho mọi bản build, kể cả bản CPU.",
   "nhom": [
     {
       "ten": "windows-he-thong",
-      "nguon": "DLL có sẵn trong System32 của Windows 10/11 (Win32 API). Tên phổ biến mà binary Rust/MSVC hay import. Không gồm webview2loader.dll (không có sẵn trong System32).",
+      "nguon": "DLL có sẵn trong System32 của Windows 10/11 (Win32 API). Riêng `directml.dll` có sẵn trong System32 từ Windows 10 1903 và có ký hiệu `DMLCreateDevice1` từ DirectML 1.1.0 / Windows 10 version 2004 (OS Build 19041) trở lên và mọi Windows 11 (https://learn.microsoft.com/en-us/windows/ai/directml/dml-version-history; đối chiếu bằng `dumpbin /imports` và `dumpbin /exports` trong C1). Không gồm `webview2loader.dll`.",
       "dll": [
         "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll",
         "advapi32.dll", "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll",
@@ -14,13 +14,18 @@
         "propsys.dll", "rpcrt4.dll", "msvcrt.dll", "ucrtbase.dll", "psapi.dll",
         "dbghelp.dll", "wtsapi32.dll", "shcore.dll", "netapi32.dll", "winhttp.dll",
         "mf.dll", "mfplat.dll", "mfreadwrite.dll", "avrt.dll", "mmdevapi.dll",
-        "d3d11.dll", "dxgi.dll", "d3d12.dll", "dwrite.dll", "d2d1.dll",
+        "d3d11.dll", "dxgi.dll", "d3d12.dll", "directml.dll", "dwrite.dll", "d2d1.dll",
         "windowscodecs.dll", "dcomp.dll", "synchronization.dll",
         "powrprof.dll", "cabinet.dll", "wintrust.dll", "wevtapi.dll", "gdiplus.dll",
         "opengl32.dll", "dnsapi.dll", "normaliz.dll", "winspool.drv",
         "bcryptprimitives.dll", "kernel.appcore.dll", "msimg32.dll", "oleacc.dll",
         "uiautomationcore.dll"
       ]
+    },
+    {
+      "ten": "vc-runtime-dong-kem",
+      "nguon": "Bộ cài đóng kèm (QD-VCRT, phương án A): `scripts/stage-vc-runtime.mjs` chép 4 DLL retail x64 từ thư mục redist chính thức của Visual Studio / VS Build Tools (`VC\\Redist\\MSVC\\<ver>\\x64\\Microsoft.VC14x.CRT\\`) vào `liva-desktop/src-tauri/vc-runtime/`, và `bundle.resources` trong `liva-desktop/src-tauri/tauri.conf.json` đặt ngay cạnh `liva-desktop.exe`. Không gồm bản debug (`*d.dll`).",
+      "dll": ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
     },
     {
       "ten": "driver-nvidia",

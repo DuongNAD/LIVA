@@ -29,7 +29,7 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:148-150`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:146-148`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 

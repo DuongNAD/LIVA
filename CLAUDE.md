@@ -71,8 +71,8 @@ This project is indexed by GitNexus as **LIVA**. Use the GitNexus MCP tools to u
   cd liva-native-core
   cargo build            # add --release for release mode
   ```
-- GPU builds: `cargo build --features cuda` (or `vulkan`; `openblas` was removed because it was an empty feature, N30); default is CPU.
-- Prerequisites: CMake + LLVM with `LIBCLANG_PATH` set (llama.cpp is compiled from C++ source; CI does `choco install llvm`); Rust ≥ 1.85 (edition 2024). First build is very long — llama-cpp crates are pinned to `opt-level=3` even in dev.
+- GPU builds: `cargo build --features cuda` (or `vulkan`); default is CPU.
+- Prerequisites: CMake + LLVM with `LIBCLANG_PATH` set (llama.cpp is compiled from C++ source; CI does `choco install llvm`); Rust ≥ 1.91 (edition 2024). First build is very long — llama-cpp crates are pinned to `opt-level=3` even in dev.
 - Runtime shells out to `espeak-ng` (TTS G2P) and `ffmpeg` (Telegram voice) — both must be on PATH.
 
 ## Test Commands

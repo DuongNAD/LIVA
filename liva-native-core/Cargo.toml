@@ -122,7 +122,6 @@ experimental = []
 messenger = ["dep:tokio-tungstenite"]
 cuda = ["llama-cpp-2/cuda"]
 vulkan = ["llama-cpp-2/vulkan"]
-# `openblas` (feature rỗng, không bật gì của llama-cpp-2) đã gỡ ở N30 (R2-2).
 
 [[bin]]
 name = "liva-native-core"

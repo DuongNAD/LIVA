@@ -1,0 +1,10 @@
+# `liva-cup-bridge`
+
+Tiến trình cầu nối chạy trên Raspberry Pi (cốc Lyra), tách ranh giới mạng theo `QD-CUP-CLIENT`:
+
+1. **Chiều ra mạng (Pi -> LIVA `:9443`):** kết nối TLS 1.3 mTLS ghim vân tay SHA-256 (`ServerCertPolicy::Pinned`), ghép đôi SPAKE2 hai vòng với mã 6 số, tự nối lại theo backoff mũ.
+2. **Chiều nội bộ (`127.0.0.1:9444`):**
+   - Phục vụ bundle web cốc (`--web-dir`), chặn path traversal / symlink thoát gốc, và chèn `<meta name="liva-cup-token" content="<hex>">` vào `cup.html`.
+   - Mở WebSocket `/ws` chỉ trên loopback với xác thực `Sec-WebSocket-Protocol: liva-cup-v1, liva-token.<hex>` (server chỉ trả lại `liva-cup-v1`) hoặc `Authorization: Bearer <hex>` (cho CLI/test). Chỉ nhận `Origin` từ `http://127.0.0.1:<port>` hoặc `http://localhost:<port>`.
+3. **Lưu trữ khoá trên Pi (`0600`):** Vì Raspberry Pi OS Lite chưa có TPM / OS keystore phần cứng mặc định, `cup_identity.json`, `paired_server.json`, và `--session-token-file` được ghi nguyên tử vào tệp quyền `0600` trong thư mục `0700`. Có thể bọc sau trait `liva_body_link::KeyStore` khi thiết bị có keystore phần cứng.
+4. **Systemd mẫu:** `deploy/liva-cup-bridge.service`.

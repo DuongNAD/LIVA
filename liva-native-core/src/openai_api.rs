@@ -248,13 +248,6 @@ async fn serve_with_token(
         .map_err(|error| format!("OpenAI API server dừng: {error}"))
 }
 
-#[cfg(test)]
-async fn route(state: Arc<AppState>, req: Request<Body>) -> Response<Body> {
-    let raw_token = std::env::var(OPENAI_TOKEN_ENV).ok();
-    let expected = validate_token(raw_token.as_deref()).unwrap_or_default();
-    route_with_policy(state, req, &expected, true).await
-}
-
 async fn route_with_policy(
     state: Arc<AppState>,
     req: Request<Body>,

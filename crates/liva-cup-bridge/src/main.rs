@@ -50,9 +50,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(liva_cup_bridge::build_env_filter("info"))
-        .init();
+    liva_cup_bridge::init_bridge_logging();
 
     let cli = Cli::parse();
     let init_backoff_ms = cli.initial_backoff_ms.max(250);

@@ -44,8 +44,8 @@ async fn start_bridge(
         session_token_file: Some(state_dir.join("session.token")),
         max_clients,
         device_name: "cup-e2e".to_string(),
-        initial_backoff: Duration::from_millis(40),
-        max_backoff: Duration::from_millis(120),
+        initial_backoff: Duration::from_millis(250),
+        max_backoff: Duration::from_millis(1000),
     };
     BridgeServer::start(cfg)
         .await
@@ -909,8 +909,8 @@ async fn e2e_fatal_error_after_hello_ack_keeps_exponential_backoff() {
         session_token_file: None,
         max_clients: 2,
         device_name: "cup-fatal-backoff".to_string(),
-        initial_backoff: Duration::from_millis(80),
-        max_backoff: Duration::from_millis(400),
+        initial_backoff: Duration::from_millis(250),
+        max_backoff: Duration::from_millis(1000),
     };
     let bridge = BridgeServer::start(cfg).await.unwrap();
     let addr = bridge.local_addr();
@@ -961,7 +961,7 @@ async fn e2e_fatal_error_after_hello_ack_keeps_exponential_backoff() {
     let v: serde_json::Value = serde_json::from_str(&raw_paired).unwrap();
     let dev_id = v["device_id"].as_str().unwrap().to_string();
 
-    // unpair_device gửi ERROR(fatal: true) sau HELLO_ACK -> backoff tăng lên bậc >= 2 (120..160 ms > initial 80 ms)
+    // unpair_device gửi ERROR(fatal: true) sau HELLO_ACK -> backoff tăng lên bậc >= 2 (375..500 ms > sàn 250 ms)
     sim.unpair_device(&dev_id);
 
     let reconnecting = recv_control_until(&mut ws, |ev| {
@@ -982,8 +982,8 @@ async fn e2e_fatal_error_after_hello_ack_keeps_exponential_backoff() {
         } => {
             assert_eq!(attempt, 1);
             assert!(
-                backoff_ms >= 120,
-                "lỗi fatal sau HELLO_ACK không được reset backoff về 80 ms, nhận backoff_ms={backoff_ms}"
+                backoff_ms >= 375,
+                "lỗi fatal sau HELLO_ACK không được reset backoff về 250 ms, nhận backoff_ms={backoff_ms}"
             );
         }
         other => panic!("unexpected status: {other:?}"),
@@ -991,5 +991,56 @@ async fn e2e_fatal_error_after_hello_ack_keeps_exponential_backoff() {
 
     ws.close(None).await.ok();
     sim.shutdown();
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_cup_html_not_starved_by_static_reads() {
+    let outer = tempfile::tempdir().unwrap();
+    let state_dir = outer.path().join("state");
+    let web_dir = outer.path().join("web");
+    std::fs::create_dir_all(web_dir.join("assets")).unwrap();
+    std::fs::write(
+        web_dir.join("cup.html"),
+        "<!doctype html><html><head><title>Cup</title></head><body>ok</body></html>",
+    )
+    .unwrap();
+    // 16 MiB > TCP loopback buffer để giữ bận 4 suất đọc file tĩnh đồng thời
+    std::fs::write(
+        web_dir.join("assets/large.bin"),
+        vec![b'X'; 16 * 1024 * 1024],
+    )
+    .unwrap();
+
+    let bridge = start_bridge(&state_dir, Some(&web_dir), 2).await;
+    let addr = bridge.local_addr();
+
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /assets/large.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        stalled.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // cup.html không tính vào giới hạn 4 suất đọc tĩnh -> vẫn trả 200 ngay lập tức
+    let (status, _, html) = timeout(Duration::from_secs(1), send_raw_http_get(addr, "/cup.html"))
+        .await
+        .expect("GET /cup.html không được bị treo hay 503 bởi 4 kết nối tải file tĩnh lớn");
+    assert_eq!(status, 200);
+    assert_eq!(
+        extract_meta_token(&html).as_deref(),
+        Some(bridge.session_token())
+    );
+
+    drop(stalled);
     bridge.shutdown().await;
 }

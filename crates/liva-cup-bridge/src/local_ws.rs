@@ -46,6 +46,7 @@ const MAX_CONCURRENT_STATIC_READS: usize = 4;
 const STATIC_READ_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CUP_HTML_BYTES: u64 = 1024 * 1024;
 const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STATIC_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Chỉ cho phép địa chỉ peer là loopback cho mọi kết nối HTTP/WS nội bộ.
 pub fn is_allowed_peer_ip(ip: IpAddr) -> bool {
@@ -217,18 +218,7 @@ async fn handle_http_request(req: Request<Body>, state: Arc<LocalAppState>) -> R
         }
     };
 
-    let Ok(Ok(read_permit)) = tokio::time::timeout(
-        STATIC_READ_ACQUIRE_TIMEOUT,
-        Arc::clone(&state.static_read_semaphore).acquire_owned(),
-    )
-    .await
-    else {
-        return text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Quá tải đọc tệp tĩnh đồng thời",
-        );
-    };
-
+    // `cup.html` mang `<meta name="liva-cup-token">` không bị chặn bởi giới hạn đọc file tĩnh lớn.
     if is_cup_html {
         let Ok(meta) = tokio::fs::metadata(&file_path).await else {
             return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Không đọc được cup.html");
@@ -242,7 +232,6 @@ async fn handle_http_request(req: Request<Body>, state: Arc<LocalAppState>) -> R
                 return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Không đọc được cup.html");
             }
         };
-        drop(read_permit);
         let rendered = match inject_cup_token_meta(&html, &state.session_token) {
             Ok(s) => s,
             Err(_) => {
@@ -269,6 +258,18 @@ async fn handle_http_request(req: Request<Body>, state: Arc<LocalAppState>) -> R
                 text_response(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi dựng phản hồi")
             });
     }
+
+    let Ok(Ok(read_permit)) = tokio::time::timeout(
+        STATIC_READ_ACQUIRE_TIMEOUT,
+        Arc::clone(&state.static_read_semaphore).acquire_owned(),
+    )
+    .await
+    else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Quá tải đọc tệp tĩnh đồng thời",
+        );
+    };
 
     let file = match tokio::fs::File::open(&file_path).await {
         Ok(f) => f,
@@ -320,12 +321,19 @@ fn spawn_static_file_stream(
             match file.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    if body_tx
-                        .send_data(Bytes::copy_from_slice(&buf[..n]))
-                        .await
-                        .is_err()
+                    match tokio::time::timeout(
+                        STATIC_CHUNK_SEND_TIMEOUT,
+                        body_tx.send_data(Bytes::copy_from_slice(&buf[..n])),
+                    )
+                    .await
                     {
-                        break;
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            debug!("quá hạn gửi chunk tệp tĩnh (client đọc chậm); huỷ stream");
+                            body_tx.abort();
+                            break;
+                        }
                     }
                 }
                 Err(err) => {

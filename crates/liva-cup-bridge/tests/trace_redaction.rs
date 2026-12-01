@@ -10,7 +10,7 @@ use liva_body_link::{IdentityRole, SelfSignedIdentity};
 use liva_body_sim::{SimConfig, SimServer};
 use liva_cup_bridge::{
     BridgeConfig, BridgeControlEvent, BridgeServer, ClientControlCommand, ConnectionState, WS_PATH,
-    WS_SUBPROTOCOL, WS_TOKEN_PREFIX, build_env_filter,
+    WS_SUBPROTOCOL, WS_TOKEN_PREFIX, init_bridge_logging_with_writer,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -52,12 +52,12 @@ async fn trace_logs_via_main_init_never_leak_secrets() {
     let writer = CaptureWriter::default();
     let captured = Arc::clone(&writer.buf);
 
-    // Khởi tạo global subscriber + LogTracer đúng như `main.rs` ở mức TRACE.
-    tracing_subscriber::fmt()
-        .with_env_filter(build_env_filter("trace"))
-        .with_ansi(false)
-        .with_writer(writer)
-        .init();
+    // Khởi tạo qua `init_bridge_logging_with_writer` (không đọc `RUST_LOG` môi trường) với
+    // directive cụ thể `tungstenite::protocol=trace,...` để chứng minh layer filter không thể bị ghi đè.
+    init_bridge_logging_with_writer(
+        "trace,tungstenite::protocol=trace,tokio_tungstenite=trace,hyper::proto::h1=trace",
+        writer,
+    );
 
     let state_dir = tempfile::tempdir().unwrap();
     let web_dir = tempfile::tempdir().unwrap();

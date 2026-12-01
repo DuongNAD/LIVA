@@ -40,7 +40,8 @@ impl StaticWebDir {
         &self.canonical_root
     }
 
-    /// Kiểm tra đường dẫn ứng viên (kể cả chưa tồn tại) có nằm bên trong `web_dir` đã chuẩn hoá không.
+    /// Kiểm tra đường dẫn ứng viên (kể cả chưa tồn tại hoặc chứa `..` qua thư mục chưa tồn tại)
+    /// có nằm bên trong `web_dir` đã chuẩn hoá không.
     ///
     /// Dùng để chặn khởi động khi `--state-dir` hoặc `--session-token-file` đặt bên trong `web_dir`.
     pub fn contains_path(&self, candidate: &Path) -> Result<bool, BridgeError> {
@@ -49,9 +50,10 @@ impl StaticWebDir {
         } else {
             std::env::current_dir()?.join(candidate)
         };
+        let normalized = lexical_normalize(&abs);
 
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = abs.as_path();
+        let mut cursor = normalized.as_path();
         let canon_base = loop {
             match fs::canonicalize(cursor) {
                 Ok(c) => break c,
@@ -70,16 +72,7 @@ impl StaticWebDir {
 
         let mut resolved = canon_base;
         for part in tail.into_iter().rev() {
-            let p = Path::new(&part);
-            for comp in p.components() {
-                match comp {
-                    Component::Normal(s) => resolved.push(s),
-                    Component::ParentDir => {
-                        resolved.pop();
-                    }
-                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-                }
-            }
+            resolved.push(part);
         }
         Ok(resolved.starts_with(&self.canonical_root))
     }
@@ -163,6 +156,22 @@ impl StaticWebDir {
         }
         Ok((canon, is_cup_html))
     }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
 }
 
 fn check_parent_within_root(root: &Path, clean_rel: &Path) -> Result<(), StaticPathError> {
@@ -375,7 +384,15 @@ mod tests {
         );
 
         assert!(dir.contains_path(&web_dir.join("nested/state")).unwrap());
+        assert!(
+            dir.contains_path(&web_dir.join("nonexistent/../nested"))
+                .unwrap()
+        );
         assert!(dir.contains_path(&web_dir).unwrap());
+        assert!(
+            !dir.contains_path(&web_dir.join("nonexistent/../../outside"))
+                .unwrap()
+        );
         assert!(!dir.contains_path(&root_tmp.path().join("state")).unwrap());
 
         #[cfg(unix)]

@@ -32,6 +32,9 @@ const PAIR_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS);
 const HEARTBEAT_MISS_TIMEOUT: Duration = Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS * 3);
 
+/// Mức sàn tối thiểu cho backoff nối lại ở tầng thư viện (ngăn vòng lặp 0 ms khi caller đặt thấp).
+pub const MIN_BACKOFF_FLOOR: Duration = Duration::from_millis(250);
+
 /// Lệnh nội bộ từ máy chủ WebSocket cục bộ gửi tới trình quản lý chiều ra LIVA.
 #[derive(Clone)]
 pub enum UpstreamCommand {
@@ -1013,16 +1016,19 @@ fn emit_pairing_err(
     );
 }
 
-/// Tính khoảng chờ nối lại theo backoff mũ kèm jitter trong `[75%, 100%]` của `min(base, max)`.
+/// Tính khoảng chờ nối lại theo backoff mũ kèm jitter trong `[75%, 100%]` của khoảng kẹp
+/// trong `[MIN_BACKOFF_FLOOR, max.max(MIN_BACKOFF_FLOOR)]`.
 ///
-/// Bảo toàn jitter ngay cả khi `base` đã chạm trần `max`.
+/// Bảo toàn sàn 250 ms ngay cả khi caller truyền `0`, và bảo toàn jitter ngay cả khi chạm trần `max`.
 pub fn compute_backoff_with_jitter(base: Duration, max: Duration) -> Duration {
-    let capped = base.min(max);
+    let effective_max = max.max(MIN_BACKOFF_FLOOR);
+    let capped = base.max(MIN_BACKOFF_FLOOR).min(effective_max);
     let cap_ms = capped.as_millis().min(u128::from(u64::MAX)) as u64;
-    if cap_ms <= 1 {
-        return capped;
+    let floor_ms = MIN_BACKOFF_FLOOR.as_millis() as u64;
+    if cap_ms <= floor_ms {
+        return MIN_BACKOFF_FLOOR;
     }
-    let low_ms = ((cap_ms.saturating_mul(3)) / 4).max(1);
+    let low_ms = ((cap_ms.saturating_mul(3)) / 4).max(floor_ms);
     let sampled_ms = OsRng.gen_range(low_ms..=cap_ms);
     Duration::from_millis(sampled_ms)
 }
@@ -1050,6 +1056,15 @@ mod tests {
 
     #[test]
     fn backoff_keeps_jitter_even_at_max_cap() {
+        assert_eq!(
+            compute_backoff_with_jitter(Duration::ZERO, Duration::ZERO),
+            MIN_BACKOFF_FLOOR
+        );
+        assert!(
+            compute_backoff_with_jitter(Duration::from_millis(10), Duration::from_secs(30))
+                >= MIN_BACKOFF_FLOOR
+        );
+
         let max = Duration::from_secs(30);
         let mut seen = HashSet::new();
         for _ in 0..32 {

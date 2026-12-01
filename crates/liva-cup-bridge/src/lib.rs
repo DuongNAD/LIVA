@@ -22,6 +22,12 @@ use liva_body_link::{CertFingerprint, DEFAULT_LOCAL_BRIDGE_PORT, SelfSignedIdent
 use tokio::sync::{broadcast, mpsc, watch};
 use zeroize::Zeroizing;
 
+use tracing::Metadata;
+use tracing::subscriber::Interest;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::{Context, Filter};
+use tracing_subscriber::prelude::*;
+
 pub use crate::error::BridgeError;
 pub use crate::local_ws::is_allowed_peer_ip;
 pub use crate::protocol::{
@@ -33,20 +39,94 @@ use crate::static_files::StaticWebDir;
 pub use crate::store::{
     BridgeStore, PairedServerRecord, ct_eq_str, generate_session_token, write_session_token_file,
 };
-pub use crate::upstream::compute_backoff_with_jitter;
 use crate::upstream::{DownstreamPacket, UpstreamConfig, run_upstream_manager};
+pub use crate::upstream::{MIN_BACKOFF_FLOOR, compute_backoff_with_jitter};
 
-/// Tạo bộ lọc log chuẩn cho `liva-cup-bridge`, luôn tắt `tungstenite`, `tokio_tungstenite` và `hyper`
-/// để tránh lọt mã ghép đôi SPAKE2 hay `liva-token.<hex>` qua cầu nối `log -> tracing` ở mức `TRACE`.
-pub fn build_env_filter(default_spec: &str) -> tracing_subscriber::EnvFilter {
-    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_spec));
+/// Trả `true` cho mọi target thuộc `tungstenite`, `tokio_tungstenite` hoặc `hyper`.
+///
+/// Các crate này ghi nguyên nội dung khung WebSocket hoặc HTTP header (chứa mã ghép đôi SPAKE2
+/// và `liva-token.<hex>`) ở mức `TRACE` thông qua `log` bridge.
+pub fn is_blocked_log_target(target: &str) -> bool {
+    ["tungstenite", "tokio_tungstenite", "hyper"]
+        .into_iter()
+        .any(|prefix| {
+            target == prefix
+                || target
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with("::"))
+        })
+}
+
+/// Bộ lọc layer bất khả ghi đè: luôn chặn các target nhạy cảm dù `RUST_LOG=tungstenite::protocol=trace`.
+pub struct SafeBridgeFilter {
+    env: EnvFilter,
+}
+
+impl SafeBridgeFilter {
+    pub fn from_env_or(default_spec: &str) -> Self {
+        let env =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_spec));
+        Self { env }
+    }
+
+    pub fn from_spec(spec: &str) -> Self {
+        Self {
+            env: EnvFilter::new(spec),
+        }
+    }
+}
+
+impl<S> Filter<S> for SafeBridgeFilter
+where
+    EnvFilter: Filter<S>,
+{
+    fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
+        if is_blocked_log_target(meta.target()) {
+            return false;
+        }
+        Filter::<S>::enabled(&self.env, meta, cx)
+    }
+
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        if is_blocked_log_target(meta.target()) {
+            return Interest::never();
+        }
+        Filter::<S>::callsite_enabled(&self.env, meta)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Filter::<S>::max_level_hint(&self.env)
+    }
+}
+
+/// Tạo `EnvFilter` chuẩn cho caller vẫn cần đối tượng `EnvFilter` (giữ tương thích).
+pub fn build_env_filter(default_spec: &str) -> EnvFilter {
+    let mut filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_spec));
     for directive in ["tungstenite=off", "tokio_tungstenite=off", "hyper=off"] {
         if let Ok(parsed) = directive.parse() {
             filter = filter.add_directive(parsed);
         }
     }
     filter
+}
+
+/// Khởi tạo hệ thống log chuẩn của `liva-cup-bridge` với `SafeBridgeFilter` đọc `RUST_LOG`.
+pub fn init_bridge_logging() {
+    let layer = tracing_subscriber::fmt::layer().with_filter(SafeBridgeFilter::from_env_or("info"));
+    let _ = tracing_subscriber::registry().with(layer).try_init();
+}
+
+/// Khởi tạo logging kèm writer tuỳ biến và `spec` chỉ định (không phụ thuộc `RUST_LOG` môi trường).
+pub fn init_bridge_logging_with_writer<W>(spec: &str, writer: W)
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    let layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(writer)
+        .with_filter(SafeBridgeFilter::from_spec(spec));
+    tracing_subscriber::registry().with(layer).init();
 }
 
 /// Cấu hình khởi chạy cầu nối `liva-cup-bridge`.
@@ -182,10 +262,12 @@ impl BridgeServer {
         )
         .await?;
 
+        let initial_backoff = cfg.initial_backoff.max(MIN_BACKOFF_FLOOR);
+        let max_backoff = cfg.max_backoff.max(initial_backoff);
         let up_cfg = UpstreamConfig {
             device_name: cfg.device_name,
-            initial_backoff: cfg.initial_backoff,
-            max_backoff: cfg.max_backoff,
+            initial_backoff,
+            max_backoff,
         };
         let upstream_identity = identity.clone();
         let upstream_shutdown = shutdown_rx.clone();
@@ -213,5 +295,20 @@ impl BridgeServer {
             shutdown_tx,
             tasks: vec![upstream_task, local_task],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_log_targets_ignore_child_overrides() {
+        assert!(is_blocked_log_target("tungstenite"));
+        assert!(is_blocked_log_target("tungstenite::protocol"));
+        assert!(is_blocked_log_target("tokio_tungstenite::tungstenite"));
+        assert!(is_blocked_log_target("hyper::proto::h1::conn"));
+        assert!(!is_blocked_log_target("liva_cup_bridge::upstream"));
+        assert!(!is_blocked_log_target("hyperion"));
     }
 }

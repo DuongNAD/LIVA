@@ -9,6 +9,7 @@ User=liva
 Group=liva
 UMask=0077
 StateDirectory=liva-cup-bridge
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/liva-cup-bridge \
   --ws-bind 127.0.0.1:9444 \
   --state-dir /var/lib/liva-cup-bridge \

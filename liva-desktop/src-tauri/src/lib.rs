@@ -512,18 +512,43 @@ fn delete_vault_key(app: &tauri::AppHandle, key: &str) -> Result<(), String> {
         .map_err(|e| format!("Stronghold save failed: {:?}", e))
 }
 
+fn authorize_vault_window(window_label: &str) -> Result<(), String> {
+    if window_label != "dashboard" {
+        return Err(format!(
+            "Chỉ cửa sổ dashboard được thao tác vault secret (nhận từ: {window_label})"
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn vault_secret_present(app: tauri::AppHandle, key: String) -> Result<bool, String> {
+fn vault_secret_present(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<bool, String> {
+    authorize_vault_window(window.label())?;
     Ok(read_vault_key(&app, &key)?.is_some())
 }
 
 #[tauri::command]
-fn store_vault_secret(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
+fn store_vault_secret(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    authorize_vault_window(window.label())?;
     write_vault_key(&app, &key, &value)
 }
 
 #[tauri::command]
-fn delete_vault_secret(app: tauri::AppHandle, key: String) -> Result<(), String> {
+fn delete_vault_secret(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    key: String,
+) -> Result<(), String> {
+    authorize_vault_window(window.label())?;
     delete_vault_key(&app, &key)
 }
 
@@ -1142,5 +1167,34 @@ mod h2_migration_tests {
             super::chon_be_mat_khoi_dong(false),
             super::BeMatKhoiDong::Dashboard
         );
+    }
+
+    #[test]
+    fn vault_chi_cho_phep_cua_so_dashboard() {
+        super::authorize_vault_window("dashboard").expect("dashboard phải được phép");
+        for label in ["widget", "setup", "", "unknown", "Dashboard"] {
+            assert!(
+                super::authorize_vault_window(label).is_err(),
+                "label '{label}' không được phép chạm vault"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_commands_deu_goi_authorize_vault_window() {
+        let source = include_str!("lib.rs");
+        for handler in [
+            "fn vault_secret_present(",
+            "fn store_vault_secret(",
+            "fn delete_vault_secret(",
+        ] {
+            let start = source.find(handler).expect(handler);
+            let body = &source[start..(start + 320).min(source.len())];
+            assert!(
+                body.contains("window: tauri::Window")
+                    && body.contains("authorize_vault_window(window.label())"),
+                "handler {handler} missing Rust-side Dashboard window guard"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-12-01
-commit: 60c2fbcb
+commit: f03b9894
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -92,7 +92,7 @@ Khoá vault 32 byte dẫn xuất bằng Argon2id (`liva-desktop/src-tauri/src/li
 
 ## 8. Đóng gói
 
-Bộ cài NSIS, cài theo người dùng hiện tại, tiếng Việt và tiếng Anh; WebView2 đi kèm dạng offline installer; `data/models-manifest.json`, thư mục `cuda-redist` và thư mục `vc-runtime` (4 DLL runtime VC++ retail x64 chép bởi `scripts/stage-vc-runtime.mjs#danDung` trước khi build, đặt ngay cạnh `liva-desktop.exe`) được gói làm resource (`liva-desktop/src-tauri/tauri.conf.json:54-91`). Model không nằm trong bộ cài; cửa sổ `setup` tải chúng ở lần chạy đầu. Feature Cargo `cuda` và `vulkan` chuyển tiếp sang `liva-native-core` (`liva-desktop/src-tauri/Cargo.toml:38-39`). Giao diện được phục vụ từ `../../liva-ui/dist` (`liva-desktop/src-tauri/tauri.conf.json:8`).
+Bộ cài NSIS, cài theo người dùng hiện tại, tiếng Việt và tiếng Anh; WebView2 đi kèm dạng offline installer; `data/models-manifest.json`, thư mục `cuda-redist` và thư mục `vc-runtime` (4 DLL runtime VC++ retail x64 chép bởi `scripts/stage-vc-runtime.mjs#danDung` trước khi build, đặt ngay cạnh `liva-desktop.exe`) được gói làm resource (`liva-desktop/src-tauri/tauri.conf.json:54-91`). Model không nằm trong bộ cài; cửa sổ `setup` tải chúng ở lần chạy đầu. Feature Cargo `cuda` và `vulkan` chuyển tiếp sang `liva-native-core` (`liva-desktop/src-tauri/Cargo.toml:38-39`). Giao diện được phục vụ từ `../../liva-ui/dist` (`liva-desktop/src-tauri/tauri.conf.json:8`). Từ `tauri-build` 2.7.6 / `tauri-utils` 2.10.4, mặc định `staticVCRuntime` đổi sang `true`, nên `liva-desktop/src-tauri/build.rs#main` đặt tường minh `WindowsAttributes::new().static_vc_runtime(false)` (`QD-VCRT-STATIC`, vì `@tauri-apps/cli` 2.11.2 chưa hỗ trợ khoá `build.windows.staticVCRuntime` trong `tauri.conf.json`) để giữ CRT động đồng nhất với 4 DLL trong `vc-runtime`; mọi lần nâng `tauri-build` hay `tauri-utils` đều phải chạy `scripts/check-dll-deps.mjs` trên cả bản debug lẫn bản release.
 
 ## 9. Hạn chế đã biết
 

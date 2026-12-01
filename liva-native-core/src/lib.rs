@@ -824,16 +824,19 @@ pub async fn handle_chat_completion_scoped(
         Ok(Ok(out)) => {
             // Không stream: huỷ theo vé làm callback dừng sớm và engine vẫn trả
             // `Ok`, nên phải kiểm vé/`CallbackStopped` để sổ ghi `aborted`.
-            let outcome = if llm::engine::is_ticket_cancelled(turn_ticket)
-                || out.stop_reason == llm::engine::StopReason::CallbackStopped
-            {
+            let aborted = llm::engine::is_ticket_cancelled(turn_ticket)
+                || out.stop_reason == llm::engine::StopReason::CallbackStopped;
+            let outcome = if aborted {
                 TurnOutcome::Aborted
             } else if out.stop_reason == llm::engine::StopReason::MaxTokens {
                 TurnOutcome::MaxTokens
             } else {
                 TurnOutcome::Completed
             };
-            turn_guard.finish(chat_close(outcome, None, &model_id, Some(&out)));
+            // Đường chữ không mang chuỗi lỗi khi huỷ theo vé, nên nhãn mặc định
+            // là `user_cancelled`; lượt `Completed`/`MaxTokens` giữ `err_kind` rỗng.
+            let abort_kind = aborted.then(|| text_abort_err_kind(None));
+            turn_guard.finish(chat_close(outcome, abort_kind, &model_id, Some(&out)));
             spawn_chat_telemetry(
                 &state.db,
                 db::TurnTelemetryRecord {
@@ -845,27 +848,27 @@ pub async fn handle_chat_completion_scoped(
                     prompt_tokens: out.prompt_tokens as i64,
                     completion_tokens: out.completion_tokens as i64,
                     latency_ms,
-                    outcome: "ok".to_string(),
-                    err_kind: None,
+                    outcome: if aborted { "aborted" } else { "ok" }.to_string(),
+                    err_kind: abort_kind.map(str::to_string),
                 },
             );
             out
         }
         Ok(Err(err)) => {
             // Lượt bị huỷ theo vé là "aborted", không lẫn với lỗi thật.
-            let aborted = llm::engine::is_ticket_cancelled(turn_ticket);
-            let close = if aborted {
-                chat_close(TurnOutcome::Aborted, None, &model_id, None)
-            } else {
-                chat_close(
+            let abort_kind = llm::engine::is_ticket_cancelled(turn_ticket)
+                .then(|| text_abort_err_kind(Some(&err)));
+            let close = match abort_kind {
+                Some(kind) => chat_close(TurnOutcome::Aborted, Some(kind), &model_id, None),
+                None => chat_close(
                     TurnOutcome::Error,
                     Some(classify_error(&err)),
                     &model_id,
                     None,
-                )
+                ),
             };
             turn_guard.finish(close);
-            let (outcome, err_kind) = err_turn_outcome(aborted);
+            let (outcome, err_kind) = err_turn_outcome(abort_kind);
             spawn_chat_telemetry(
                 &state.db,
                 db::TurnTelemetryRecord {
@@ -1043,13 +1046,33 @@ pub async fn handle_command(
     Err(format!("Unknown command: {}", command))
 }
 
-/// Telemetry cho lượt chat lỗi: huỷ theo vé → ("aborted", không err_kind); lỗi thật → ("err", "llm_error").
-/// Nhãn suy ra từ trạng thái huỷ lúc xử lý lỗi, không từ nguyên nhân lỗi (hiếm khi lệch).
-fn err_turn_outcome(aborted: bool) -> (&'static str, Option<&'static str>) {
-    if aborted {
-        ("aborted", None)
-    } else {
-        ("err", Some("llm_error"))
+/// Telemetry cho lượt chat lỗi: huỷ theo vé → ("aborted", nhãn lý do huỷ); lỗi
+/// thật → ("err", "llm_error"). Nhãn suy ra từ trạng thái huỷ lúc xử lý lỗi,
+/// không từ nguyên nhân lỗi (hiếm khi lệch).
+fn err_turn_outcome(abort_kind: Option<&'static str>) -> (&'static str, Option<&'static str>) {
+    match abort_kind {
+        Some(kind) => ("aborted", Some(kind)),
+        None => ("err", Some("llm_error")),
+    }
+}
+
+/// Nhãn lý do huỷ cho đường chữ: giữ đúng nhãn nếu chuỗi lỗi mang lý do huỷ
+/// thuộc [`db::turn_ledger::ABORT_ERR_KINDS`]; mọi trường hợp khác trả
+/// `"user_cancelled"`. Mặc định này đúng vì ở đường chữ chỉ lệnh huỷ của
+/// người dùng (`commands::llm` gọi `request_cancel`) tạo ra lượt bị huỷ.
+fn text_abort_err_kind(err: Option<&str>) -> &'static str {
+    use agent::graph::turn_record::classify_error;
+    use db::turn_ledger::ABORT_ERR_KINDS;
+    match err {
+        Some(err) => {
+            let kind = classify_error(err);
+            if ABORT_ERR_KINDS.contains(&kind) {
+                kind
+            } else {
+                "user_cancelled"
+            }
+        }
+        None => "user_cancelled",
     }
 }
 
@@ -1058,11 +1081,101 @@ mod lib_tests;
 
 #[cfg(test)]
 mod cancel_outcome_tests {
-    use super::err_turn_outcome;
+    use super::{err_turn_outcome, text_abort_err_kind};
+    use crate::agent::graph::turn_record::{ChatTurnGuard, chat_close};
+    use crate::db::DatabasePool;
+    use crate::db::turn_ledger::{ABORT_ERR_KINDS, TurnOutcome};
 
     #[test]
     fn cancel_outcome_aborted_vs_err() {
-        assert_eq!(err_turn_outcome(true), ("aborted", None));
-        assert_eq!(err_turn_outcome(false), ("err", Some("llm_error")));
+        assert_eq!(
+            err_turn_outcome(Some("user_cancelled")),
+            ("aborted", Some("user_cancelled"))
+        );
+        assert_eq!(err_turn_outcome(None), ("err", Some("llm_error")));
+    }
+
+    /// (a) Ba chuỗi lỗi mẫu (lấy từ `classify_error`) cho ra ba nhãn khác nhau.
+    #[test]
+    fn text_abort_err_kind_ba_chuoi_mau() {
+        assert_eq!(
+            text_abort_err_kind(Some("LLM stream aborted: session cancelled")),
+            "session_cancelled"
+        );
+        assert_eq!(
+            text_abort_err_kind(Some("LLM generation cancelled: requested by user")),
+            "user_cancelled"
+        );
+        assert_eq!(
+            text_abort_err_kind(Some("LLM cancelled before lock")),
+            "cancelled_before_generation"
+        );
+    }
+
+    /// (b) Không có chuỗi lỗi hoặc chuỗi lạ → `user_cancelled`.
+    #[test]
+    fn text_abort_err_kind_mac_dinh_user_cancelled() {
+        assert_eq!(text_abort_err_kind(None), "user_cancelled");
+        assert_eq!(text_abort_err_kind(Some("decode failed")), "user_cancelled");
+    }
+
+    /// (c) Mọi giá trị hàm trả đều thuộc tập đóng `ABORT_ERR_KINDS`.
+    #[test]
+    fn text_abort_err_kind_luon_thuoc_tap_dong() {
+        for err in [
+            None,
+            Some("LLM stream aborted: session cancelled"),
+            Some("LLM generation cancelled: requested by user"),
+            Some("LLM cancelled before lock"),
+            Some("decode failed"),
+        ] {
+            assert!(
+                ABORT_ERR_KINDS.contains(&text_abort_err_kind(err)),
+                "{err:?} phải cho nhãn thuộc ABORT_ERR_KINDS"
+            );
+        }
+    }
+
+    /// (d) Ghi một lượt đường chữ bị huỷ vào DB rồi đọc lại `err_kind` từ
+    /// `turn_ledger`, dùng `ChatTurnGuard::open` + `finish(chat_close(...))`.
+    #[tokio::test]
+    async fn luot_duong_chu_bi_huy_giu_err_kind_trong_ledger() {
+        let db = DatabasePool::new_in_memory().expect("db");
+        let guard = ChatTurnGuard::open(&db, crate::agent::graph::turn_record::CHAT_ENTRY_PATH);
+        guard.finish(chat_close(
+            TurnOutcome::Aborted,
+            Some(text_abort_err_kind(None)),
+            "m.gguf",
+            None,
+        ));
+
+        // `finish` ghi qua tác vụ nền; chờ tới khi dòng được đóng (outcome khác NULL).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let row = loop {
+            let row: Option<(Option<String>, Option<String>)> = db
+                .spawn_writer(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT outcome, err_kind FROM turn_ledger \
+                             ORDER BY started_at DESC LIMIT 1",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok())
+                })
+                .await
+                .expect("query");
+            match row {
+                Some((Some(outcome), err_kind)) => break (outcome, err_kind),
+                _ if std::time::Instant::now() >= deadline => {
+                    panic!("lượt đường chữ chưa được đóng trong 5s")
+                }
+                _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        };
+        assert_eq!(
+            row,
+            ("aborted".to_string(), Some("user_cancelled".to_string()))
+        );
     }
 }

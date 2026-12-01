@@ -381,6 +381,13 @@ async fn test_adversarial_dismissible_modal_auto_dismiss_recovery_loop() {
         "Primary App",
         window_bounds,
     ));
+    mock_driver.insert_window(create_window(
+        0x4001,
+        "test_app.exe",
+        "DialogClass",
+        "Tip of the Day",
+        CuaRect::new(150, 150, 300, 200),
+    ));
 
     let mut tree = PerceptionMockFixtures::standard_dialog(0x1001, window_bounds);
     SoMIndexer::index_tree(&mut tree);

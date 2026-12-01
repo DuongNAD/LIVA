@@ -1,8 +1,8 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-11-30
-commit: ada0cf7b
-stale-ok: cf9c5299
+updated: 2026-12-01
+commit: e5e7370e
+stale-ok: 1e9dae51
 status: living
 covers:
   - Cargo.toml
@@ -25,9 +25,9 @@ LIVA là trợ lý AI chạy cục bộ trên máy người dùng (mục tiêu c
 
 Dữ liệu (SQLite, vector, đồ thị tri thức) nằm trên máy. Các đường đưa dữ liệu ra ngoài đều phải bật tay: bot Telegram chỉ chạy khi có `TELEGRAM_BOT_TOKEN` (`liva-native-core/src/boot.rs#spawn_background_services`), gửi tin nhắn đi phải qua bước xác nhận (mục 5). Từ N22a (`750d3e1d`) lõi có thêm sổ báo cáo riêng `lyra_reports` (`liva-native-core/src/reports.rs#record`): báo cáo nằm trong SQLite, nội dung mã hoá; chỉ tin mức `important`/`urgent` đẩy **một tiêu đề ngắn** (tối đa 80 ký tự) qua Telegram, tới các ID trong `TELEGRAM_ALLOWED_IDS`, và chỉ khi có cả `TELEGRAM_BOT_TOKEN` (cấu hình `LIVA_REPORT_*` ở [biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Nguồn báo cáo duy nhất đã nối ở HEAD là lúc khởi động mà model ngôn ngữ không nạp được (`liva-native-core/src/boot.rs#spawn_background_services`).
 
-## 2. Workspace: bảy thành viên
+## 2. Workspace: tám thành viên
 
-Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng bảy thành viên:
+Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng tám thành viên:
 
 | Crate | Đường dẫn | Vai trò thực tế |
 |---|---|---|
@@ -38,6 +38,7 @@ Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng b
 | `liva-llm` | `crates/liva-llm/` | Actor hàng đợi ưu tiên ba cấp cho LLM — hiện không có lệnh runtime nào gửi qua nó (xem [mô hình actor](./02-nguyen-ly-cognitive-actor.md)) |
 | `liva-tools` | `crates/liva-tools/` | CLI chẩn đoán: `probe` (db, onnx, stt, tts, router, vision…), `bench` (ttft, wer, rag, voice…), `doctor`, `eval` |
 | `liva-cua` | `crates/liva-cua/` | Tự động hoá desktop (Win32, driver ADB cho Android), toạ độ theo DPI, công tắc ngắt bằng phím Esc |
+| `liva-body-link` | `crates/liva-body-link/` | Codec thuần giao thức Body Link v1 (khung 12 byte, âm thanh/viseme/MCP/ghép đôi SPAKE2, ranh giới trait OS, không `unsafe`, không phụ thuộc OS); chưa nối vào `liva-native-core` |
 
 Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri phục vụ bản build trong `liva-ui/dist`.
 
@@ -51,7 +52,7 @@ Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_stat
 |---|---|---|
 | Vỏ Tauri `liva-desktop` | Gọi hàm trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as`, có kiểm quyền theo cửa sổ | **[OK]** |
 | Binary độc lập `liva-native-core` | Mỗi dòng stdin là một JSON `{id, command, payload}` (`liva-native-core/src/main.rs#IpcRequest`), trả một dòng `{id, status, data?, error?}` trên stdout (`liva-native-core/src/main.rs#IpcResponse`); thoát khi stdin đóng (EOF) | **[OK]** |
-| API HTTP tương thích OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/audio/speech`; chỉ mở khi đặt `LIVA_OPENAI_PORT`, host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`); không có xác thực. Request có `max_completion_tokens` (ưu tiên) hoặc `max_tokens` thì giá trị đó là trần token sinh, và lượt dừng vì chạm trần trả `finish_reason: "length"` (`liva-native-core/src/openai_api.rs#doc_tran_token`, `liva-native-core/src/openai_api.rs#finish_reason`) | **[MỘT PHẦN]** — tắt mặc định |
+| API HTTP tương thích OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/audio/speech`; chỉ mở khi đặt `LIVA_OPENAI_PORT` kèm `LIVA_OPENAI_TOKEN` (tối thiểu 32 ký tự, xác thực Bearer so theo thời gian hằng), host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`); từ chối request có `Origin`, kiểm `Host` loopback khi bind loopback, bắt buộc `Content-Type: application/json` và cắt thân request vượt 4 MiB theo từng chunk (`liva-native-core/src/openai_api.rs#read_body_with_limit`). Request có `max_completion_tokens` (ưu tiên) hoặc `max_tokens` thì giá trị đó là trần token sinh, và lượt dừng vì chạm trần trả `finish_reason: "length"` (`liva-native-core/src/openai_api.rs#doc_tran_token`, `liva-native-core/src/openai_api.rs#finish_reason`) | **[MỘT PHẦN]** — tắt mặc định |
 
 Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn đường nào dùng nó.
 
@@ -62,7 +63,6 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 | `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-121`) |
 | `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:122`) |
 | `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:123-124`) |
-| `openblas` | **Feature rỗng**, không phải backend: `openblas = []` (`liva-native-core/Cargo.toml:125`), không bật gì của `llama-cpp-2` và grep `openblas` trong `liva-native-core/src`: 0 kết quả (30/11/2026); `--features openblas` cho ra đúng bản CPU mặc định. Việc gỡ hoặc ghi chú feature này là R2-2 ở [nghiên cứu prefill CPU](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md) |
 
 ## 5. Ranh giới an toàn như đang có
 
@@ -90,7 +90,7 @@ Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; t�
 ## 7. Hạn chế đã biết
 
 - `liva-voice` không có xác thực. Mặc định bind `127.0.0.1:8765` (từ `e0cd2dc3`); ai truyền `--host 0.0.0.0` là chủ động mở một cổng không xác thực ra mạng LAN.
-- API HTTP tương thích OpenAI không xác thực; đặt `LIVA_SERVER_HOST` khác `127.0.0.1` là mở cho cả mạng.
+- API HTTP tương thích OpenAI yêu cầu `Authorization: Bearer <LIVA_OPENAI_TOKEN>` (`>= 32` ký tự) và chỉ mặc định bind loopback (`127.0.0.1`); đặt `LIVA_SERVER_HOST` khác `127.0.0.1` sẽ mở cổng ra mạng ngoài mà bản thân server chưa bật TLS nội tại, nên cần đặt sau reverse proxy TLS.
 - Thông báo lỗi DB vẫn khuyên chạy `npm ci` để lấy `vec0.dll` (`liva-native-core/src/lib.rs#db_error_hint`), trong khi sqlite-vec đã được biên dịch tĩnh vào binary.
 - Các mục **[THIẾU]** ở mục 5 và 6 (`action_audit_ledger`, Job Object, gỡ VLM) là code có sẵn nhưng chưa nối dây.
 

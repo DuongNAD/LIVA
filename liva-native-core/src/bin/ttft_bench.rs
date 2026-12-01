@@ -235,6 +235,18 @@ where
     })
 }
 
+fn resolve_n_gpu_layers_with<F: FnOnce() -> u32>(env_value: Option<&str>, default_fn: F) -> u32 {
+    env_value
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(default_fn)
+}
+
+/// Đọc `LIVA_LLM_N_GPU_LAYERS` nếu hợp lệ; khi không đặt thì gọi đúng
+/// [`liva_native_core::boot::gpu_layers_mac_dinh`] của lõi thay vì cứng `0`.
+fn resolve_n_gpu_layers(env_value: Option<&str>) -> u32 {
+    resolve_n_gpu_layers_with(env_value, liva_native_core::boot::gpu_layers_mac_dinh)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let cli = parse_cli_args()?;
@@ -250,10 +262,8 @@ async fn main() -> Result<(), String> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(4096);
-    let n_gpu_layers = std::env::var("LIVA_LLM_N_GPU_LAYERS")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0);
+    let env_gpu_layers = std::env::var("LIVA_LLM_N_GPU_LAYERS").ok();
+    let n_gpu_layers = resolve_n_gpu_layers(env_gpu_layers.as_deref());
 
     let configured_path = liva_native_core::configured_router_model_path();
     let live_model_path = if cli.force_mock {
@@ -555,5 +565,50 @@ mod tests {
         let res = parse_cli_args_from(args.into_iter()).expect("valid args");
         assert_eq!(res.so_luot, 5);
         assert!(res.force_mock);
+    }
+
+    #[test]
+    fn resolve_n_gpu_layers_dung_ham_mac_dinh_va_ton_trong_env() {
+        assert_eq!(
+            resolve_n_gpu_layers(None),
+            liva_native_core::boot::gpu_layers_mac_dinh()
+        );
+        assert_eq!(
+            resolve_n_gpu_layers(Some("khong_hop_le")),
+            liva_native_core::boot::gpu_layers_mac_dinh()
+        );
+        assert_eq!(resolve_n_gpu_layers(Some("0")), 0);
+        assert_eq!(resolve_n_gpu_layers(Some("99")), 99);
+        assert_eq!(resolve_n_gpu_layers_with(None, || 99), 99);
+        assert_eq!(resolve_n_gpu_layers_with(Some("bad"), || 99), 99);
+        assert_eq!(resolve_n_gpu_layers_with(Some("0"), || 99), 0);
+    }
+
+    #[test]
+    fn ttft_bench_va_kv_snapshot_probe_dung_chung_gpu_layers_mac_dinh() {
+        let code_lines = |src: &str| -> String {
+            src.split("#[cfg(test)]")
+                .next()
+                .unwrap_or("")
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let ttft_src = code_lines(include_str!("ttft_bench.rs"));
+        let kv_src = code_lines(include_str!("kv_snapshot_probe.rs"));
+
+        assert!(
+            ttft_src.contains("liva_native_core::boot::gpu_layers_mac_dinh"),
+            "ttft_bench phai dung chung boot::gpu_layers_mac_dinh cua loi"
+        );
+        assert!(
+            ttft_src.contains("resolve_n_gpu_layers("),
+            "main() cua ttft_bench phai goi resolve_n_gpu_layers"
+        );
+        assert!(
+            kv_src.contains("liva_native_core::boot::gpu_layers_mac_dinh"),
+            "kv_snapshot_probe phai dung chung boot::gpu_layers_mac_dinh cua loi"
+        );
     }
 }

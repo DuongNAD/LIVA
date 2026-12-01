@@ -173,11 +173,18 @@ fn test_c2_cua_schemas_structural_validity() {
         );
 
         let properties = obj.get("properties").and_then(Value::as_object);
-        assert!(
-            properties.is_some(),
-            "Tool '{}' must define 'properties'",
-            tool_name
-        );
+        if tool_name == "cua_emergency_halt" {
+            assert!(
+                properties.is_none_or(|p| !p.contains_key("reset")),
+                "Tool 'cua_emergency_halt' must not expose 'reset'"
+            );
+        } else {
+            assert!(
+                properties.is_some(),
+                "Tool '{}' must define 'properties'",
+                tool_name
+            );
+        }
     }
 
     // Inspect UI schema details
@@ -239,7 +246,7 @@ fn test_c2_cua_schemas_structural_validity() {
         "profile must be required in cua_run_profile"
     );
 
-    // Emergency Halt schema details
+    // Emergency Halt schema details: halt-only (must not expose reset property)
     let halt_schema = serde_json::to_value(
         &tools
             .iter()
@@ -248,10 +255,13 @@ fn test_c2_cua_schemas_structural_validity() {
             .input_schema,
     )
     .unwrap();
-    let halt_props = halt_schema["properties"].as_object().unwrap();
+    let has_reset = halt_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|p| p.contains_key("reset"));
     assert!(
-        halt_props.contains_key("reset"),
-        "cua_emergency_halt must have reset property"
+        !has_reset,
+        "cua_emergency_halt must not expose reset property"
     );
 }
 
@@ -465,11 +475,7 @@ fn test_c2_cua_tool_param_rendering() {
     )
     .unwrap();
     let halt_params = render_params(&halt_schema);
-    assert!(halt_params.contains("reset"), "reset is present");
-    assert!(
-        !halt_params.contains("reset*"),
-        "reset must NOT have required marker"
-    );
+    assert!(!halt_params.contains("reset"), "reset must not be exposed");
     assert!(halt_params.lines().count() <= 1);
 }
 
@@ -834,7 +840,7 @@ async fn test_c2_cua_emergency_halt_kill_switch_lifecycle() {
         err_msg
     );
 
-    // 4. Reset emergency halt via MCP tool
+    // 4. Attempting reset via MCP cua_emergency_halt must be rejected and remain halted
     let reset_req = CallToolRequest {
         name: "cua_emergency_halt".to_string(),
         arguments: json!({ "reset": true }),
@@ -843,11 +849,23 @@ async fn test_c2_cua_emergency_halt_kill_switch_lifecycle() {
         .mcp_server
         .call_tool(reset_req)
         .await
-        .expect("reset succeeds");
-    assert!(!reset_res.is_error);
+        .expect("mcp reset call returns error result");
+    assert!(
+        reset_res.is_error,
+        "MCP cua_emergency_halt must reject reset"
+    );
+    assert!(
+        state.cua.kill_switch.is_halted(),
+        "Kill switch must remain halted after MCP reset attempt"
+    );
+
+    state
+        .cua
+        .reset_emergency_halt()
+        .expect("dashboard reset succeeds");
     assert!(
         !state.cua.kill_switch.is_halted(),
-        "Kill switch must be unhalted after reset"
+        "Kill switch must be unhalted after Dashboard reset"
     );
 
     // 5. Mutating action now succeeds

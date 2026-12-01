@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
+import { vi, describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
 
 describe("audio-worker", () => {
   let originalSelf: any;
@@ -6,12 +6,27 @@ describe("audio-worker", () => {
   let originalOfflineAudioContext: any;
   let postMessageMock: any;
   let decodeAudioDataMock: any;
+  let workerScope: any;
+  let onmessage: any;
 
-  beforeEach(() => {
-    vi.resetModules();
+  beforeAll(async () => {
+    const savedSelf = globalThis.self;
+    globalThis.self = {
+      postMessage: vi.fn(),
+    } as any;
+    try {
+      await import("../../src/workers/audio-worker");
+    } finally {
+      globalThis.self = savedSelf;
+    }
+  });
+
+  beforeEach(async () => {
     originalSelf = globalThis.self;
     originalAtob = globalThis.atob;
     originalOfflineAudioContext = globalThis.OfflineAudioContext;
+
+    vi.resetModules();
 
     postMessageMock = vi.fn();
     decodeAudioDataMock = vi.fn();
@@ -20,12 +35,16 @@ describe("audio-worker", () => {
       decodeAudioData = decodeAudioDataMock;
     }
 
-    globalThis.self = {
+    workerScope = {
       postMessage: postMessageMock,
-    } as any;
+    };
+    globalThis.self = workerScope as any;
     
     globalThis.atob = (str: string) => Buffer.from(str, 'base64').toString('binary');
     globalThis.OfflineAudioContext = MockOfflineAudioContext as any;
+
+    await import("../../src/workers/audio-worker");
+    onmessage = workerScope.onmessage;
   });
 
   afterEach(() => {
@@ -42,9 +61,6 @@ describe("audio-worker", () => {
       getChannelData: () => new Float32Array(1000),
     });
 
-    await import("../../src/workers/audio-worker");
-
-    const onmessage = (globalThis.self as any).onmessage;
     expect(onmessage).toBeDefined();
 
     await onmessage({
@@ -70,9 +86,6 @@ describe("audio-worker", () => {
   it("should handle decode errors gracefully", async () => {
     decodeAudioDataMock.mockRejectedValue(new Error("Decode failed"));
 
-    await import("../../src/workers/audio-worker");
-
-    const onmessage = (globalThis.self as any).onmessage;
     await onmessage({
       data: {
         type: "DECODE_AUDIO",

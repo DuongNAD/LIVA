@@ -108,11 +108,26 @@ async fn test_verify_handle_commands() {
     );
 
     // 2. Verify standard I/O command execution for telegram:send_text
-    // A. Without TELEGRAM_BOT_TOKEN
+    // A. Without explicit confirmation -> rejected even before checking bot token
+    let payload_unconfirmed = json!({ "chatId": "1234567", "text": "Hello World" });
+    let res_unconfirmed = handle_command(
+        state.clone(),
+        "telegram:send_text",
+        payload_unconfirmed,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        res_unconfirmed.is_err(),
+        "unconfirmed telegram:send_text must fail"
+    );
+
+    // B. Confirmed, without TELEGRAM_BOT_TOKEN
     unsafe {
         std::env::remove_var("TELEGRAM_BOT_TOKEN");
     }
-    let payload_tg = json!({ "chatId": "1234567", "text": "Hello World" });
+    let payload_tg = json!({ "chatId": "1234567", "text": "Hello World", "confirmed": true });
     let res_tg_no_token = handle_command(
         state.clone(),
         "telegram:send_text",
@@ -124,14 +139,14 @@ async fn test_verify_handle_commands() {
     assert!(res_tg_no_token.is_err(), "should fail if token is missing");
     assert_eq!(res_tg_no_token.unwrap_err(), "Bot token missing");
 
-    // B. With TELEGRAM_BOT_TOKEN
+    // C. Confirmed, with TELEGRAM_BOT_TOKEN
     unsafe {
         std::env::set_var("TELEGRAM_BOT_TOKEN", "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ");
     }
     let res_tg_with_token =
         handle_command(state.clone(), "telegram:send_text", payload_tg, None, None)
             .await
-            .expect("should execute send_text command when token is present");
+            .expect("should execute confirmed send_text command when token is present");
     assert_eq!(res_tg_with_token, json!({ "success": true }));
 
     // 3. Verify new UI query commands

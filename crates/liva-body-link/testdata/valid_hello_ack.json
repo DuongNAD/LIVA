@@ -1,0 +1,22 @@
+{
+  "name": "valid_hello_ack",
+  "valid": true,
+  "seq_id": 7,
+  "frame_type": "HELLO_ACK",
+  "message": {
+    "type": "hello_ack",
+    "data": {
+      "protocol_major": 1,
+      "protocol_minor": 0,
+      "server_id": "liva-win-desktop",
+      "heartbeat_interval_ms": 10000,
+      "max_payload_bytes": 262144,
+      "capabilities": [
+        "audio_s16le",
+        "viseme_v1",
+        "mcp_2024_11_05",
+        "presence_v1"
+      ]
+    }
+  }
+}

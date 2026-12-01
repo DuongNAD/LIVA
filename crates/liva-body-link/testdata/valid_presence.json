@@ -1,0 +1,15 @@
+{
+  "name": "valid_presence",
+  "valid": true,
+  "seq_id": 16,
+  "frame_type": "PRESENCE",
+  "message": {
+    "type": "presence",
+    "data": {
+      "state": "present",
+      "source": "mmwave",
+      "confidence": 0.95,
+      "timestamp_ms": 1764590402500
+    }
+  }
+}

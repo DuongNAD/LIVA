@@ -1,0 +1,7 @@
+{
+  "name": "invalid_version",
+  "valid": false,
+  "expected_error": "unsupported_version",
+  "preserve_buffer": false,
+  "hex": "0203000004000000050000000100000000"
+}

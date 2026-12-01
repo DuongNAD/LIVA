@@ -2,6 +2,7 @@
 title: "Crate liva-cua: tự động hoá máy tính (CUA)"
 updated: 2026-12-01
 commit: 91b2eecd
+stale-ok: 8464942d
 status: living
 covers:
   - crates/liva-cua/Cargo.toml

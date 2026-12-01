@@ -49,6 +49,7 @@ const DEFAULT_SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const UNPAIR_ABORT_GRACE: Duration = Duration::from_millis(200);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(1000);
+const ACCEPT_CONTINUE_FLOOR: Duration = Duration::from_millis(10);
 const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Future wrapper lan truyền `tracing::Dispatch` hiện tại vào task nền (test-safe, không `unsafe`).
@@ -243,8 +244,8 @@ struct UnverifiedPairingPeer {
 struct VerifiedCupPeer {
     device_id: String,
     device_name: String,
-    #[allow(dead_code)]
     fp_cup: CertFingerprint,
+    token_sha256: [u8; 32],
 }
 
 struct CupPairingState {
@@ -301,10 +302,17 @@ struct ActiveSessionHandle {
 fn kick_session(sess: ActiveSessionHandle, code: ErrorCode, reason: &'static str) {
     let _ = sess.disconnect_tx.send(Some((code, reason)));
     let abort_handle = sess.abort_handle;
-    tokio::spawn(async move {
-        tokio::time::sleep(UNPAIR_ABORT_GRACE).await;
-        abort_handle.abort();
-    });
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn(async move {
+                tokio::time::sleep(UNPAIR_ABORT_GRACE).await;
+                abort_handle.abort();
+            });
+        }
+        Err(_) => {
+            abort_handle.abort();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,13 +454,18 @@ pub fn resolve_qr_host(
     Ok(candidate)
 }
 
+struct PairedDevicesState {
+    entries: HashMap<String, PairedDeviceEntry>,
+    dirty: bool,
+}
+
 struct ServerShared {
     config: CupConfig,
     local_addr: SocketAddr,
     identity: SelfSignedIdentity,
     store: CupTrustStore,
     pairing: Mutex<CupPairingState>,
-    paired_devices: Mutex<HashMap<String, PairedDeviceEntry>>,
+    paired_devices: Mutex<PairedDevicesState>,
     active_session: Mutex<Option<ActiveSessionHandle>>,
     last_presence: Mutex<Option<PresenceSnapshot>>,
     next_session_id: AtomicU64,
@@ -507,6 +520,7 @@ impl CupHandle {
         let mut paired_devices: Vec<PairedDeviceSummary> = {
             let paired = self.shared.paired_devices.lock().expect("paired mutex");
             paired
+                .entries
                 .values()
                 .map(|entry| PairedDeviceSummary {
                     device_id: entry.record.device_id.clone(),
@@ -575,9 +589,31 @@ impl CupHandle {
         pairing.close()
     }
 
-    /// Gỡ ghép đôi thiết bị (`Some(id)` hoặc tất cả nếu `None`), ngắt ngay phiên đang hoạt động
-    /// TRƯỚC KHI lưu `cup_trust.enc` (`N4`), rồi xoá khỏi kho tin cậy.
+    /// Gỡ ghép đôi thiết bị (`Some(id)` hoặc tất cả nếu `None`):
+    /// xoá khỏi `paired_devices` trong RAM trước (`R1`), ngắt ngay phiên đang hoạt động,
+    /// rồi mới lưu `cup_trust.enc` với cờ bẩn `dirty` (`N4`) để lần thử lại vẫn đồng bộ xuống đĩa.
     pub fn unpair(&self, target_device_id: Option<&str>) -> Result<UnpairOutcome, String> {
+        let (removed_device_ids, needs_save) = {
+            let mut paired = self.shared.paired_devices.lock().expect("paired mutex");
+            let mut removed = Vec::new();
+            match target_device_id {
+                Some(id) => {
+                    if paired.entries.remove(id).is_some() {
+                        removed.push(id.to_string());
+                    }
+                }
+                None => {
+                    removed.extend(paired.entries.keys().cloned());
+                    removed.sort();
+                    paired.entries.clear();
+                }
+            }
+            if !removed.is_empty() {
+                paired.dirty = true;
+            }
+            (removed, paired.dirty)
+        };
+
         let kicked = {
             let mut active = self.shared.active_session.lock().expect("active mutex");
             let matches = active.as_ref().is_some_and(|sess| match target_device_id {
@@ -597,26 +633,15 @@ impl CupHandle {
             false
         };
 
-        let removed_device_ids = {
+        if needs_save {
             let mut paired = self.shared.paired_devices.lock().expect("paired mutex");
-            let mut removed = Vec::new();
-            match target_device_id {
-                Some(id) => {
-                    if paired.remove(id).is_some() {
-                        removed.push(id.to_string());
-                    }
-                }
-                None => {
-                    removed.extend(paired.keys().cloned());
-                    removed.sort();
-                    paired.clear();
-                }
+            if paired.dirty {
+                self.shared
+                    .store
+                    .save(&self.shared.identity, &paired.entries)?;
+                paired.dirty = false;
             }
-            if !removed.is_empty() {
-                self.shared.store.save(&self.shared.identity, &paired)?;
-            }
-            removed
-        };
+        }
 
         info!(
             removed_count = removed_device_ids.len(),
@@ -696,18 +721,22 @@ async fn run_accept_loop<A, F, Fut>(
                             suppressed_warns = suppressed_warns.saturating_add(1);
                         }
 
-                        if classify_accept_error(&e) == AcceptErrorAction::Backoff {
-                            let wait = backoff;
-                            backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
-                            tokio::select! {
-                                biased;
-                                changed = shutdown_rx.changed() => {
-                                    if changed.is_err() || *shutdown_rx.borrow() {
-                                        break;
-                                    }
-                                }
-                                _ = tokio::time::sleep(wait) => {}
+                        let wait = match classify_accept_error(&e) {
+                            AcceptErrorAction::Backoff => {
+                                let w = backoff;
+                                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                                w
                             }
+                            AcceptErrorAction::Continue => ACCEPT_CONTINUE_FLOOR,
+                        };
+                        tokio::select! {
+                            biased;
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(wait) => {}
                         }
                     }
                 }
@@ -750,7 +779,10 @@ impl CupServer {
             identity,
             store,
             pairing: Mutex::new(CupPairingState::new()),
-            paired_devices: Mutex::new(paired_devices),
+            paired_devices: Mutex::new(PairedDevicesState {
+                entries: paired_devices,
+                dirty: false,
+            }),
             active_session: Mutex::new(None),
             last_presence: Mutex::new(None),
             next_session_id: AtomicU64::new(1),
@@ -979,7 +1011,7 @@ fn authenticate_hello(
         ));
     }
     let paired = shared.paired_devices.lock().expect("paired mutex");
-    if let Some(entry) = paired.get(&hello.device_id) {
+    if let Some(entry) = paired.entries.get(&hello.device_id) {
         let token_ok = verify_auth_token(&hello.auth_token, &entry.record.token_sha256);
         let fp_ok = ct_eq_32(&peer.fp_cup, &entry.record.client_cert_sha256);
         if token_ok && fp_ok {
@@ -987,6 +1019,7 @@ fn authenticate_hello(
                 device_id: entry.record.device_id.clone(),
                 device_name: entry.record.device_name.clone(),
                 fp_cup: peer.fp_cup,
+                token_sha256: entry.record.token_sha256,
             });
         }
     } else {
@@ -1132,16 +1165,18 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
             let save_res = {
                 let mut paired = shared.paired_devices.lock().expect("paired mutex");
                 let dev_id = record.device_id.clone();
-                paired.insert(
+                paired.entries.insert(
                     dev_id.clone(),
                     PairedDeviceEntry {
                         record,
                         paired_at_ms: now_ms(),
                     },
                 );
-                let res = shared.store.save(&shared.identity, &paired);
-                if res.is_err() {
-                    paired.remove(&dev_id);
+                let res = shared.store.save(&shared.identity, &paired.entries);
+                if res.is_ok() {
+                    paired.dirty = false;
+                } else {
+                    paired.entries.remove(&dev_id);
                 }
                 res
             };
@@ -1212,12 +1247,28 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
     let (disconnect_tx, mut disconnect_rx) =
         watch::channel::<Option<(ErrorCode, &'static str)>>(None);
 
+    enum SessionInstall {
+        Installed(Option<ActiveSessionHandle>),
+        DeviceBusy,
+        Revoked,
+    }
+
     let install = {
         let mut active = shared.active_session.lock().expect("active mutex");
-        if let Some(prev) = active.as_ref()
+        // Thứ tự khoá active_session -> paired_devices (R1): không đường nào giữ paired_devices khi lấy active_session.
+        let still_paired = {
+            let paired = shared.paired_devices.lock().expect("paired mutex");
+            paired.entries.get(&peer.device_id).is_some_and(|entry| {
+                ct_eq_32(&peer.fp_cup, &entry.record.client_cert_sha256)
+                    && ct_eq_32(&peer.token_sha256, &entry.record.token_sha256)
+            })
+        };
+        if !still_paired {
+            SessionInstall::Revoked
+        } else if let Some(prev) = active.as_ref()
             && prev.device_id != peer.device_id
         {
-            Err(())
+            SessionInstall::DeviceBusy
         } else {
             let prev = active.take();
             *active = Some(ActiveSessionHandle {
@@ -1227,13 +1278,24 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                 disconnect_tx,
                 abort_handle,
             });
-            Ok(prev)
+            SessionInstall::Installed(prev)
         }
     };
 
     let previous_to_kick = match install {
-        Ok(prev) => prev,
-        Err(()) => {
+        SessionInstall::Installed(prev) => prev,
+        SessionInstall::Revoked => {
+            send_error_and_close(
+                &mut writer,
+                &mut out_seq,
+                ErrorCode::ErrUnauthorized,
+                "thiết bị đã bị gỡ ghép đôi trước khi thiết lập phiên",
+                Some(hello_seq_id),
+            )
+            .await;
+            return Ok(());
+        }
+        SessionInstall::DeviceBusy => {
             send_error_and_close(
                 &mut writer,
                 &mut out_seq,
@@ -1507,7 +1569,10 @@ mod tests {
             identity,
             store,
             pairing: Mutex::new(CupPairingState::new()),
-            paired_devices: Mutex::new(paired_devices),
+            paired_devices: Mutex::new(PairedDevicesState {
+                entries: paired_devices,
+                dirty: false,
+            }),
             active_session: Mutex::new(None),
             last_presence: Mutex::new(None),
             next_session_id: AtomicU64::new(1),
@@ -1553,7 +1618,7 @@ mod tests {
         {
             let mut paired = shared.paired_devices.lock().unwrap();
             for id in ["cup-stalled", "cup-second"] {
-                paired.insert(
+                paired.entries.insert(
                     id.to_string(),
                     PairedDeviceEntry {
                         record: liva_body_link::PairedDeviceRecord {
@@ -1566,7 +1631,10 @@ mod tests {
                     },
                 );
             }
-            shared.store.save(&shared.identity, &paired).unwrap();
+            shared
+                .store
+                .save(&shared.identity, &paired.entries)
+                .unwrap();
         }
         let handle = CupHandle {
             shared: Arc::clone(&shared),
@@ -1577,6 +1645,7 @@ mod tests {
             device_id: "cup-stalled".to_string(),
             device_name: "cup-stalled".to_string(),
             fp_cup: [1u8; 32],
+            token_sha256: [2u8; 32],
         };
         let sess_task = spawn_duplex_session(server_io, peer1, Arc::clone(&shared), 50000);
 
@@ -1635,6 +1704,7 @@ mod tests {
             device_id: "cup-second".to_string(),
             device_name: "cup-second".to_string(),
             fp_cup: [1u8; 32],
+            token_sha256: [2u8; 32],
         };
         let sess2 = spawn_duplex_session(s2, peer2, Arc::clone(&shared), 50001);
         let mut c2_buf = BytesMut::with_capacity(512);
@@ -1772,5 +1842,312 @@ mod tests {
             resolve_qr_host(Some("lyra-desktop.local"), None, any_v4).unwrap(),
             "lyra-desktop.local"
         );
+    }
+
+    #[tokio::test]
+    async fn r1_revoked_device_between_auth_and_install_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let raw_token_stolen = "aa".repeat(32);
+        let raw_token_second = "bb".repeat(32);
+        let fp_stolen = [7u8; 32];
+        let fp_second = [8u8; 32];
+        {
+            let mut paired = shared.paired_devices.lock().unwrap();
+            paired.entries.insert(
+                "cup-stolen".to_string(),
+                PairedDeviceEntry {
+                    record: liva_body_link::PairedDeviceRecord {
+                        device_id: "cup-stolen".to_string(),
+                        device_name: "Stolen Cup".to_string(),
+                        client_cert_sha256: fp_stolen,
+                        token_sha256: liva_body_link::hash_auth_token(&raw_token_stolen),
+                    },
+                    paired_at_ms: 1,
+                },
+            );
+            paired.entries.insert(
+                "cup-second".to_string(),
+                PairedDeviceEntry {
+                    record: liva_body_link::PairedDeviceRecord {
+                        device_id: "cup-second".to_string(),
+                        device_name: "Second Cup".to_string(),
+                        client_cert_sha256: fp_second,
+                        token_sha256: liva_body_link::hash_auth_token(&raw_token_second),
+                    },
+                    paired_at_ms: 2,
+                },
+            );
+            shared
+                .store
+                .save(&shared.identity, &paired.entries)
+                .unwrap();
+        }
+        let handle = CupHandle {
+            shared: Arc::clone(&shared),
+        };
+
+        // Mô phỏng khe race: HELLO của cup-stolen xác thực xong TRƯỚC khi unpair chạy.
+        let hello = Hello {
+            protocol_major: PROTOCOL_VERSION_MAJOR,
+            protocol_minor: PROTOCOL_VERSION_MINOR,
+            device_id: "cup-stolen".to_string(),
+            device_name: "Stolen Cup".to_string(),
+            auth_token: raw_token_stolen,
+            capabilities: Vec::new(),
+        };
+        let verified_stolen =
+            authenticate_hello(&shared, UnverifiedPairingPeer { fp_cup: fp_stolen }, &hello)
+                .expect("HELLO trước khi unpair vẫn qua xác thực ban đầu");
+
+        let outcome = handle.unpair(Some("cup-stolen")).unwrap();
+        assert_eq!(outcome.removed_device_ids, vec!["cup-stolen".to_string()]);
+
+        // Khi task phiên vừa chuyển ngữ cảnh tiến tới cài phiên, phải bị từ chối với ErrUnauthorized.
+        let (server_io, mut client_io) = tokio::io::duplex(1024);
+        let sess_task =
+            spawn_duplex_session(server_io, verified_stolen, Arc::clone(&shared), 50020);
+        let mut buf = BytesMut::with_capacity(512);
+        let env = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(env) = decode_envelope(&mut buf).unwrap() {
+                    return env;
+                }
+                let n = client_io.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+        })
+        .await
+        .expect("cup-stolen phải nhận khung ErrUnauthorized");
+        assert!(
+            matches!(
+                env.message,
+                BodyLinkMessage::Error(ref e) if e.code == ErrorCode::ErrUnauthorized && e.fatal
+            ),
+            "nhận khung bất ngờ: {:?}",
+            env.message
+        );
+        let res = tokio::time::timeout(Duration::from_secs(1), sess_task)
+            .await
+            .expect("task phiên bị thu hồi phải thoát ngay")
+            .unwrap();
+        assert!(res.is_ok());
+        assert!(!handle.status().connected);
+
+        // Thiết bị hợp lệ thứ hai vẫn kết nối bình thường.
+        let (s2, mut c2) = tokio::io::duplex(1024);
+        let peer2 = VerifiedCupPeer {
+            device_id: "cup-second".to_string(),
+            device_name: "Second Cup".to_string(),
+            fp_cup: fp_second,
+            token_sha256: liva_body_link::hash_auth_token(&raw_token_second),
+        };
+        let sess2 = spawn_duplex_session(s2, peer2, Arc::clone(&shared), 50021);
+        let mut buf2 = BytesMut::with_capacity(512);
+        let env2 = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(env) = decode_envelope(&mut buf2).unwrap() {
+                    return env;
+                }
+                let n = c2.read_buf(&mut buf2).await.unwrap();
+                assert!(n > 0);
+            }
+        })
+        .await
+        .expect("cup-second phải nhận HelloAck");
+        assert!(matches!(env2.message, BodyLinkMessage::HelloAck(_)));
+
+        drop(c2);
+        let _ = sess2.await;
+    }
+
+    struct CountingErrorAcceptSource {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        max_errors: usize,
+    }
+
+    impl AcceptSource for CountingErrorAcceptSource {
+        type Stream = u32;
+
+        fn accept_next(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<(Self::Stream, SocketAddr)>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= self.max_errors {
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                } else {
+                    std::future::pending().await
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_unclassified_accept_errors_throttle_without_busy_spin() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let handle = CupHandle {
+            shared: Arc::clone(&shared),
+        };
+        let shutdown_rx = shared.shutdown_tx.subscribe();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let loop_task = tokio::spawn(run_accept_loop(
+            CountingErrorAcceptSource {
+                calls: Arc::clone(&calls),
+                max_errors: 500,
+            },
+            Arc::clone(&shared),
+            shutdown_rx,
+            |_conn_id, _addr, _permit, _shared| async {},
+        ));
+
+        let started = Instant::now();
+        while calls.load(Ordering::SeqCst) < 3 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "R2: listener vẫn phải tiếp tục accept sau lỗi chưa phân loại"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let count = calls.load(Ordering::SeqCst);
+        assert!(
+            (3..50).contains(&count),
+            "R2: sàn 10 ms phải kìm số lần accept lặp lại (kỳ vọng 3..50, đo được {count})"
+        );
+
+        handle.request_shutdown();
+        tokio::time::timeout(Duration::from_millis(500), loop_task)
+            .await
+            .expect("shutdown phải thoát accept loop")
+            .expect("accept task join");
+        assert!(!handle.status().running);
+    }
+
+    #[tokio::test]
+    async fn n3_periodic_pings_keep_session_alive_beyond_three_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared_owned = Arc::try_unwrap(test_shared(&dir)).ok().expect("unique");
+        shared_owned.config.heartbeat_interval_ms = 60; // effective_idle_timeout = 180 ms
+        let shared = Arc::new(shared_owned);
+        {
+            let mut paired = shared.paired_devices.lock().unwrap();
+            paired.entries.insert(
+                "cup-hb".to_string(),
+                PairedDeviceEntry {
+                    record: liva_body_link::PairedDeviceRecord {
+                        device_id: "cup-hb".to_string(),
+                        device_name: "Heartbeat Cup".to_string(),
+                        client_cert_sha256: [1u8; 32],
+                        token_sha256: [2u8; 32],
+                    },
+                    paired_at_ms: 1,
+                },
+            );
+        }
+        let handle = CupHandle {
+            shared: Arc::clone(&shared),
+        };
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let peer = VerifiedCupPeer {
+            device_id: "cup-hb".to_string(),
+            device_name: "Heartbeat Cup".to_string(),
+            fp_cup: [1u8; 32],
+            token_sha256: [2u8; 32],
+        };
+        let sess_task = spawn_duplex_session(server_io, peer, Arc::clone(&shared), 50030);
+
+        let mut buf = BytesMut::with_capacity(1024);
+        let mut init_frames = 0usize;
+        while init_frames < 2 {
+            let n = client_io.read_buf(&mut buf).await.unwrap();
+            assert!(n > 0);
+            while decode_envelope(&mut buf).unwrap().is_some() {
+                init_frames += 1;
+            }
+        }
+
+        // Gửi 5 nhịp PING cách nhau 50 ms (tổng 250 ms > 3 × 60 ms = 180 ms): phiên vẫn sống.
+        for i in 1..=5u64 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let raw = encode_envelope(
+                i as u32 + 10,
+                &BodyLinkMessage::Ping(HeartbeatPacket {
+                    nonce: i,
+                    timestamp_ms: i * 50,
+                }),
+            )
+            .unwrap();
+            client_io.write_all(&raw).await.unwrap();
+            client_io.flush().await.unwrap();
+
+            let pong = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(env) = decode_envelope(&mut buf).unwrap() {
+                        return env;
+                    }
+                    let n = client_io.read_buf(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                }
+            })
+            .await
+            .expect("phải nhận PONG cho mỗi PING");
+            assert!(
+                matches!(pong.message, BodyLinkMessage::Pong(hb) if hb.nonce == i),
+                "kỳ vọng PONG nonce={i}, nhận {:?}",
+                pong.message
+            );
+            assert!(handle.status().connected);
+            assert!(!sess_task.is_finished());
+        }
+
+        // Ngừng PING vượt 180 ms -> server đóng bằng ErrHeartbeatTimeout.
+        let timeout_env = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(env) = decode_envelope(&mut buf).unwrap() {
+                    return env;
+                }
+                let n = client_io.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+        })
+        .await
+        .expect("ngừng PING quá 3 chu kỳ phải nhận ErrHeartbeatTimeout");
+        assert!(matches!(
+            timeout_env.message,
+            BodyLinkMessage::Error(e) if e.code == ErrorCode::ErrHeartbeatTimeout && e.fatal
+        ));
+        sess_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn r3_kick_session_aborts_cleanly_without_tokio_runtime() {
+        let join = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let (disconnect_tx, _disconnect_rx) = watch::channel(None);
+        let sess = ActiveSessionHandle {
+            session_id: 99,
+            device_id: "cup-r3".to_string(),
+            device_name: "R3 Cup".to_string(),
+            disconnect_tx,
+            abort_handle: join.abort_handle(),
+        };
+
+        std::thread::spawn(move || {
+            kick_session(
+                sess,
+                ErrorCode::ErrSessionSuperseded,
+                "drop without runtime",
+            );
+        })
+        .join()
+        .expect("kick_session ngoài tokio runtime không được panic");
+
+        let res = join.await;
+        assert!(res.is_err_and(|e| e.is_cancelled()));
     }
 }

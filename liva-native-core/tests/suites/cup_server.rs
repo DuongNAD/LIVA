@@ -1244,6 +1244,66 @@ async fn cup_unpair_disconnects_active_session_even_when_store_save_fails() {
 }
 
 #[tokio::test]
+async fn cup_unpair_dirty_flag_persists_on_retry_after_save_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let cfg = test_cup_config(&dir);
+    let trust_path = cfg.trust_store_path.clone();
+
+    let server = CupServer::start(cfg, state.crypto.clone()).await.unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let cup_id = SelfSignedIdentity::generate("cup-n4-dirty", IdentityRole::Client).unwrap();
+    let ticket = handle.pair_start(None).unwrap();
+    let creds = SimClient::pair_tls(
+        addr,
+        &cup_id,
+        Some(fp_server),
+        "cup-n4-dirty",
+        "N4 Dirty Cup",
+        &ticket.code,
+    )
+    .await
+    .unwrap();
+
+    // Lưu lại bản cup_trust.enc trước khi unpair (vẫn còn thiết bị cup-n4-dirty trên đĩa).
+    let stale_disk_bytes = std::fs::read(&trust_path).unwrap();
+
+    // Lần 1: ép store.save() thất bại bằng cách thay cup_trust.enc bằng thư mục.
+    std::fs::remove_file(&trust_path).unwrap();
+    std::fs::create_dir_all(&trust_path).unwrap();
+    let err = handle
+        .unpair(Some(&creds.device_id))
+        .expect_err("lần unpair đầu khi store.save lỗi phải trả Err");
+    assert!(!err.is_empty());
+    assert!(handle.status().paired_devices.is_empty());
+
+    // Khôi phục bản đĩa cũ (vẫn còn cup-n4-dirty) rồi gọi unpair lại:
+    // nhờ cờ dirty, lần thử lại vẫn ghi đè cup_trust.enc để xoá thiết bị trên đĩa.
+    std::fs::remove_dir_all(&trust_path).unwrap();
+    std::fs::write(&trust_path, &stale_disk_bytes).unwrap();
+    let retry = handle
+        .unpair(Some(&creds.device_id))
+        .expect("lần thử lại unpair sau khi đĩa hết lỗi phải thành công");
+    assert!(retry.removed_device_ids.is_empty());
+
+    server.shutdown().await;
+
+    let mut cfg_reload = test_cup_config(&dir);
+    cfg_reload.trust_store_path = trust_path;
+    let reloaded_server = CupServer::start(cfg_reload, state.crypto.clone())
+        .await
+        .unwrap();
+    assert!(
+        reloaded_server.handle().status().paired_devices.is_empty(),
+        "N4 dirty flag: sau khi khởi động lại từ đĩa không được còn thiết bị đã unpair"
+    );
+    reloaded_server.shutdown().await;
+}
+
+#[tokio::test]
 async fn cup_unpair_requires_explicit_device_id_or_all_true() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state = test_state();

@@ -1,0 +1,27 @@
+{
+  "name": "valid_viseme",
+  "valid": true,
+  "seq_id": 5,
+  "frame_type": "VISEME",
+  "message": {
+    "type": "viseme",
+    "data": {
+      "turn_epoch": 7,
+      "base_seq_id": 0,
+      "visemes": [
+        {
+          "v": "nil",
+          "t_ms": 0
+        },
+        {
+          "v": "aa",
+          "t_ms": 109
+        },
+        {
+          "v": "oh",
+          "t_ms": 280
+        }
+      ]
+    }
+  }
+}

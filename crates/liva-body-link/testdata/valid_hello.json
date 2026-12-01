@@ -1,0 +1,23 @@
+{
+  "name": "valid_hello",
+  "valid": true,
+  "seq_id": 6,
+  "frame_type": "HELLO",
+  "message": {
+    "type": "hello",
+    "data": {
+      "protocol_major": 1,
+      "protocol_minor": 0,
+      "device_id": "cup-01-a1b2c3",
+      "device_name": "Lyra Cup Desk",
+      "auth_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "capabilities": [
+        "audio_s16le",
+        "viseme_v1",
+        "mcp_2024_11_05",
+        "presence_v1",
+        "hardware_aec"
+      ]
+    }
+  }
+}

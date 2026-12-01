@@ -1,0 +1,2 @@
+# Override global *.bin rule for small protocol golden wire-frame fixtures (bytes, not AI weights).
+!*.bin

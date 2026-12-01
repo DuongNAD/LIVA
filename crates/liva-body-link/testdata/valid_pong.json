@@ -1,0 +1,13 @@
+{
+  "name": "valid_pong",
+  "valid": true,
+  "seq_id": 9,
+  "frame_type": "PONG",
+  "message": {
+    "type": "pong",
+    "data": {
+      "nonce": 72623859790382856,
+      "timestamp_ms": 1764590401000
+    }
+  }
+}

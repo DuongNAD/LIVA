@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-cua: tự động hoá máy tính (CUA)"
-updated: 2026-11-30
-commit: d44cfd14
+updated: 2026-12-01
+commit: 21b1f00a
 status: living
 covers:
   - crates/liva-cua/Cargo.toml
@@ -23,7 +23,7 @@ covers:
 - Crate edition 2021, phụ thuộc `windows-sys` với các feature `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_HiDpi`, `Win32_Graphics_Dwm`, `Win32_Security`… và `liva-storage` để ghi sổ kiểm toán qua `DbActorHandle` (`crates/liva-cua/Cargo.toml:4`, `crates/liva-cua/Cargo.toml:10-28`).
 - Lõi tạo đúng một `CuaEngine` lúc khởi động, với driver Win32 và handle ghi của DB, rồi giao nó cho MCP server (`liva-native-core/src/boot.rs#build_app_state`, `crates/liva-cua/src/lib.rs#CuaEngine::new`, `liva-native-core/src/mcp/server.rs#NativeMcpServer::set_cua`). **[OK]**
 - Cấu hình lúc boot đọc từ biến môi trường: `LIVA_CUA_PERMISSION_MODE` (mặc định `bounded`), `LIVA_CUA_KILL_SWITCH` (mặc định bật), `LIVA_CUA_AUDIT_LOGGING` (mặc định bật), `LIVA_CUA_TIMEOUT_MS` (mặc định 5000) (`liva-native-core/src/boot.rs:382-408`).
-- Lệnh IPC `cua:*` đi qua `liva-native-core/src/commands/cua.rs#handle`: `list_windows`, `execute_action`, `emergency_stop`, `set_mode`, `get_status`, `query_audit_logs`, `inspect_ui_tree`, `execute_som_action`, `run_profile`, `list_devices`.
+- Lệnh IPC `cua:*` đi qua `liva-native-core/src/commands/cua.rs#handle`: `list_windows`, `execute_action`, `emergency_stop` (chỉ kích hoạt dừng, từ chối `reset: true`), `reset_emergency_stop` (chỉ cấp cho `TauriDashboard`), `set_mode`, `get_status`, `query_audit_logs`, `inspect_ui_tree`, `execute_som_action`, `run_profile`, `list_devices`.
 
 ## 2. Cấu trúc `CuaEngine`
 

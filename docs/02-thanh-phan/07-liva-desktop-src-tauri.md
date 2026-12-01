@@ -1,7 +1,8 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-12-01
-commit: 60c2fbcb
+commit: b1c1e707
+stale-ok: 0e24f1ec
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -46,7 +47,7 @@ Ba capability gắn đúng một cửa sổ mỗi cái (`liva-desktop/src-tauri/
 | `dashboard` | `native_ipc_call(_stream)`, `open_setup`, ba lệnh vault, nghe sự kiện, thu nhỏ/phóng to/ẩn cửa sổ, `dialog:allow-open`, `process:allow-exit`/`allow-restart` (`liva-desktop/src-tauri/capabilities/dashboard.json:6-23`) |
 | `setup` | `native_ipc_call(_stream)`, `open_dashboard`, nghe sự kiện, đóng cửa sổ (`liva-desktop/src-tauri/capabilities/setup.json:6-13`) |
 
-Lớp thứ hai nằm ở lõi: `native_ipc_call` đổi label cửa sổ thành `CommandPrincipal` (`TauriWidget`, `TauriDashboard`, `TauriSetup`) rồi đối chiếu danh sách lệnh cho phép (`liva-desktop/src-tauri/src/lib.rs#authorize_tauri_principal`, `liva-native-core/src/authorization/mod.rs#authorize_command`). Cửa sổ `setup` chỉ gọi được `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`). Các lệnh `voice_*` còn tự từ chối mọi cửa sổ khác `widget` (`liva-desktop/src-tauri/src/lib.rs#voice_subscribe`).
+Lớp thứ hai nằm ở lõi: `native_ipc_call` đổi label cửa sổ thành `CommandPrincipal` (`TauriWidget`, `TauriDashboard`, `TauriSetup`) rồi đối chiếu danh sách lệnh cho phép (`liva-desktop/src-tauri/src/lib.rs#authorize_tauri_principal`, `liva-native-core/src/authorization/mod.rs#authorize_command`). Cửa sổ `setup` chỉ gọi được `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`). Các lệnh `voice_*` còn tự từ chối mọi cửa sổ khác `widget` (`liva-desktop/src-tauri/src/lib.rs#voice_subscribe`), và ba lệnh `vault_secret_*` tự từ chối mọi cửa sổ khác `dashboard` phía Rust.
 
 CSP (`liva-desktop/src-tauri/tauri.conf.json:51`): `default-src 'self'`; `connect-src` chỉ gồm `'self'`, `ipc:` và Vite dev server `http://localhost:5173` / `ws://localhost:5173` (HMR khi chạy `tauri dev`, không phải lõi); `script-src`/`style-src` `'self'`; `img-src 'self' asset: data:`; `object-src 'none'`; `frame-ancestors 'none'`.
 

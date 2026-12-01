@@ -122,7 +122,6 @@ experimental = []
 messenger = ["dep:tokio-tungstenite"]
 cuda = ["llama-cpp-2/cuda"]
 vulkan = ["llama-cpp-2/vulkan"]
-openblas = []
 
 [[bin]]
 name = "liva-native-core"

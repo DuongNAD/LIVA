@@ -5,7 +5,9 @@
 //! `dropped_slices` luôn để trống. `partial_reply` chỉ có giá trị khi nút
 //! `chat_completion` bị huỷ sau khi người dùng đã nghe >= 1 mệnh đề
 //! ([`build_close_with_partial`], đã cắt độ dài và mã hoá); đường chữ
-//! (`chat_close`) vẫn để trống. `reused_prefix_tokens` chỉ có ở đường chữ.
+//! (`chat_close`) vẫn để trống. `reused_prefix_tokens` có ở cả hai đường cho
+//! lượt thành công (đường thoại lấy từ [`TurnTokens`]); lượt lỗi/huỷ để trống.
+//! Lượt thành công dừng vì chạm trần token ghi `outcome = 'max_tokens'`.
 
 use crate::db::DatabasePool as Database;
 use crate::db::turn_ledger::{ABORT_ERR_KINDS, TurnClose, TurnOutcome, close_turn, open_turn};
@@ -49,6 +51,10 @@ pub fn now_ms() -> i64 {
 pub struct TurnTokens {
     pub prompt: usize,
     pub completion: usize,
+    /// Số token đầu prompt dùng lại từ KV cache (`CompletionOutput::reused_prefix_tokens`).
+    pub reused_prefix_tokens: usize,
+    /// Lượt dừng vì chạm trần token sinh (`StopReason::MaxTokens`).
+    pub hit_max_tokens: bool,
 }
 
 /// Phân loại lỗi của lượt thành nhãn ngắn, ổn định để ghi vào `err_kind`
@@ -74,12 +80,13 @@ pub fn classify_error(err: &str) -> &'static str {
 }
 
 /// Hàm thuần: kết quả của lượt → (lý do kết thúc, `err_kind`).
-/// Thành công → `Completed`; huỷ → `Aborted` kèm nhãn lý do huỷ
+/// Thành công → `Completed` (hoặc `MaxTokens` khi dừng vì chạm trần token); huỷ → `Aborted` kèm nhãn lý do huỷ
 /// (`session_cancelled` = đổi phiên, `user_cancelled` = ngắt lời/huỷ do người
 /// dùng, `cancelled_before_generation` = huỷ trước khi sinh); còn lại → `Error`
 /// kèm nhãn lỗi. `err_kind` khác rỗng không còn nghĩa là lỗi: xem `outcome`.
 pub fn map_turn_result(result: &Result<TurnTokens, String>) -> (TurnOutcome, Option<String>) {
     match result {
+        Ok(t) if t.hit_max_tokens => (TurnOutcome::MaxTokens, None),
         Ok(_) => (TurnOutcome::Completed, None),
         Err(e) => {
             let kind = classify_error(e);
@@ -100,18 +107,20 @@ pub fn build_close(
     ended_at_ms: i64,
 ) -> TurnClose {
     let (outcome, err_kind) = map_turn_result(result);
-    let (prompt_tokens, completion_tokens) = match result {
-        Ok(t) => (Some(t.prompt as i64), Some(t.completion as i64)),
-        Err(_) => (None, None),
+    let (prompt_tokens, completion_tokens, reused_prefix_tokens) = match result {
+        Ok(t) => (
+            Some(t.prompt as i64),
+            Some(t.completion as i64),
+            Some(t.reused_prefix_tokens as i64),
+        ),
+        Err(_) => (None, None, None),
     };
     TurnClose {
         ended_at_ms,
         outcome,
         model_id: (!model_id.is_empty()).then(|| model_id.to_string()),
         prompt_tokens,
-        // Chưa có nguồn: kết quả của node thoại (`TurnTokens`) chỉ mang số token
-        // prompt/completion, chưa mang `reused_prefix_tokens` của `CompletionOutput`.
-        reused_prefix_tokens: None,
+        reused_prefix_tokens,
         completion_tokens,
         // Chưa có nguồn: bộ dựng prompt chưa trả danh sách lát bị bỏ về nơi gọi.
         dropped_slices: None,
@@ -251,7 +260,22 @@ mod tests {
         Ok(TurnTokens {
             prompt: 10,
             completion: 4,
+            reused_prefix_tokens: 7,
+            hit_max_tokens: false,
         })
+    }
+
+    #[test]
+    fn max_tokens_flag_maps_to_max_tokens_outcome() {
+        let hit = Ok(TurnTokens {
+            prompt: 10,
+            completion: 4,
+            reused_prefix_tokens: 0,
+            hit_max_tokens: true,
+        });
+        assert_eq!(map_turn_result(&hit), (TurnOutcome::MaxTokens, None));
+        assert_eq!(map_turn_result(&ok()).0, TurnOutcome::Completed);
+        assert_eq!(build_close(&hit, "m", 5).outcome, TurnOutcome::MaxTokens);
     }
 
     #[test]
@@ -379,9 +403,12 @@ mod tests {
         assert_eq!(c.prompt_tokens, Some(10));
         assert_eq!(c.completion_tokens, Some(4));
         assert_eq!(c.model_id.as_deref(), Some("m.gguf"));
-        assert!(c.reused_prefix_tokens.is_none() && c.dropped_slices.is_none());
+        // Đường thoại nay mang reused_prefix_tokens của lượt thành công; dropped_slices vẫn trống.
+        assert_eq!(c.reused_prefix_tokens, Some(7));
+        assert!(c.dropped_slices.is_none());
         assert!(c.partial_reply.is_none());
         let c = build_close(&Err("x".into()), "", 5);
+        assert_eq!(c.reused_prefix_tokens, None);
         assert_eq!(c.model_id, None);
         assert_eq!(c.prompt_tokens, None);
         assert_eq!(c.err_kind.as_deref(), Some("generation_failed"));
@@ -390,6 +417,44 @@ mod tests {
     #[test]
     fn turn_ids_are_unique() {
         assert_ne!(next_turn_id(), next_turn_id());
+    }
+
+    #[tokio::test]
+    async fn voice_turn_writes_outcome_and_reused_prefix_columns() {
+        let db = Database::new_in_memory().expect("db");
+        let cases: [(Result<TurnTokens, String>, &str, Option<i64>); 3] = [
+            (ok(), "completed", Some(7)),
+            (
+                Ok(TurnTokens {
+                    prompt: 10,
+                    completion: 4,
+                    reused_prefix_tokens: 7,
+                    hit_max_tokens: true,
+                }),
+                "max_tokens",
+                Some(7),
+            ),
+            (Err("decode failed".into()), "error", None),
+        ];
+        for (result, want_outcome, want_reused) in cases {
+            let id = next_turn_id();
+            let opened = spawn_open(&db, id.clone());
+            let close = build_close(&result, "m", now_ms());
+            spawn_close(&db, id.clone(), opened, close)
+                .await
+                .expect("close task");
+            let row: (String, Option<i64>) = db
+                .spawn_writer(move |conn| {
+                    conn.query_row(
+                        "SELECT outcome, reused_prefix_tokens FROM turn_ledger WHERE turn_id = ?1",
+                        [&id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                })
+                .await
+                .expect("query");
+            assert_eq!(row, (want_outcome.to_string(), want_reused));
+        }
     }
 
     #[tokio::test]

@@ -524,7 +524,7 @@ pub fn build_pipeline_graph_with_tracker(
             let start_instant = std::time::Instant::now();
             let (model_tx, model_rx) = tokio::sync::oneshot::channel();
 
-            let res: Result<(String, usize, usize), String> =
+            let res: Result<(String, usize, usize, usize, bool), String> =
                 if as_val.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     // Không còn ai gửi model_id: thả đầu gửi để `model_rx.await`
                     // bên dưới trả về ngay thay vì treo.
@@ -600,15 +600,22 @@ pub fn build_pipeline_graph_with_tracker(
 
                     match gen_res {
                         Ok(out) => {
+                            let reused = out.reused_prefix_tokens;
+                            let hit_max =
+                                out.stop_reason == crate::llm::engine::StopReason::MaxTokens;
                             match finish_streamed_completion(
                                 out.text,
                                 stream_err,
                                 as_val.as_ref(),
                                 session_id,
                             ) {
-                                Ok(final_text) => {
-                                    Ok((final_text, out.prompt_tokens, out.completion_tokens))
-                                }
+                                Ok(final_text) => Ok((
+                                    final_text,
+                                    out.prompt_tokens,
+                                    out.completion_tokens,
+                                    reused,
+                                    hit_max,
+                                )),
                                 Err(e) => {
                                     // Giữ hành vi cũ: thoát node với lỗi nguyên văn,
                                     // không ghi turn_telemetry; chỉ đóng sổ lượt.
@@ -636,12 +643,14 @@ pub fn build_pipeline_graph_with_tracker(
             let latency_ms = start_instant.elapsed().as_millis() as i64;
             let model_id = model_rx.await.unwrap_or_default();
             {
-                let ledger_result = res
-                    .as_ref()
-                    .map(|(_, p, c)| super::turn_record::TurnTokens {
-                        prompt: *p,
-                        completion: *c,
-                    });
+                let ledger_result =
+                    res.as_ref()
+                        .map(|(_, p, c, r, m)| super::turn_record::TurnTokens {
+                            prompt: *p,
+                            completion: *c,
+                            reused_prefix_tokens: *r,
+                            hit_max_tokens: *m,
+                        });
                 let partial = if res.is_err() {
                     heard_partial_reply(&tracker, &ss_persist.crypto)
                 } else {
@@ -656,7 +665,7 @@ pub fn build_pipeline_graph_with_tracker(
                 super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
             }
             let (final_text, prompt_tokens, completion_tokens, outcome, err_kind) = match &res {
-                Ok((text, p_tok, c_tok)) => {
+                Ok((text, p_tok, c_tok, _, _)) => {
                     (text.clone(), *p_tok as i64, *c_tok as i64, "ok", None)
                 }
                 Err(err) => ("".to_string(), 0, 0, "err", Some(err.clone())),

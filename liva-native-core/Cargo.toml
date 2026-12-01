@@ -144,6 +144,10 @@ path = "src/bin/wer_bench.rs"
 name = "token_count"
 path = "src/bin/token_count.rs"
 
+[[bin]]
+name = "voice_turn_replay"
+path = "src/bin/voice_turn_replay.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

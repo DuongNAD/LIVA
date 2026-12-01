@@ -27,6 +27,7 @@
 // giá trị ĐẦU tiên thắng và số bản sao bị đếm riêng.
 import fs from 'node:fs'
 import os from 'node:os'
+import { pathToFileURL } from 'node:url'
 
 export const REQUIRED_MILESTONES = [
   'vad_end',
@@ -241,6 +242,6 @@ async function main(argv) {
   console.log(renderReport(summary, collected).join('\n'))
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main(process.argv.slice(2))
 }

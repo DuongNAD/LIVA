@@ -61,15 +61,11 @@ const WIDGET_COMMANDS: &[&str] = &[
     "message:pending",
     "messenger:status",
     "telemetry:summary",
-    // CUA Subsystem (Desktop Automation Monitoring & Control)
+    // CUA Subsystem (Read-Only Inspection & One-Way Emergency Halt Only)
     "cua:list_windows",
-    "cua:execute_action",
     "cua:emergency_stop",
-    "cua:set_mode",
     "cua:get_status",
     "cua:inspect_ui_tree",
-    "cua:execute_som_action",
-    "cua:run_profile",
     "cua:list_devices",
 ];
 
@@ -155,6 +151,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "cua:list_windows",
     "cua:execute_action",
     "cua:emergency_stop",
+    "cua:reset_emergency_stop",
     "cua:set_mode",
     "cua:get_status",
     "cua:query_audit_logs",
@@ -255,5 +252,59 @@ mod tests {
             assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());
             assert!(authorize_command(CommandPrincipal::Telegram, cmd).is_err());
         }
+    }
+
+    #[test]
+    fn cua_widget_chi_duoc_doc_va_dung_khan_cap() {
+        for cmd in [
+            "cua:list_windows",
+            "cua:get_status",
+            "cua:inspect_ui_tree",
+            "cua:list_devices",
+            "cua:emergency_stop",
+        ] {
+            assert!(
+                authorize_command(CommandPrincipal::TauriWidget, cmd).is_ok(),
+                "TauriWidget must retain {cmd}"
+            );
+        }
+
+        for cmd in [
+            "cua:set_mode",
+            "cua:execute_action",
+            "cua:execute_som_action",
+            "cua:run_profile",
+            "cua:query_audit_logs",
+            "cua:reset_emergency_stop",
+        ] {
+            assert!(
+                authorize_command(CommandPrincipal::TauriWidget, cmd).is_err(),
+                "TauriWidget must be denied {cmd}"
+            );
+        }
+
+        for cmd in [
+            "cua:list_windows",
+            "cua:execute_action",
+            "cua:emergency_stop",
+            "cua:reset_emergency_stop",
+            "cua:set_mode",
+            "cua:get_status",
+            "cua:query_audit_logs",
+            "cua:inspect_ui_tree",
+            "cua:execute_som_action",
+            "cua:run_profile",
+            "cua:list_devices",
+        ] {
+            assert!(
+                authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok(),
+                "TauriDashboard must be allowed {cmd}"
+            );
+        }
+
+        assert!(
+            authorize_command(CommandPrincipal::TauriSetup, "cua:reset_emergency_stop").is_err()
+        );
+        assert!(authorize_command(CommandPrincipal::Telegram, "cua:reset_emergency_stop").is_err());
     }
 }

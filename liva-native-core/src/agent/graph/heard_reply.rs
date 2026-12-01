@@ -100,6 +100,10 @@ pub fn partial_reply_for_ledger(crypto: &EncryptionEngine, text: &str) -> Option
 struct TrackerInner {
     clauses: Vec<SpokenClause>,
     played_upto: Option<u32>,
+    /// Lý do huỷ lượt thoại (N13j): `Some(true)` = ngắt lời bằng giọng (`barge_in`),
+    /// `Some(false)` = huỷ không phải ngắt lời (`session_cancelled`), `None` = chưa đánh dấu.
+    /// Chỉ ghi lần đầu khi actor huỷ lượt cũ.
+    barge_in_cancel: Option<bool>,
 }
 
 /// Bộ ghi dùng chung giữa nơi phát (đường thoại) và đồ thị: nơi phát ghi
@@ -141,6 +145,16 @@ impl SpokenTracker {
     pub fn heard_reply(&self) -> Option<HeardReply> {
         let (clauses, played) = self.snapshot();
         heard_assistant_message(&clauses, played)
+    }
+
+    /// Đánh dấu lý do huỷ lượt (chỉ ghi lần đầu; các lần sau giữ nguyên).
+    pub fn mark_cancel_reason(&self, is_barge_in: bool) {
+        self.lock().barge_in_cancel.get_or_insert(is_barge_in);
+    }
+
+    /// Lượt này bị huỷ do ngắt lời bằng giọng (`true`) hay lý do khác (`false`).
+    pub fn is_barge_in_cancel(&self) -> bool {
+        self.lock().barge_in_cancel.unwrap_or(false)
     }
 }
 
@@ -208,5 +222,21 @@ mod tests {
         let plain = crypto.try_decrypt(&enc).expect("giải mã được");
         assert_eq!(plain.chars().count(), MAX_PARTIAL_REPLY_CHARS);
         assert!(partial_reply_for_ledger(&crypto, "  ").is_none());
+    }
+
+    #[test]
+    fn cancel_reason_defaults_to_false_and_first_mark_wins() {
+        let default_tracker = SpokenTracker::new();
+        assert!(!default_tracker.is_barge_in_cancel());
+
+        let barge_in_tracker = SpokenTracker::new();
+        barge_in_tracker.mark_cancel_reason(true);
+        barge_in_tracker.mark_cancel_reason(false);
+        assert!(barge_in_tracker.is_barge_in_cancel());
+
+        let session_tracker = SpokenTracker::new();
+        session_tracker.mark_cancel_reason(false);
+        session_tracker.mark_cancel_reason(true);
+        assert!(!session_tracker.is_barge_in_cancel());
     }
 }

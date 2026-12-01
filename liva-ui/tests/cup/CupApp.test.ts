@@ -1,4 +1,4 @@
-import { defineComponent, h } from 'vue';
+import { defineComponent, h, nextTick } from 'vue';
 import { mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSpeakerPayload } from '../../src/utils/speakerFrame';
@@ -80,7 +80,7 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
     expect(parsed.samples[2]).toBe(0);
   });
 
-  it('render nền đen dọc 1080×2400 chỉ có avatar và nối VISEME, STATE, SPEAKER_OUT, FLUSH', async () => {
+  it('render nền đen dọc 1080×2400, gửi get_status và hiển thị status, nối VISEME, STATE, SPEAKER_OUT, FLUSH', async () => {
     const transport = new MockCupTransport();
     const observedRimStates: CupRimState[] = [];
     const unsubRim = onCupRimStateChange((st) => observedRimStates.push(st));
@@ -95,10 +95,39 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
     });
 
     await Promise.resolve();
+    await Promise.resolve();
     expect(transport.state).toBe('connected');
+    expect(transport.sentControls).toEqual([{ type: 'get_status' }]);
     expect(wrapper.find('[data-testid="cup-stage"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="cup-frame"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="cup-vrm-engine"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="cup-bridge-status"]').exists()).toBe(false);
+
+    // Kênh control JSON: status từ cầu nối -> cập nhật UI
+    transport.emitControl({
+      type: 'status',
+      connection: 'connected',
+      paired: true,
+      server_host: '192.168.1.50',
+      server_port: 9443,
+    });
+    await nextTick();
+    const statusEl = wrapper.find('[data-testid="cup-bridge-status"]');
+    expect(statusEl.exists()).toBe(true);
+    expect(statusEl.attributes('data-connection')).toBe('connected');
+    expect(statusEl.attributes('data-paired')).toBe('true');
+    expect(statusEl.text()).toBe('connected');
+
+    transport.emitControl({
+      type: 'status',
+      connection: 'reconnecting',
+      paired: true,
+      attempt: 2,
+      backoff_ms: 2000,
+    });
+    await nextTick();
+    expect(statusEl.attributes('data-connection')).toBe('reconnecting');
+    expect(statusEl.text()).toBe('reconnecting');
 
     // 1. STATE → trạng thái nghe / nghĩ / nói & viền sáng
     transport.emitEnvelope(1, { type: 'state', data: { state: 'listening', turn_epoch: 4 } });
@@ -202,5 +231,67 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
     expect(speakerMock.close).toHaveBeenCalledTimes(1);
     expect(getCupRimState()).toBe('idle');
     unsubRim();
+  });
+
+  it('CupApp đọc token từ <meta name="liva-cup-token">, bỏ qua ?token= trên URL và mở WebSocket qua subprotocol', async () => {
+    const origUrl = window.location.pathname + window.location.search;
+    window.history.replaceState(null, '', '/cup.html?token=wrong-url-token');
+
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'liva-cup-token');
+    meta.setAttribute('content', 'feedface00112233');
+    document.head.appendChild(meta);
+
+    const calls: Array<{ url: string; protocols: string[] }> = [];
+    const sent: Array<string | Uint8Array> = [];
+
+    class StubGlobalWebSocket {
+      binaryType = 'blob';
+      protocol = 'liva-cup-v1';
+      onopen: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+
+      constructor(url: string, protocols: string[] = []) {
+        calls.push({ url, protocols });
+        queueMicrotask(() => {
+          this.onopen?.(new Event('open'));
+        });
+      }
+
+      send(data: string | Uint8Array): void {
+        sent.push(data);
+      }
+
+      close(): void {
+        this.onclose?.(new Event('close') as unknown as CloseEvent);
+      }
+    }
+
+    vi.stubGlobal('WebSocket', StubGlobalWebSocket);
+    try {
+      const wrapper = mount(CupApp, {
+        global: {
+          stubs: {
+            VRMEngine: VRMEngineStub,
+          },
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls).toEqual([
+        {
+          url: 'ws://127.0.0.1:9444/ws',
+          protocols: ['liva-cup-v1', 'liva-token.feedface00112233'],
+        },
+      ]);
+      expect(sent.map((item) => JSON.parse(String(item)))).toEqual([{ type: 'get_status' }]);
+      wrapper.unmount();
+    } finally {
+      meta.remove();
+      vi.unstubAllGlobals();
+      window.history.replaceState(null, '', origUrl || '/');
+    }
   });
 });

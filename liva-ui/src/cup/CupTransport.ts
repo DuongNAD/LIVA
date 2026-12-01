@@ -1,9 +1,12 @@
 /**
  * CupTransport.ts — Giao tiếp WebSocket loopback tới `liva-cup-bridge` + bản giả test
  * ====================================================================================
- * Theo QD-CUP-CLIENT:
- * - Bản thật chỉ kết nối `ws://127.0.0.1:<port>` (mặc định 9444) kèm token phiên.
- * - Khung binary chuyển nguyên vẹn chuẩn Body Link v1 (`bodyLinkCodec.ts`).
+ * Theo QD-CUP-CLIENT (bổ sung 02/12/2026):
+ * - Cầu nối phục vụ trang tại `http://127.0.0.1:9444/cup.html` và chèn token vào `<meta name="liva-cup-token">`.
+ * - Trang mở `new WebSocket('ws://127.0.0.1:9444/ws', ['liva-cup-v1', 'liva-token.' + token])`;
+ *   tuyệt đối không đặt token trong URL hay tin JSON đầu tiên.
+ * - Khung binary chuyển nguyên vẹn chuẩn Body Link v1 (`bodyLinkCodec.ts`); chiều web → LIVA
+ *   chỉ được phép gửi `mic_in`, `ack_playing`, `presence`, `mcp_message`.
  * - Khung text JSON dùng cho kênh điều khiển nhỏ giữa bridge và trang web.
  */
 
@@ -14,19 +17,77 @@ import {
   type BodyLinkMessage,
 } from './bodyLinkCodec';
 
-export const DEFAULT_CUP_BRIDGE_WS_URL = 'ws://127.0.0.1:9444';
+export const DEFAULT_CUP_BRIDGE_WS_URL = 'ws://127.0.0.1:9444/ws';
+export const CUP_WS_SUBPROTOCOL = 'liva-cup-v1';
+export const CUP_WS_TOKEN_SUBPROTOCOL_PREFIX = 'liva-token.';
+export const CUP_SESSION_TOKEN_META_NAME = 'liva-cup-token';
+
+export const WEB_TO_LIVA_ALLOWED_FRAME_TYPES: ReadonlySet<BodyLinkMessage['type']> = new Set([
+  'mic_in',
+  'ack_playing',
+  'presence',
+  'mcp_message',
+]);
+
+const OUTBOUND_CONTROL_TYPES = new Set([
+  'get_status',
+  'pair_begin',
+  'pair_submit',
+  'pair_cancel',
+  'unpair',
+  'reconnect',
+]);
+
+const TOKEN_SAFE_SUBPROTOCOL_RE = /^[A-Za-z0-9._~-]+$/;
 
 export type CupConnectionState = 'disconnected' | 'connecting' | 'connected';
 
-export interface CupControlInbound {
-  type: string;
-  [key: string]: unknown;
+export type CupBridgeConnectionStatus =
+  | 'unpaired'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'pairing';
+
+export interface CupControlStatusInbound {
+  type: 'status';
+  connection: CupBridgeConnectionStatus;
+  paired: boolean;
+  server_host?: string | null;
+  server_port?: number | null;
+  server_fp?: string | null;
+  attempt?: number;
+  backoff_ms?: number;
 }
 
-export interface CupControlOutbound {
-  type: string;
-  [key: string]: unknown;
+export interface CupControlPairingResultInbound {
+  type: 'pairing_result';
+  ok: boolean;
+  device_id?: string | null;
+  server_fp?: string | null;
+  error_code?: string | null;
+  message?: string | null;
 }
+
+export interface CupControlErrorInbound {
+  type: 'error';
+  code: string;
+  message: string;
+  fatal?: boolean;
+}
+
+export type CupControlInbound =
+  | CupControlStatusInbound
+  | CupControlPairingResultInbound
+  | CupControlErrorInbound;
+
+export type CupControlOutbound =
+  | { type: 'get_status' }
+  | { type: 'pair_begin' }
+  | { type: 'pair_submit'; host: string; port: number; code: string; server_fp?: string }
+  | { type: 'pair_cancel' }
+  | { type: 'unpair' }
+  | { type: 'reconnect' };
 
 export type Unsubscribe = () => void;
 
@@ -43,17 +104,54 @@ export interface CupTransport {
 }
 
 export interface WebSocketCupTransportOptions {
-  /** URL WebSocket cầu nối cục bộ (mặc định `ws://127.0.0.1:9444`). */
+  /** URL WebSocket cầu nối cục bộ (mặc định `ws://127.0.0.1:9444/ws`). */
   url?: string;
-  /** Token phiên ngẫu nhiên do `liva-cup-bridge` cấp cho trang web cục bộ. */
+  /** Token phiên ngẫu nhiên do `liva-cup-bridge` chèn qua `<meta name="liva-cup-token">`. */
   token?: string;
   /** Tiêm constructor WebSocket khi chạy unit test ngoài trình duyệt. */
-  webSocketFactory?: (url: string) => WebSocket;
+  webSocketFactory?: (url: string, protocols: string[]) => WebSocket;
+}
+
+export interface ReadCupSessionTokenOptions {
+  doc?: Document | null;
+  isDev?: boolean;
+  devToken?: string;
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-/** Chỉ cho phép kết nối `ws:`/`wss:` trên địa chỉ loopback theo ranh giới QD-CUP-CLIENT. */
+/** Đọc token phiên từ `<meta name="liva-cup-token">` (chỉ fallback dev env khi `isDev === true`). */
+export function readCupSessionToken(options: ReadCupSessionTokenOptions = {}): string {
+  const doc = options.doc ?? (typeof document !== 'undefined' ? document : null);
+  if (doc) {
+    const meta = doc.querySelector(`meta[name="${CUP_SESSION_TOKEN_META_NAME}"]`);
+    const metaValue = meta?.getAttribute('content')?.trim() ?? '';
+    if (metaValue.length > 0) {
+      return metaValue;
+    }
+  }
+  if (options.isDev === true && typeof options.devToken === 'string') {
+    const devValue = options.devToken.trim();
+    if (devValue.length > 0) {
+      return devValue;
+    }
+  }
+  return '';
+}
+
+/** Tạo danh sách Sec-WebSocket-Protocol `['liva-cup-v1', 'liva-token.<hex>']`. */
+export function buildCupWebSocketProtocols(token: string): [string, string] {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    throw new Error('Thiếu token phiên liva-cup-token');
+  }
+  if (!TOKEN_SAFE_SUBPROTOCOL_RE.test(trimmed)) {
+    throw new Error('Token phiên liva-cup-token chứa ký tự không hợp lệ cho Sec-WebSocket-Protocol');
+  }
+  return [CUP_WS_SUBPROTOCOL, `${CUP_WS_TOKEN_SUBPROTOCOL_PREFIX}${trimmed}`];
+}
+
+/** Chỉ cho phép kết nối `ws:`/`wss:` trên địa chỉ loopback và cấm đặt token trong URL. */
 export function validateLoopbackWsUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
@@ -67,13 +165,50 @@ export function validateLoopbackWsUrl(rawUrl: string): URL {
   if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
     throw new Error(`CupTransport chỉ cho phép địa chỉ loopback (nhận '${parsed.hostname}')`);
   }
+  if (parsed.searchParams.has('token')) {
+    throw new Error('Không được đặt token phiên trong URL WebSocket (chỉ dùng subprotocol liva-token.<hex>)');
+  }
   return parsed;
+}
+
+/** Kiểm tra khung Body Link chiều web → LIVA thuộc allowlist của cầu nối. */
+export function assertWebOutboundFrameAllowed(message: BodyLinkMessage): void {
+  if (!WEB_TO_LIVA_ALLOWED_FRAME_TYPES.has(message.type)) {
+    throw new Error(
+      `Loại khung '${message.type}' không được phép gửi chiều web → LIVA (chỉ cho mic_in, ack_playing, presence, mcp_message)`
+    );
+  }
+}
+
+/** Kiểm tra thông điệp JSON điều khiển từ cầu nối khớp schema `QD-CUP-CLIENT`. */
+export function isCupControlInbound(value: unknown): value is CupControlInbound {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  switch (obj.type) {
+    case 'status':
+      return typeof obj.connection === 'string' && typeof obj.paired === 'boolean';
+    case 'pairing_result':
+      return typeof obj.ok === 'boolean';
+    case 'error':
+      return typeof obj.code === 'string' && typeof obj.message === 'string';
+    default:
+      return false;
+  }
+}
+
+/** Kiểm tra thông điệp JSON điều khiển chiều web → cầu nối khớp schema `QD-CUP-CLIENT`. */
+export function assertCupControlOutboundValid(message: CupControlOutbound): void {
+  if (!message || typeof message !== 'object' || !OUTBOUND_CONTROL_TYPES.has(message.type)) {
+    throw new Error(
+      `Lệnh control '${String((message as { type?: unknown } | null)?.type)}' không hợp lệ`
+    );
+  }
 }
 
 export class WebSocketCupTransport implements CupTransport {
   private readonly url: string;
   private readonly token: string;
-  private readonly wsFactory: (url: string) => WebSocket;
+  private readonly wsFactory: (url: string, protocols: string[]) => WebSocket;
   private ws: WebSocket | null = null;
   private _state: CupConnectionState = 'disconnected';
   private readonly envelopeHandlers = new Set<(envelope: BodyLinkEnvelope) => void>();
@@ -84,13 +219,11 @@ export class WebSocketCupTransport implements CupTransport {
   constructor(options: WebSocketCupTransportOptions = {}) {
     const baseUrl = options.url ?? DEFAULT_CUP_BRIDGE_WS_URL;
     const parsed = validateLoopbackWsUrl(baseUrl);
-    this.token = options.token ?? '';
-    if (this.token.length > 0 && !parsed.searchParams.has('token')) {
-      parsed.searchParams.set('token', this.token);
-    }
+    this.token = (options.token ?? '').trim();
     this.url = parsed.toString();
     this.wsFactory =
-      options.webSocketFactory ?? ((targetUrl: string) => new WebSocket(targetUrl));
+      options.webSocketFactory ??
+      ((targetUrl: string, protocols: string[]) => new WebSocket(targetUrl, protocols));
   }
 
   get state(): CupConnectionState {
@@ -116,20 +249,43 @@ export class WebSocketCupTransport implements CupTransport {
       return Promise.resolve();
     }
     this.disconnect();
+
+    let protocols: [string, string];
+    try {
+      protocols = buildCupWebSocketProtocols(this.token);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.emitError(error);
+      return Promise.reject(error);
+    }
+
     this.setState('connecting');
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const ws = this.wsFactory(this.url);
+      const ws = this.wsFactory(this.url, protocols);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
       ws.onopen = () => {
         if (this.ws !== ws) return;
-        this.setState('connected');
-        if (this.token.length > 0) {
-          ws.send(JSON.stringify({ type: 'auth', token: this.token }));
+        if (typeof ws.protocol === 'string' && ws.protocol.startsWith(CUP_WS_TOKEN_SUBPROTOCOL_PREFIX)) {
+          const err = new Error('Server phản hồi lại subprotocol chứa token phiên');
+          this.ws = null;
+          this.setState('disconnected');
+          this.emitError(err);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+          try {
+            ws.close();
+          } catch {
+            // Bỏ qua lỗi khi đóng socket không an toàn
+          }
+          return;
         }
+        this.setState('connected');
         if (!settled) {
           settled = true;
           resolve();
@@ -141,13 +297,13 @@ export class WebSocketCupTransport implements CupTransport {
         const payload = event.data;
         if (typeof payload === 'string') {
           try {
-            const parsed = JSON.parse(payload) as CupControlInbound;
-            if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
+            const parsed: unknown = JSON.parse(payload);
+            if (isCupControlInbound(parsed)) {
               for (const handler of this.controlHandlers) {
                 handler(parsed);
               }
             } else {
-              this.emitError(new Error('Tin control JSON thiếu trường type'));
+              this.emitError(new Error('Tin control JSON không đúng schema QD-CUP-CLIENT'));
             }
           } catch (err) {
             this.emitError(err instanceof Error ? err : new Error(String(err)));
@@ -209,6 +365,7 @@ export class WebSocketCupTransport implements CupTransport {
     if (!this.ws || this._state !== 'connected') {
       throw new Error('CupTransport chưa ở trạng thái connected');
     }
+    assertWebOutboundFrameAllowed(message);
     const bytes = encodeEnvelope(seqId, message);
     this.ws.send(bytes);
   }
@@ -217,6 +374,7 @@ export class WebSocketCupTransport implements CupTransport {
     if (!this.ws || this._state !== 'connected') {
       throw new Error('CupTransport chưa ở trạng thái connected');
     }
+    assertCupControlOutboundValid(message);
     this.ws.send(JSON.stringify(message));
   }
 
@@ -281,6 +439,7 @@ export class MockCupTransport implements CupTransport {
     if (this._state !== 'connected') {
       throw new Error('MockCupTransport chưa connected');
     }
+    assertWebOutboundFrameAllowed(message);
     const bytes = encodeEnvelope(seqId, message);
     this.sentFrames.push({ seq_id: seqId, message, bytes });
   }
@@ -289,6 +448,7 @@ export class MockCupTransport implements CupTransport {
     if (this._state !== 'connected') {
       throw new Error('MockCupTransport chưa connected');
     }
+    assertCupControlOutboundValid(message);
     this.sentControls.push(message);
   }
 

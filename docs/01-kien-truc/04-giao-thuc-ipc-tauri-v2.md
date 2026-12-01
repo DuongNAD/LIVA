@@ -1,7 +1,7 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
 updated: 2026-12-02
-commit: 4faa0a5c
+commit: fb9675fe
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -89,7 +89,7 @@ Thiếu mảng `messages` thì lõi trả lỗi `Missing or invalid 'messages' a
 
 | `type` | `data` |
 |---|---|
-| `Speaker` | `turn_epoch`, `sample_rate`, `samples` (mảng số thực — âm thanh TTS) |
+| `Speaker` | `turn_epoch`, `seq_id` (`#[serde(default)]`, từ `frame.seq_id`), `sample_rate`, `samples` (mảng số thực — âm thanh TTS) |
 | `Viseme` | `turn_epoch`, `base_seq_id`, `visemes` |
 | `Flush` | `seq_id` |
 | `TextEvent` | `event` (ví dụ `voice:turn_arbitration`), `payload` |

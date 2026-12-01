@@ -1,0 +1,20 @@
+{
+  "name": "valid_speaker_out",
+  "valid": true,
+  "seq_id": 2,
+  "frame_type": "SPEAKER_OUT",
+  "message": {
+    "type": "speaker_out",
+    "data": {
+      "turn_epoch": 7,
+      "chunk_seq": 0,
+      "sample_rate": 24000,
+      "samples": [
+        120,
+        -120,
+        480,
+        -480
+      ]
+    }
+  }
+}

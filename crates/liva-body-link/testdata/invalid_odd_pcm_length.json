@@ -1,0 +1,7 @@
+{
+  "name": "invalid_odd_pcm_length",
+  "valid": false,
+  "expected_error": "invalid_payload_length",
+  "preserve_buffer": false,
+  "hex": "010100000300000009000000000000000000000000"
+}

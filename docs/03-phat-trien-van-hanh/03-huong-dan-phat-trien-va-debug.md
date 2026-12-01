@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
-updated: 2026-11-30
-commit: cf9c5299
+updated: 2026-12-01
+commit: 84dac6a0
 status: living
 covers:
   - liva-native-core/src/logging.rs
@@ -54,7 +54,7 @@ npm run build:ui
 
 `npm run setup` (script `setup` trong `package.json` gốc) gộp bước 1 và 4.
 
-**Bước 2 tải nhiều hơn VAD/GTCRN/embedding.** `setup:models` gọi `scripts/models.mjs#fetchModels` với profile `minimal` (`scripts/models.mjs#locTheoProfile`). Danh sách file nằm ở `data/models-manifest.json`, mục có `"profile": "minimal"` (`data/models-manifest.json:157`): LLM chat gemma-4-E4B (GGUF), STT Nemotron, TTS Piper tiếng Việt, embedding cho bộ nhớ dài hạn, Silero VAD và GTCRN. Cộng trường `bytes` của các mục đó được khoảng 5,2 GiB (đếm từ manifest ngày 28/11/2026, không phải đo thời gian tải). Tuỳ chọn hay dùng:
+**Bước 2 tải nhiều hơn VAD/GTCRN/embedding.** `setup:models` gọi `scripts/models.mjs#fetchModels` với profile `minimal` (`scripts/models.mjs#locTheoProfile`). Danh sách file nằm ở `data/models-manifest.json`, mục có `"profile": "minimal"` (`data/models-manifest.json:166`): LLM chat gemma-4-E4B (GGUF), STT Nemotron, TTS Piper tiếng Việt, embedding cho bộ nhớ dài hạn, Silero VAD và GTCRN. Cộng trường `bytes` của các mục đó được khoảng 5,2 GiB (đếm từ manifest ngày 28/11/2026, không phải đo thời gian tải). Tuỳ chọn hay dùng:
 
 | Lệnh | Tác dụng |
 |---|---|

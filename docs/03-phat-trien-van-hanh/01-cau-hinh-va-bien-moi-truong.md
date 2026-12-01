@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-12-01
-commit: 5c839189
+commit: 84dac6a0
 status: living
 covers:
   - .env.example
@@ -84,7 +84,6 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
 | `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info`. Từ R6-5 binary độc lập dùng cùng bộ lọc cho cả stderr lẫn file log cục bộ (xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) mục 6.1); không có biến riêng cho thư mục hay dung lượng log, hai giá trị đó là hằng số trong mã | `liva-native-core/src/lib.rs#tracing_env_filter` |
-| `LIVA_WS_ALLOWED_ORIGINS` | `""` | **[THIẾU]** Danh sách origin của gateway WebSocket cũ. Hàm đọc nó, `origin_allowed`, chỉ còn được test gọi | `liva-native-core/src/lib.rs#origin_allowed` |
 
 ### 3.4. LLM và định tuyến
 
@@ -100,7 +99,8 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_KV_SNAPSHOT` | bật | N27e: `0`, `false` hoặc `off` tắt việc chụp KV chuỗi chính vào RAM quanh lời gọi phụ (tiến hoá, thị giác) | `liva-native-core/src/llm/engine.rs#kv_snapshot_enabled` |
 | `LIVA_MAX_HISTORY_MESSAGES` | `20` | Trần số tin nhắn lịch sử (không tính `system`). Vượt trần thì cắt theo bậc xuống `cap / 2` và giữ ranh giới lượt (phần thân bắt đầu bằng tin `user`), nên sau khi cắt lịch sử ngắn hơn trần (N17, `fd23ca0c`) | `liva-native-core/src/agent/state.rs#max_history_messages` |
 | `LIVA_EXPERT_MODEL_PATH` | `ai.expertModel` trong config | Đường dẫn GGUF expert; không có thì không có expert | `liva-native-core/src/paths.rs#configured_expert_model_path` |
-| `LIVA_DISABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi bật | `1`/`true` → tắt tự đổi router ↔ expert theo độ khó | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
+| `LIVA_ENABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi TẮT (chưa có ba số đo nghiệm thu của U14) | `1`/`true` (không phân biệt hoa thường) → bật tự đổi router ↔ expert theo độ khó | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
+| `LIVA_DISABLE_EXPERT_AUTOSWAP` | (không đặt) | `1`/`true` → tắt tự đổi; thắng `LIVA_ENABLE_EXPERT_AUTOSWAP` nếu cả hai cùng đặt | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
 | `LIVA_EXPERT_COOLDOWN_SECS` | `120` | Thời gian giữ expert trước khi trả về router | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
 | `LIVA_MODEL_IDLE_TIMEOUT_SECS` | `300` | Rảnh quá lâu thì giải phóng engine STT/TTS | `liva-native-core/src/boot.rs#spawn_background_services` |
 | `LIVA_IDLE_CHECK_INTERVAL_SECS` | `60` | Chu kỳ kiểm tra rảnh | `liva-native-core/src/boot.rs#spawn_background_services` |
@@ -143,7 +143,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
 | `LIVA_TTS_MODEL_PATH` | `models/kokoro-v1.0.onnx` | Model Kokoro (tiếng Anh); không có trong manifest tải model | `liva-native-core/src/boot.rs#build_app_state` |
-| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Chưa có lệnh nào tải file này về `models/` | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Từ U7t2 (`4873af3b`) `npm run setup:models full` tải được file này (nhóm `tts-kokoro` của manifest, SHA-256 ghim); chưa có lần tải thật nào được ghi lại | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_TTS_PIPER_DIR` | `models/piper` | Thư mục giọng Piper | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_LANGUAGE` | `vi` | Ngôn ngữ TTS mặc định | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_VIENEU` | `vieneuEnabled` trong config, không có thì `false` | **[MỘT PHẦN]** Bật VieNeu (ưu tiên trước Piper cho tiếng Việt) | `liva-native-core/src/tts/mod.rs#vieneu_settings` |
@@ -269,7 +269,8 @@ cargo run -p liva-tools -- doctor
 ## 6. Hạn chế đã biết
 
 - `.env.example` không được nạp tự động; nó dễ lệch với mã. Danh mục ở mục 3 được dựng từ mã và là nguồn đối chiếu.
-- `LIVA_WS_ALLOWED_ORIGINS` và `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa chúng.
+- `LIVA_WS_ALLOWED_ORIGINS` đã gỡ ở N4a cùng hàm đọc nó; không còn mã nào đọc biến này.
+- `LIVA_ENABLE_CLOUD_ESCALATION` vẫn được đọc trong mã nhưng nằm trên đường không ai gọi ngoài test; có thể xoá cùng hàm chứa nó.
 - `LIVA_TOKIO_*` không áp dụng cho vỏ desktop.
 
 ## Liên quan

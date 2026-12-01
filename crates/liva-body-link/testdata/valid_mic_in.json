@@ -1,0 +1,19 @@
+{
+  "name": "valid_mic_in",
+  "valid": true,
+  "seq_id": 1,
+  "frame_type": "MIC_IN",
+  "message": {
+    "type": "mic_in",
+    "data": {
+      "timestamp_ms": 1764590400020,
+      "samples": [
+        0,
+        256,
+        -256,
+        1024,
+        -1024
+      ]
+    }
+  }
+}

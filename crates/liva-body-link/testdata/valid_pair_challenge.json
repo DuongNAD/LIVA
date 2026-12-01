@@ -1,0 +1,12 @@
+{
+  "name": "valid_pair_challenge",
+  "valid": true,
+  "seq_id": 12,
+  "frame_type": "PAIR_CHALLENGE",
+  "message": {
+    "type": "pair_challenge",
+    "data": {
+      "spake_msg_b": "cafebabe05060708"
+    }
+  }
+}

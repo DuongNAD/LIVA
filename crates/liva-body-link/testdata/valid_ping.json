@@ -1,0 +1,13 @@
+{
+  "name": "valid_ping",
+  "valid": true,
+  "seq_id": 8,
+  "frame_type": "PING",
+  "message": {
+    "type": "ping",
+    "data": {
+      "nonce": 72623859790382856,
+      "timestamp_ms": 1764590401000
+    }
+  }
+}

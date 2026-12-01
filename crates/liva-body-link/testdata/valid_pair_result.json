@@ -1,0 +1,16 @@
+{
+  "name": "valid_pair_result",
+  "valid": true,
+  "seq_id": 14,
+  "frame_type": "PAIR_RESULT",
+  "message": {
+    "type": "pair_result",
+    "data": {
+      "accepted": true,
+      "device_id": "cup-01-a1b2c3",
+      "device_token": "2222222222222222222222222222222222222222222222222222222222222222",
+      "pinned_cert_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "server_confirm": "4444444444444444444444444444444444444444444444444444444444444444"
+    }
+  }
+}

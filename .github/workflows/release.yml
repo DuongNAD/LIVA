@@ -80,17 +80,31 @@ jobs:
       run: npx tauri build
       working-directory: liva-desktop
 
-    # R6-1: liệt kê DLL mà binary release cần và chặn DLL ngoài scripts/dll-allowlist.json
+    # R6-1 + QD-VCRT: xác nhận bộ cài NSIS đóng đúng 4 DLL VC++ retail vào gốc $INSTDIR
+    # (không dựa vào target/release/$dll vì tauri-build 2.6.3 + Cargo 1.100 có lỗi
+    # OUT_DIR 4 tầng build/<pkg>/<hash>/out khi sao resource trong build.rs; NSIS
+    # bundler đọc trực tiếp từ liva-desktop/src-tauri/vc-runtime/ vào installer.nsi),
+    # rồi kiểm bảng import PE của hai binary release và chính 4 DLL đóng kèm.
     - name: Check DLL dependencies (release binaries)
       shell: pwsh
       run: |
         $bad = 0
-        foreach ($dll in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
-          if (-not (Test-Path "target/release/$dll")) {
-            throw "Thiếu $dll cạnh binary trong target/release/ sau tauri build"
+        $nsi = 'target/release/nsis/x64/installer.nsi'
+        if (-not (Test-Path $nsi)) {
+          throw "Không thấy $nsi sau tauri build để kiểm chứng đóng gói VC++ runtime"
+        }
+        $nsiText = Get-Content -Raw $nsi
+        $vcDlls = 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+        foreach ($dll in $vcDlls) {
+          if ($nsiText -notmatch ("(?i)File\s+/a\s+`"/oname=$([regex]::Escape($dll))`"")) {
+            throw "NSIS installer.nsi thiếu $dll ở thư mục gốc `$INSTDIR ($nsi)"
           }
         }
-        foreach ($f in 'target/release/liva-native-core.exe', 'target/release/liva-desktop.exe') {
+        $targets = @(
+          'target/release/liva-native-core.exe',
+          'target/release/liva-desktop.exe'
+        ) + ($vcDlls | ForEach-Object { "liva-desktop/src-tauri/vc-runtime/$_" })
+        foreach ($f in $targets) {
           if (-not (Test-Path $f)) { throw "Không thấy $f để kiểm phụ thuộc DLL" }
           node scripts/check-dll-deps.mjs $f
           if ($LASTEXITCODE -ne 0) { $bad = 1 }

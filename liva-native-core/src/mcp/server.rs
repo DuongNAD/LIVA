@@ -81,10 +81,7 @@ struct CuaRunProfileArgs {
 }
 
 #[derive(JsonSchema, Deserialize)]
-struct CuaEmergencyHaltArgs {
-    #[serde(default)]
-    reset: Option<bool>,
-}
+struct CuaEmergencyHaltArgs {}
 
 // Tham số của tool `control_smarthome`.
 //
@@ -962,7 +959,22 @@ impl NativeMcpServer {
                 }
             }
             "cua_emergency_halt" => {
-                let args: CuaEmergencyHaltArgs =
+                if req
+                    .arguments
+                    .get("reset")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(CallToolResult {
+                        content: vec![ToolContent::Text {
+                            text: "Resetting CUA emergency halt is not permitted via MCP; reset is restricted to Dashboard."
+                                .to_string(),
+                        }],
+                        is_error: true,
+                    });
+                }
+
+                let _args: CuaEmergencyHaltArgs =
                     serde_json::from_value(req.arguments).map_err(|e| e.to_string())?;
                 let cua = match self.cua() {
                     Some(c) => c,
@@ -976,37 +988,20 @@ impl NativeMcpServer {
                     }
                 };
 
-                if args.reset.unwrap_or(false) {
-                    match cua.reset_emergency_halt() {
-                        Ok(_) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: "CUA emergency halt successfully reset".to_string(),
-                            }],
-                            is_error: false,
-                        }),
-                        Err(e) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: format!("Failed to reset emergency halt: {}", e),
-                            }],
-                            is_error: true,
-                        }),
-                    }
-                } else {
-                    match cua.trigger_emergency_halt() {
-                        Ok(_) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: "CUA emergency halt triggered successfully (<15ms SLA)"
-                                    .to_string(),
-                            }],
-                            is_error: false,
-                        }),
-                        Err(e) => Ok(CallToolResult {
-                            content: vec![ToolContent::Text {
-                                text: format!("Failed to trigger emergency halt: {}", e),
-                            }],
-                            is_error: true,
-                        }),
-                    }
+                match cua.trigger_emergency_halt() {
+                    Ok(_) => Ok(CallToolResult {
+                        content: vec![ToolContent::Text {
+                            text: "CUA emergency halt triggered successfully (<15ms SLA)"
+                                .to_string(),
+                        }],
+                        is_error: false,
+                    }),
+                    Err(e) => Ok(CallToolResult {
+                        content: vec![ToolContent::Text {
+                            text: format!("Failed to trigger emergency halt: {}", e),
+                        }],
+                        is_error: true,
+                    }),
                 }
             }
             _ => Err(format!("Tool '{}' not found", req.name)),
@@ -1272,5 +1267,62 @@ mod sandbox_tests {
         } else {
             panic!("Expected Text content");
         }
+    }
+
+    #[tokio::test]
+    async fn cua_emergency_halt_khong_cho_reset_qua_mcp() {
+        use std::sync::Arc;
+        let driver = Arc::new(liva_cua::MockCuaDriver::new());
+        let config = liva_cua::types::CuaConfig {
+            kill_switch_enabled: false,
+            ..Default::default()
+        };
+        let cua = Arc::new(liva_cua::CuaEngine::new_with_driver(config, driver));
+        cua.kill_switch.stop_poller();
+
+        let server = NativeMcpServer::new_with_cua("/tmp/liva-m11a-test", Arc::clone(&cua));
+        let tool_list = server.list_tools();
+        let halt_tool = tool_list
+            .tools
+            .iter()
+            .find(|t| t.name == "cua_emergency_halt")
+            .expect("cua_emergency_halt tool registered");
+        let props = halt_tool
+            .input_schema
+            .schema
+            .object
+            .as_ref()
+            .map(|o| o.properties.clone())
+            .unwrap_or_default();
+        assert!(
+            !props.contains_key("reset"),
+            "cua_emergency_halt schema must not expose reset"
+        );
+
+        let halt_res = server
+            .call_tool(CallToolRequest {
+                name: "cua_emergency_halt".to_string(),
+                arguments: serde_json::json!({}),
+            })
+            .await
+            .expect("halt call succeeds");
+        assert!(!halt_res.is_error);
+        assert!(cua.kill_switch.is_halted());
+
+        let reset_res = server
+            .call_tool(CallToolRequest {
+                name: "cua_emergency_halt".to_string(),
+                arguments: serde_json::json!({ "reset": true }),
+            })
+            .await
+            .expect("reset call returns tool result");
+        assert!(
+            reset_res.is_error,
+            "MCP cua_emergency_halt with reset=true must be rejected"
+        );
+        assert!(
+            cua.kill_switch.is_halted(),
+            "kill switch must stay halted after MCP reset attempt"
+        );
     }
 }

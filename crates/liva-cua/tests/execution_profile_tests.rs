@@ -271,6 +271,12 @@ async fn test_pro_profile_auto_dismisses_non_security_popup() {
         "Main Window",
         window_bounds,
     ));
+    mock_driver.insert_window(create_test_window(
+        0x3001,
+        "test_app.exe",
+        "Save As Confirmation",
+        CuaRect::new(150, 150, 300, 200),
+    ));
 
     let mut tree = PerceptionMockFixtures::standard_dialog(0x1001, window_bounds);
     SoMIndexer::index_tree(&mut tree);
@@ -766,4 +772,175 @@ async fn test_cua_engine_facade_profile_methods() {
     assert!(pro_res.success);
     assert_eq!(pro_res.action_name, "click");
     assert_eq!(pro_res.target_som_id, Some(4));
+}
+
+#[tokio::test]
+async fn test_self_healing_respects_security_governor_kill_switch_and_records_real_mode() {
+    use liva_cua::kill_switch::HaltReason;
+
+    // 1. WindowDegraded on denylisted window (bitwarden.exe) blocked in Bounded & Standard, zero driver actions
+    let mock_driver = Arc::new(MockCuaDriver::new());
+    let mut vault_win = create_test_window(
+        0x9001,
+        "bitwarden.exe",
+        "Password Vault",
+        CuaRect::new(-32000, -32000, 0, 0),
+    );
+    vault_win.is_minimized = true;
+    mock_driver.insert_window(vault_win);
+
+    let engine = create_test_engine(mock_driver.clone());
+    let healing = SelfHealingEngine::new(
+        mock_driver.clone(),
+        engine.security_governor.clone(),
+        engine.audit_recorder.clone(),
+    )
+    .with_kill_switch(engine.kill_switch.clone());
+
+    let degraded = ExecutionAnomaly::WindowDegraded {
+        target_hwnd: 0x9001,
+        reason: "minimized".to_string(),
+    };
+    let config = ProfileConfig::pro();
+    let res_bounded = healing
+        .attempt_recovery(
+            &degraded,
+            CuaDeliveryMode::Foreground,
+            0x9001,
+            &config,
+            "sec05_bounded",
+        )
+        .await;
+    assert!(matches!(
+        res_bounded,
+        Err(RemedyHint::SecurityPolicyViolation(_))
+    ));
+    assert!(mock_driver.get_dispatched_actions().is_empty());
+
+    // Switch to Standard mode: denylist STILL blocks RestoreWindow, and audit records Standard (not hardcoded Bounded)
+    engine
+        .security_governor
+        .set_permission_mode(PermissionMode::Standard);
+    let res_standard = healing
+        .attempt_recovery(
+            &degraded,
+            CuaDeliveryMode::Foreground,
+            0x9001,
+            &config,
+            "sec05_standard",
+        )
+        .await;
+    assert!(matches!(
+        res_standard,
+        Err(RemedyHint::SecurityPolicyViolation(_))
+    ));
+    assert!(mock_driver.get_dispatched_actions().is_empty());
+
+    let events = engine.audit_recorder.ring_buffer().read_recent(5);
+    let std_ev = events
+        .iter()
+        .find(|e| e.session_id == "sec05_standard")
+        .expect("standard audit event");
+    assert_eq!(std_ev.permission_mode, PermissionMode::Standard);
+    assert_eq!(std_ev.security_verdict, SecurityVerdict::BlockedByPolicy);
+
+    // 2. UnexpectedModal Escape dismissal blocked in Standard mode & for non-allowlisted modal
+    let modal_win = create_test_window(
+        0x9002,
+        "test_app.exe",
+        "Confirm",
+        CuaRect::new(150, 150, 300, 200),
+    );
+    mock_driver.insert_window(modal_win);
+    let modal_anomaly = ExecutionAnomaly::UnexpectedModal {
+        modal_hwnd: 0x9002,
+        modal_title: "Confirm".to_string(),
+        is_security_barrier: false,
+        is_dismissible: true,
+    };
+    let res_modal_std = healing
+        .attempt_recovery(
+            &modal_anomaly,
+            CuaDeliveryMode::Foreground,
+            0x9002,
+            &config,
+            "sec05_modal_std",
+        )
+        .await;
+    assert!(matches!(
+        res_modal_std,
+        Err(RemedyHint::SecurityPolicyViolation(_))
+    ));
+    assert!(mock_driver.get_dispatched_actions().is_empty());
+
+    // 3. Kill-switch halt blocks NoOpAction foreground escalation
+    engine
+        .security_governor
+        .set_permission_mode(PermissionMode::Bounded);
+    mock_driver.insert_window(create_test_window(
+        0x9003,
+        "test_app.exe",
+        "App",
+        CuaRect::new(100, 100, 500, 400),
+    ));
+    engine
+        .kill_switch
+        .trigger_halt(HaltReason::ManualTrigger {
+            detail: "test".to_string(),
+        })
+        .expect("halt");
+    let noop = ExecutionAnomaly::NoOpAction {
+        target_som_id: None,
+        target_bounds: CuaRect::new(120, 140, 100, 40),
+        visual_diff_ratio: 0.0,
+        is_identical_tree: true,
+    };
+    let res_halt = healing
+        .attempt_recovery(
+            &noop,
+            CuaDeliveryMode::Background,
+            0x9003,
+            &config,
+            "sec05_halted",
+        )
+        .await;
+    assert!(matches!(
+        res_halt,
+        Err(RemedyHint::UserInterventionNeeded(_))
+    ));
+    assert!(mock_driver.get_dispatched_actions().is_empty());
+
+    // 4. execute_pro_step on minimized bitwarden.exe aborts with PERMISSION_DENIED and 0 driver dispatches
+    let mock2 = Arc::new(MockCuaDriver::new());
+    let mut vault2 = create_test_window(
+        0x9004,
+        "bitwarden.exe",
+        "Vault",
+        CuaRect::new(-32000, -32000, 0, 0),
+    );
+    vault2.is_minimized = true;
+    mock2.insert_window(vault2);
+    let engine2 = create_test_engine(mock2.clone());
+    let defect = engine2
+        .execute_pro_step(
+            0,
+            &ProfileAction::Click {
+                target_som_id: None,
+                target_hwnd: Some(0x9004),
+                target_selector: None,
+                button: MouseButton::Left,
+                click_count: 1,
+                delivery_mode: Some(CuaDeliveryMode::Foreground),
+                x: Some(200),
+                y: Some(200),
+            },
+            0x9004,
+            "sec05_pro_step",
+            1,
+            None,
+        )
+        .await
+        .expect_err("pro step on denylisted minimized window must fail");
+    assert_eq!(defect.error_code, "PERMISSION_DENIED");
+    assert!(mock2.get_dispatched_actions().is_empty());
 }

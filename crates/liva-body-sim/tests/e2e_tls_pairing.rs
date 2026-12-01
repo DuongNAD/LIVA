@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use liva_body_link::{
-    AckPlaying, BodyLinkMessage, BrainState, ErrorCode, HeartbeatPacket, IdentityRole, MicIn,
-    SelfSignedIdentity, ServerCertPolicy, body_link_server_name, build_client_config,
-    ring_crypto_provider,
+    AckPlaying, BodyLinkMessage, BrainState, CertFingerprint, ClientCertPolicy, ErrorCode,
+    HeartbeatPacket, IdentityRole, MicIn, SelfSignedIdentity, ServerCertPolicy,
+    body_link_server_name, build_client_config, build_server_config, ring_crypto_provider,
 };
 use liva_body_sim::{SimClient, SimConfig, SimServer};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -326,9 +326,12 @@ async fn e2e_spake2_wrong_code_cancels_window_immediately() {
         .unwrap();
     let cup_id = SelfSignedIdentity::generate("cup-e2e-lock", IdentityRole::Client).unwrap();
 
-    server
-        .open_pairing_window_with_code("123-456", Duration::from_secs(120))
-        .unwrap();
+    let real_code = server.open_pairing_window(Duration::from_secs(120));
+    let wrong_code = if real_code == "000-000" {
+        "999-999"
+    } else {
+        "000-000"
+    };
 
     // Lần 1 đoán sai -> ErrPairLocked ngay lập tức
     let err1 = SimClient::pair_tls(
@@ -337,7 +340,7 @@ async fn e2e_spake2_wrong_code_cancels_window_immediately() {
         Some(fp_liva),
         "cup-lock",
         "Lock Cup",
-        "000-000",
+        wrong_code,
     )
     .await
     .unwrap_err();
@@ -350,7 +353,7 @@ async fn e2e_spake2_wrong_code_cancels_window_immediately() {
         Some(fp_liva),
         "cup-lock",
         "Lock Cup",
-        "123-456",
+        &real_code,
     )
     .await
     .unwrap_err();
@@ -500,5 +503,101 @@ async fn e2e_unpair_revokes_active_session_and_blocks_reconnect() {
         .await
         .unwrap_err();
     assert!(err.contains("ErrUnauthorized"), "{err}");
+    server.shutdown();
+}
+
+async fn spawn_mitm_tls_proxy(
+    proxy_server_id: SelfSignedIdentity,
+    proxy_client_id: SelfSignedIdentity,
+    upstream_addr: SocketAddr,
+    upstream_server_fp: CertFingerprint,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let srv_cfg = build_server_config(
+        &proxy_server_id,
+        ClientCertPolicy::AnySelfSignedWithKeyProof,
+    )
+    .unwrap();
+    let cli_cfg = build_client_config(
+        &proxy_client_id,
+        ServerCertPolicy::Pinned(upstream_server_fp),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(srv_cfg);
+    let connector = TlsConnector::from(cli_cfg);
+
+    let listener = TcpListener::bind(loopback_ephemeral()).await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        if let Ok((down_tcp, _)) = listener.accept().await
+            && let Ok(mut down_tls) = acceptor.accept(down_tcp).await
+            && let Ok(up_tcp) = TcpStream::connect(upstream_addr).await
+            && let Ok(mut up_tls) = connector.connect(body_link_server_name(), up_tcp).await
+        {
+            let _ = tokio::io::copy_bidirectional(&mut down_tls, &mut up_tls).await;
+        }
+    });
+    (proxy_addr, handle)
+}
+
+#[tokio::test]
+async fn e2e_spake2_rejects_mitm_tls_terminating_proxy() {
+    let srv_id = SelfSignedIdentity::generate("liva-brain-real", IdentityRole::Server).unwrap();
+    let fp_liva = srv_id.fingerprint();
+    let server = SimServer::bind_tls(loopback_ephemeral(), srv_id, fast_sim_config())
+        .await
+        .unwrap();
+
+    let mitm_srv_id =
+        SelfSignedIdentity::generate("liva-brain-mitm", IdentityRole::Server).unwrap();
+    let mitm_cli_id = SelfSignedIdentity::generate("cup-mitm-proxy", IdentityRole::Client).unwrap();
+    let (proxy_addr, proxy_handle) =
+        spawn_mitm_tls_proxy(mitm_srv_id, mitm_cli_id, server.local_addr(), fp_liva).await;
+
+    let cup_id = SelfSignedIdentity::generate("cup-legit", IdentityRole::Client).unwrap();
+    let code = server.open_pairing_window(Duration::from_secs(120));
+
+    // Cốc nối qua proxy MITM cắt đôi TLS (dù biết đúng mã 6 số ở chế độ TOFU) -> phải bị từ chối ErrPairLocked
+    let err = SimClient::pair_tls(proxy_addr, &cup_id, None, "cup-mitm", "MITM Cup", &code)
+        .await
+        .unwrap_err();
+    assert!(err.contains("ErrPairLocked"), "{err}");
+    assert!(!server.is_paired("cup-mitm"));
+
+    proxy_handle.abort();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn e2e_spake2_rejects_fp_cup_substitution_proxy() {
+    let srv_id = SelfSignedIdentity::generate("liva-brain-fp-cup", IdentityRole::Server).unwrap();
+    let fp_liva = srv_id.fingerprint();
+    let server = SimServer::bind_tls(loopback_ephemeral(), srv_id.clone(), fast_sim_config())
+        .await
+        .unwrap();
+
+    // Cô lập ràng buộc fp_cup: proxy trình ĐÚNG chứng chỉ srv_id cho cốc (fp_liva giống hệt hai đầu),
+    // nhưng nối lên SimServer bằng chứng chỉ client riêng của proxy (fp_mitm_cli != fp_cup).
+    let mitm_cli_id =
+        SelfSignedIdentity::generate("cup-mitm-upstream", IdentityRole::Client).unwrap();
+    let (proxy_addr, proxy_handle) =
+        spawn_mitm_tls_proxy(srv_id, mitm_cli_id, server.local_addr(), fp_liva).await;
+
+    let cup_id = SelfSignedIdentity::generate("cup-legit-fp", IdentityRole::Client).unwrap();
+    let code = server.open_pairing_window(Duration::from_secs(120));
+
+    let err = SimClient::pair_tls(
+        proxy_addr,
+        &cup_id,
+        Some(fp_liva),
+        "cup-mitm-fp",
+        "MITM fp_cup",
+        &code,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("ErrPairLocked"), "{err}");
+    assert!(!server.is_paired("cup-mitm-fp"));
+
+    proxy_handle.abort();
     server.shutdown();
 }

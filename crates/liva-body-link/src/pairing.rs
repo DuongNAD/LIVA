@@ -154,8 +154,9 @@ impl PairingWindow {
         formatted
     }
 
-    /// Mở cửa sổ ghép đôi với mã chỉ định trước (phục vụ test tự động / CLI), trả về `"XXX-XXX"`.
-    pub fn open_with_code(
+    /// Mở cửa sổ ghép đôi với mã chỉ định trước (chỉ dành cho unit test), trả về `"XXX-XXX"`.
+    #[cfg(test)]
+    fn open_with_code(
         &mut self,
         code: &str,
         ttl: Duration,
@@ -544,7 +545,7 @@ mod tests {
             Err(PairingError::ConfirmMismatch)
         ));
 
-        // 3. MiTM thay đổi dấu vân tay ở một phía -> ConfirmMismatch
+        // 3. MiTM thay đổi dấu vân tay phía LIVA (fp_liva) -> ConfirmMismatch
         let (mut cli_mitm, start_mitm) = ClientPairingSession::start(
             "654-321",
             fp_cup,
@@ -558,6 +559,30 @@ mod tests {
         let confirm_mitm = cli_mitm.handle_challenge(&ch_mitm).unwrap();
         assert!(matches!(
             srv_real.verify_confirm(&confirm_mitm),
+            Err(PairingError::ConfirmMismatch)
+        ));
+    }
+
+    #[test]
+    fn spake2_tu_choi_khi_lech_fp_cup() {
+        let fp_cup = fake_fp(0x11);
+        let fp_cup_other = fake_fp(0x88);
+        let fp_liva = fake_fp(0x22);
+
+        // Cùng mã 6 số, cùng fp_liva, chỉ khác fp_cup -> ConfirmMismatch
+        let (mut cli, start) = ClientPairingSession::start(
+            "654-321",
+            fp_cup,
+            fp_liva,
+            "cup-01".to_string(),
+            "Lyra Cup".to_string(),
+        )
+        .unwrap();
+        let (srv, challenge) =
+            ServerPairingSession::respond("654-321", fp_cup_other, fp_liva, &start).unwrap();
+        let confirm = cli.handle_challenge(&challenge).unwrap();
+        assert!(matches!(
+            srv.verify_confirm(&confirm),
             Err(PairingError::ConfirmMismatch)
         ));
     }

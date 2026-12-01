@@ -284,20 +284,6 @@ impl SimServer {
             .to_string()
     }
 
-    pub fn open_pairing_window_with_code(
-        &self,
-        code: &str,
-        ttl: Duration,
-    ) -> Result<String, String> {
-        self.shared
-            .pairing_window
-            .lock()
-            .expect("pairing_window mutex")
-            .open_with_code(code, ttl)
-            .map(|c| c.to_string())
-            .map_err(|e| e.to_string())
-    }
-
     pub fn close_pairing_window(&self) {
         self.shared
             .pairing_window

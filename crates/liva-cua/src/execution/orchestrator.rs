@@ -19,8 +19,7 @@ use crate::router::RemedyHint;
 use crate::security::SecurityGovernor;
 use crate::traits::CuaDriverTrait;
 use crate::types::{
-    CuaAction, CuaActionEffect, CuaDeliveryMode, CuaError, CuaRect, PermissionMode,
-    WindowStateVerdict,
+    CuaAction, CuaActionEffect, CuaDeliveryMode, CuaError, CuaRect, WindowStateVerdict,
 };
 use crate::vision::traits::VisualVerifierTrait;
 use crate::vision::types::SemanticVerificationCriteria;
@@ -59,7 +58,8 @@ impl CuaExecutionOrchestrator {
             driver.clone(),
             security_governor.clone(),
             audit_recorder.clone(),
-        );
+        )
+        .with_kill_switch(kill_switch.clone());
 
         Self {
             engine,
@@ -462,6 +462,22 @@ impl CuaExecutionOrchestrator {
             {
                 Ok(RecoveryActionTaken::RestoredWindow) => {
                     // Window restored, proceed
+                }
+                Err(RemedyHint::SecurityPolicyViolation(msg)) => {
+                    return Err(ProDefectReport {
+                        plan_id: "pro_step".to_string(),
+                        session_id: session_id.to_string(),
+                        failed_step_index: step_index,
+                        failed_action: action.clone(),
+                        anomaly: anomaly.clone(),
+                        recovery_attempts: 1,
+                        delivery_modes_attempted: vec![],
+                        error_code: "PERMISSION_DENIED".to_string(),
+                        error_message: msg.clone(),
+                        remedy_hint: RemedyHint::SecurityPolicyViolation(msg),
+                        screenshot_recommended: false,
+                        timestamp_utc: crate::types::current_iso8601_utc(),
+                    });
                 }
                 _ => {
                     return Err(ProDefectReport {
@@ -950,7 +966,7 @@ impl CuaExecutionOrchestrator {
                     healing_attempted = true;
                     current_delivery = CuaDeliveryMode::Foreground;
 
-                    let _ = self
+                    if let Err(RemedyHint::SecurityPolicyViolation(msg)) = self
                         .healing_engine
                         .attempt_recovery(
                             &anomaly,
@@ -959,7 +975,23 @@ impl CuaExecutionOrchestrator {
                             &self.config,
                             session_id,
                         )
-                        .await;
+                        .await
+                    {
+                        return Err(ProDefectReport {
+                            plan_id: "pro_step".to_string(),
+                            session_id: session_id.to_string(),
+                            failed_step_index: step_index,
+                            failed_action: action.clone(),
+                            anomaly: anomaly.clone(),
+                            recovery_attempts: attempt,
+                            delivery_modes_attempted,
+                            error_code: "PERMISSION_DENIED".to_string(),
+                            error_message: msg.clone(),
+                            remedy_hint: RemedyHint::SecurityPolicyViolation(msg),
+                            screenshot_recommended: false,
+                            timestamp_utc: crate::types::current_iso8601_utc(),
+                        });
+                    }
 
                     continue;
                 }
@@ -998,7 +1030,7 @@ impl CuaExecutionOrchestrator {
                 if attempt < retries_left {
                     attempt += 1;
                     healing_attempted = true;
-                    let _ = self
+                    if let Err(RemedyHint::SecurityPolicyViolation(msg)) = self
                         .healing_engine
                         .attempt_recovery(
                             &anomaly,
@@ -1007,7 +1039,23 @@ impl CuaExecutionOrchestrator {
                             &self.config,
                             session_id,
                         )
-                        .await;
+                        .await
+                    {
+                        return Err(ProDefectReport {
+                            plan_id: "pro_step".to_string(),
+                            session_id: session_id.to_string(),
+                            failed_step_index: step_index,
+                            failed_action: action.clone(),
+                            anomaly: anomaly.clone(),
+                            recovery_attempts: attempt,
+                            delivery_modes_attempted,
+                            error_code: "PERMISSION_DENIED".to_string(),
+                            error_message: msg.clone(),
+                            remedy_hint: RemedyHint::SecurityPolicyViolation(msg),
+                            screenshot_recommended: false,
+                            timestamp_utc: crate::types::current_iso8601_utc(),
+                        });
+                    }
                     continue;
                 }
 
@@ -1076,7 +1124,7 @@ impl CuaExecutionOrchestrator {
                 ..Default::default()
             },
             coordinates: ActionCoordinates::default(),
-            permission_mode: PermissionMode::Bounded,
+            permission_mode: self.security_governor.get_permission_mode(),
             security_verdict: SecurityVerdict::AbortedByKillSwitch,
             policy_violation: Some("Emergency kill-switch is active (<15ms SLA)".to_string()),
             execution_delivery: CuaDeliveryMode::Background,

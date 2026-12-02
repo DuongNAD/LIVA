@@ -11,7 +11,7 @@
 //! playing through the OS mixer isn't visible to this process and would
 //! need a WASAPI loopback capture to address (out of scope here).
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use sonora::config::EchoCanceller;
+use sonora::config::{EchoCanceller, TransparentModeType};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 const SAMPLE_RATE: u32 = 16000;
 const FRAME_SIZE: usize = (SAMPLE_RATE / 100) as usize; // 10ms, Sonora's required frame size
+const SILENCE_EPSILON: f32 = 1e-5;
 
 pub struct SelfEchoCanceller {
     apm: AudioProcessing,
@@ -34,8 +35,17 @@ impl SelfEchoCanceller {
 
     pub fn new() -> Self {
         let stream_config = StreamConfig::new(SAMPLE_RATE, 1);
+        // Use WebRTC's HMM transparent-mode classifier instead of Legacy:
+        // when no acoustic echo is present (e.g. headset), Legacy stays in
+        // aggressive suppression for 6+ seconds and swallows barge-in speech,
+        // while Hmm transitions in ~1.9s and preserves full linear cancellation
+        // whenever real speaker-to-mic echo exists.
+        let echo_canceller = EchoCanceller {
+            transparent_mode: TransparentModeType::Hmm,
+            ..EchoCanceller::default()
+        };
         let config = Config {
-            echo_canceller: Some(EchoCanceller::default()),
+            echo_canceller: Some(echo_canceller),
             ..Default::default()
         };
         let apm = AudioProcessing::builder()
@@ -58,6 +68,15 @@ impl SelfEchoCanceller {
     pub fn push_render(&mut self, samples: &[f32], source_rate: u32) {
         if samples.is_empty() {
             return;
+        }
+        // Drop any stale pure-silence loopback prefix accumulated while idle
+        // so the first TTS frame aligns at sample 0 instead of sitting behind
+        // unconsumed OS-mixer zeros.
+        if self.tts_queued == 0
+            && !self.render_queue.is_empty()
+            && self.render_queue.iter().all(|&s| s.abs() < SILENCE_EPSILON)
+        {
+            self.render_queue.clear();
         }
         let mut pushed = 0usize;
         if source_rate == SAMPLE_RATE {
@@ -161,6 +180,24 @@ impl SelfEchoCanceller {
         }
     }
 
+    /// Feed real-time OS loopback audio from [`WasapiLoopbackCapturer`].
+    ///
+    /// Pure digital silence from an idle Windows output mixer is skipped:
+    /// mixing zeros into queued TTS samples is a no-op that would otherwise
+    /// double-decrement `tts_queued` or interleave dead zeros between paced
+    /// TTS reference frames, shifting AEC3 delay out of lock. Any non-silent
+    /// desktop audio (music, games, OS sounds) forwards directly to
+    /// `push_loopback_render`.
+    pub(crate) fn push_os_loopback_render(&mut self, samples: &[f32], source_rate: u32) {
+        if samples
+            .iter()
+            .all(|&s| !s.is_finite() || s.abs() < SILENCE_EPSILON)
+        {
+            return;
+        }
+        self.push_loopback_render(samples, source_rate);
+    }
+
     /// Clear all queued far-end render reference audio.
     /// Call this on barge-in / playback cancellation so unplayed audio
     /// does not bleed into the echo canceller during user speech.
@@ -179,6 +216,12 @@ impl SelfEchoCanceller {
     /// Returns the number of far-end render samples currently queued.
     pub fn render_queue_len(&self) -> usize {
         self.render_queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_render_for_test(&mut self) -> Vec<f32> {
+        self.tts_queued = 0;
+        self.render_queue.drain(..).collect()
     }
 
     /// Cancel LIVA's own voice out of a 16kHz mono mic buffer of arbitrary
@@ -395,7 +438,7 @@ impl WasapiLoopbackCapturer {
                                     if let Ok(mut guard) = strong.lock()
                                         && let Some(ref mut echo) = *guard
                                     {
-                                        echo.push_loopback_render(&mono, sample_rate);
+                                        echo.push_os_loopback_render(&mono, sample_rate);
                                     }
                                     true
                                 } else {
@@ -424,7 +467,7 @@ impl WasapiLoopbackCapturer {
                                     if let Ok(mut guard) = strong.lock()
                                         && let Some(ref mut echo) = *guard
                                     {
-                                        echo.push_loopback_render(&mono, sample_rate);
+                                        echo.push_os_loopback_render(&mono, sample_rate);
                                     }
                                     true
                                 } else {
@@ -666,5 +709,153 @@ mod tests {
         assert!((aec.render_queue[320] - 0.3).abs() < 1e-4);
         assert!((aec.render_queue[480] - 0.4).abs() < 1e-4);
         assert!((aec.render_queue[640] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn os_loopback_silence_does_not_build_multi_second_backlog() {
+        let mut aec = SelfEchoCanceller::new();
+        // Simulate 2 seconds of idle Windows WASAPI loopback callbacks (10ms chunks of zeros).
+        let silent_10ms = vec![0.0f32; FRAME_SIZE];
+        for _ in 0..200 {
+            aec.push_os_loopback_render(&silent_10ms, 16000);
+        }
+        assert_eq!(
+            aec.render_queue_len(),
+            0,
+            "pure digital silence from idle OS loopback must not pollute render_queue"
+        );
+
+        // Non-silent desktop audio (e.g. music/game) must still queue normally.
+        let active_10ms = vec![0.25f32; FRAME_SIZE];
+        for _ in 0..10 {
+            aec.push_os_loopback_render(&active_10ms, 16000);
+        }
+        assert_eq!(
+            aec.render_queue_len(),
+            FRAME_SIZE * 10,
+            "non-silent OS loopback audio must not be dropped"
+        );
+    }
+
+    #[test]
+    fn push_render_clears_stale_idle_silence_prefix_for_immediate_alignment() {
+        let mut aec = SelfEchoCanceller::new();
+        // Direct loopback zeros left in render_queue while tts_queued == 0.
+        aec.push_loopback_render(&vec![0.0f32; FRAME_SIZE * 2], 16000);
+        assert_eq!(aec.render_queue_len(), FRAME_SIZE * 2);
+
+        // First TTS frame must align at sample 0 instead of sitting behind stale zeros.
+        let tts_frame = vec![0.42f32; 1600];
+        aec.push_render(&tts_frame, 16000);
+        assert_eq!(aec.render_queue_len(), 1600);
+        assert!((aec.render_queue[0] - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn echo_only_capture_is_strongly_attenuated_under_paced_render() {
+        let mut aec = SelfEchoCanceller::new();
+        // 3.0s deterministic broadband far-end signal @ 16kHz (48,000 samples > 32k burst cap).
+        // Broadband excitation is required for WebRTC AEC3's matched-filter delay estimator
+        // (pure periodic tones have ambiguous autocorrelation).
+        let mut rng: u32 = 0x1234_5678;
+        let far_end: Vec<f32> = (0..48_000)
+            .map(|i| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let white = ((rng as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+                let t = i as f32 / 16_000.0;
+                let env = 0.6 + 0.4 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
+                (0.4 * env * white).clamp(-0.9, 0.9)
+            })
+            .collect();
+
+        let delay_samples = 480usize; // 30ms acoustic room delay
+        let echo_gain = 0.45f32;
+        let mut render_pos = 0usize;
+        let mut tail_in_energy = 0.0f64;
+        let mut tail_out_energy = 0.0f64;
+
+        // Pace render at 100ms (1600 samples) while capture runs at 32ms (512 samples).
+        for chunk_idx in 0..90usize {
+            let s0 = chunk_idx * 512;
+            while aec.render_queue_len() < 1600 && render_pos < far_end.len() {
+                let end = (render_pos + 1600).min(far_end.len());
+                aec.push_render(&far_end[render_pos..end], 16000);
+                render_pos = end;
+            }
+            let mut mic = vec![0.0f32; 512];
+            for (i, sample) in mic.iter_mut().enumerate() {
+                let idx = s0 + i;
+                if idx >= delay_samples && idx - delay_samples < far_end.len() {
+                    *sample = (echo_gain * far_end[idx - delay_samples]).clamp(-1.0, 1.0);
+                }
+            }
+            let out = aec.process_capture(&mic).expect("process_capture");
+            // Measure steady-state echo attenuation in the second half (after convergence).
+            if chunk_idx >= 45 {
+                tail_in_energy += mic
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>();
+                tail_out_energy += out
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>();
+            }
+        }
+
+        assert!(tail_in_energy > 1.0, "test echo signal must be non-trivial");
+        let attenuation_db = 10.0 * (tail_in_energy / tail_out_energy.max(1e-12)).log10();
+        assert!(
+            attenuation_db >= 15.0,
+            "paced AEC3 must strongly attenuate delayed echo (>= 15 dB), got {attenuation_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn multi_turn_echo_path_changes_survive_without_filter_resize_panic() {
+        // Regression test for sonora-aec3 0.1.0 adaptive_fir_filter::zero_filter slice panic
+        // (h[13..12]) triggered during multi-turn persistent sessions with echo-path delay shifts.
+        let mut aec = SelfEchoCanceller::new();
+        let mut rng: u32 = 0xCAFE_BABE;
+        let delays_samples = [480usize, 80, 960, 240, 640];
+
+        for &delay_samples in &delays_samples {
+            let far_end: Vec<f32> = (0..32_000)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    (((rng as f32) / (u32::MAX as f32)) * 2.0 - 1.0) * 0.45
+                })
+                .collect();
+            let mut render_pos = 0usize;
+            let mut total_out_samples = 0usize;
+            for chunk_idx in 0..60usize {
+                let s0 = chunk_idx * 512;
+                while aec.render_queue_len() < 1600 && render_pos < far_end.len() {
+                    let end = (render_pos + 1600).min(far_end.len());
+                    aec.push_render(&far_end[render_pos..end], 16000);
+                    render_pos = end;
+                }
+                let mut mic = vec![0.0f32; 512];
+                for (i, sample) in mic.iter_mut().enumerate() {
+                    let idx = s0 + i;
+                    if idx >= delay_samples && idx - delay_samples < far_end.len() {
+                        *sample = (0.4 * far_end[idx - delay_samples]).clamp(-1.0, 1.0);
+                    }
+                }
+                let out = aec.process_capture(&mic).expect("process_capture");
+                assert_eq!(out.len() % FRAME_SIZE, 0);
+                assert!(
+                    out.iter().all(|s| s.is_finite()),
+                    "AEC3 output must remain finite across echo-path resets"
+                );
+                total_out_samples += out.len();
+            }
+            assert_eq!(total_out_samples, (60 * 512 / FRAME_SIZE) * FRAME_SIZE);
+            aec.reset();
+        }
     }
 }

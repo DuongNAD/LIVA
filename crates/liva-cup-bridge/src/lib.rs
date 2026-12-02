@@ -9,10 +9,12 @@
 
 pub mod error;
 pub mod local_ws;
+pub mod mcp;
 pub mod protocol;
 pub mod static_files;
 pub mod store;
 pub mod upstream;
+pub mod wled;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -30,6 +32,10 @@ use tracing_subscriber::prelude::*;
 
 pub use crate::error::BridgeError;
 pub use crate::local_ws::is_allowed_peer_ip;
+pub use crate::mcp::{
+    CUP_MCP_CAPABILITY, CUP_MCP_PROTOCOL_VERSION, CUP_MCP_SERVER_NAME, CupMcpServer,
+    MAX_CUP_MCP_IN_FLIGHT, MAX_PHOTO_RAW_BYTES, McpServerConfig, UiMcpBroker,
+};
 pub use crate::protocol::{
     BridgeControlEvent, ClientControlCommand, ConnectionState, DEFAULT_MAX_LOCAL_CLIENTS,
     MAX_CONTROL_TEXT_BYTES, MAX_STATIC_FILE_BYTES, MAX_WS_BINARY_FRAME_BYTES, WS_PATH,
@@ -41,6 +47,9 @@ pub use crate::store::{
 };
 use crate::upstream::{DownstreamPacket, UpstreamConfig, run_upstream_manager};
 pub use crate::upstream::{MIN_BACKOFF_FLOOR, compute_backoff_with_jitter};
+pub use crate::wled::{
+    DEFAULT_WLED_MAX_BRIGHTNESS, DEFAULT_WLED_TIMEOUT, WLED_ALLOWED_PATHS, WledConfig,
+};
 
 /// Trả `true` cho mọi target thuộc `tungstenite`, `tokio_tungstenite` hoặc `hyper`.
 ///
@@ -140,6 +149,7 @@ pub struct BridgeConfig {
     pub device_name: String,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
+    pub mcp: McpServerConfig,
 }
 
 impl Default for BridgeConfig {
@@ -153,6 +163,7 @@ impl Default for BridgeConfig {
             device_name: "liva-cup".to_string(),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
+            mcp: McpServerConfig::default(),
         }
     }
 }
@@ -262,6 +273,12 @@ impl BridgeServer {
         let (downstream_tx, _) = broadcast::channel::<DownstreamPacket>(128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let ui_broker = std::sync::Arc::new(UiMcpBroker::new(downstream_tx.clone()));
+        let mcp_server = std::sync::Arc::new(
+            CupMcpServer::new(cfg.mcp, std::sync::Arc::clone(&ui_broker))
+                .map_err(BridgeError::InvalidConfig)?,
+        );
+
         let (bound_addr, listener, local_state) = local_ws::bind_and_prepare(
             cfg.ws_bind,
             session_token.clone(),
@@ -270,6 +287,7 @@ impl BridgeServer {
             cmd_tx,
             status_rx,
             downstream_tx.clone(),
+            ui_broker,
         )
         .await?;
 
@@ -287,6 +305,7 @@ impl BridgeServer {
                 up_cfg,
                 store,
                 upstream_identity,
+                mcp_server,
                 cmd_rx,
                 status_tx,
                 downstream_tx,

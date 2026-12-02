@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
-use liva_cup_bridge::{BridgeConfig, BridgeServer, DEFAULT_MAX_LOCAL_CLIENTS};
+use liva_cup_bridge::{
+    BridgeConfig, BridgeServer, DEFAULT_MAX_LOCAL_CLIENTS, DEFAULT_WLED_MAX_BRIGHTNESS,
+    McpServerConfig, WledConfig,
+};
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
@@ -46,6 +49,18 @@ struct Cli {
     /// Trần backoff tối đa khi nối lại (ms).
     #[arg(long, default_value_t = 30_000)]
     max_backoff_ms: u64,
+
+    /// URL gốc cố định của ESP32 WLED trong mạng cục bộ (chỉ IP LAN/loopback hoặc *.local, ví dụ http://wled-lyra.local).
+    #[arg(long)]
+    wled_url: Option<String>,
+
+    /// Trần độ sáng tối đa cho WLED (0..=255) để tôn trọng giới hạn dòng ABL 500 mA.
+    #[arg(long, default_value_t = DEFAULT_WLED_MAX_BRIGHTNESS)]
+    wled_max_brightness: u8,
+
+    /// Timeout cho mỗi lời gọi HTTP tới ESP32 WLED (ms).
+    #[arg(long, default_value_t = 2500)]
+    wled_timeout_ms: u64,
 }
 
 #[tokio::main]
@@ -55,6 +70,11 @@ async fn main() {
     let cli = Cli::parse();
     let init_backoff_ms = cli.initial_backoff_ms.max(250);
     let max_backoff_ms = cli.max_backoff_ms.max(init_backoff_ms);
+    let wled = cli.wled_url.map(|base_url| WledConfig {
+        base_url,
+        timeout: Duration::from_millis(cli.wled_timeout_ms.max(250)),
+        max_brightness: cli.wled_max_brightness,
+    });
     let cfg = BridgeConfig {
         ws_bind: cli.ws_bind,
         state_dir: cli.state_dir,
@@ -64,6 +84,11 @@ async fn main() {
         device_name: cli.device_name,
         initial_backoff: Duration::from_millis(init_backoff_ms),
         max_backoff: Duration::from_millis(max_backoff_ms),
+        mcp: McpServerConfig {
+            wled,
+            camera_tool_enabled: false, // Tắt cứng ở v1 theo QD-BODYLINK Q7
+            ..McpServerConfig::default()
+        },
     };
 
     let handle = match BridgeServer::start(cfg).await {

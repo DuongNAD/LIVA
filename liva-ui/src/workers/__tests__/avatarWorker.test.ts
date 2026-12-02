@@ -9,6 +9,7 @@ interface MockExpressionManager {
 
 interface MockBoneNode {
   rotation: { x: number; y: number; z: number };
+  getWorldPosition?: (target: { set: (x: number, y: number, z: number) => void }) => void;
 }
 
 interface MockVrmInstance {
@@ -67,6 +68,7 @@ const mockAnimApi = {
 };
 
 let latestVrm: MockVrmInstance | null = null;
+let mockFootWorldY: number | null = null;
 
 function createMockVrm(): MockVrmInstance {
   const values: Record<string, number> = {};
@@ -76,6 +78,17 @@ function createMockVrm(): MockVrmInstance {
     neck: { rotation: { x: 0, y: 0, z: 0 } },
     head: { rotation: { x: 0, y: 0, z: 0 } },
   };
+  if (mockFootWorldY !== null) {
+    const footY = mockFootWorldY;
+    bones.leftFoot = {
+      rotation: { x: 0, y: 0, z: 0 },
+      getWorldPosition: (out) => out.set(-0.12, footY, 0),
+    };
+    bones.rightFoot = {
+      rotation: { x: 0, y: 0, z: 0 },
+      getWorldPosition: (out) => out.set(0.12, footY, 0),
+    };
+  }
   const meshChild = {
     geometry: { dispose: vi.fn() },
     material: {
@@ -779,6 +792,52 @@ describe('avatarWorker.ts', () => {
     expect(shadowMesh!.scale.x).toBeCloseTo(standingWidth, 5);
     expect(mat.opacity).toBeCloseTo(standingOpacity, 5);
 
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('resets groundedAnkleOffsetY when swapping models via LOAD_MODEL without DISPOSE', async () => {
+    const THREEActual = await vi.importActual<typeof import('three')>('three');
+    mockFootWorldY = 0.05;
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 640,
+      height: 640,
+      dpr: 1,
+      modelPath: '/models/model-a.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockDeltaQueue = [0.016];
+    await dispatchWorkerMessage({ type: 'SET_SCREEN_POS', nx: 0.5, ny: 0.88 });
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+    stepFrame(50);
+
+    const sceneA = (mockRendererRender.mock.calls.at(-1) as unknown[] | undefined)?.[0] as {
+      children: unknown[];
+    };
+    const shadowMesh = sceneA.children.find(
+      (child): child is InstanceType<typeof THREEActual.Mesh> =>
+        child instanceof THREEActual.Mesh && child.name === 'contactShadow',
+    );
+    expect(shadowMesh).toBeDefined();
+    const mat = shadowMesh!.material as unknown as { opacity: number };
+    const standingOpacity = mat.opacity;
+    expect(standingOpacity).toBeGreaterThanOrEqual(0.45);
+
+    // Swap to Model B with higher rest ankle offset (0.25 vs 0.05) without DISPOSE
+    mockFootWorldY = 0.25;
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/models/model-b.vrm' });
+    stepFrame(50);
+
+    expect(mat.opacity).toBeCloseTo(standingOpacity, 5);
+    mockFootWorldY = null;
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 });

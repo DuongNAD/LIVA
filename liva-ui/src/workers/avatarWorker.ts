@@ -243,6 +243,7 @@ let contactShadowMesh: THREE.Mesh | null = null;
 let contactShadowMaterial: (THREE.MeshBasicMaterial & { opacity: number }) | null = null;
 let groundScreenY: number | null = null;
 let groundedAnkleOffsetY: number | null = null;
+let shadowTrackedVrm: VRM | null = null;
 const shadowLeftFootPos = new THREE.Vector3();
 const shadowRightFootPos = new THREE.Vector3();
 let lightsInitialized = false;
@@ -288,6 +289,11 @@ function ensureContactShadow() {
 
 function updateContactShadow() {
   if (!contactShadowMesh) return;
+
+  if (vrm !== shadowTrackedVrm) {
+    shadowTrackedVrm = vrm;
+    groundedAnkleOffsetY = null;
+  }
 
   const isAirborne = animation.getState() === 'jump' || dangleActive;
   if (!isAirborne || groundScreenY === null) {
@@ -1061,6 +1067,7 @@ function disposeAll() {
   }
   groundScreenY = null;
   groundedAnkleOffsetY = null;
+  shadowTrackedVrm = null;
   if (renderer) {
     renderer.dispose();
     renderer.forceContextLoss();

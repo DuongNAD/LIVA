@@ -74,16 +74,17 @@ async def root():
 async def health():
     """Health check"""
     from src.vram_manager import VRAMManager
-    
+
+    gpu_available = VRAMManager.cuda_available()
     status = {
         "service": "healthy",
-        "gpu_available": VRAMManager.is_cuda_available,
+        "gpu_available": gpu_available,
     }
-    
-    if VRAMManager.is_cuda_available:
+
+    if gpu_available:
         status["vram_free_mb"] = VRAMManager.get_free_vram_mb()
         status["vram_total_mb"] = VRAMManager.get_total_vram_mb()
-    
+
     return status
 
 

@@ -26,6 +26,16 @@ def get_vram_manager() -> 'VRAMManager':
     return _vram_manager
 
 
+class _ClassOrInstanceProperty:
+    """Descriptor trả về giá trị thật khi truy cập qua cả lớp lẫn instance."""
+
+    def __init__(self, fget):
+        self._fget = fget
+
+    def __get__(self, instance, owner=None):
+        return self._fget(instance, owner)
+
+
 class VRAMManager:
     """
     GPU Memory Manager
@@ -64,19 +74,27 @@ class VRAMManager:
     # Ngưỡng an toàn
     DEFAULT_SAFETY_MARGIN = 1.3  # 30% buffer
     TIMEOUT_SEC = 300  # 5 phút chờ VRAM
-    
+    _debug: bool = True
+
     def __init__(self):
-        self._debug = True
+        self._debug = type(self)._debug
         self._initialized = torch.cuda.is_available()
         
         if self._initialized:
             print(f"    💾 VRAM Manager initialized")
             print(f"    💾 Total VRAM: {self.get_total_vram_mb():.0f}MB")
-    
-    @property
-    def is_cuda_available(self) -> bool:
-        """Check if CUDA is available"""
-        return self._initialized and torch.cuda.is_available()
+
+    @staticmethod
+    def cuda_available() -> bool:
+        """Kiểm tra CUDA khả dụng ở mức lớp (luôn trả về bool thật)."""
+        return bool(torch.cuda.is_available())
+
+    @_ClassOrInstanceProperty
+    def is_cuda_available(instance, _owner=None) -> bool:
+        """Check if CUDA is available (trả về bool thật qua cả lớp lẫn instance)."""
+        if instance is None:
+            return bool(torch.cuda.is_available())
+        return bool(instance._initialized and torch.cuda.is_available())
     
     @staticmethod
     def get_total_vram_mb() -> float:
@@ -283,8 +301,11 @@ class GPULockContext:
     
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self.allocated:
-            VRAMManager.release()
-            VRAMManager.gpu_lock.release()
+            try:
+                VRAMManager.release()
+            finally:
+                self.allocated = False
+                VRAMManager.gpu_lock.release()
         return False
 
 

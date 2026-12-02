@@ -131,7 +131,7 @@ class VoicePipeline:
                 print(f"{'='*60}")
                 
                 # Print initial status
-                if VRAMManager.is_cuda_available:
+                if VRAMManager.cuda_available():
                     VRAMManager.print_status()
                 else:
                     print("    💾 GPU: Not available (using CPU)")
@@ -314,10 +314,11 @@ class VoicePipeline:
         
         VRAMManager.release()
         
+        gpu_ready = VRAMManager.cuda_available()
         whisper = WhisperModel(
             model_size,
-            device="cuda" if VRAMManager.is_cuda_available else "cpu",
-            compute_type="int8" if VRAMManager.is_cuda_available else "int8"
+            device="cuda" if gpu_ready else "cpu",
+            compute_type="int8"
         )
         print("    ✅ Whisper loaded")
         

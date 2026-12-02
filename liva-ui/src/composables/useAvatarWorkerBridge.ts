@@ -547,14 +547,22 @@ export function useAvatarWorkerBridge(
     }
   }
 
-  function handleWorkerError(errEvent: ErrorEvent) {
+  function handleWorkerError(errEvent: ErrorEvent | Event) {
+    const maybeErrorEvent = errEvent as Partial<ErrorEvent>;
     const err =
-      errEvent.error instanceof Error
-        ? errEvent.error
-        : new Error(errEvent.message || 'Worker error');
+      maybeErrorEvent.error instanceof Error
+        ? maybeErrorEvent.error
+        : new Error(maybeErrorEvent.message || 'Worker error');
     error.value = err.message;
+    isLoading.value = false;
     if (options.onError) {
       options.onError(err);
+    }
+    if (loadModelReject) {
+      loadModelReject(err);
+      loadModelResolve = null;
+      loadModelReject = null;
+      loadModelProgressCb = null;
     }
   }
 
@@ -630,9 +638,12 @@ export function useAvatarWorkerBridge(
       let worker: Worker;
       if (options.workerFactory) {
         worker = options.workerFactory();
+      } else if (options.workerUrl) {
+        worker = new Worker(options.workerUrl, {
+          type: 'module',
+        });
       } else {
-        const defaultUrl = new URL('../workers/avatarWorker.ts', import.meta.url);
-        worker = new Worker(options.workerUrl ?? defaultUrl, {
+        worker = new Worker(new URL('../workers/avatarWorker.ts', import.meta.url), {
           type: 'module',
         });
       }

@@ -747,4 +747,60 @@ describe('avatarWorker.ts', () => {
       delete globalFlags.LIVA_FOOT_PLANT;
     }
   });
+
+  it('nhận SET_ECO_MODE (eco/freeze/preempted/normal) và giảm/dừng/khôi phục nhịp vẽ thật sự trong renderLoop (D33)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    // Giữ nhân vật đang đi lại (không phải idle) để tách biệt rõ nhịp ECO/freeze với idle 30fps
+    mockAnimApi.getState.mockReturnValue('walk');
+    mockAnimApi.getMotionWeight.mockReturnValue(1);
+    mockDeltaQueue = [0.016];
+
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+
+    // Mặc định normal: vẽ đủ 60fps ở bước 16ms
+    stepFrame(50);
+    const baseRenders = mockRendererRender.mock.calls.length;
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 1);
+
+    // ECO: bỏ qua khung 16ms (<33ms), chỉ vẽ khi tích luỹ >= 33ms (~30fps)
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'eco' });
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 1);
+    stepFrame(20);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 2);
+
+    // FREEZE và PREEMPTED: dừng vẽ hoàn toàn (0fps kể cả sau 100ms)
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'freeze' });
+    stepFrame(100);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 2);
+
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'preempted' });
+    stepFrame(100);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 2);
+
+    // Khôi phục normal (eco=false): vẽ lại 60fps ngay ở bước 16ms
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
+    stepFrame(50);
+    const afterRestore = mockRendererRender.mock.calls.length;
+    expect(afterRestore).toBe(baseRenders + 3);
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(afterRestore + 1);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
 });

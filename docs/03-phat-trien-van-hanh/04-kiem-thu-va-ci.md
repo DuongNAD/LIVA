@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-01
-commit: f03b9894
+updated: 2026-12-02
+commit: 2cb4a9fd
 status: living
 covers:
   - .github/workflows/test.yml
@@ -14,6 +14,8 @@ covers:
   - crates/liva-cua/Cargo.toml
   - package.json
   - scripts/e2e-gateway-ci.mjs
+  - scripts/e2e-proactive.mjs
+  - scripts/e2e-sirius-mock.mjs
   - scripts/llm-turn-bench.mjs
 ---
 
@@ -36,6 +38,8 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
+
+**Nghiệm thu đầu-cuối vòng lặp chủ động (U29b)** **[MỘT PHẦN]** (chạy tay, **chưa** nằm trong CI; không cần model) — `scripts/e2e-proactive.mjs` (từ `2cb4a9fd`) chạy binary `liva-native-core` thật với DB trong bộ nhớ, `LIVA_PROACTIVE=1`, `LIVA_PROACTIVE_TICK_SECS=10` (mức tối thiểu `MIN_TICK_SECS`), và một Sirius/Vega **giả** (`scripts/e2e-sirius-mock.mjs`, trả dữ liệu bịa) khai báo qua file `LIVA_MCP_CONFIG` tạm; Telegram bị chặn. Script không gõ lệnh nào, chờ log có ít nhất 3 dòng `proactive_tick="ran"` (hạn 120 s), rồi gọi `reports:list` và kiểm có đúng một báo cáo `proactive_reminder`. Chạy: `cargo build --bin liva-native-core -j 2` rồi `node scripts/e2e-proactive.mjs` (thêm `--release` và build `--release` nếu kiểm bản release; `--bin <đường dẫn>` để chỉ binary khác). Cổng của bộ điều phối chạy xanh ba lần, khoảng 31–32 s mỗi lần, macOS, bản debug (số của người điều phối, chưa chạy trên Windows). **Chứng minh:** lõi thật tự mở lời đúng một lần cho một sự kiện `urgent`, qua nhiều tick, không ai gõ gì. **Không chứng minh:** (a) Sirius/Vega thật (nguồn là mock, nên định dạng văn bản của server thật không được kiểm); (b) governor cắt tick khi tải thật: script cố ý tắt governor cho tiến trình con bằng `LIVA_GAME_MODE=off`, `LIVA_BUSY_CPU_PERCENT=0`, `LIVA_BUSY_GPU_PERCENT=0`, nên `skipped_load` không xuất hiện; (c) không chạy LLM, không phát âm thanh. Script báo ✗ sau 120 s khi chưa đủ 3 tick `ran`, kèm số dòng `proactive_tick=skipped_*` để chẩn đoán. Trên máy toàn màn hình hay quá tải, governor sẽ bỏ tick và dẫn tới ✗ này; ba biến tắt governor ở trên nhằm tránh chuyện đó, nên nếu vẫn gặp ✗ thì phải đọc log (đừng gỡ ba biến đó), vì chưa có lần chạy nào trên máy quá tải được ghi nhận để xác nhận cách tắt có đủ hiệu lực. Hàng U29 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md) vẫn mở.
 
 **Nghiệm thu đầu-cuối tầng L3 (U13)** (chạy tay, **không** nằm trong CI vì cần model) — `scripts/e2e-memory-l3.mjs` (từ `8a8ad5fc`) nói ba sự thật ở ba lượt riêng (mỗi lượt một tiến trình lõi, hoặc chung một tiến trình khi đặt `PHIEN_CHUNG_TIEN_TRINH=1`), đợi vòng hợp nhất nền ghi cạnh L3 vào DB (hạn `HAN_HOP_NHAT_MS`, mặc định 150 000 ms), rồi hỏi một câu ở lượt thứ tư cần nối cả ba. Phép kiểm cứng kiểm lượt đã kể và cạnh trong DB; phép kiểm mềm kiểm nội dung câu trả lời và in rõ ĐẠT / CHƯA ĐẠT cho điều kiện U13. Chạy: `node scripts/e2e-memory-l3.mjs --bin target/debug/liva-native-core` với `LIVA_ENCRYPTION_KEY` là khoá thử 32 ký tự. Giới hạn do chính script ghi: qua stdin cả ba sự thật nằm cùng một scope hội thoại, nên RAG vector cũng có thể tự trả lời được; phép thử chứng minh "nối được ba sự thật qua bộ nhớ", chưa tách riêng phần đóng góp của PPR. Kết quả đã đo: hàng U13 ở §4.1 của [lộ trình](../04-ke-hoach/01-lo-trinh.md).
 

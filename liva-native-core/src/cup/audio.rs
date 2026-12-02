@@ -17,7 +17,7 @@
 //!   `SelfEchoCanceller::push_render` nhận render từ `OP_SPEAKER_OUT` (tinh chỉnh trễ lớn ~150 ms là việc nối tiếp).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,21 +28,24 @@ use liva_body_link::{
 };
 use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::futures::Notified;
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::AppState;
 use crate::webrtc::pipeline::PipelineState;
 use crate::webrtc::session::VoiceSessionOptions;
-use crate::webrtc::voice_coordinator::{VoiceCoordinator, VoiceEventSink, VoiceIpcEvent};
+use crate::webrtc::voice_coordinator::{VoiceAsyncMediaSink, VoiceCoordinator, VoiceIpcEvent};
 
 /// Số khung `MIC_IN` tối đa đệm giữa luồng đọc TLS và tác vụ DSP/VAD (`QD-M23-B6b` #6).
 pub const MIC_CHANNEL_CAPACITY: usize = 64;
-/// Hàng đợi ưu tiên cho khung điều khiển (`PONG`, `FLUSH`, `STATE`, `ERROR`).
+/// Hàng đợi ưu tiên cho khung điều khiển (`PONG`, `STATE`, `ERROR`).
 pub const CTRL_CHANNEL_CAPACITY: usize = 32;
 /// Hàng đợi FIFO cho khung media (`VISEME` đi trước `SPEAKER_OUT`).
 pub const MEDIA_CHANNEL_CAPACITY: usize = 128;
+/// Hàng đợi sự kiện TTS/Viseme từ `VoiceCoordinator` sang `media_worker` (giữ backpressure).
+pub const CUP_EVENT_CHANNEL_CAPACITY: usize = 32;
 /// Chu kỳ tối thiểu giữa hai cảnh báo / khung `ERR_BACKPRESSURE` liên tiếp.
 pub const BACKPRESSURE_WARN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -228,11 +231,51 @@ pub fn ipc_viseme_to_body_link(
     Some(viseme)
 }
 
+/// Tín hiệu `FLUSH` nguyên tử không phụ thuộc chỗ trống của `ctrl_tx` (N3).
+#[derive(Debug, Default)]
+pub(crate) struct FlushSignal {
+    pending_epoch: AtomicU32,
+    pending_reason: AtomicU8,
+    notify: Notify,
+}
+
+impl FlushSignal {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending_epoch: AtomicU32::new(0),
+            pending_reason: AtomicU8::new(FlushReason::BargeIn as u8),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn trigger(&self, min_turn_epoch: u32, reason: FlushReason) {
+        self.pending_reason.store(reason as u8, Ordering::SeqCst);
+        let prev = self
+            .pending_epoch
+            .fetch_max(min_turn_epoch, Ordering::SeqCst);
+        if min_turn_epoch >= prev {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn pending_epoch(&self) -> u32 {
+        self.pending_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn pending_reason(&self) -> FlushReason {
+        FlushReason::try_from(self.pending_reason.load(Ordering::SeqCst))
+            .unwrap_or(FlushReason::BargeIn)
+    }
+
+    pub(crate) fn notified(&self) -> Notified<'_> {
+        self.notify.notified()
+    }
+}
+
 /// Thông điệp điều khiển đi ra socket (luôn được ưu tiên trước media).
 #[derive(Debug)]
 pub(crate) enum CtrlFrame {
     Pong(HeartbeatPacket),
-    Flush(Flush),
     State(StatePayload),
     Error(ErrorPayload),
     CloseWithError(ErrorPayload),
@@ -262,10 +305,11 @@ impl MediaFrame {
     }
 }
 
-/// Kênh ghi bất đồng bộ ưu tiên khung điều khiển hơn media và lọc bỏ epoch cũ sau `FLUSH`.
+/// Kênh ghi bất đồng bộ ưu tiên `FlushSignal` > `ctrl_rx` > media và lọc bỏ epoch cũ sau `FLUSH`.
 pub(crate) struct CupSessionWriter {
     pub(crate) ctrl_tx: mpsc::Sender<CtrlFrame>,
     pub(crate) media_tx: mpsc::Sender<MediaFrame>,
+    pub(crate) flush_signal: Arc<FlushSignal>,
     pub(crate) dead_rx: watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -282,6 +326,7 @@ impl CupSessionWriter {
     {
         let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_CHANNEL_CAPACITY);
         let (media_tx, media_rx) = mpsc::channel(MEDIA_CHANNEL_CAPACITY);
+        let flush_signal = Arc::new(FlushSignal::new());
         let (dead_tx, dead_rx) = watch::channel(false);
 
         let task = tokio::spawn(run_writer_task(
@@ -289,6 +334,7 @@ impl CupSessionWriter {
             out_seq,
             write_timeout,
             control_timeout,
+            Arc::clone(&flush_signal),
             ctrl_rx,
             media_rx,
             dead_tx,
@@ -297,6 +343,7 @@ impl CupSessionWriter {
         Self {
             ctrl_tx,
             media_tx,
+            flush_signal,
             dead_rx,
             task: Some(task),
         }
@@ -338,11 +385,13 @@ impl Drop for CupSessionWriter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_writer_task<W>(
     mut writer: W,
     mut out_seq: u32,
     write_timeout: Duration,
     control_timeout: Duration,
+    flush_signal: Arc<FlushSignal>,
     mut ctrl_rx: mpsc::Receiver<CtrlFrame>,
     mut media_rx: mpsc::Receiver<MediaFrame>,
     dead_tx: watch::Sender<bool>,
@@ -355,8 +404,37 @@ async fn run_writer_task<W>(
     let mut media_open = true;
 
     loop {
+        let pending_flush = flush_signal.pending_epoch();
+        if pending_flush > min_valid_epoch {
+            min_valid_epoch = pending_flush;
+            let reason = flush_signal.pending_reason();
+            purge_stale_media(
+                min_valid_epoch,
+                &mut media_rx,
+                &mut pending_media,
+                &mut media_open,
+            );
+            if super::server::write_message_with_timeout(
+                &mut writer,
+                &mut out_seq,
+                &BodyLinkMessage::Flush(Flush {
+                    min_turn_epoch: min_valid_epoch,
+                    reason,
+                }),
+                write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
         if ctrl_open
             && let Some(ctrl) = next_ready_ctrl(
+                flush_signal.as_ref(),
+                min_valid_epoch,
                 &mut ctrl_rx,
                 &mut media_rx,
                 &mut pending_media,
@@ -371,10 +449,6 @@ async fn run_writer_task<W>(
                 &mut out_seq,
                 write_timeout,
                 control_timeout,
-                &mut min_valid_epoch,
-                &mut media_rx,
-                &mut pending_media,
-                &mut media_open,
             )
             .await
             {
@@ -384,6 +458,9 @@ async fn run_writer_task<W>(
         }
         if !ctrl_open {
             break;
+        }
+        if flush_signal.pending_epoch() > min_valid_epoch {
+            continue;
         }
         if let Some(media) = pending_media.pop_front() {
             if media.turn_epoch() >= min_valid_epoch
@@ -399,28 +476,36 @@ async fn run_writer_task<W>(
                 break;
             }
         } else if !media_open {
-            // Chỉ còn `ctrl_rx` mở: đợi lệnh điều khiển tiếp theo.
-            match ctrl_rx.recv().await {
-                Some(ctrl) => {
-                    if matches!(
-                        handle_ctrl_frame(
-                            ctrl,
-                            &mut writer,
-                            &mut out_seq,
-                            write_timeout,
-                            control_timeout,
-                            &mut min_valid_epoch,
-                            &mut media_rx,
-                            &mut pending_media,
-                            &mut media_open,
-                        )
-                        .await,
-                        WriterStep::Close
-                    ) {
-                        break;
+            // Chỉ còn `ctrl_rx` + `flush_signal`: đợi lệnh điều khiển hoặc FLUSH tiếp theo.
+            let flush_notified = flush_signal.notified();
+            tokio::pin!(flush_notified);
+            flush_notified.as_mut().enable();
+            if flush_signal.pending_epoch() > min_valid_epoch {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut flush_notified => continue,
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(ctrl) => {
+                            if matches!(
+                                handle_ctrl_frame(
+                                    ctrl,
+                                    &mut writer,
+                                    &mut out_seq,
+                                    write_timeout,
+                                    control_timeout,
+                                )
+                                .await,
+                                WriterStep::Close
+                            ) {
+                                break;
+                            }
+                        }
+                        None => break,
                     }
                 }
-                None => break,
             }
         }
     }
@@ -434,6 +519,8 @@ enum WriterStep {
 }
 
 async fn next_ready_ctrl(
+    flush_signal: &FlushSignal,
+    min_valid_epoch: u32,
     ctrl_rx: &mut mpsc::Receiver<CtrlFrame>,
     media_rx: &mut mpsc::Receiver<MediaFrame>,
     pending_media: &mut VecDeque<MediaFrame>,
@@ -443,6 +530,9 @@ async fn next_ready_ctrl(
     if !*ctrl_open {
         return None;
     }
+    if flush_signal.pending_epoch() > min_valid_epoch {
+        return None;
+    }
     if let Ok(ctrl) = ctrl_rx.try_recv() {
         return Some(ctrl);
     }
@@ -450,8 +540,16 @@ async fn next_ready_ctrl(
         return None;
     }
 
+    let flush_notified = flush_signal.notified();
+    tokio::pin!(flush_notified);
+    flush_notified.as_mut().enable();
+    if flush_signal.pending_epoch() > min_valid_epoch {
+        return None;
+    }
+
     tokio::select! {
         biased;
+        _ = &mut flush_notified => None,
         maybe_ctrl = ctrl_rx.recv() => {
             if maybe_ctrl.is_none() {
                 *ctrl_open = false;
@@ -472,17 +570,12 @@ async fn next_ready_ctrl(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_ctrl_frame<W: AsyncWrite + Unpin>(
     ctrl: CtrlFrame,
     writer: &mut W,
     out_seq: &mut u32,
     write_timeout: Duration,
     control_timeout: Duration,
-    min_valid_epoch: &mut u32,
-    media_rx: &mut mpsc::Receiver<MediaFrame>,
-    pending_media: &mut VecDeque<MediaFrame>,
-    media_open: &mut bool,
 ) -> WriterStep {
     match ctrl {
         CtrlFrame::Pong(hb) => {
@@ -518,22 +611,6 @@ async fn handle_ctrl_frame<W: AsyncWrite + Unpin>(
                 writer,
                 out_seq,
                 &BodyLinkMessage::Error(err),
-                write_timeout,
-            )
-            .await
-            .is_err()
-            {
-                return WriterStep::Close;
-            }
-            WriterStep::Continue
-        }
-        CtrlFrame::Flush(flush) => {
-            *min_valid_epoch = (*min_valid_epoch).max(flush.min_turn_epoch);
-            purge_stale_media(*min_valid_epoch, media_rx, pending_media, media_open);
-            if super::server::write_message_with_timeout(
-                writer,
-                out_seq,
-                &BodyLinkMessage::Flush(flush),
                 write_timeout,
             )
             .await
@@ -582,6 +659,37 @@ fn purge_stale_media(
     }
 }
 
+async fn send_media_with_flush_preempt(
+    media_tx: &mpsc::Sender<MediaFrame>,
+    flush_signal: &FlushSignal,
+    frame: MediaFrame,
+) -> bool {
+    let frame_epoch = frame.turn_epoch();
+    loop {
+        let flush_notified = flush_signal.notified();
+        tokio::pin!(flush_notified);
+        flush_notified.as_mut().enable();
+        if flush_signal.pending_epoch() > frame_epoch {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut flush_notified => continue,
+            permit = media_tx.reserve() => {
+                match permit {
+                    Ok(permit) => {
+                        if flush_signal.pending_epoch() <= frame_epoch {
+                            permit.send(frame);
+                        }
+                        return true;
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+}
+
 /// Phiên định tuyến âm thanh đang gắn với một kết nối Cốc đã xác thực.
 pub(crate) struct CupAudioSession {
     device_id: String,
@@ -592,6 +700,7 @@ pub(crate) struct CupAudioSession {
     client_flush_pending: Arc<AtomicBool>,
     dropped_mic_chunks: Arc<AtomicU64>,
     last_backpressure_at: Option<Instant>,
+    media_worker: JoinHandle<()>,
     mic_worker: JoinHandle<()>,
     state_worker: JoinHandle<()>,
     _route_lease: VoiceRouteLease,
@@ -607,6 +716,7 @@ impl CupAudioSession {
         route_lease: VoiceRouteLease,
         ctrl_tx: mpsc::Sender<CtrlFrame>,
         media_tx: mpsc::Sender<MediaFrame>,
+        flush_signal: Arc<FlushSignal>,
         dropped_mic_chunks: Arc<AtomicU64>,
         #[cfg(any(test, feature = "test-voice-hooks"))] test_hooks: Option<
             crate::webrtc::pipeline::TestVoiceHooks,
@@ -622,99 +732,113 @@ impl CupAudioSession {
             options.aec_override = Some(true);
         }
 
+        let client_flush_pending = Arc::new(AtomicBool::new(false));
+        let sink_flush_flag = Arc::clone(&client_flush_pending);
+        let flush_trigger = Arc::clone(&flush_signal);
+        let (cup_event_tx, mut cup_event_rx) =
+            mpsc::channel::<VoiceIpcEvent>(CUP_EVENT_CHANNEL_CAPACITY);
+        let on_flush: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |seq_id| {
+            let reason = if sink_flush_flag.swap(false, Ordering::SeqCst) {
+                FlushReason::UserStop
+            } else {
+                FlushReason::BargeIn
+            };
+            flush_trigger.trigger(seq_id, reason);
+        });
+        let async_sink = VoiceAsyncMediaSink {
+            media_tx: cup_event_tx,
+            on_flush,
+        };
+
         let conversation_id = format!("cup-{device_id}");
         #[cfg(any(test, feature = "test-voice-hooks"))]
         let coordinator = match test_hooks {
             Some(hooks) => Arc::new(
-                VoiceCoordinator::with_options_and_test_hooks(
+                VoiceCoordinator::with_async_media_sink_and_test_hooks(
                     app_state,
                     conversation_id,
                     options,
-                    None,
+                    async_sink,
                     hooks,
                 )
                 .await,
             ),
             None => Arc::new(
-                VoiceCoordinator::with_options(app_state, conversation_id, options, None).await,
+                VoiceCoordinator::with_async_media_sink(
+                    app_state,
+                    conversation_id,
+                    options,
+                    async_sink,
+                )
+                .await,
             ),
         };
         #[cfg(not(any(test, feature = "test-voice-hooks")))]
         let coordinator = Arc::new(
-            VoiceCoordinator::with_options(app_state, conversation_id, options, None).await,
+            VoiceCoordinator::with_async_media_sink(
+                app_state,
+                conversation_id,
+                options,
+                async_sink,
+            )
+            .await,
         );
 
-        let client_flush_pending = Arc::new(AtomicBool::new(false));
-        let sink_flush_flag = Arc::clone(&client_flush_pending);
-        let sink_ctrl_tx = ctrl_tx.clone();
-        let sink_media_tx = media_tx;
-        let sink_device_id = device_id.clone();
-
-        let sink: VoiceEventSink = Arc::new(move |evt| match evt {
-            VoiceIpcEvent::Viseme {
-                turn_epoch,
-                base_seq_id,
-                visemes,
-            } => {
-                if let Some(viseme) = ipc_viseme_to_body_link(turn_epoch, base_seq_id, &visemes)
-                    && let Err(err) = sink_media_tx.try_send(MediaFrame::Viseme(viseme))
-                {
-                    debug!(
-                        device_id = %sink_device_id,
-                        session_id,
-                        "bỏ khung VISEME do hàng đợi media đầy/đóng: {err}"
-                    );
-                }
-            }
-            VoiceIpcEvent::Speaker {
-                turn_epoch,
-                seq_id,
-                sample_rate,
-                samples,
-            } => {
-                if samples.is_empty() || sample_rate == 0 {
-                    return;
-                }
-                let i16_samples = pcm_f32_to_i16(&samples);
-                for chunk in i16_samples.chunks(MAX_SPEAKER_OUT_I16_SAMPLES) {
-                    let msg = SpeakerOut {
+        let worker_media_tx = media_tx;
+        let worker_flush_signal = Arc::clone(&flush_signal);
+        let media_worker = tokio::spawn(async move {
+            while let Some(evt) = cup_event_rx.recv().await {
+                match evt {
+                    VoiceIpcEvent::Viseme {
                         turn_epoch,
-                        // Bảo toàn đúng `seq_id` của lõi (`N23b`/`N23c`), tách khỏi `Envelope.seq_id`.
-                        chunk_seq: seq_id,
-                        sample_rate,
-                        samples: chunk.to_vec(),
-                    };
-                    if let Err(err) = sink_media_tx.try_send(MediaFrame::SpeakerOut(msg)) {
-                        debug!(
-                            device_id = %sink_device_id,
-                            session_id,
-                            chunk_seq = seq_id,
-                            "bỏ khung SPEAKER_OUT do hàng đợi media đầy/đóng: {err}"
-                        );
-                        break;
+                        base_seq_id,
+                        visemes,
+                    } => {
+                        if let Some(viseme) =
+                            ipc_viseme_to_body_link(turn_epoch, base_seq_id, &visemes)
+                            && !send_media_with_flush_preempt(
+                                &worker_media_tx,
+                                &worker_flush_signal,
+                                MediaFrame::Viseme(viseme),
+                            )
+                            .await
+                        {
+                            break;
+                        }
                     }
+                    VoiceIpcEvent::Speaker {
+                        turn_epoch,
+                        seq_id,
+                        sample_rate,
+                        samples,
+                    } => {
+                        if samples.is_empty() || sample_rate == 0 {
+                            continue;
+                        }
+                        let i16_samples = pcm_f32_to_i16(&samples);
+                        for chunk in i16_samples.chunks(MAX_SPEAKER_OUT_I16_SAMPLES) {
+                            let msg = SpeakerOut {
+                                turn_epoch,
+                                // Bảo toàn đúng `seq_id` của lõi (`N23b`/`N23c`), tách khỏi `Envelope.seq_id`.
+                                chunk_seq: seq_id,
+                                sample_rate,
+                                samples: chunk.to_vec(),
+                            };
+                            if !send_media_with_flush_preempt(
+                                &worker_media_tx,
+                                &worker_flush_signal,
+                                MediaFrame::SpeakerOut(msg),
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    VoiceIpcEvent::Flush { .. } | VoiceIpcEvent::TextEvent { .. } => {}
                 }
             }
-            VoiceIpcEvent::Flush { seq_id } => {
-                let reason = if sink_flush_flag.swap(false, Ordering::SeqCst) {
-                    FlushReason::UserStop
-                } else {
-                    FlushReason::BargeIn
-                };
-                if let Err(err) = sink_ctrl_tx.try_send(CtrlFrame::Flush(Flush {
-                    min_turn_epoch: seq_id,
-                    reason,
-                })) {
-                    debug!(
-                        device_id = %sink_device_id,
-                        session_id,
-                        "bỏ khung FLUSH do hàng đợi ctrl đầy/đóng: {err}"
-                    );
-                }
-            }
-            VoiceIpcEvent::TextEvent { .. } => {}
         });
-        coordinator.subscribe(sink);
 
         let (mic_tx, mut mic_rx) = mpsc::channel::<(u32, Vec<f32>)>(MIC_CHANNEL_CAPACITY);
         let mic_coordinator = Arc::clone(&coordinator);
@@ -774,6 +898,7 @@ impl CupAudioSession {
             client_flush_pending,
             dropped_mic_chunks,
             last_backpressure_at: None,
+            media_worker,
             mic_worker,
             state_worker,
             _route_lease: route_lease,
@@ -806,7 +931,7 @@ impl CupAudioSession {
                     );
                     let _ = self.ctrl_tx.try_send(CtrlFrame::Error(ErrorPayload {
                         code: ErrorCode::ErrBackpressure,
-                        message: "kênh âm thanh micro đang quá tải; một số gói cũ đã bị bỏ"
+                        message: "kênh âm thanh micro đang quá tải; một số gói mới nhất đã bị bỏ"
                             .to_string(),
                         fatal: false,
                         ref_seq_id: Some(env_seq_id),
@@ -853,6 +978,7 @@ impl CupAudioSession {
 impl Drop for CupAudioSession {
     fn drop(&mut self) {
         self.coordinator.unsubscribe();
+        self.media_worker.abort();
         self.mic_worker.abort();
         self.state_worker.abort();
     }
@@ -973,5 +1099,170 @@ mod tests {
             pipeline_state_to_brain_state(PipelineState::Interrupted),
             BrainState::Interrupted
         );
+    }
+
+    #[tokio::test]
+    async fn flush_signal_delivers_flush_and_purges_stale_media_even_when_ctrl_queue_full() {
+        use bytes::BytesMut;
+        use liva_body_link::decode_envelope;
+        use tokio::io::AsyncReadExt;
+
+        let (writer_side, mut reader_side) = tokio::io::duplex(64 * 1024);
+        let writer = CupSessionWriter::spawn(
+            writer_side,
+            1,
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        );
+
+        // Nạp đầy 100% kênh ctrl_tx (32 chỗ): không còn chỗ cho CtrlFrame thường.
+        for i in 0..CTRL_CHANNEL_CAPACITY {
+            writer
+                .ctrl_tx
+                .try_send(CtrlFrame::State(StatePayload {
+                    state: BrainState::Thinking,
+                    turn_epoch: 1,
+                    detail: Some(format!("fill-{i}")),
+                }))
+                .expect("ctrl_tx capacity");
+        }
+        assert!(matches!(
+            writer.ctrl_tx.try_send(CtrlFrame::Pong(HeartbeatPacket {
+                nonce: 1,
+                timestamp_ms: 1,
+            })),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+
+        // Đẩy xen kẽ gói audio epoch cũ (1) và epoch mới (2) mà không yield trước trigger.
+        writer
+            .media_tx
+            .try_send(MediaFrame::SpeakerOut(SpeakerOut {
+                turn_epoch: 1,
+                chunk_seq: 10,
+                sample_rate: 24_000,
+                samples: vec![1; 16],
+            }))
+            .expect("queue stale epoch 1 frame");
+        writer
+            .media_tx
+            .try_send(MediaFrame::SpeakerOut(SpeakerOut {
+                turn_epoch: 2,
+                chunk_seq: 0,
+                sample_rate: 24_000,
+                samples: vec![2; 16],
+            }))
+            .expect("queue fresh epoch 2 frame");
+
+        // Kích FlushSignal ở epoch 2 dù ctrl_tx đang đầy 100%.
+        writer.flush_signal.trigger(2, FlushReason::BargeIn);
+
+        // Đọc luồng trước khi gọi shutdown() vì CtrlFrame::Shutdown ưu tiên cao hơn pending_media.
+        let mut buf = BytesMut::new();
+        let mut frames = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_epoch2_speaker = false;
+        while !saw_epoch2_speaker {
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting Flush + epoch-2 SpeakerOut; seen={frames:?}"
+            );
+            let n = tokio::time::timeout(Duration::from_millis(500), reader_side.read(&mut tmp))
+                .await
+                .expect("read flush stream")
+                .expect("duplex read");
+            assert!(n > 0, "unexpected EOF before epoch-2 SpeakerOut");
+            buf.extend_from_slice(&tmp[..n]);
+            while let Some(env) = decode_envelope(&mut buf).unwrap() {
+                if matches!(
+                    env.message,
+                    BodyLinkMessage::SpeakerOut(ref s) if s.turn_epoch == 2 && s.chunk_seq == 0
+                ) {
+                    saw_epoch2_speaker = true;
+                }
+                frames.push(env.message);
+            }
+        }
+        writer.shutdown().await;
+
+        // Flush phải đi ra ĐẦU TIÊN trước cả 32 gói State đang kẹt trong ctrl_tx!
+        assert!(
+            matches!(
+                frames.first(),
+                Some(BodyLinkMessage::Flush(Flush {
+                    min_turn_epoch: 2,
+                    reason: FlushReason::BargeIn,
+                }))
+            ),
+            "expected Flush first, got {:?}",
+            frames.first()
+        );
+
+        let speaker_epochs: Vec<(u32, u32)> = frames
+            .iter()
+            .filter_map(|m| match m {
+                BodyLinkMessage::SpeakerOut(s) => Some((s.turn_epoch, s.chunk_seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(speaker_epochs, vec![(2, 0)]);
+    }
+
+    #[tokio::test]
+    async fn slow_reader_backpressure_delivers_all_speaker_frames_without_drop() {
+        use bytes::BytesMut;
+        use liva_body_link::decode_envelope;
+        use tokio::io::AsyncReadExt;
+
+        // Duplex nhỏ (256 byte) buộc write_all + flush chịu backpressure thật từ reader chậm.
+        let (writer_side, mut reader_side) = tokio::io::duplex(256);
+        let writer = CupSessionWriter::spawn(
+            writer_side,
+            1,
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        );
+
+        let total_frames = 200u32;
+        let reader_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut buf = BytesMut::new();
+            let mut seqs = Vec::new();
+            let mut chunk = [0u8; 256];
+            while seqs.len() < total_frames as usize {
+                let n = reader_side.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(env) = decode_envelope(&mut buf).unwrap() {
+                    if let BodyLinkMessage::SpeakerOut(s) = env.message {
+                        seqs.push(s.chunk_seq);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            seqs
+        });
+
+        // Gửi 200 gói SPEAKER_OUT (> MEDIA_CHANNEL_CAPACITY = 128) bằng async send có backpressure.
+        for seq in 0..total_frames {
+            writer
+                .media_tx
+                .send(MediaFrame::SpeakerOut(SpeakerOut {
+                    turn_epoch: 1,
+                    chunk_seq: seq,
+                    sample_rate: 24_000,
+                    samples: vec![0; 120],
+                }))
+                .await
+                .expect("send speaker frame");
+        }
+
+        let seqs = reader_task.await.unwrap();
+        writer.shutdown().await;
+        let expected: Vec<u32> = (0..total_frames).collect();
+        assert_eq!(seqs, expected);
     }
 }

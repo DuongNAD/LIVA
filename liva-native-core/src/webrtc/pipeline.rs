@@ -3,7 +3,7 @@ use crate::agent::graph::SpokenTracker;
 use crate::webrtc::frame::{OP_FLUSH, VoiceFrame, speaker_frames};
 use crate::webrtc::session::{SessionAec, VoiceSessionAudio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -100,6 +100,7 @@ pub struct VoiceOutbound {
     speaker_tx: mpsc::Sender<VoiceFrame>,
     control_tx: mpsc::Sender<VoiceFrame>,
     text_event_tx: Option<mpsc::Sender<String>>,
+    speaker_backpressure_timeout: Option<Duration>,
 }
 
 impl VoiceOutbound {
@@ -108,6 +109,7 @@ impl VoiceOutbound {
             speaker_tx,
             control_tx,
             text_event_tx: None,
+            speaker_backpressure_timeout: None,
         }
     }
 
@@ -116,7 +118,13 @@ impl VoiceOutbound {
         self
     }
 
-    /// Fail fast on backpressure and check cancellation around the enqueue side effect.
+    /// Bật chờ có hạn khi hàng đợi loa đầy (dùng cho Cốc đọc chậm qua LAN).
+    pub fn with_speaker_backpressure_timeout(mut self, timeout: Duration) -> Self {
+        self.speaker_backpressure_timeout = Some(timeout);
+        self
+    }
+
+    /// Fail fast on backpressure (or wait boundedly when configured) and check cancellation around the enqueue side effect.
     fn blocking_send_speaker_if_current(
         &self,
         active_session_id: &std::sync::atomic::AtomicU64,
@@ -126,12 +134,37 @@ impl VoiceOutbound {
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
             return Err("Session cancelled before speaker enqueue".to_string());
         }
-        let permit = self.speaker_tx.try_reserve().map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                "Speaker output queue full; aborting real-time turn".to_string()
+        let permit = match self.speaker_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err("Speaker output channel closed".to_string());
             }
-            mpsc::error::TrySendError::Closed(_) => "Speaker output channel closed".to_string(),
-        })?;
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let Some(max_wait) = self.speaker_backpressure_timeout else {
+                    return Err("Speaker output queue full; aborting real-time turn".to_string());
+                };
+                let deadline = Instant::now() + max_wait;
+                loop {
+                    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                        return Err("Session cancelled while waiting for speaker queue".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(
+                            "Speaker output queue full (backpressure timeout); aborting turn"
+                                .to_string(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    match self.speaker_tx.try_reserve() {
+                        Ok(permit) => break permit,
+                        Err(mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Err("Speaker output channel closed".to_string());
+                        }
+                    }
+                }
+            }
+        };
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
             return Err("Session cancelled before speaker enqueue".to_string());
         }
@@ -1417,6 +1450,8 @@ impl WebRTCActor {
 
 impl Drop for WebRTCActor {
     fn drop(&mut self) {
+        self.active_session_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.reset_turn_dsp();
         if let Some(h) = self.stt_handle.take() {
             h.abort();
@@ -1641,5 +1676,58 @@ mod outbound_tests {
 
         assert!(result.is_err());
         assert!(speaker_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speaker_backpressure_waits_for_slow_consumer_and_cancels_on_epoch_change() {
+        // 1. Khi bật `with_speaker_backpressure_timeout`, bên gửi chờ consumer rút hàng đợi thay vì bỏ gói.
+        let (speaker_tx, mut speaker_rx) = mpsc::channel(1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        speaker_tx.try_send(frame(OP_SPEAKER_OUT)).unwrap();
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx)
+            .with_speaker_backpressure_timeout(Duration::from_secs(2));
+        let active_epoch = Arc::new(AtomicU64::new(7));
+        let epoch_sender = Arc::clone(&active_epoch);
+
+        let send = tokio::task::spawn_blocking(move || {
+            outbound.blocking_send_speaker_if_current(&epoch_sender, 7, frame(OP_SPEAKER_OUT))
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let first = speaker_rx.recv().await.expect("first queued frame");
+        assert_eq!(first.op_code, OP_SPEAKER_OUT);
+        let send_res = tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .expect("send completes after queue drains")
+            .unwrap();
+        assert!(send_res.is_ok(), "unexpected error: {send_res:?}");
+        let second = speaker_rx.recv().await.expect("backpressured second frame");
+        assert_eq!(second.op_code, OP_SPEAKER_OUT);
+
+        // 2. Khi epoch tăng trong lúc đang chờ backpressure -> thoát ngay với Err.
+        let (speaker_tx2, _speaker_rx2) = mpsc::channel(1);
+        let (control_tx2, _control_rx2) = mpsc::channel(1);
+        speaker_tx2.try_send(frame(OP_SPEAKER_OUT)).unwrap();
+        let outbound2 = VoiceOutbound::new(speaker_tx2, control_tx2)
+            .with_speaker_backpressure_timeout(Duration::from_secs(5));
+        let epoch2 = Arc::new(AtomicU64::new(10));
+        let epoch2_sender = Arc::clone(&epoch2);
+
+        let cancel_send = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let res = outbound2.blocking_send_speaker_if_current(
+                &epoch2_sender,
+                10,
+                frame(OP_SPEAKER_OUT),
+            );
+            (res, started.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        epoch2.store(11, std::sync::atomic::Ordering::SeqCst);
+        let (res2, elapsed) = tokio::time::timeout(Duration::from_secs(2), cancel_send)
+            .await
+            .expect("cancelled send must not wait for 5s timeout")
+            .unwrap();
+        assert!(res2.is_err());
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: "Thành phần liva-voice: dịch vụ nhân bản giọng nói (Python)"
-updated: 2026-11-30
-commit: e0cd2dc3
+updated: 2026-12-02
+commit: ec03190d
 status: living
 covers:
   - liva-voice/liva_api.py
@@ -16,13 +16,14 @@ covers:
   - liva-voice/src/vram_manager.py
   - liva-voice/src/safety.py
   - liva-voice/tests/test_safety.py
+  - liva-voice/tests/test_api_vram.py
   - liva-voice/test_integration.py
   - liva-voice/test_voices.py
 ---
 
 # Thành phần liva-voice: dịch vụ nhân bản giọng nói (Python)
 
-`liva-voice/` là một dịch vụ Python riêng, dựng trên FastAPI, chạy bằng tay. Nó làm hai việc: nhân bản giọng nói từ một URL âm thanh bằng GPT-SoVITS, và đọc văn bản thành tiếng bằng `edge-tts`. Dịch vụ không thuộc Cargo workspace, không nằm trong bộ cài desktop, và không phải backend Python cũ (`liva-ai-engine`/`liva-gateway`) đã bị xoá. Tài liệu mô tả code tại commit `e0cd2dc3`, lần gia cố gần nhất (bind `127.0.0.1`, kiểm đầu vào bằng `liva-voice/src/safety.py`).
+`liva-voice/` là một dịch vụ Python riêng, dựng trên FastAPI, chạy bằng tay. Nó làm hai việc: nhân bản giọng nói từ một URL âm thanh bằng GPT-SoVITS, và đọc văn bản thành tiếng bằng `edge-tts`. Dịch vụ không thuộc Cargo workspace, không nằm trong bộ cài desktop, và không phải backend Python cũ (`liva-ai-engine`/`liva-gateway`) đã bị xoá. Tài liệu mô tả code tại commit `ec03190d` (sửa lỗi `VRAMManager.release`, `GPULockContext` và `GET /health` trên nền đợt gia cố `e0cd2dc3`).
 
 Không có thành phần nào của LIVA gọi tới dịch vụ này (mục 6). Theo định nghĩa ở [docs/README.md §4.2](../README.md#42-nhãn-trạng-thái), vì vậy không mục nào ở đây đạt **[OK]**. Tài liệu dùng **[MỘT PHẦN]** cho phần chạy được khi có người tự khởi động dịch vụ và đủ các điều kiện ghi kèm, và **[THIẾU]** cho phần mồ côi hoặc phần mà theo đọc code không thể đi tới kết quả.
 
@@ -43,6 +44,7 @@ Mọi trích dẫn Python dưới đây ghi đường dẫn đầy đủ kèm t�
 | `liva-voice/src/vram_manager.py` | Lớp `VRAMManager` và `GPULockContext`: khoá GPU toàn cục, bảng ngân sách VRAM |
 | `liva-voice/src/safety.py` | Kiểm đầu vào, chỉ dùng thư viện chuẩn: `validate_voice_name`, `safe_child`, `validate_audio_url`, `resolve_reference_audio` (mục 8) |
 | `liva-voice/tests/test_safety.py` | Unit test của `safety.py` và lệnh `yt-dlp` (mục 7) |
+| `liva-voice/tests/test_api_vram.py` | Unit & FastAPI `TestClient` test cho `VRAMManager.release`, `GPULockContext`, `GET /health` và `POST /clone` (mục 7) |
 | `liva-voice/test_voices.py`, `liva-voice/test_integration.py` | Script thử chạy bằng tay (mục 7) |
 | `liva-voice/workspace/voice_samples/` | 7 file `.mp3` do `test_voices.py` sinh ra, được git theo dõi |
 
@@ -73,17 +75,17 @@ Có 10 route, đếm theo decorator `@app.` trong `liva-voice/liva_api.py`: 9 HT
 | Route | Đầu vào | Đầu ra | Dùng gì | Trạng thái |
 |---|---|---|---|---|
 | `GET /` | — | Hằng `{"service", "version": "2.0.0", "status": "ready"}` (hàm `root`) | — | **[MỘT PHẦN]** khi dịch vụ chạy |
-| `GET /health` | — | Định trả `{"service": "healthy", "gpu_available", "vram_free_mb", "vram_total_mb"}` (hàm `health`) | `torch.cuda` qua `VRAMManager` | **[THIẾU]**: theo đọc code luôn lỗi 500, xem bên dưới |
-| `POST /clone` | JSON `CloneRequest`: `audio_url`, `voice_name` (bắt buộc); `reference_audio` (tuỳ chọn; đường dẫn tương đối theo `workspace/`, hoặc tuyệt đối nhưng phải nằm trong `workspace/`; phải là file có sẵn **trên máy chạy dịch vụ**); `do_speaker_verify` (mặc định `true`) | `CloneResponse`: `status` luôn là `"success"`, `message`, `task_id` là 8 ký tự đầu của một `uuid4` (hàm `clone_voice`). Đầu vào sai (tên giọng, URL, `reference_audio`) trả 400 trước khi lên lịch tác vụ. Việc chạy nền qua `BackgroundTasks` và hàm `run_clone_task` | Đường ống ở mục 4 | **[THIẾU]**: không thể kết thúc ở `completed` (mục 4.3) |
+| `GET /health` | — | Trả `{"service": "healthy", "gpu_available", "vram_free_mb"?, "vram_total_mb"?}` (hàm `health`) | `torch.cuda` qua `VRAMManager.cuda_available()` | **[MỘT PHẦN]**: đã sửa ở `ec03190d`, trả 200 JSON hợp lệ cho cả CPU lẫn CUDA (xem bên dưới) |
+| `POST /clone` | JSON `CloneRequest`: `audio_url`, `voice_name` (bắt buộc); `reference_audio` (tuỳ chọn; đường dẫn tương đối theo `workspace/`, hoặc tuyệt đối nhưng phải nằm trong `workspace/`; phải là file có sẵn **trên máy chạy dịch vụ**); `do_speaker_verify` (mặc định `true`) | `CloneResponse`: `status` luôn là `"success"`, `message`, `task_id` là 8 ký tự đầu của một `uuid4` (hàm `clone_voice`). Đầu vào sai (tên giọng, URL, `reference_audio`) trả 400 trước khi lên lịch tác vụ. Việc chạy nền qua `BackgroundTasks` và hàm `run_clone_task` | Đường ống ở mục 4 | **[MỘT PHẦN]**: đã sửa lỗi `_debug` & nhả `gpu_lock` ở `ec03190d` (chạy tới `completed` với stub ML); vẫn cần bộ ML ngoài (mục 4.2, 4.3) |
 | `GET /status/{task_id}` | `task_id` | `TaskStatus`: `task_id`, `status` (`pending`/`running`/`completed`/`failed`), `result`, `error`; 404 nếu không có (hàm `get_status`) | dict `tasks` | **[MỘT PHẦN]** |
-| `GET /result/{task_id}` | `task_id` | `model_path`, `sample_path`, `stats`; 404 nếu không có, 400 nếu chưa `completed` (hàm `get_result`) | dict `tasks` | **[MỘT PHẦN]**: không bao giờ tới nhánh thành công khi `/clone` chưa xong được |
+| `GET /result/{task_id}` | `task_id` | `model_path`, `sample_path`, `stats`; 404 nếu không có, 400 nếu chưa `completed` (hàm `get_result`) | dict `tasks` | **[MỘT PHẦN]**: trả 200 sau khi `/clone` đạt `completed` |
 | `GET /voices` | — | `{"voices": [...]}`: tên các thư mục con của `workspace/models` (`VoicePipeline.list_voices`) | hệ thống file | **[MỘT PHẦN]** |
 | `DELETE /voices/{voice_name}` | `voice_name` | `{"status": "deleted", "voice_name"}`; 400 nếu tên không hợp lệ, 404 nếu không có (hàm `delete_voice`) | `validate_voice_name`, `safe_child`, `shutil.rmtree` | **[MỘT PHẦN]**: đã chặn `..` và dấu phân cách (mục 8); vẫn không xác thực |
-| `POST /inference` | Ba tham số kiểu vô hướng `voice_name`, `text`, `reference_audio` (tuỳ chọn, cùng quy tắc như `/clone`). FastAPI đọc tham số vô hướng từ **query string**, không từ body JSON | File WAV (`FileResponse`, `audio/wav`, tên `<voice_name>_output.wav`); 400 nếu đầu vào sai, 404/500 (hàm `run_inference`) | `VietnameseNormalizer` và script `inference.py` của GPT-SoVITS | **[MỘT PHẦN]**: cần bản checkout GPT-SoVITS và một thư mục `workspace/models/<voice_name>` có sẵn; treo vô thời hạn sau lần gọi `/clone` đầu tiên (mục 4.3) |
+| `POST /inference` | Ba tham số kiểu vô hướng `voice_name`, `text`, `reference_audio` (tuỳ chọn, cùng quy tắc như `/clone`). FastAPI đọc tham số vô hướng từ **query string**, không từ body JSON | File WAV (`FileResponse`, `audio/wav`, tên `<voice_name>_output.wav`); 400 nếu đầu vào sai, 404/500 (hàm `run_inference`) | `VietnameseNormalizer` và script `inference.py` của GPT-SoVITS | **[MỘT PHẦN]**: cần bản checkout GPT-SoVITS và một thư mục `workspace/models/<voice_name>` có sẵn; không còn bị kẹt `gpu_lock` sau `/clone` (mục 4.3) |
 | `POST /tts` | JSON `{"text"}` | `{"status": "ok", "audio": "<base64>"}`; 500 nếu lỗi (hàm `http_tts`) | `edge-tts`, giọng cố định `vi-VN-HoaiMyNeural`, `rate="+10%"` | **[MỘT PHẦN]**: cần Internet; văn bản được gửi lên dịch vụ trực tuyến của Microsoft |
 | `WS /ws` | Khung text JSON `{"type": "set_voice", "voice"}` hoặc `{"type": "tts", "text"}` | `{"type": "audio", "data": "<base64>"}`. Lỗi chỉ in ra stdout, không báo về client (hàm `websocket_endpoint`) | `edge-tts`; giọng mặc định `vi-VN-HoaiMyNeural`, giữ riêng cho từng kết nối | **[MỘT PHẦN]**: như `/tts`. JSON hỏng làm đóng kết nối |
 
-**Vì sao `/health` hỏng.** `VRAMManager.is_cuda_available` được khai báo bằng `@property`. Truy cập qua lớp (`VRAMManager.is_cuda_available`) thì nhận về chính đối tượng `property`, giá trị luôn truthy, thay vì một `bool`. Hàm `health` đặt đối tượng đó vào dict trả về. Người viết kiểm bằng `fastapi.encoders.jsonable_encoder` của FastAPI 0.141.1: đối tượng `property` làm bộ mã hoá ném `ValueError`, tức client nhận lỗi 500. Phép kiểm chỉ gọi bộ mã hoá, không chạy dịch vụ.
+**Sửa lỗi `/health` ở `ec03190d`.** Trước `ec03190d`, `VRAMManager.is_cuda_available` là `@property`, nên truy cập qua lớp trả về chính đối tượng `property` (luôn truthy và làm `fastapi.encoders.jsonable_encoder` ném `ValueError` → 500). Từ `ec03190d`, `VRAMManager` cung cấp `@staticmethod cuda_available() -> bool` và descriptor `_ClassOrInstanceProperty` cho `is_cuda_available` (trả `bool` thật qua cả lớp lẫn instance); hàm `health` và `VoicePipeline` dùng `VRAMManager.cuda_available()`, đã được kiểm bằng FastAPI `TestClient` trong `liva-voice/tests/test_api_vram.py`.
 
 ## 4. Đường ống nhân bản giọng
 
@@ -107,25 +109,20 @@ GPT-SoVITS không có trong `requirements.txt`. Phía API dựng `VoicePipeline(
 
 Tên năm script ở mục 4.1 là giả định của code, chưa ai đối chiếu với repo GPT-SoVITS thượng nguồn. Chính chú thích trong `GPTSoVITSCore.step2_extract_acoustic` ghi rằng bản gốc dùng tên khác ("get_mel.py hoặc tương tự"). Thiếu thư mục hoặc thiếu script thì mỗi bước in cảnh báo rồi trả `False`, nhưng `GPTSoVITSCore.train` vẫn trả về `output_dir` mà không báo lỗi.
 
-### 4.3 Vì sao `/clone` không thể hoàn tất **[THIẾU]**
+### 4.3 Sửa lỗi `_debug` / khoá GPU ở `ec03190d` và các hạn chế còn lại của `/clone` **[MỘT PHẦN]**
 
-`VRAMManager.release` (`liva-voice/src/vram_manager.py`) đọc `VRAMManager._debug`. Thuộc tính `_debug` chỉ được gán cho **instance** trong `__init__`, còn lớp không có thuộc tính này, nên mọi lần gọi `release()` đều ném `AttributeError`. `release()` được gọi ở ba chỗ:
+Trước `ec03190d`, `VRAMManager.release` (`liva-voice/src/vram_manager.py`) đọc `VRAMManager._debug` nhưng thuộc tính `_debug` chỉ được gán trên instance trong `__init__`, khiến mọi lần gọi `release()` ném `AttributeError` và làm `GPULockContext.__aexit__` thoát trước dòng `gpu_lock.release()` (rò khoá GPU vĩnh viễn cho mọi lượt `/clone` và `/inference` kế tiếp).
 
-- ngay sau bước 1, trong `VoicePipeline._step1_audio_prep`;
-- trong nhánh `except` của `VoicePipeline.clone_voice`;
-- trong `GPULockContext.__aexit__`, **trước** lệnh `gpu_lock.release()`.
+Từ `ec03190d`:
+- `VRAMManager._debug = True` được khai báo ở cấp lớp, nên `VRAMManager.release()` không còn ném `AttributeError`.
+- `GPULockContext.__aexit__` bọc `VRAMManager.release()` trong `try ... finally` để `VRAMManager.gpu_lock.release()` luôn chạy kể cả khi `release()` hoặc thân pipeline phát sinh ngoại lệ.
+- `VoicePipeline` dùng `VRAMManager.cuda_available()` nên nhánh CPU truyền `device="cpu"` cho `WhisperModel`.
+- `liva-voice/tests/test_api_vram.py` chạy `POST /clone` qua FastAPI `TestClient` (stub biên I/O & ML) chứng minh hai lượt `/clone` liên tiếp đạt `completed`, lượt lỗi giữ nguyên thông báo lỗi gốc, và `VRAMManager.gpu_lock` được nhả sạch sau mọi nhánh.
 
-Hệ quả đọc được từ code:
-
-- Mọi lượt nhân bản, qua API hay CLI, đều kết thúc ở `failed` với lỗi `type object 'VRAMManager' has no attribute '_debug'`. Nếu `yt-dlp` lỗi trước đó, lỗi thật của nó bị che đi.
-- `VRAMManager.gpu_lock` không bao giờ được nhả. Lượt `/clone` tiếp theo đứng mãi ở `running`, và mọi `/inference` (vốn cũng `async with VRAMManager.gpu_lock`) treo vô thời hạn.
-
-Người viết kiểm ngữ nghĩa Python bằng một lớp mô phỏng tối giản trên Python 3.11.8: truy cập `_debug` qua lớp ném đúng lỗi trên. Dịch vụ thật **chưa được chạy**, vì máy viết tài liệu không cài `torch` và `faster-whisper`. Dòng `if VRAMManager._debug:` có từ commit đầu tiên chạm file này (`4d61d547`, theo `git log -L`).
-
-Có hai lỗi nữa nằm phía sau lỗi trên. Sửa `_debug` thì chúng mới lộ ra:
+Vẫn còn hai hạn chế phía sau cần lưu ý khi chạy với bộ ML thật:
 
 - `GPTSoVITSCore.train` trả về đường dẫn dù cả bốn bước thất bại, và `_step6_validate` trả về `sample.wav` dù không tạo file nào. Vì thế trạng thái `completed` không đảm bảo có model.
-- `_step3_transcribe` đọc `segment_info.no_speech_prob` từ giá trị thứ hai mà `WhisperModel.transcribe` trả về. Người viết **chưa xác minh** phiên bản faster-whisper nào có thuộc tính này, vì thư viện chưa được cài. Nếu không có, mọi đoạn rơi vào nhánh `except` của vòng lặp, và bước 3 kết thúc với lỗi "No valid transcriptions".
+- `_step3_transcribe` đọc `segment_info.no_speech_prob` từ giá trị thứ hai mà `WhisperModel.transcribe` trả về. Chưa xác minh phiên bản `faster-whisper` nào có thuộc tính này vì gói chưa cài trong môi trường kiểm tự động. Nếu không có, mọi đoạn rơi vào nhánh `except` của vòng lặp, và bước 3 kết thúc với lỗi `"No valid transcriptions"`.
 
 ## 5. Model và phụ thuộc
 
@@ -159,20 +156,20 @@ Muốn nối dây thì cần đủ ba thứ: một client (trong lõi, hoặc tr
 
 ## 7. Kiểm thử
 
-Có một bộ unit test tự động duy nhất, `liva-voice/tests/test_safety.py` (26 test trong 5 lớp `TestCase`, chỉ cần thư viện chuẩn), chạy từ gốc repo:
+Có hai tệp unit/integration test tự động dưới `liva-voice/tests/` (tổng 33 test: 26 test trong `test_safety.py` và 7 test trong `test_api_vram.py`), chạy từ gốc repo:
 
 ```bash
 python3 -m unittest discover -s liva-voice/tests -t liva-voice
 ```
 
-Bộ này phủ bốn hàm trong `safety.py` và lớp `YtDlpCommandTests` kiểm lệnh `yt-dlp` có `--` trước URL. Nó không chạm FastAPI, `torch` hay mạng. Người viết đã chạy lệnh trên tại `e0cd2dc3`: 26 test qua. Không job CI nào nhắc tới `liva-voice` (tìm trong `.github/` không ra gì). Hai file `test_*.py` ở gốc `liva-voice/` vẫn là script chạy bằng `python`, không phải bộ test pytest. Các hàm `test_*` của chúng nhận tham số mà không có fixture tương ứng, và `pytest` không có trong `requirements.txt`.
+`test_safety.py` phủ bốn hàm trong `safety.py` và lớp `YtDlpCommandTests` (chỉ cần thư viện chuẩn). `test_api_vram.py` (thêm ở `ec03190d`) kiểm `VRAMManager.release`, `is_cuda_available`/`cuda_available()`, `GPULockContext`, `GET /health` và `POST /clone` qua FastAPI `TestClient` với stub cho các gói ML nặng (`torchaudio`, `num2words`, `faster_whisper`). Không job CI nào nhắc tới `liva-voice` (tìm trong `.github/` không ra gì). Hai file `test_*.py` ở gốc `liva-voice/` vẫn là script chạy bằng `python`, không phải bộ test pytest. Các hàm `test_*` của chúng nhận tham số mà không có fixture tương ứng, và `pytest` không có trong `requirements.txt`.
 
 | Script | Làm gì | Cách chạy | Ghi chú |
 |---|---|---|---|
 | `liva-voice/test_voices.py` | Gọi thẳng `edge-tts` cho 7 giọng trong `FEMALE_VOICES`, ghi `workspace/voice_samples/sample_<id>.mp3` | `cd liva-voice; python test_voices.py` | Không chạm dịch vụ. Cần Internet. 7 file `.mp3` đang được git theo dõi khớp với 7 mã giọng này |
 | `liva-voice/test_integration.py` | 10 kiểm tra trên `/tts` và `/ws`; trả mã thoát 0 khi qua ít nhất 8 | Chạy dịch vụ với `--port 8002`, rồi `python test_integration.py` | Script gọi cứng `http://127.0.0.1:8002` và `ws://127.0.0.1:8002/ws`; docstring yêu cầu `voice_engine.py`, file không có trong repo. Chạy dịch vụ ở cổng mặc định 8765 thì cả 10 kiểm tra đều thất bại. Các kiểm tra `set_voice` chỉ xác nhận gửi được, không chờ phản hồi. Script cần `httpx` và `websockets`, nhưng hai gói này không được ghi trực tiếp trong `requirements.txt`. Kết quả ghi vào `workspace/integ_test_output/` (đã gitignore) |
 
-Chưa có kiểm thử nào cho chính các route `/clone`, `/inference`, `/health` hay `DELETE /voices` (chỉ các hàm kiểm đầu vào mà chúng gọi được test). Đó cũng là lý do lỗi ở mục 3 và mục 4.3 chưa từng bị phát hiện.
+Chưa có kiểm thử tự động đầu-cuối cho `/inference` hay `DELETE /voices` qua HTTP (chỉ các hàm kiểm đầu vào mà chúng gọi được test trong `test_safety.py`); `/health` và `/clone` (với stub ML) đã có test trong `test_api_vram.py` từ `ec03190d`.
 
 ## 8. Bảo mật và quyền riêng tư
 
@@ -194,8 +191,6 @@ Chưa có kiểm thử nào cho chính các route `/clone`, `/inference`, `/heal
 ## 9. Hạn chế đã biết
 
 - **[THIẾU]** nối dây vào LIVA: không có call-site và không có cách khởi động tự động (mục 6).
-- **[THIẾU]** `/clone` và CLI không thể thành công (vẫn đúng sau `e0cd2dc3`), và làm rò khoá GPU khiến `/inference` treo (mục 4.3).
-- **[THIẾU]** `/health` trả 500 (mục 3).
 - **[THIẾU]** DeepFilterNet và mục `xtts` trong bảng VRAM: có khai báo nhưng không có code dùng (mục 5).
 - Phía API không đặt được thư mục GPT-SoVITS. Tên script chưa được đối chiếu với GPT-SoVITS thượng nguồn (mục 4.2).
 - `completed` không đồng nghĩa với có model; `sample_path` có thể trỏ tới file không tồn tại (mục 4.3).
@@ -204,7 +199,8 @@ Chưa có kiểm thử nào cho chính các route `/clone`, `/inference`, `/heal
 - Trạng thái tác vụ chỉ nằm trong bộ nhớ và không được dọn (mục 3).
 - 7 trong 18 dòng của `requirements.txt` không được import (mục 5). `test_integration.py` nhắm vào cổng 8002 thay vì 8765 (mục 7).
 - Rủi ro bảo mật và quyền riêng tư còn lại ở mục 8: không xác thực, `/ws` mở cho trang web trên cùng máy, không chống SSRF ở `audio_url`, không có bước xác nhận đồng ý.
-- Đã sửa ở `e0cd2dc3`, không còn là hạn chế: bind mặc định `0.0.0.0`, `voice_name` thoát khỏi `workspace/models`, `reference_audio` tuỳ ý, `audio_url` bị `yt-dlp` hiểu là tuỳ chọn. Còn nguyên: lỗi `VRAMManager._debug` ở mục 4.3. Đọc lại `liva-voice/src/vram_manager.py`: `VRAMManager.release` vẫn đọc `VRAMManager._debug`, còn `_debug` chỉ được gán trong `__init__`.
+- Đã sửa ở `e0cd2dc3`, không còn là hạn chế: bind mặc định `0.0.0.0`, `voice_name` thoát khỏi `workspace/models`, `reference_audio` tuỳ ý, `audio_url` bị `yt-dlp` hiểu là tuỳ chọn.
+- Đã sửa ở `ec03190d`, không còn là hạn chế: lỗi `VRAMManager._debug` trong `VRAMManager.release`, rò `VRAMManager.gpu_lock` trong `GPULockContext.__aexit__`, và lỗi 500 JSON / truthy `@property` của `VRAMManager.is_cuda_available` ở `GET /health` và `VoicePipeline`.
 - Tài liệu ngoài phạm vi việc này chưa theo kịp: `liva-voice/README.md` và `SECURITY.md` vẫn ghi mặc định `0.0.0.0`.
 
 ## Liên quan

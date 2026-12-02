@@ -1,6 +1,6 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-11-30
+updated: 2026-12-02
 commit: ada0cf7b
 stale-ok: 816d7e69
 status: living
@@ -17,7 +17,7 @@ covers:
 
 # Tổng quan kiến trúc LIVA
 
-Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, nhưng vẫn có một API HTTP tuỳ chọn và một dịch vụ Python riêng (`liva-voice`) tự mở cổng khi được chạy tay.
+Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, chỉ có một API HTTP tuỳ chọn (`LIVA_OPENAI_PORT`) tắt mặc định.
 
 ## 1. LIVA là gì
 
@@ -42,8 +42,6 @@ Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng c
 | `liva-body-sim` | `crates/liva-body-sim/` | Binary `liva-sim` và bộ test E2E xây trực tiếp trên `liva-body-link` (phát WAV mẫu + viseme, đáp `PING`/`FLUSH`/`PRESENCE`/MCP trên loopback dev) |
 
 Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri phục vụ bản build trong `liva-ui/dist`.
-
-`liva-voice/` là một dịch vụ Python FastAPI **riêng**, không thuộc lõi: chạy tay bằng `python liva_api.py`, mặc định nghe `127.0.0.1:8765` (từ `e0cd2dc3`; trước đó là `0.0.0.0`; xem hàm `run_server` trong `liva-voice/liva_api.py`). Lõi Rust không gọi tới dịch vụ này.
 
 ## 3. Ba bề mặt chạy của lõi
 
@@ -90,7 +88,6 @@ Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; t�
 
 ## 7. Hạn chế đã biết
 
-- `liva-voice` không có xác thực. Mặc định bind `127.0.0.1:8765` (từ `e0cd2dc3`); ai truyền `--host 0.0.0.0` là chủ động mở một cổng không xác thực ra mạng LAN.
 - API HTTP tương thích OpenAI yêu cầu `Authorization: Bearer <LIVA_OPENAI_TOKEN>` (`>= 32` ký tự) và chỉ mặc định bind loopback (`127.0.0.1`); đặt `LIVA_SERVER_HOST` khác `127.0.0.1` sẽ mở cổng ra mạng ngoài mà bản thân server chưa bật TLS nội tại, nên cần đặt sau reverse proxy TLS.
 - Thông báo lỗi DB vẫn khuyên chạy `npm ci` để lấy `vec0.dll` (`liva-native-core/src/lib.rs#db_error_hint`), trong khi sqlite-vec đã được biên dịch tĩnh vào binary.
 - Các mục **[THIẾU]** ở mục 5 và 6 (`action_audit_ledger`, Job Object, gỡ VLM) là code có sẵn nhưng chưa nối dây.

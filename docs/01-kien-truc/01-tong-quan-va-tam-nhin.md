@@ -1,8 +1,8 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-12-01
-commit: e5e7370e
-stale-ok: 9c7c06c9
+commit: f6c4f315
+stale-ok: a9209e40
 status: living
 covers:
   - Cargo.toml
@@ -25,9 +25,9 @@ LIVA là trợ lý AI chạy cục bộ trên máy người dùng (mục tiêu c
 
 Dữ liệu (SQLite, vector, đồ thị tri thức) nằm trên máy. Các đường đưa dữ liệu ra ngoài đều phải bật tay: bot Telegram chỉ chạy khi có `TELEGRAM_BOT_TOKEN` (`liva-native-core/src/boot.rs#spawn_background_services`), gửi tin nhắn đi phải qua bước xác nhận (mục 5). Từ N22a (`750d3e1d`) lõi có thêm sổ báo cáo riêng `lyra_reports` (`liva-native-core/src/reports.rs#record`): báo cáo nằm trong SQLite, nội dung mã hoá; chỉ tin mức `important`/`urgent` đẩy **một tiêu đề ngắn** (tối đa 80 ký tự) qua Telegram, tới các ID trong `TELEGRAM_ALLOWED_IDS`, và chỉ khi có cả `TELEGRAM_BOT_TOKEN` (cấu hình `LIVA_REPORT_*` ở [biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Nguồn báo cáo duy nhất đã nối ở HEAD là lúc khởi động mà model ngôn ngữ không nạp được (`liva-native-core/src/boot.rs#spawn_background_services`).
 
-## 2. Workspace: tám thành viên
+## 2. Workspace: chín thành viên
 
-Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng tám thành viên:
+Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng chín thành viên:
 
 | Crate | Đường dẫn | Vai trò thực tế |
 |---|---|---|
@@ -39,6 +39,7 @@ Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng t
 | `liva-tools` | `crates/liva-tools/` | CLI chẩn đoán: `probe` (db, onnx, stt, tts, router, vision…), `bench` (ttft, wer, rag, voice…), `doctor`, `eval` |
 | `liva-cua` | `crates/liva-cua/` | Tự động hoá desktop (Win32, driver ADB cho Android), toạ độ theo DPI, công tắc ngắt bằng phím Esc |
 | `liva-body-link` | `crates/liva-body-link/` | Codec thuần giao thức Body Link v1 (khung 12 byte, âm thanh/viseme/MCP/ghép đôi SPAKE2, ranh giới trait OS, không `unsafe`, không phụ thuộc OS); chưa nối vào `liva-native-core` |
+| `liva-body-sim` | `crates/liva-body-sim/` | Binary `liva-sim` và bộ test E2E xây trực tiếp trên `liva-body-link` (phát WAV mẫu + viseme, đáp `PING`/`FLUSH`/`PRESENCE`/MCP trên loopback dev) |
 
 Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri phục vụ bản build trong `liva-ui/dist`.
 

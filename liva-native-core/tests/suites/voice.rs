@@ -36,6 +36,10 @@ pub mod turn_extension_tests;
 pub mod turn_telemetry_tests;
 #[path = "../vad_adversarial_stress.rs"]
 pub mod vad_adversarial_stress;
+#[path = "../vieneu_enroll_tests.rs"]
+pub mod vieneu_enroll_tests;
+#[path = "../voice_clone_ipc_tests.rs"]
+pub mod voice_clone_ipc_tests;
 #[path = "../voice_coordinator_adversarial_stress.rs"]
 pub mod voice_coordinator_adversarial_stress;
 #[path = "../voice_messaging_dialogue.rs"]

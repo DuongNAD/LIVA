@@ -143,6 +143,10 @@ path = "src/bin/wer_bench.rs"
 name = "token_count"
 path = "src/bin/token_count.rs"
 
+[[bin]]
+name = "vieneu_probe"
+path = "src/bin/vieneu_probe.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

@@ -1,6 +1,11 @@
-﻿# Chạy tự động bên trong Windows Sandbox (LogonCommand) cho thẻ C3b (SANDBOX-U2 / QD-U2-SANDBOX).
+﻿# Chạy tự động bên trong Windows Sandbox (LogonCommand) cho thẻ C3b (SANDBOX-U2 / QD-U2-SANDBOX)
+# và C36b (QD-C36: kiểm chứng bản CUDA trên môi trường không có driver NVIDIA bằng -HideNvCuda).
 # Mục tiêu: kiểm chứng bộ cài NSIS của LIVA trên máy Windows sạch thật (không VC++ redist cài sẵn,
 # không mạng khi Networking=Disable; ghi lại cả trạng thái GPU/nvcuda.dll thực tế trong Sandbox).
+
+param(
+    [switch]$HideNvCuda
+)
 
 $ErrorActionPreference = 'Continue'
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -106,6 +111,38 @@ try {
     Log "nvidia-smi: $(if ($nvSmi) { $nvSmi.Source } else { 'ABSENT' })"
 
     $summary['pre_install'] = Get-RuntimeState 'PRE-INSTALL STATE'
+    if ($HideNvCuda) {
+        Log '=== HIDE NVCUDA (SANDBOX-ONLY, QD-C36) ==='
+        if ($env:USERNAME -ne 'WDAGUtilityAccount') {
+            throw "REFUSED: -HideNvCuda chỉ được phép chạy bên trong Windows Sandbox (USERNAME=WDAGUtilityAccount), không bao giờ chạy trên máy chủ thật (hiện tại: $env:USERNAME)"
+        }
+        $nvTargets = @(
+            'C:\Windows\System32\nvcuda.dll',
+            'C:\Windows\System32\nvcuda64.dll'
+        )
+        $hideResults = [ordered]@{}
+        foreach ($nvPath in $nvTargets) {
+            if (Test-Path $nvPath) {
+                $backupPath = "$nvPath.disabled-c36"
+                & takeown /f $nvPath /a 2>&1 | Out-Null
+                & icacls $nvPath /grant 'Administrators:F' 2>&1 | Out-Null
+                try {
+                    Move-Item -Path $nvPath -Destination $backupPath -Force -ErrorAction Stop
+                    $stillThere = Test-Path $nvPath
+                    $hideResults[$nvPath] = if ($stillThere) { 'STILL_PRESENT' } else { 'RENAMED_OK' }
+                    Log "HIDE_NVCUDA $nvPath => $($hideResults[$nvPath])"
+                } catch {
+                    $hideResults[$nvPath] = "ERROR: $($_.Exception.Message)"
+                    Log "HIDE_NVCUDA $nvPath => $($hideResults[$nvPath])"
+                }
+            } else {
+                $hideResults[$nvPath] = 'ALREADY_ABSENT'
+                Log "HIDE_NVCUDA $nvPath => ALREADY_ABSENT"
+            }
+        }
+        $summary['hide_nvcuda'] = $hideResults
+        $summary['after_hide_nvcuda'] = Get-RuntimeState 'POST-HIDE-NVCUDA STATE'
+    }
     Flush-Report
 
     Log '=== LOCATE & RUN INSTALLER (/S) ==='
@@ -183,12 +220,23 @@ try {
         Log '=== LAUNCH APP & WAIT 30 SECONDS ==='
         $stdoutLog = Join-Path $outDir 'app_stdout.txt'
         $stderrLog = Join-Path $outDir 'app_stderr.txt'
-        $appProc = Start-Process -FilePath $appExe.FullName -WorkingDirectory $installDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        # Dùng ProcessStartInfo + Process::Start để giữ SafeProcessHandle từ lúc CreateProcessW:
+        # tránh lỗi Start-Process -PassThru của PowerShell 5.1 làm mất ExitCode (null) khi tiến trình
+        # chết ngay trong trình nạp PE (ví dụ 0xC0000135 / -1073741515 thiếu nvcuda.dll).
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $appExe.FullName
+        $psi.WorkingDirectory = $installDir
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $appProc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $appProc.StandardOutput.ReadToEndAsync()
+        $errTask = $appProc.StandardError.ReadToEndAsync()
         Log "LAUNCHED PID=$($appProc.Id)"
-        Start-Sleep -Seconds 30
+        $exitedEarly = $appProc.WaitForExit(30000)
         $appProc.Refresh()
 
-        $alive = -not $appProc.HasExited
+        $alive = (-not $exitedEarly) -and (-not $appProc.HasExited)
         $exitCode = if ($alive) { $null } else { $appProc.ExitCode }
         $exitHex = if ($null -ne $exitCode) { ('0x{0:X8}' -f ($exitCode -band 0xFFFFFFFFL)) } else { $null }
         $wsMb = if ($alive) { [math]::Round($appProc.WorkingSet64 / 1MB, 1) } else { $null }
@@ -211,9 +259,16 @@ try {
         }
 
         if ($alive) {
-            Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+            try { $appProc.Kill() } catch {}
+            $null = $appProc.WaitForExit(5000)
         }
+        $null = $outTask.Wait(3000)
+        $null = $errTask.Wait(3000)
+        $stdoutText = if ($outTask.IsCompleted) { $outTask.Result } else { '' }
+        $stderrText = if ($errTask.IsCompleted) { $errTask.Result } else { '' }
+        [System.IO.File]::WriteAllText($stdoutLog, $stdoutText, $utf8NoBom)
+        [System.IO.File]::WriteAllText($stderrLog, $stderrText, $utf8NoBom)
+        $appProc.Dispose()
     } else {
         Log 'ERROR: Không tìm thấy file exe đã cài trong LOCALAPPDATA hoặc Program Files.'
         $summary['launch'] = [ordered]@{ error = 'installed_exe_not_found' }

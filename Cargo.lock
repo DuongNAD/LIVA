@@ -3813,6 +3813,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "liva-cup-bridge"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "futures-util",
+ "hex",
+ "hyper 0.14.32",
+ "liva-body-link",
+ "liva-body-sim",
+ "rand 0.8.6",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "liva-desktop"
 version = "1.0.0"
 dependencies = [

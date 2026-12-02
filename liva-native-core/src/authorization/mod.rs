@@ -137,6 +137,8 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "voice:set_language",
     "voice:list_vieneu_voices",
     "voice:set_vieneu_voice",
+    "voice:enroll_vieneu_voice",
+    "voice:delete_vieneu_voice",
     "voice:tts_speak",
     "voice:tts_stop",
     "mcp:list_tools",
@@ -306,5 +308,15 @@ mod tests {
             authorize_command(CommandPrincipal::TauriSetup, "cua:reset_emergency_stop").is_err()
         );
         assert!(authorize_command(CommandPrincipal::Telegram, "cua:reset_emergency_stop").is_err());
+    }
+
+    #[test]
+    fn vieneu_voice_clone_chi_mo_cho_dashboard() {
+        for cmd in ["voice:enroll_vieneu_voice", "voice:delete_vieneu_voice"] {
+            assert!(authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok());
+            assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());
+            assert!(authorize_command(CommandPrincipal::TauriSetup, cmd).is_err());
+            assert!(authorize_command(CommandPrincipal::Telegram, cmd).is_err());
+        }
     }
 }

@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-01
-commit: 84dac6a0
-stale-ok: 1b983dbc
+commit: 65aa7b80
+stale-ok: 21eecb03
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -25,11 +25,12 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 
 | Lối vào | Cách gọi lệnh | Kiểm quyền |
 |---|---|---|
-| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`) | Gọi thẳng `handle_command` (`liva-native-core/src/main.rs:210`), không qua `authorize_command` |
+| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#async_main`) | Gọi `handle_command_as` với `CommandPrincipal::LocalCli` (mọi lệnh trừ nhóm `cup:*`) |
 | Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
+| Máy chủ Body Link v1 (`cup`) | Chỉ mở khi `LIVA_CUP_ENABLE` bật; bind `LIVA_CUP_BIND`, mặc định `127.0.0.1:9443` (`liva-native-core/src/cup/mod.rs#configured_bind_addr`) | TLS 1.3 + mTLS từ `cup_trust.enc`, ghép đôi SPAKE2; điều khiển ghép đôi chỉ cho `TauriDashboard` |
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 
-Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào khác. **[MỘT PHẦN]** cho API OpenAI: tắt mặc định.
+Cổng WebSocket cũ đã bị xoá ở `f041c08`; ngoài bề mặt HTTP OpenAI và máy chủ Body Link (`LIVA_CUP_ENABLE`), không còn listener mạng nào khác. **[MỘT PHẦN]** cho cả hai bề mặt này vì đều tắt mặc định.
 
 ## 2. Trạng thái dùng chung `AppState`
 
@@ -61,7 +62,7 @@ Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 7. **MCP, vision, embedder, thành phần thoại** (`liva-native-core/src/webrtc/session.rs#VoiceRuntimeComponents::from_env`), rồi **CUA**. Đường dẫn voice embedding Kokoro (`LIVA_TTS_VOICE_PATH`) từ U7t (`ba1f183f`) mặc định là `models/af_heart.bin` dưới gốc tài nguyên (`liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/paths.rs#DEFAULT_TTS_VOICE_REL`), không còn trỏ vào `node_modules`; thiếu file thì `build_app_state` ghi cảnh báo và Kokoro không dùng được. Từ U7t2 (`4873af3b`) `data/models-manifest.json` có mục `models/af_heart.bin` (nhóm `tts-kokoro`, không bắt buộc, SHA-256 ghim) nên `scripts/models.mjs` tải được; chưa có lần tải thật hay log khởi động của bản cài nào xác nhận Kokoro có voice embedding. `models/kokoro-v1.0.onnx` vẫn không có trong manifest.
 8. Dựng `AppState`. `ActiveRecallManager::new()` tạo trie rỗng; trie chỉ được nạp lười từ SQLite khi có lượt chat và tính năng đang bật (`liva-native-core/src/active_recall.rs#ActiveRecallManager::refresh_from_db`).
 
-Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); từ N16 (`16719925`) warm-up nạp KV persona từ file `data/kv_cache/` nếu có và lưu lại nếu chưa (tắt bằng `LIVA_KV_CACHE_FILE=0`, xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 8); từ N28 (`158545ea`) một tác vụ chạy một lần đọc Sirius/Vega vào sổ báo cáo (`liva-native-core/src/learning_hub.rs#run_on_boot`, tắt khi không đặt `SIRIUS_HUB`/`VEGA_HUB`); sau lần tự nạp đó, nếu provider là local mà engine vẫn trống thì ghi một báo cáo `important` vào sổ Lyra (`liva-native-core/src/boot.rs#report_if_router_model_missing`, `kind = model_load_failed`, tiêu đề không chứa đường dẫn, đường dẫn nằm trong `body` mã hoá); từ U29 (`604bf4e2`) vòng lặp chủ động (`liva-native-core/src/proactive.rs#spawn`, bước 3c, **tắt mặc định**: chỉ chạy khi `LIVA_PROACTIVE=1`; mỗi `LIVA_PROACTIVE_TICK_SECS` giây, tối thiểu 10, mặc định 600, tick đầu đến sau một khoảng; ngân sách `LIVA_PROACTIVE_MAX_PER_HOUR` = 6 và `LIVA_PROACTIVE_MAX_PER_DAY` = 48 tick chạy thật; governor báo tải vượt ngưỡng thì bỏ tick mà không tốn ngân sách; **[MỘT PHẦN]**, một tình huống duy nhất: có báo cáo `urgent` chưa đọc thì ghi một báo cáo `important` `proactive_reminder`, một lần cho mỗi sự kiện; chưa có log của một lần chạy thật); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
+Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét retention chỉ khi có policy opt-in; tự nạp model router khi `ai.provider` là `local` (`liva-native-core/src/lib.rs#load_configured_router_model`) rồi làm nóng — prefill persona vào KV cache, tắt bằng `LIVA_LLM_WARMUP=0` (`liva-native-core/src/lib.rs#warm_up_router_prefix`); từ N16 (`16719925`) warm-up nạp KV persona từ file `data/kv_cache/` nếu có và lưu lại nếu chưa (tắt bằng `LIVA_KV_CACHE_FILE=0`, xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 8); từ N28 (`158545ea`) một tác vụ chạy một lần đọc Sirius/Vega vào sổ báo cáo (`liva-native-core/src/learning_hub.rs#run_on_boot`, tắt khi không đặt `SIRIUS_HUB`/`VEGA_HUB`); sau lần tự nạp đó, nếu provider là local mà engine vẫn trống thì ghi một báo cáo `important` vào sổ Lyra (`liva-native-core/src/boot.rs#report_if_router_model_missing`, `kind = model_load_failed`, tiêu đề không chứa đường dẫn, đường dẫn nằm trong `body` mã hoá); từ U29 (`604bf4e2`) vòng lặp chủ động (`liva-native-core/src/proactive.rs#spawn`, bước 3c, **tắt mặc định**: chỉ chạy khi `LIVA_PROACTIVE=1`; mỗi `LIVA_PROACTIVE_TICK_SECS` giây, tối thiểu 10, mặc định 600, tick đầu đến sau một khoảng; ngân sách `LIVA_PROACTIVE_MAX_PER_HOUR` = 6 và `LIVA_PROACTIVE_MAX_PER_DAY` = 48 tick chạy thật; governor báo tải vượt ngưỡng thì bỏ tick mà không tốn ngân sách; **[MỘT PHẦN]**, một tình huống duy nhất: có báo cáo `urgent` chưa đọc thì ghi một báo cáo `important` `proactive_reminder`, một lần cho mỗi sự kiện; chưa có log của một lần chạy thật); hạ lớp GPU khi có game (`LIVA_GAME_N_GPU_LAYERS`); API OpenAI nếu bật; dỡ model thoại khi rảnh (`LIVA_MODEL_IDLE_TIMEOUT_SECS`, mặc định 300 s); bot Telegram khi có token; bước `5c` mở máy chủ Body Link v1 khi `LIVA_CUP_ENABLE` bật (`liva-native-core/src/cup/mod.rs#serve_global_until_cancelled`, lưu tin cậy AES-256-GCM tại `<data_dir>/cup_trust.enc` qua `liva-native-core/src/cup/store.rs#CupTrustStore::load_or_init`, mặc định `127.0.0.1:9443` trước khi có quy tắc tường lửa bộ cài Q8); checkpoint WAL định kỳ (`LIVA_WAL_CHECKPOINT_INTERVAL_SECS`, mặc định 900 s). Lợi ích của làm nóng: chú thích ở `liva-native-core/src/llm/engine.rs#LlamaRouterManager::warm_up_prefix` ghi lượt nguội 101–149 s, lượt ấm 2–5 s (đo 10/10/2026, CPU, build debug).
 
 ## 4. Định tuyến lệnh
 
@@ -73,6 +74,7 @@ Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét r
 | Thoại | tiền tố `voice:` | `liva-native-core/src/commands/voice.rs#handle` | `stt_start`, `stt_chunk`, `stt_flush`, `stt_stop`, `set_language`, `list_vieneu_voices`, `set_vieneu_voice`, `tts_speak`, `tts_stop` |
 | Đồng ý | tiền tố `consent:` | `commands::consent` | — |
 | Chẩn đoán (R6-5, `64caa8c0`) | tiền tố `diagnostics:` | `liva-native-core/src/commands/diagnostics.rs#handle` | `log_info`: chỉ trả đường dẫn thư mục log, tên và dung lượng file; không đọc nội dung, không gửi đi đâu (mục 9) |
+| Body Link v1 (M19 B6a, `65aa7b80`) | tiền tố `cup:` | `liva-native-core/src/commands/cup.rs#handle` | `cup:pair_start`, `cup:pair_cancel`, `cup:status`, `cup:unpair`; chỉ cửa sổ dashboard (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) |
 | CUA | tiền tố `cua:` | `liva-native-core/src/commands/cua.rs#handle` | `list_windows`, `execute_action`, `emergency_stop`, `inspect_ui_tree`, `list_devices`… |
 | Cấu hình, task, setup, tích hợp, nhắn tin, skill, MCP | danh sách `owns()` của từng module | `commands::{config, task, setup, integrations, messaging, skill_store, mcp}` | tên phẳng như `ping`, `get_config` |
 | LLM | `owns()` | `commands::llm` | `chat:completion`, `task_plan_chat`, `llm:swap_model`, `llm:cancel` |
@@ -106,7 +108,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 
 ## 7. Bảo vệ và cách ly
 
-- **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Đường stdin không đi qua bước này (mục 1).
+- **Kiểm quyền lệnh** — **[OK]** cho cả vỏ Tauri và đường stdin: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`; `LocalCli` bị chặn riêng nhóm `cup:*` (mục 1).
 - **Trung hoà dấu phân cách prompt** — **[OK]**: `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` đổi ký tự `<` mở đầu của 14 chuỗi cấm (`liva-native-core/src/llm/prompt/persona.rs#FORBIDDEN_SEQUENCES`: dấu lượt ChatML, Gemma và các thẻ đóng dữ liệu) thành `&lt;`, giữ nguyên chữ để vẫn đọc được. Được gọi khi ráp tin nhắn không tin cậy vào prompt trong `liva-native-core/src/llm/prompt/mod.rs`.
 - **Tìm file qua SmartDrive-OS (N29)** — **[MỘT PHẦN]**: `liva-native-core/src/smart_drive.rs#find_file_tool` đưa vào catalog công cụ `find_file`, chỉ gọi `ssd_search` của SmartDrive-OS qua MCP client sẵn có; chỉ có mặt khi cấu hình MCP có server SmartDrive (xem [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Chỉ đọc và tự chạy; `ssd_clean` và `ssd_auto_organize` không được nối. Chưa chạy với SmartDrive-OS thật.
 - **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
@@ -116,7 +118,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 ## 8. Hạn chế đã biết
 
 - Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, gọi `liva-native-core/src/llm/engine.rs#request_cancel`; từ N11 (`92850962`) lệnh này huỷ theo vé của từng lượt (mọi lượt đã cấp vé tới lúc đó, kể cả lượt đang chờ khoá), không còn là cờ toàn cục bị xoá khi vào lượt mới.
-- Binary stdin bỏ qua `authorize_command`: mọi lệnh nhận qua stdin được thực thi với toàn quyền.
+- Binary stdin dùng `CommandPrincipal::LocalCli`, giữ toàn quyền cục bộ trừ nhóm `cup:*` (bị chặn để bảo vệ mã ghép đôi và cặp khoá tin cậy).
 - Sidecar Job Object và `SessionActor` là code mồ côi (mục 7).
 - Mốc `T_gate ≤ 225 ms` chưa có số đo. Commit `2772cf35` thêm bộ đo bốn mốc mỗi lượt thoại (`liva-native-core/src/webrtc/pipeline.rs#TurnMilestone::fire`), nhưng chưa có kết quả đo được ghi lại.
 

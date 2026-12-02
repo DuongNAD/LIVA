@@ -1,7 +1,7 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
 updated: 2026-12-01
-commit: 21b1f00a
+commit: 65aa7b80
 stale-ok: b7118ed0
 status: living
 covers:
@@ -53,10 +53,11 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
 | Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
-| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`) và, từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`)… |
+| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`), từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`), và từ M19 B6a (`65aa7b80`), nhóm điều khiển ghép đôi Body Link `cup:pair_start`, `cup:pair_cancel`, `cup:status`, `cup:unpair` (chỉ cửa sổ dashboard; test `liva-native-core/src/authorization/mod.rs#cup_chi_mo_cho_dashboard_tu_choi_widget_setup_telegram_va_local_cli`)… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
 | Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
-| CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |
+| CLI cục bộ | `LocalCli` | Mọi lệnh **trừ** nhóm `cup:*` (`liva-native-core/src/authorization/mod.rs#authorize_command`) |
+| Test | `Test` | Mọi lệnh |
 
 Lệnh ngoài danh sách bị từ chối bằng một chuỗi lỗi dạng `principal TauriWidget is not authorized for command '…'`; không có mã lỗi riêng. Thứ bậc `privilege_level` trong `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` tồn tại nhưng `authorize_command` dùng danh sách cho phép, không dùng thứ bậc.
 
@@ -112,7 +113,7 @@ Từ N23b (`4b3a10ed`) lõi có điểm vào cho khung xác nhận đã phát t�
 
 ## 6. Ngoài Tauri: stdin/stdout và HTTP
 
-**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi thẳng `handle_command`, không qua `authorize_command`, nên tiến trình nào điều khiển được stdin có toàn quyền. Ví dụ:
+**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi `handle_command_as(CommandPrincipal::LocalCli, ...)` (`liva-native-core/src/main.rs#async_main`), giữ nguyên quyền cục bộ cho mọi lệnh trừ nhóm `cup:*` (bị từ chối để tránh lộ mã ghép đôi/quản trị Body Link qua pipe stdin). Ví dụ:
 
 ```text
 {"id":"1","command":"ping","payload":{}}
@@ -132,7 +133,7 @@ Từ N23b (`4b3a10ed`) lõi có điểm vào cho khung xác nhận đã phát t�
 - **`voice_interrupt` bỏ qua `epoch_id`.** UI gửi `{ epoch_id }` nhưng hàm Rust không có tham số nào; mọi lời gọi ngắt lượt hiện tại bất kể epoch.
 - **Lệnh `vault_*` không kiểm nhãn cửa sổ trong code Rust.** Lớp chặn duy nhất là capability `dashboard.json`; sửa nhầm file capability là mở kho bí mật cho cửa sổ khác. Các lệnh `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_*` cũng chỉ dựa vào capability.
 - **Widget được phép chạy CUA.** `cua:execute_action` và `cua:set_mode` nằm trong danh sách của widget, nên giao diện nổi có thể đổi chế độ quyền CUA.
-- Binary độc lập không kiểm quyền (mục 6); API HTTP không xác thực.
+- `LocalCli` (binary độc lập qua stdin) có quyền rộng với các lệnh cục bộ (chỉ chặn `cup:*`), nên tiến trình nào điều khiển được stdin vẫn cần được tin cậy; API HTTP OpenAI kiểm Bearer token (`LIVA_OPENAI_TOKEN`, tối thiểu 32 ký tự).
 
 ## Liên quan
 

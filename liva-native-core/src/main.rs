@@ -1,6 +1,7 @@
 use liva_native_core::{
+    CommandPrincipal,
     boot::{self, ServiceOptions},
-    handle_command,
+    handle_command_as,
 };
 
 use serde::{Deserialize, Serialize};
@@ -207,7 +208,8 @@ async fn async_main() {
                 let req_id_clone = req_id.clone();
                 // Process request asynchronously
                 tokio::spawn(async move {
-                    let result = handle_command(
+                    let result = handle_command_as(
+                        CommandPrincipal::LocalCli,
                         state_clone,
                         &req.command,
                         req.payload,

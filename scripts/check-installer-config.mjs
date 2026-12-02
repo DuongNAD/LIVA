@@ -100,14 +100,21 @@ export function kiemTra(root = ROOT) {
   // ── 6. Resource: có mặt, và KHÔNG có thứ không được có ───────────────────
   const res = b.resources ?? {}
   const nguon = Object.keys(res)
+  const thuMucDanDung = new Set(['cuda-redist', 'vc-runtime'])
   for (const src of nguon) {
     const p = path.resolve(G(THU_MUC_CONF), src)
-    if (!fs.existsSync(p) && src !== 'cuda-redist') {
+    if (!fs.existsSync(p) && !thuMucDanDung.has(src)) {
       loi.push(
         `bundle.resources trỏ vào nguồn không tồn tại: ${src} → ${p}` +
           (src.includes('node_modules') ? ' (chạy `npm ci` trước khi build)' : ''),
       )
     }
+  }
+  if (res['vc-runtime'] !== './') {
+    loi.push(
+      'bundle.resources phải ánh xạ "vc-runtime": "./" (QD-VCRT, phương án A) để 4 DLL VC++ ' +
+        'retail đáp xuống cạnh liva-desktop.exe trên máy Windows sạch',
+    )
   }
   const dich = Object.values(res)
   if (!dich.some((d) => d.endsWith('models-manifest.json'))) {

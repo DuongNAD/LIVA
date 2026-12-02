@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
-updated: 2026-11-30
-commit: cf9c5299
+updated: 2026-12-01
+commit: 84dac6a0
 status: living
 covers:
   - liva-native-core/src/logging.rs
@@ -23,9 +23,9 @@ Tài liệu này dành cho người dựng môi trường phát triển LIVA: c�
 
 | Công cụ | Yêu cầu | Nguồn trong repo |
 |---|---|---|
-| Rust | Kênh `stable`, tối thiểu 1.88. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ví dụ `liva-native-core/src/paths.rs#data_dir`), cú pháp này ổn định từ Rust 1.88. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:27-30` |
-| Node.js | Từ 20 trở lên theo trường `engines.node` của `package.json` gốc; CI dùng 22 | `.github/workflows/test.yml:21-24` |
-| LLVM/Clang | Cần `libclang` để sinh binding khi biên dịch llama.cpp; đặt `LIBCLANG_PATH` trỏ vào thư mục `bin` của LLVM. CI cài bằng `choco install llvm` | `.github/workflows/test.yml:160`, `.github/workflows/test.yml:180-181` |
+| Rust | Kênh `stable`, tối thiểu 1.88. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ví dụ `liva-native-core/src/paths.rs#data_dir`), cú pháp này ổn định từ Rust 1.88. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:31-34` |
+| Node.js | Từ 20 trở lên theo trường `engines.node` của `package.json` gốc; CI dùng 22 | `.github/workflows/test.yml:25-29` |
+| LLVM/Clang | Cần `libclang` để sinh binding khi biên dịch llama.cpp; đặt `LIBCLANG_PATH` trỏ vào thư mục `bin` của LLVM. CI cài bằng `choco install llvm` | `.github/workflows/test.yml:169`, `.github/workflows/test.yml:189-190` |
 | CMake | Llama.cpp được biên dịch từ mã C++ qua crate `cmake` | (khai báo trong `Cargo.lock`, gói `cmake`) |
 | Bộ biên dịch C++ | Trên Windows: MSVC (Visual Studio Build Tools, workload "Desktop development with C++") cho target `x86_64-pc-windows-msvc` | — |
 | `espeak-ng` | Trên `PATH` hoặc trỏ bằng `LIVA_ESPEAK_PATH`; TTS Piper/VieNeu dùng nó để chuyển chữ thành âm vị | `liva-native-core/src/tts/espeak.rs#resolve_espeak` |
@@ -54,7 +54,7 @@ npm run build:ui
 
 `npm run setup` (script `setup` trong `package.json` gốc) gộp bước 1 và 4.
 
-**Bước 2 tải nhiều hơn VAD/GTCRN/embedding.** `setup:models` gọi `scripts/models.mjs#fetchModels` với profile `minimal` (`scripts/models.mjs#locTheoProfile`). Danh sách file nằm ở `data/models-manifest.json`, mục có `"profile": "minimal"` (`data/models-manifest.json:157`): LLM chat gemma-4-E4B (GGUF), STT Nemotron, TTS Piper tiếng Việt, embedding cho bộ nhớ dài hạn, Silero VAD và GTCRN. Cộng trường `bytes` của các mục đó được khoảng 5,2 GiB (đếm từ manifest ngày 28/11/2026, không phải đo thời gian tải). Tuỳ chọn hay dùng:
+**Bước 2 tải nhiều hơn VAD/GTCRN/embedding.** `setup:models` gọi `scripts/models.mjs#fetchModels` với profile `minimal` (`scripts/models.mjs#locTheoProfile`). Danh sách file nằm ở `data/models-manifest.json`, mục có `"profile": "minimal"` (`data/models-manifest.json:166`): LLM chat gemma-4-E4B (GGUF), STT Nemotron, TTS Piper tiếng Việt, embedding cho bộ nhớ dài hạn, Silero VAD và GTCRN. Cộng trường `bytes` của các mục đó được khoảng 5,2 GiB (đếm từ manifest ngày 28/11/2026, không phải đo thời gian tải). Tuỳ chọn hay dùng:
 
 | Lệnh | Tác dụng |
 |---|---|
@@ -104,7 +104,7 @@ Phải ghi `--bin` vì gói `liva-native-core` có bốn binary (`liva-native-co
 Quy tắc dự án trong `AGENTS.md` (mục "RAM Guardrails"):
 
 1. Chạy `cargo check` / `cargo build` / `cargo test` tuần tự, không chạy song song nhiều lệnh ở nhiều terminal.
-2. Luôn thêm `-j 2`, và `-- --test-threads 2` khi chạy test. CI cũng dùng đúng các cờ này (`.github/workflows/test.yml:145`, `.github/workflows/test.yml:201`).
+2. Luôn thêm `-j 2`, và `-- --test-threads 2` khi chạy test. CI cũng dùng đúng các cờ này (`.github/workflows/test.yml:154`, `.github/workflows/test.yml:218`).
 
 ```powershell
 cargo check --workspace -j 2

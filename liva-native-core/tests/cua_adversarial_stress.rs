@@ -500,12 +500,12 @@ async fn test_emergency_stop_sla_under_15ms() {
             elapsed.as_millis()
         );
 
-        // Reset for next iteration
+        // Reset for next iteration (Dashboard-only)
         let reset_res = handle_command_as(
-            CommandPrincipal::TauriWidget,
+            CommandPrincipal::TauriDashboard,
             state.clone(),
-            "cua:emergency_stop",
-            json!({ "reset": true }),
+            "cua:reset_emergency_stop",
+            json!({}),
             None,
             None,
         )
@@ -620,12 +620,37 @@ async fn test_emergency_stop_halts_all_subsequent_cua_operations() {
     let pro_err: Value = serde_json::from_str(&pro_res.unwrap_err()).unwrap();
     assert_eq!(pro_err["error"]["code"], "emergency_halt");
 
-    // 6. Reset emergency stop
+    // 6. Widget reset attempts must fail; Dashboard resets emergency stop
+    assert!(
+        handle_command_as(
+            CommandPrincipal::TauriWidget,
+            state.clone(),
+            "cua:emergency_stop",
+            json!({ "reset": true }),
+            None,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        handle_command_as(
+            CommandPrincipal::TauriWidget,
+            state.clone(),
+            "cua:reset_emergency_stop",
+            json!({}),
+            None,
+            None,
+        )
+        .await
+        .is_err()
+    );
+
     let reset_res = handle_command_as(
-        CommandPrincipal::TauriWidget,
+        CommandPrincipal::TauriDashboard,
         state.clone(),
-        "cua:emergency_stop",
-        json!({ "reset": true }),
+        "cua:reset_emergency_stop",
+        json!({}),
         None,
         None,
     )

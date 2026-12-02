@@ -36,6 +36,24 @@ pub struct ExpertSwapGovernor {
     pub auto_swap_enabled: bool,
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+/// Mặc định TẮT: chưa có ba số đo nghiệm thu của hàng U14 (tỷ lệ lượt vào expert,
+/// độ trễ thêm của lượt có swap, ca router sai mà expert đúng), nên việc nạp expert
+/// trong thời gian của lượt (đang giữ khoá engine) chỉ chạy khi người dùng chủ động bật.
+/// Bật bằng `LIVA_ENABLE_EXPERT_AUTOSWAP=1|true`; `LIVA_DISABLE_EXPERT_AUTOSWAP=1|true`
+/// luôn thắng nếu cả hai cùng đặt.
+fn auto_swap_from_env() -> bool {
+    env_flag("LIVA_ENABLE_EXPERT_AUTOSWAP") && !env_flag("LIVA_DISABLE_EXPERT_AUTOSWAP")
+}
+
 impl Default for ExpertSwapGovernor {
     fn default() -> Self {
         let cooldown_secs = std::env::var("LIVA_EXPERT_COOLDOWN_SECS")
@@ -43,9 +61,7 @@ impl Default for ExpertSwapGovernor {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(120);
 
-        let auto_swap_enabled = std::env::var("LIVA_DISABLE_EXPERT_AUTOSWAP")
-            .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
-            .unwrap_or(true);
+        let auto_swap_enabled = auto_swap_from_env();
 
         Self {
             current_role: ModelRole::Router,

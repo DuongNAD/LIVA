@@ -1,6 +1,12 @@
 <div align="center">
 
-  # Lyra
+  <h1>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/lyra-logo-dark.svg">
+      <img src="docs/assets/brand/lyra-logo-light.svg" width="300" alt="Lyra">
+    </picture>
+  </h1>
+
   *A local-first desktop assistant for Windows*
 
   [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
@@ -125,7 +131,7 @@ The program reaches the network in these cases:
 ## Prerequisites
 
 - **Operating system:** Windows 10/11 x64. The installer and `scripts/start_all.ps1` are Windows-only.
-- **Rust:** 1.85 or newer (edition 2024), target `x86_64-pc-windows-msvc`.
+- **Rust:** 1.91 or newer (edition 2024), target `x86_64-pc-windows-msvc`.
 - **Node.js:** 20 or newer (`engines` in `package.json`), with npm workspaces.
 - **C++ build tools:** Visual Studio 2022 C++ x64 build tools and CMake. llama.cpp is compiled from source; the first build takes a long time.
 - **LLVM/Clang:** needed for `libclang`. Set `LIBCLANG_PATH` to the LLVM `bin` directory (CI uses `C:\Program Files\LLVM\bin`).

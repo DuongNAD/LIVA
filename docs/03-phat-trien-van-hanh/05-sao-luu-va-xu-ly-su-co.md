@@ -1,7 +1,7 @@
 ---
 title: "Sao lưu dữ liệu và xử lý sự cố"
-updated: 2026-11-30
-commit: ada0cf7b
+updated: 2026-12-02
+commit: 2c441c3b
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs
@@ -86,7 +86,7 @@ Ngưỡng RAM/VRAM "an toàn" chưa được đo; không có hằng số nào tr
 - **`LIVA_LLM_N_GPU_LAYERS`**: không đặt thì lõi tự chọn theo VRAM trống và kích thước model + projector (`liva-native-core/src/boot.rs#gpu_layers_mac_dinh`); không đọc được VRAM thì chạy CPU. Đặt tay một số lớn hơn mức VRAM cho phép sẽ gây thiếu VRAM — xoá biến này để quay về tự chọn, hoặc đặt `0` để chạy CPU.
 - **`LIVA_LLM_N_CTX`**: mặc định 4096 (`liva-native-core/src/boot.rs#build_app_state`). Tăng lên thì KV cache lớn theo; giảm hoặc bỏ biến nếu thiếu bộ nhớ.
 - **`LIVA_PROACTIVE`** (U29, **[MỘT PHẦN]**): vòng lặp chủ động tắt mặc định. Khi đặt `1`, sổ báo cáo có thể xuất hiện báo cáo `important` "Lyra nhắc: …" (`kind = proactive_reminder`) mỗi khi có báo cáo `urgent` chưa đọc, một lần cho mỗi sự kiện (`liva-native-core/src/proactive.rs#spawn`). Muốn dừng: bỏ biến rồi khởi động lại lõi; muốn thưa hơn: giảm `LIVA_PROACTIVE_MAX_PER_HOUR` hoặc `LIVA_PROACTIVE_MAX_PER_DAY` (`0` là không tick nào). Máy đang bận (toàn màn hình, GPU ngoài LIVA vượt `LIVA_BUSY_GPU_PERCENT`, hoặc `LIVA_GAME_MODE=on`) thì tick bị bỏ, log có dòng `skipped_load`.
-- **[THIẾU]** Tự xả model thị giác. `VisualGovernor` có thời gian nghỉ 15 giây gán cứng (`liva-native-core/src/governor.rs#VisualGovernor::default`), nhưng `VisualGovernor::should_unload_vlm` chỉ được đọc để báo trạng thái trong lệnh `governor_status` (`liva-native-core/src/commands/vision.rs:23`). Không có code nào dỡ projector khỏi VRAM theo tín hiệu đó, và thời gian nghỉ không chỉnh được qua biến môi trường.
+- **[THIẾU]** Tự xả model thị giác. `VisualGovernor` có thời gian nghỉ 15 giây gán cứng (`liva-native-core/src/governor.rs#VisualGovernor::default`), nhưng `VisualGovernor::should_unload_vlm` chỉ được đọc để báo trạng thái trong lệnh `governor_status` (`liva-native-core/src/commands/vision.rs#handle`). Không có code nào dỡ projector khỏi VRAM theo tín hiệu đó, và thời gian nghỉ không chỉnh được qua biến môi trường.
 
 Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào trên máy hiện tại.
 
@@ -104,8 +104,8 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 
 ### 4.5. Không kích hoạt bằng giọng nói, hoặc micro không phản hồi
 
-- **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid`. Cụm từ mặc định là "hey liva" (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`), đổi bằng `LIVA_WAKE_PHRASES`.
-- **Micro được thu trong WebView**, qua `navigator.mediaDevices.getUserMedia` (`liva-ui/src/composables/useVoicePipeline.ts:671`), không phải trong lõi Rust. Lỗi quyền được phân loại và hiện trên giao diện (`liva-ui/src/composables/useVoicePipeline.ts#classifyMicError`). Trên Windows, mở Settings → Privacy & security → Microphone và kiểm cả quyền cho ứng dụng desktop.
+- **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid`. Cụm từ mặc định là `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`, so khớp theo ranh giới từ), đổi bằng `LIVA_WAKE_PHRASES`.
+- **Micro được thu trong WebView**, qua `navigator.mediaDevices.getUserMedia` (`liva-ui/src/composables/useVoicePipeline.ts#useVoicePipeline`), không phải trong lõi Rust. Lỗi quyền được phân loại và hiện trên giao diện (`liva-ui/src/composables/useVoicePipeline.ts#classifyMicError`). Trên Windows, mở Settings → Privacy & security → Microphone và kiểm cả quyền cho ứng dụng desktop.
 - **`liva-tools probe stt` không dùng micro.** Nó chạy model Parakeet trên tệp WAV truyền qua `--clip`, hoặc trên 1 giây im lặng nếu không có `--clip`. Thiếu model Parakeet thì nó chỉ in kết quả giả lập rồi thoát thành công (`crates/liva-tools/src/main.rs#run_probe`). Chỉ dùng nó để kiểm model STT với một tệp ghi âm sẵn.
 
 ### 4.6. Lõi chết giữa một lượt thoại
@@ -132,6 +132,8 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 ## 6. Kế hoạch chạy thử trên máy Windows sạch (U2, R6-2)
 
 **Trạng thái: KẾ HOẠCH, CHƯA CHẠY.** Mọi ô "Kết quả" bên dưới để trống cho đến khi có người chạy trên máy thật; tài liệu này không chứa kết quả nào và không suy kết quả từ code. Hàng U2 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md) vẫn mở cho tới khi các ô được điền từ lần chạy thật. Nguồn các mục phải kiểm: R6-2 trong [nghiên cứu phát hành Beta](../04-ke-hoach/09-nghien-cuu-phat-hanh-beta-windows.md).
+
+> **Tham chiếu tiến độ (phần 1):** Phần kiểm máy sạch thật (không có VC++ Runtime và không có driver GPU) được thực hiện qua Windows Sandbox trên máy bàn thử nghiệm (C3b), còn buổi cài thử do người dùng tự bấm chạy trên Dell (D2, chờ đủ bộ cài CPU + CUDA / `OWNER-GATE`). Các ô "Kết quả" ở §6.1 và §6.2 giữ trống cho tới khi hoàn tất D2 và C3b ở phần 2; bảng §6.5 bên dưới ghi nhận các số đo thực tế đã có trên hai cấu hình phần cứng từ binary lõi độc lập.
 
 **Vì sao đặt ở tài liệu này** (không đặt ở `03-huong-dan-phat-trien-va-debug.md`): checklist là việc của người vận hành/người thử trên máy không có công cụ dev, và kết quả của nó là đầu vào cho mục xử lý sự cố (thiếu runtime, bị chặn, không nạp được model). Tài liệu `03-` dành cho người có mã nguồn; chỉ trỏ sang đó cho phần log (§6.1 của nó).
 
@@ -177,6 +179,18 @@ Ghi mỗi bước cho từng máy; bước nào có hộp thoại thì chụp �
 ### 6.4. Tiêu chí đóng U2
 
 U2 chỉ đóng khi các ô Kết quả của bước 0 đến 12 được điền từ lần chạy thật, trên đủ các loại máy mà U2 (b) và R6-2 đòi: Windows 10, Windows 11, một máy chưa có VC++ Redistributable, một máy Windows 11 bật Smart App Control và một máy không có GPU NVIDIA (một máy có thể thuộc nhiều loại), kèm ảnh chụp SmartScreen/UAC/WebView2. Bước 11 (`e2e-gateway-ci --release`, `llm-turn-bench`) bắt buộc theo ghi chú U2 và phải chạy trên máy Windows thật: ít nhất một máy trong bộ phải có Node và mã nguồn để có kết quả x/y và số đo `llm turn`. Máy khác trong bộ không có Node thì ghi "không chạy" cùng lý do ở dòng của máy đó; nếu không máy nào chạy được bước 11 thì U2 chưa đóng. Ô bị giới hạn bởi bản cài (bước 6 và 10: không có preflight, không có log) ghi "chưa có đường lấy" thì tính là đã điền. Tài liệu này không hạ tiêu chí: muốn nới (ví dụ ghi "chưa thử" cho Smart App Control hoặc máy không GPU) thì cần chủ dự án duyệt. Người điền ghi ngày chạy, commit và tên bộ cài.
+
+### 6.5. Cấu hình đã thử (đo trực tiếp từ binary lõi)
+
+Các lượt đo dưới đây chạy trực tiếp bằng binary release độc lập (`liva-native-core` và `ttft_bench`), không cài qua NSIS nên chưa đóng hàng U2 ở §6.4. Toàn bộ số liệu đều trích từ kết quả đo thật, kèm ngày đo và commit nguồn.
+
+| Cấu hình thử nghiệm | Ngày & commit | Hệ điều hành & phần cứng | Model & chế độ chạy | Số đo thực tế | Ghi chú / tình trạng phần cứng |
+|---|---|---|---|---|---|
+| Laptop phổ thông Windows (CPU AVX2, không CUDA) — `DESKTOP-IT8UKCD` (Dell Vostro 15 3530, D3) | `2026-12-01` · `e599a22e` (artifact `liva-gateway-release`, `release.yml` run `46639136875`, bản CPU) | Windows 11 Home Single Language (build `26300`); Intel Core i7-1355U (10 nhân / 12 luồng); `15,69 GB` RAM; Intel Iris Xe + NVIDIA GeForce MX550 (`2048 MiB`, `n_gpu_layers=0`) | GGUF `gemma-4-E4B-it-qat-UD-Q4_K_XL` + bộ ONNX tối thiểu (không có `mmproj`) | `e2e-gateway-ci`: `13/13` đạt (boot stdin `4100 ms`; warm-up lạnh 545 token persona `23 631 ms`). `llm-turn-bench` 6 lượt (3 lần rảnh, `6` luồng mặc định): trung vị tổng `wall_ms = 82 260 ms` (`prefill_ms = 66 186 ms`), prefill gộp `16,42 tok/s`, sinh gộp `7,48 tok/s` (lượt 1: prefill `998 ms`, wall `1414 ms`; lượt ấm A2–A6: prefill `5,1–12,9 s`, wall `6,0–14,0 s`). Máy bận ~26–30% CPU: mặc định `6` luồng `93 451 ms` (`+13,6%`) nhanh hơn `LIVA_LLM_THREADS=4` (`123 998 ms`, `+50,7%`). RAM lõi đỉnh: WorkingSet `6140,8 MB` (`PrivateBytes 4272,7 MB`). | **RAM lỗi phần cứng (`QD-DELL-RAM`)**: Windows Memory Diagnostic ghi nhận lỗi phần cứng bộ nhớ (`Event ID 1202` và `1102`, `2026-12-01 22:57 ICT`), khớp hiện tượng `Get-FileHash` sai 5/30 lần trước khi khởi động lại. Giữ số D3 để tham khảo ngưỡng laptop phổ thông, không lấy làm đường cơ sở chuẩn cho tới khi sửa/thay RAM. |
+| Máy bàn Windows có GPU rời (CUDA 12.8) — `DESKTOP-3EPV830` (C4) | `2026-12-01` · `86907b15` (build `release --features cuda`) | Windows 11 Pro (build `26300`); Intel Core i5-14600KF (20 luồng); `47,8 GiB` RAM; NVIDIA GeForce RTX 5060 Ti `16 GB` (`16311 MiB` VRAM, driver `621.40`, CUDA `12.8`) | GGUF `gemma-4-E4B-it-qat-UD-Q4_K_XL` + `mmproj-F16` (bài vision) + `multilingual-e5-small` | `e2e-gateway-ci --release`: `13/13` đạt (boot stdin `1855 ms`). `llm-turn-bench` 6 lượt (3 lần rảnh, nền CPU `5,91%`, GPU `4%`): lượt 1 trung vị `prefill_ms = 103 ms`, `wall_ms = 167 ms`; lượt ấm A2–A6 `prefill_ms = 19–36 ms`, `wall_ms = 126–330 ms`; đổi ngữ cảnh B7–B8 `prefill_ms = 18–30 ms`, `wall_ms = 152–342 ms`. `ttft_bench` (`n=50`): mặc định `n_gpu_layers=0` (CPU) cho `TTFT p50 = 279,2 ms`, `p95 = 299,0 ms`, `12,3 tok/s`, peak RSS `3155,7 MiB`; `LIVA_LLM_N_GPU_LAYERS=99` (43/43 lớp trên `CUDA0`) cho `TTFT p50 = 26,4 ms`, `p95 = 27,9 ms`, `98,7 tok/s`, peak RSS `3028,3 MiB`. `e2e-vision-ipc --release` (3 lượt ảnh, 43 lớp `CUDA0`): `5/5` đạt, `p50 = 755 ms` (`3689 / 687 / 755 ms`). | Tải nền trước mỗi bài đo dưới `8%` CPU và dưới `10%` GPU. |
+
+- **Sàn RAM khuyến nghị (`16 GB` trên laptop CPU với `gemma-4-E4B Q4_K_XL`):** bản thân tiến trình lõi `liva-native-core` đạt đỉnh `~6,14 GB` WorkingSet (`~4,27 GB` PrivateBytes) khi nạp đủ GGUF + bộ ONNX tối thiểu; máy `8 GB` RAM sẽ thiếu khoảng trống bộ nhớ khi chạy song song Windows và ứng dụng khác (suy luận từ số đo trên, chưa thử trên máy `8 GB`).
+- **Đánh đổi CPU vs CUDA:** trên laptop CPU AVX2 (i7-1355U), tốc độ sinh chữ đạt trung vị `7,48 tok/s` nhưng prefill cho prompt `150–200` token mất `8–13 s` trước khi ra token đầu; khi offload đủ 43/43 lớp lên GPU CUDA rời (`RTX 5060 Ti`, `LIVA_LLM_N_GPU_LAYERS=99`), TTFT giảm xuống `p50 = 26,4 ms` và thông lượng đạt `98,7 tok/s`.
 
 ## Liên quan
 

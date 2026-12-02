@@ -1,0 +1,721 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { AvatarWorkerInbound, AvatarWorkerOutbound } from '../avatarWorker';
+
+interface MockExpressionManager {
+  values: Record<string, number>;
+  setValue: ReturnType<typeof vi.fn>;
+  getValue: ReturnType<typeof vi.fn>;
+}
+
+interface MockBoneNode {
+  rotation: { x: number; y: number; z: number };
+}
+
+interface MockVrmInstance {
+  scene: {
+    name: string;
+    traverse: (cb: (obj: unknown) => void) => void;
+    parent: { remove: (obj: unknown) => void } | null;
+    updateMatrixWorld: () => void;
+  };
+  humanoid: {
+    getNormalizedBoneNode: (name: string) => MockBoneNode | null;
+  };
+  expressionManager: MockExpressionManager;
+  lookAt: {
+    target: unknown;
+    applier: {
+      applyYawPitch: ReturnType<typeof vi.fn>;
+    };
+  };
+  update: ReturnType<typeof vi.fn>;
+}
+
+interface MockWorkerScope {
+  postMessage: ReturnType<typeof vi.fn>;
+  close: ReturnType<typeof vi.fn>;
+  onmessage: ((e: MessageEvent<AvatarWorkerInbound>) => Promise<void>) | null;
+}
+
+const mockPostMessage = vi.fn<(msg: AvatarWorkerOutbound) => void>();
+const mockClose = vi.fn<() => void>();
+const mockRendererDispose = vi.fn<() => void>();
+const mockRendererForceContextLoss = vi.fn<() => void>();
+const mockRendererRender = vi.fn<() => void>();
+const mockRendererSetClearColor = vi.fn<() => void>();
+const mockRendererSetPixelRatio = vi.fn<() => void>();
+const mockRendererSetSize = vi.fn<() => void>();
+let mockRendererShouldThrow = false;
+
+let mockDeltaQueue: number[] = [0.016];
+let mockLoadBehavior: 'ok' | 'no-vrm' | 'error' = 'ok';
+const mockLoadMixamoAnimationSet = vi.fn();
+
+const mockAnimApi = {
+  update: vi.fn(),
+  registerClip: vi.fn(),
+  setState: vi.fn(),
+  getState: vi.fn<() => string>(() => 'idle'),
+  setMotionWeight: vi.fn(),
+  getMotionWeight: vi.fn<() => number>(() => 0),
+  getStridePhase: vi.fn<() => number>(() => 0.5),
+  setThinking: vi.fn(),
+  getThinkingWeight: vi.fn<() => number>(() => 0),
+  playGesture: vi.fn(),
+  setInspecting: vi.fn(),
+  reset: vi.fn(),
+};
+
+let latestVrm: MockVrmInstance | null = null;
+
+function createMockVrm(): MockVrmInstance {
+  const values: Record<string, number> = {};
+  const bones: Record<string, MockBoneNode> = {
+    spine: { rotation: { x: 0, y: 0, z: 0 } },
+    chest: { rotation: { x: 0, y: 0, z: 0 } },
+    neck: { rotation: { x: 0, y: 0, z: 0 } },
+    head: { rotation: { x: 0, y: 0, z: 0 } },
+  };
+  const meshChild = {
+    geometry: { dispose: vi.fn() },
+    material: {
+      dispose: vi.fn(),
+      map: { isTexture: true, dispose: vi.fn() },
+    },
+    skeleton: { dispose: vi.fn() },
+  };
+  return {
+    scene: {
+      name: 'mock-vrm-scene',
+      parent: null,
+      updateMatrixWorld: vi.fn(),
+      traverse: (cb: (obj: unknown) => void) => {
+        cb(meshChild);
+      },
+    },
+    humanoid: {
+      getNormalizedBoneNode: (name: string) => bones[name] ?? null,
+    },
+    expressionManager: {
+      values,
+      setValue: vi.fn((name: string, val: number) => {
+        values[name] = val;
+      }),
+      getValue: vi.fn((name: string) => values[name] ?? 0),
+    },
+    lookAt: {
+      target: { name: 'old-target' },
+      applier: {
+        applyYawPitch: vi.fn(),
+      },
+    },
+    update: vi.fn(),
+  };
+}
+
+vi.mock('three', async () => {
+  const actual = await vi.importActual<typeof import('three')>('three');
+
+  class MockWebGLRenderer {
+    info = { render: { calls: 7 } };
+    setClearColor = mockRendererSetClearColor;
+    setPixelRatio = mockRendererSetPixelRatio;
+    setSize = mockRendererSetSize;
+    render = mockRendererRender;
+    dispose = mockRendererDispose;
+    forceContextLoss = mockRendererForceContextLoss;
+
+    constructor() {
+      if (mockRendererShouldThrow) {
+        throw new Error('WebGL unavailable');
+      }
+    }
+  }
+
+  class MockClock {
+    getDelta() {
+      if (mockDeltaQueue.length > 1) {
+        return mockDeltaQueue.shift() ?? 0.016;
+      }
+      return mockDeltaQueue[0] ?? 0.016;
+    }
+  }
+
+  class MockBox3 {
+    min = { x: -0.5, y: 0, z: -0.3 };
+    max = { x: 0.5, y: 1.6, z: 0.3 };
+    setFromObject() {
+      return this;
+    }
+  }
+
+  return {
+    ...actual,
+    WebGLRenderer: MockWebGLRenderer,
+    Clock: MockClock,
+    Box3: MockBox3,
+  };
+});
+
+vi.mock('three/examples/jsm/loaders/GLTFLoader.js', () => {
+  class MockGLTFLoader {
+    register = vi.fn((cb: (parser: unknown) => unknown) => {
+      cb({});
+    });
+    load(
+      _url: string,
+      onLoad: (gltf: { scene: unknown; userData: Record<string, unknown> }) => void,
+      onProgress?: (ev: { loaded: number; total: number }) => void,
+      onError?: (err: unknown) => void
+    ) {
+      onProgress?.({ loaded: 50, total: 100 });
+      if (mockLoadBehavior === 'error') {
+        onError?.(new Error('Network load error'));
+        return;
+      }
+      if (mockLoadBehavior === 'no-vrm') {
+        onLoad({ scene: {}, userData: {} });
+        return;
+      }
+      const vrmInstance = createMockVrm();
+      latestVrm = vrmInstance;
+      onLoad({
+        scene: vrmInstance.scene,
+        userData: { vrm: vrmInstance },
+      });
+    }
+  }
+  return { GLTFLoader: MockGLTFLoader };
+});
+
+vi.mock('@pixiv/three-vrm', () => ({
+  VRMLoaderPlugin: class MockVRMLoaderPlugin {},
+  VRMUtils: {
+    removeUnnecessaryVertices: vi.fn(),
+    combineSkeletons: vi.fn(),
+    rotateVRM0: vi.fn(),
+  },
+}));
+
+vi.mock('../../composables/useAvatarAnimation', () => ({
+  useAvatarAnimation: () => mockAnimApi,
+}));
+
+vi.mock('../../composables/mixamoClipLoader', () => ({
+  loadMixamoAnimationSet: (...args: unknown[]) => mockLoadMixamoAnimationSet(...args),
+}));
+
+async function dispatchWorkerMessage(msg: AvatarWorkerInbound): Promise<void> {
+  const scope = globalThis.self as unknown as MockWorkerScope;
+  if (!scope.onmessage) {
+    throw new Error('workerScope.onmessage chưa được đăng ký');
+  }
+  await scope.onmessage({ data: msg } as MessageEvent<AvatarWorkerInbound>);
+}
+
+describe('avatarWorker.ts', () => {
+  let rafQueue: Array<(t: number) => void> = [];
+  let nowMs = 1000;
+  let workerMod: typeof import('../avatarWorker');
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    rafQueue = [];
+    nowMs = 1000;
+    mockDeltaQueue = [0.016];
+    mockLoadBehavior = 'ok';
+    mockRendererShouldThrow = false;
+    latestVrm = null;
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+
+    vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+
+    vi.stubGlobal('requestAnimationFrame', (cb: (t: number) => void) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          createRadialGradient: () => ({ addColorStop: vi.fn() }),
+          fillStyle: '',
+          fillRect: vi.fn(),
+        };
+      }
+    }
+    vi.stubGlobal('OffscreenCanvas', MockOffscreenCanvas);
+
+    const scope = globalThis.self as unknown as MockWorkerScope;
+    scope.postMessage = mockPostMessage;
+    scope.close = mockClose;
+    scope.onmessage = null;
+
+    workerMod = await import('../avatarWorker');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('tính toán hàm thuần OpenSimplex, phép chiếu và deepDispose chính xác', () => {
+    const permA = workerMod.buildPerm(42);
+    const permB = workerMod.buildPerm(42);
+    const permC = workerMod.buildPerm(99);
+    expect(permA).toHaveLength(256);
+    expect(Array.from(permA)).toEqual(Array.from(permB));
+    expect(Array.from(permA)).not.toEqual(Array.from(permC));
+
+    expect(Number.isFinite(workerMod.extrapolate(1, 2, 0.25, -0.4))).toBe(true);
+
+    const n1 = workerMod.simplex2D(0.15, 0.25);
+    const n2 = workerMod.simplex2D(0.85, 0.75);
+    expect(Number.isFinite(n1)).toBe(true);
+    expect(Number.isFinite(n2)).toBe(true);
+    expect(workerMod.simplex2D(0.15, 0.25)).toBe(n1);
+
+    const viewBeforeInit = workerMod.getViewSize();
+    expect(viewBeforeInit.height).toBe(0);
+
+    workerMod.applyScreenPosition();
+    expect(workerMod.computeScreenBounds()).toBeNull();
+
+    const texDispose = vi.fn();
+    const geomDispose = vi.fn();
+    const matDispose = vi.fn();
+    const skelDispose = vi.fn();
+    const fakeRoot = {
+      traverse: (cb: (obj: unknown) => void) => {
+        cb({
+          geometry: { dispose: geomDispose },
+          material: [{ dispose: matDispose, map: { isTexture: true, dispose: texDispose } }],
+          skeleton: { dispose: skelDispose },
+        });
+      },
+    };
+    workerMod.deepDispose(fakeRoot as unknown as import('three').Object3D);
+    expect(geomDispose).toHaveBeenCalledOnce();
+    expect(matDispose).toHaveBeenCalledOnce();
+    expect(texDispose).toHaveBeenCalledOnce();
+    expect(skelDispose).toHaveBeenCalledOnce();
+  });
+
+  it('xử lý INIT (không model, có model, lỗi WebGL), LOAD_MODEL và LOAD_ANIMATIONS', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 800,
+      height: 600,
+      dpr: 2,
+    });
+    const viewAfterInit = workerMod.getViewSize();
+    expect(viewAfterInit.height).toBeGreaterThan(0);
+    expect(viewAfterInit.width).toBeCloseTo(viewAfterInit.height * (800 / 600), 5);
+    expect(mockPostMessage).toHaveBeenCalledWith({
+      type: 'READY',
+      format: 'vrm',
+      hasClips: false,
+    });
+    expect(rafQueue.length).toBeGreaterThan(0);
+
+    // LOAD_ANIMATIONS khi chưa có VRM
+    await dispatchWorkerMessage({ type: 'LOAD_ANIMATIONS', paths: { idle: '/idle.fbx' } });
+    expect(mockPostMessage).toHaveBeenCalledWith({
+      type: 'ANIMATIONS_LOADED',
+      loaded: [],
+      failures: { idle: 'VRM model not loaded yet' },
+    });
+
+    // LOAD_MODEL thành công rồi nạp lại để phủ nhánh deepDispose VRM cũ
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/models/lyra.vrm' });
+    expect(mockPostMessage).toHaveBeenCalledWith({ type: 'LOAD_PROGRESS', progress: 50 });
+    expect(mockPostMessage).toHaveBeenCalledWith({
+      type: 'MODEL_LOADED',
+      format: 'vrm',
+      hasClips: false,
+    });
+    const bounds = workerMod.computeScreenBounds();
+    expect(bounds).not.toBeNull();
+    expect(bounds?.width).toBeGreaterThan(0);
+
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/models/lyra2.vrm' });
+
+    // LOAD_ANIMATIONS thành công và lỗi
+    mockLoadMixamoAnimationSet.mockResolvedValueOnce({
+      clips: { idle: { name: 'idle' }, walk: { name: 'walk' } },
+      failures: {},
+    });
+    await dispatchWorkerMessage({
+      type: 'LOAD_ANIMATIONS',
+      paths: { idle: '/idle.fbx', walk: '/walk.fbx' },
+    });
+    expect(mockAnimApi.registerClip).toHaveBeenCalledTimes(2);
+    expect(mockPostMessage).toHaveBeenCalledWith({
+      type: 'ANIMATIONS_LOADED',
+      loaded: ['idle', 'walk'],
+      failures: {},
+    });
+
+    mockLoadMixamoAnimationSet.mockRejectedValueOnce(new Error('bad fbx'));
+    await dispatchWorkerMessage({ type: 'LOAD_ANIMATIONS', paths: { idle: '/bad.fbx' } });
+    expect(mockPostMessage).toHaveBeenCalledWith({
+      type: 'ANIMATIONS_LOADED',
+      loaded: [],
+      failures: { idle: 'bad fbx' },
+    });
+
+    // LOAD_MODEL lỗi thiếu vrm & lỗi mạng
+    mockLoadBehavior = 'no-vrm';
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/missing.vrm' });
+    expect(mockPostMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'ERROR', message: expect.stringContaining('GLTF missing VRM') })
+    );
+
+    mockLoadBehavior = 'error';
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/err.vrm' });
+    expect(mockPostMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'ERROR',
+        message: expect.stringContaining('Failed to load VRM'),
+      })
+    );
+
+    // INIT lỗi khi tạo renderer
+    mockRendererShouldThrow = true;
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 400,
+      dpr: 1,
+    });
+    expect(mockPostMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'ERROR',
+        message: 'Worker INIT failed: WebGL unavailable',
+      })
+    );
+  });
+
+  it('xử lý mọi thông điệp điều khiển, biểu cảm, timeline âm thanh và DISPOSE', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+    expect(latestVrm).not.toBeNull();
+
+    await dispatchWorkerMessage({ type: 'RESIZE', width: 0, height: 100, dpr: 1 });
+    await dispatchWorkerMessage({ type: 'RESIZE', width: 640, height: 480, dpr: 2 });
+    expect(mockRendererSetSize).toHaveBeenCalledWith(640, 480, false);
+
+    await dispatchWorkerMessage({ type: 'VISIBILITY_CHANGE', visible: false });
+    await dispatchWorkerMessage({ type: 'VISIBILITY_CHANGE', visible: true });
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'eco' });
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
+
+    await dispatchWorkerMessage({ type: 'SET_LOCOMOTION', state: 'walk', motionWeight: 0.7 });
+    expect(mockAnimApi.setState).toHaveBeenCalledWith('walk');
+    expect(mockAnimApi.setMotionWeight).toHaveBeenCalledWith(0.7);
+
+    await dispatchWorkerMessage({ type: 'SET_SCREEN_POS', nx: 0.3, ny: 0.8 });
+    await dispatchWorkerMessage({ type: 'SET_SCREEN_POSITION', nx: 2, ny: -1 });
+    await dispatchWorkerMessage({ type: 'SET_SCALE', scale: 1.2 });
+    await dispatchWorkerMessage({ type: 'SET_FACING', direction: 1, turned: true });
+    await dispatchWorkerMessage({ type: 'SET_FACING', direction: -1, turned: false });
+    await dispatchWorkerMessage({ type: 'LOOK_AT', yaw: 12, pitch: -5 });
+    await dispatchWorkerMessage({ type: 'LOOK_AT_SCREEN_POINT', nx: 0.9, ny: 0.2 });
+    await dispatchWorkerMessage({
+      type: 'LOOK_AT_SCREEN_POINT',
+      nx: 0.2,
+      ny: 0.9,
+      windowOffset: { x: 0.1, y: 0.1 },
+    });
+
+    await dispatchWorkerMessage({ type: 'SET_DANGLE', active: true, velocityX: 120 });
+    expect(latestVrm?.expressionManager.values.surprised).toBe(0.85);
+    mockAnimApi.getState.mockReturnValue('dangle');
+    await dispatchWorkerMessage({ type: 'SET_DANGLE', active: false });
+    expect(latestVrm?.expressionManager.values.surprised).toBe(0);
+
+    await dispatchWorkerMessage({ type: 'SET_THINKING', active: true });
+    expect(mockAnimApi.setThinking).toHaveBeenCalledWith(true);
+    await dispatchWorkerMessage({ type: 'PLAY_GESTURE', name: 'wave' });
+    expect(mockAnimApi.playGesture).toHaveBeenCalledWith('wave');
+    await dispatchWorkerMessage({ type: 'SET_INSPECTING', active: true });
+    expect(mockAnimApi.setInspecting).toHaveBeenCalledWith(true);
+    await dispatchWorkerMessage({ type: 'SET_EXPRESSION', emotion: 'happy', intensity: 0.6 });
+    // EmotionLayer: không đặt ngay khi nhận tin — lên dần theo từng frame render.
+    expect(latestVrm?.expressionManager.values.happy ?? 0).toBe(0);
+    mockDeltaQueue = [0.1];
+    for (let step = 1; step <= 8; step++) {
+      const cb = rafQueue.shift();
+      if (!cb) break;
+      nowMs += 120;
+      cb(nowMs);
+    }
+    expect(latestVrm?.expressionManager.values.happy).toBeCloseTo(0.6, 3);
+
+    await dispatchWorkerMessage({
+      type: 'SET_FACE_TRACKING_ACTIVE',
+      active: true,
+    });
+    await dispatchWorkerMessage({
+      type: 'UPDATE_EXPRESSIONS',
+      expressions: {
+        happy: 0.8,
+        sad: 0,
+        surprised: 0.6,
+        angry: 0.5,
+        blink: 0.9,
+        blinkLeft: 0.9,
+        blinkRight: 0.9,
+        browUpLeft: 0,
+        browUpRight: 0,
+        mouthOpen: 0.7,
+      },
+    });
+    expect(latestVrm?.expressionManager.values.blink).toBe(0.9);
+    await dispatchWorkerMessage({
+      type: 'UPDATE_EXPRESSIONS',
+      expressions: {
+        happy: 0.05,
+        sad: 0,
+        surprised: 0.05,
+        angry: 0.05,
+        blink: 0,
+        blinkLeft: 0,
+        blinkRight: 0,
+        browUpLeft: 0,
+        browUpRight: 0,
+        mouthOpen: 0.01,
+      },
+    });
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
+
+    await dispatchWorkerMessage({ type: 'START_AUTO_BLINK' });
+    await dispatchWorkerMessage({ type: 'START_LIP_SYNC' });
+    await dispatchWorkerMessage({ type: 'STOP_LIP_SYNC' });
+    await dispatchWorkerMessage({ type: 'ON_BARGE_IN' });
+    expect(latestVrm?.expressionManager.values.surprised).toBe(0.45);
+    await dispatchWorkerMessage({ type: 'TRIGGER_MOTION' });
+
+    await dispatchWorkerMessage({ type: 'SYNC_CLOCK', clockOffset: 0 });
+    await dispatchWorkerMessage({ type: 'SCHEDULE_CHUNK', startTimeSec: 1.0, durationSec: 0.4 });
+    await dispatchWorkerMessage({
+      type: 'SET_VISEME_TIMELINE',
+      turnEpoch: 1,
+      cues: [
+        { v: 'aa', tMs: 0 },
+        { v: 'nil', tMs: 200 },
+      ],
+    });
+    await dispatchWorkerMessage({ type: 'AUDIO_RMS', bands: new Float32Array([0.4, 0.2, 0.1, 0, 0]) });
+    await dispatchWorkerMessage({ type: 'FLUSH', seq_id: 1 });
+
+    await dispatchWorkerMessage({ type: 'STOP_RENDER_LOOP' });
+    await dispatchWorkerMessage({ type: 'START_RENDER_LOOP' });
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+    expect(mockRendererDispose).toHaveBeenCalledOnce();
+    expect(mockRendererForceContextLoss).toHaveBeenCalledOnce();
+    expect(mockClose).toHaveBeenCalledOnce();
+  });
+
+  it('cảm xúc lên dần, giữ rồi tự tắt; TRIGGER_MOTION lặp lại không cộng dồn', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+    const values = latestVrm!.expressionManager.values;
+    mockDeltaQueue = [0.1];
+    const runFrames = (frames: number) => {
+      for (let i = 0; i < frames; i++) {
+        const cb = rafQueue.shift();
+        if (!cb) break;
+        nowMs += 120;
+        cb(nowMs);
+      }
+    };
+
+    // Thẻ cảm xúc của LLM: đúng tên được yêu cầu, giữ ~4 s rồi về 0.
+    await dispatchWorkerMessage({ type: 'SET_EXPRESSION', emotion: 'sad' });
+    runFrames(10);
+    expect(values.sad).toBeGreaterThan(0.6);
+    expect(values.happy ?? 0).toBe(0);
+    runFrames(60);
+    expect(values.sad).toBe(0);
+
+    // Trước đây mỗi TRIGGER_MOTION gọi setValue một lần rồi bỏ đó → kẹt mãi.
+    for (let i = 0; i < 5; i++) {
+      await dispatchWorkerMessage({ type: 'TRIGGER_MOTION' });
+      runFrames(2);
+    }
+    expect(values.happy).toBeGreaterThan(0);
+    runFrames(30);
+    expect(values.happy ?? 0).toBe(0);
+    expect(values.surprised ?? 0).toBe(0);
+    expect(values.relaxed ?? 0).toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('chạy renderLoop qua các chu kỳ chớp mắt, lip-sync, micro-expression, bounds và FPS telemetry', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    // Kích hoạt trạng thái đang đi bộ để tránh throttle eco idle
+    mockAnimApi.getState.mockReturnValue('walk');
+    mockAnimApi.getMotionWeight.mockReturnValue(0.8);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0.5);
+    await dispatchWorkerMessage({ type: 'SET_LOCOMOTION', state: 'walk', motionWeight: 0.8 });
+    await dispatchWorkerMessage({ type: 'SET_FACING', direction: 1, turned: true });
+    await dispatchWorkerMessage({ type: 'START_LIP_SYNC' });
+
+    // Đẩy nhiều bước thời gian để đi qua blink (kể cả double-blink), micro-expression, bounds (100ms), FPS (1000ms)
+    mockDeltaQueue = Array(60).fill(0.1);
+    for (let step = 1; step <= 50; step++) {
+      const cb = rafQueue.shift();
+      if (!cb) break;
+      nowMs = 1000 + step * 120;
+      cb(nowMs);
+    }
+
+    expect(mockRendererRender).toHaveBeenCalled();
+    expect(latestVrm?.update).toHaveBeenCalled();
+    expect(mockPostMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'BOUNDS_UPDATED' })
+    );
+    expect(mockPostMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'FPS_METRICS' })
+    );
+
+    // Kiểm tra nhánh freeze dừng sớm
+    const renderCountBeforeFreeze = mockRendererRender.mock.calls.length;
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'freeze' });
+    const freezeCb = rafQueue.shift();
+    if (freezeCb) {
+      nowMs += 200;
+      freezeCb(nowMs);
+    }
+    expect(mockRendererRender.mock.calls.length).toBe(renderCountBeforeFreeze);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('không cộng OpenSimplex head sway hay nghiêng đầu thinking khi faceTrackingActive = true (Điểm 12)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0.6);
+
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
+    mockDeltaQueue = [0.25, 0.25, 0.25];
+    for (let i = 0; i < 3; i++) {
+      const cb = rafQueue.shift();
+      if (!cb) break;
+      nowMs += 40;
+      cb(nowMs);
+    }
+
+    const head = latestVrm!.humanoid.getNormalizedBoneNode('head')!;
+    const spine = latestVrm!.humanoid.getNormalizedBoneNode('spine')!;
+    expect(spine.rotation.x).not.toBe(0);
+    expect(head.rotation.x).toBe(0);
+    expect(head.rotation.y).toBe(0);
+    expect(head.rotation.z).toBe(0);
+
+    // Khi tắt face tracking, sway + nghiêng đầu thinking hoạt động trở lại
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
+    mockDeltaQueue = [0.25];
+    const cbAfter = rafQueue.shift();
+    if (cbAfter) {
+      nowMs += 40;
+      cbAfter(nowMs);
+    }
+    expect(head.rotation.z).toBeCloseTo(0.06, 5);
+    expect(head.rotation.x).not.toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('giữ 60fps (isAvatarIdle = false) khi faceTrackingActive = true hoặc thinkingWeight > 0.01 (Điểm 12)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockDeltaQueue = [0.016];
+
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+
+    // Đưa lastFrameTime về mốc sạch sau INIT rồi kiểm idle bị bóp ở 16ms (< 33ms)
+    stepFrame(50);
+    const rendersAtIdleBase = mockRendererRender.mock.calls.length;
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase);
+
+    // Bật face tracking -> không bị bóp ở 16ms
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 1);
+
+    // Tắt face tracking, bật thinkingWeight > 0.01 -> vẫn chạy 60fps ở 16ms
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
+    mockAnimApi.getThinkingWeight.mockReturnValue(0.4);
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
+
+    // Hạ thinkingWeight về 0 -> quay lại bóp 30fps khi idle
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+});

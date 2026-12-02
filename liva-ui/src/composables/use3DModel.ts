@@ -20,7 +20,6 @@ import {
 } from './useAvatarAnimation';
 import { DEFAULT_MIXAMO_CLIP_PATHS, loadMixamoAnimationSet } from './mixamoClipLoader';
 import {
-  easeInQuad,
   easeOutQuad,
   lerp,
   randomBlinkInterval,
@@ -33,6 +32,8 @@ import {
 } from '../utils/avatarMath';
 import { logger } from '../utils/logger';
 import { currentVisemeFromClock } from '../utils/phonemeLipSync';
+import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { getAvatarRimState, setAvatarRimState, useAvatarRimState } from './useAvatarRimState';
 
 // ═══════════════════════════════════════════
 //  OpenSimplex 2D Noise (inline, zero-dep)
@@ -186,6 +187,8 @@ export interface Use3DModelReturn {
   stopAudioDrivenLipSync: () => void;
   onBargeIn: () => void;
   triggerMotion: () => void;
+  /** Hiện một cảm xúc, giữ `holdMs` (mặc định 4 s) rồi tự tắt; `neutral` tắt dần. */
+  setExpression: (emotion: string, intensity?: number, holdMs?: number) => void;
   updateLookAt: (yaw: number, pitch: number) => void;
   updateExpressions: (expressions: FaceExpressions) => void;
   setFaceTrackingActive: (active: boolean) => void;
@@ -335,6 +338,7 @@ export function use3DModel(): Use3DModelReturn {
 
   // Tư thế thân thể (đi/chạy/nhảy/vẫy) — xem useAvatarAnimation.ts
   const animation: AvatarAnimationApi = useAvatarAnimation();
+  const rimState = useAvatarRimState();
 
   // FBX state
   let fbxModel: THREE.Group | null = null;
@@ -362,8 +366,9 @@ export function use3DModel(): Use3DModelReturn {
   /** Smoothed RMS values for 5 frequency bands: [aa, oh, ee, ih, ou] */
   const smoothedBandRMS = new Float32Array(5);
 
-  // Expression animation RAF tracker — prevents multiple simultaneous animation chains
-  let expressionRAF: number | null = null;
+  // Cảm xúc (setExpression) và phản ứng ngắn (triggerMotion): lên, giữ, tự tắt — cập nhật trong animate().
+  const emotionLayer = new EmotionLayer();
+  const TRIGGER_MOTION_HOLD_S = 0.6;
 
   // Idle animation state
   let idleTime = 0;
@@ -636,6 +641,7 @@ export function use3DModel(): Use3DModelReturn {
    * Dispose previous model (VRM or FBX) — prevents VRAM leak on swap.
    */
   function disposePreviousModel() {
+    emotionLayer.reset();
     if (vrm.value) {
       deepDispose(vrm.value.scene);
       avatarRoot.remove(vrm.value.scene);
@@ -909,11 +915,14 @@ export function use3DModel(): Use3DModelReturn {
       //
       // Cửa sổ ẩn vẫn 66 ms: lúc đó không ai nhìn, và trình duyệt còn treo hẳn
       // requestAnimationFrame nên con số này phần lớn là lý thuyết.
+      rimState.setState(getAvatarRimState());
+
       const isAvatarIdle =
         !dangleActive &&
         !lipSyncActive &&
         !audioAnalyserActive &&
         !faceTrackingActive &&
+        !rimState.isTransitioning() &&
         animation.getState() === 'idle' &&
         (typeof animation.getMotionWeight !== 'function' || animation.getMotionWeight() <= 0.01) &&
         (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
@@ -988,8 +997,17 @@ export function use3DModel(): Use3DModelReturn {
         // Micro-expressions
         updateMicroExpressions(delta);
 
+        // Emotion layer (setExpression / triggerMotion), yields to face tracking
+        emotionLayer.update(delta, vrm.value.expressionManager ?? null, {
+          paused: faceTrackingActive,
+          speaking: lipSyncActive || audioAnalyserActive,
+        });
+
         // Barge-in physical feedback (zero-mouth clamp + surprised expression flash)
         updateBargeIn(delta);
+
+        // Trạng thái viền sáng theo nghe / nghĩ / nói (no-op nếu model không có rim*)
+        rimState.update(vrm.value.expressionManager, delta);
 
         // ── 6. VRM secondary animation / spring bone physics update (F8) ──
         const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
@@ -1477,6 +1495,15 @@ export function use3DModel(): Use3DModelReturn {
   function updateMicroExpressions(delta: number) {
     if (!vrm.value?.expressionManager || faceTrackingActive || lipSyncActive || bargeInTimer > 0) return;
     const em = vrm.value.expressionManager;
+    if (emotionLayer.isActive()) {
+      // Cảm xúc thật đang hiện: bỏ vi biểu cảm đang dở (nếu không nó kẹt ở giá trị cuối).
+      if (activeMicroExpr) {
+        em.setValue(activeMicroExpr, 0);
+        activeMicroExpr = null;
+        microExprTimer = 0;
+      }
+      return;
+    }
 
     microExprTimer += delta;
 
@@ -1526,62 +1553,16 @@ export function use3DModel(): Use3DModelReturn {
   }
 
   // ═══════════════════════════════════════════
-  //  Trigger Motion (Smooth Ramp, not Flash)
+  //  Trigger Motion & Emotions (EmotionLayer: ramp → hold → fade)
   // ═══════════════════════════════════════════
   function triggerMotion() {
-    if (!vrm.value?.expressionManager) return;
+    // Phản ứng ngắn rồi tự tắt; không đè lên cảm xúc setExpression còn đang giữ.
+    const expr = weightedRandom(['happy', 'surprised', 'relaxed'], [0.45, 0.3, 0.25]);
+    emotionLayer.pulse(expr, 0.4 + Math.random() * 0.4, TRIGGER_MOTION_HOLD_S); // NOSONAR
+  }
 
-    // Cancel any existing expression animation to prevent accumulation
-    if (expressionRAF !== null) {
-      cancelAnimationFrame(expressionRAF);
-      expressionRAF = null;
-    }
-
-    const em = vrm.value.expressionManager;
-
-    // Pick expression with weighted randomness
-    const options = ['happy', 'surprised', 'relaxed'];
-    const weights = [0.45, 0.3, 0.25];
-    const expr = weightedRandom(options, weights);
-    const peakIntensity = 0.4 + Math.random() * 0.4; // 0.4-0.8
-    // NOSONAR
-
-    // Smooth ramp up (300ms) → hold (200-500ms) → ramp down (500ms)
-    const rampUpMs = 300;
-    const holdMs = 200 + Math.random() * 300;
-    // NOSONAR
-    const rampDownMs = 500;
-
-    let elapsed = 0;
-    const startTime = performance.now();
-
-    function animateExpression() {
-      elapsed = performance.now() - startTime;
-
-      if (elapsed < rampUpMs) {
-        // Ramp up with ease-out
-        const t = elapsed / rampUpMs;
-        em.setValue(expr, easeOutQuad(t) * peakIntensity);
-      } else if (elapsed < rampUpMs + holdMs) {
-        // Hold at peak with slight oscillation
-        const holdT = (elapsed - rampUpMs) / holdMs;
-        const wobble = Math.sin(holdT * Math.PI * 2) * 0.05;
-        em.setValue(expr, peakIntensity + wobble);
-      } else if (elapsed < rampUpMs + holdMs + rampDownMs) {
-        // Ramp down with ease-in
-        const t = (elapsed - rampUpMs - holdMs) / rampDownMs;
-        em.setValue(expr, (1 - easeInQuad(t)) * peakIntensity);
-      } else {
-        // Done
-        em.setValue(expr, 0);
-        expressionRAF = null;
-        return;
-      }
-
-      expressionRAF = requestAnimationFrame(animateExpression);
-    }
-
-    expressionRAF = requestAnimationFrame(animateExpression);
+  function setExpression(emotion: string, intensity?: number, holdMs?: number) {
+    emotionLayer.set(emotion, intensity, holdMs === undefined ? undefined : holdMs / 1000);
   }
 
   // ═══════════════════════════════════════════
@@ -1760,6 +1741,8 @@ export function use3DModel(): Use3DModelReturn {
     stopLipSync();
     stopAudioDrivenLipSync();
     animation.reset();
+    rimState.reset();
+    setAvatarRimState('idle');
     frameUpdate = null;
     facingTarget = 0;
     facingCurrent = 0;
@@ -1774,10 +1757,7 @@ export function use3DModel(): Use3DModelReturn {
       isBlinking = false;
       blinkPhase = 'idle';
     }
-    if (expressionRAF !== null) {
-      cancelAnimationFrame(expressionRAF);
-      expressionRAF = null;
-    }
+    emotionLayer.reset();
 
     // Dispose all models (VRM + FBX)
     disposePreviousModel();
@@ -1874,6 +1854,7 @@ export function use3DModel(): Use3DModelReturn {
     stopAudioDrivenLipSync,
     onBargeIn,
     triggerMotion,
+    setExpression,
     updateLookAt,
     updateExpressions,
     setFaceTrackingActive,

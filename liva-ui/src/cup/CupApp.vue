@@ -1,0 +1,956 @@
+<script setup lang="ts">
+/**
+ * CupApp.vue — Giao diện Web chạy trên màn hình dọc 1080×2400 của Cốc ("Lyra trong cốc")
+ * ========================================================================================
+ * - Phần 1 (`D9`): nền đen tuyệt đối (#000000), dùng lại `VRMEngine` & `useSpeakerPlayback`,
+ *   nối các khung Body Link v1 (`VISEME`, `STATE`, `SPEAKER_OUT`, `FLUSH`), kết nối
+ *   `liva-cup-bridge` theo hợp đồng localhost `QD-CUP-CLIENT`.
+ * - Phần 2 (`D20`):
+ *   - Hiển thị đủ trạng thái nối (`connecting`, `reconnecting`, `unpaired`, `connected`) và ghép đôi;
+ *   - Mất kết nối với LIVA -> nhân vật "ngủ" (`relaxed`) và màn tối dần; tự tỉnh (`neutral`) khi nối lại;
+ *   - Nút nói (bấm để nói, giữ >= 650 ms để tắt/mở mic) qua nút màn hình hoặc phím `Space`;
+ *   - `PRESENCE` từ nhận diện mặt cục bộ (`useFaceTracking`) khử rung 500 ms có mặt / 15 000 ms vắng mặt,
+ *     chỉ gửi sự kiện `presence` (`source: 'vision'`), không gửi hình ảnh.
+ */
+import { computed, onMounted, onUnmounted, ref, unref, watch } from 'vue';
+import VRMEngine from '../components/VRMEngine.vue';
+import { setAvatarRimState } from '../composables/useAvatarRimState';
+import { calculateClockOffset } from '../composables/useAvatarWorkerBridge';
+import { useFaceTracking, type UseFaceTrackingReturn } from '../composables/useFaceTracking';
+import { useSpeakerPlayback } from '../composables/useSpeakerPlayback';
+import type { VisemeCue } from '../utils/speakerFrame';
+import { SpeakerEpochGate } from '../utils/speakerFrame';
+import {
+  noteChunkScheduled,
+  resetVisemes,
+  setVisemeClock,
+  setVisemeTimeline,
+} from '../utils/phonemeLipSync';
+import { logger } from '../utils/logger';
+import type { BodyLinkEnvelope, PresenceData, PresenceState } from './bodyLinkCodec';
+import {
+  DEFAULT_CUP_BRIDGE_WS_URL,
+  MockCupTransport,
+  readCupSessionToken,
+  WebSocketCupTransport,
+  type CupBridgeConnectionStatus,
+  type CupConnectionState,
+  type CupControlErrorInbound,
+  type CupControlInbound,
+  type CupControlMcpUiRequestInbound,
+  type CupControlStatusInbound,
+  type CupTransport,
+} from './CupTransport';
+import {
+  encodeSpeakerPayloadFromBodyLink,
+  mapBodyLinkVisemes,
+  mapBrainStateToRimState,
+} from './cupAudioBridge';
+import { deriveCupUiState } from './cupConnectionState';
+import {
+  CupMcpUiDelegate,
+  DEFAULT_CAMERA_NOTICE_MESSAGE,
+  DEFAULT_CAMERA_TOOL_ENABLED,
+  type CapturedJpegFrame,
+  type CupCameraNoticeState,
+  type CupExpressionName,
+} from './cupMcpDelegate';
+import { CupPresenceTracker } from './cupPresence';
+import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
+
+interface CupAvatarEngineApi {
+  startAudioLipSync?: (analyser: AnalyserNode) => void;
+  stopAudioLipSync?: () => void;
+  onBargeIn?: () => void;
+  setThinking?: (active: boolean) => void;
+  setExpression?: (emotion: string, intensity?: number, holdMs?: number) => void;
+  setVisemeTimeline?: (turnEpoch: number, cues: VisemeCue[]) => void;
+  scheduleChunk?: (startTimeSec: number, durationSec: number) => void;
+  syncClock?: (clockOffset: number) => void;
+  flush?: (seqId?: number) => void;
+  resetVisemes?: () => void;
+}
+
+const props = defineProps<{
+  /** Cho phép tiêm transport trong test (mặc định tạo WebSocketCupTransport tới 127.0.0.1:9444/ws). */
+  transport?: CupTransport;
+  /** Token phiên tuỳ chọn khi nhúng trong test (ưu tiên `<meta name="liva-cup-token">` khi chạy thật). */
+  token?: string;
+  /** URL WebSocket cầu nối cục bộ (mặc định `ws://127.0.0.1:9444/ws`). */
+  wsUrl?: string;
+  /** Cho phép tiêm composable nhận diện mặt giả trong test (mặc định dùng `useFaceTracking`). */
+  faceTracking?: UseFaceTrackingReturn;
+  /** Tắt cứng ở v1 (`false`, QD-BODYLINK Q7 & QD-D21-CUP-MCP); chỉ bật ở GĐ5 / test riêng tư. */
+  cameraToolEnabled?: boolean;
+  /** Trạng thái nắp che camera vật lý GĐ5 (nếu có cảm biến). */
+  shutterClosed?: boolean;
+  /** Cho phép tiêm hàm chụp đúng 1 khung ảnh khi kiểm thử GĐ5. */
+  capturePhotoFrame?: (opts: { maxWidth: number; quality: number }) => Promise<CapturedJpegFrame | null>;
+}>();
+
+const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+const engineRef = ref<CupAvatarEngineApi | null>(null);
+const presenceVideoRef = ref<HTMLVideoElement | null>(null);
+const modelConfig = ref({
+  filename: 'models/vrm/Liva.vrm',
+  path: 'models/vrm/Liva.vrm',
+  format: 'vrm',
+});
+const bridgeStatus = ref<CupControlStatusInbound | null>(null);
+const bridgeError = ref<CupControlErrorInbound | null>(null);
+
+const epochGate = new SpeakerEpochGate();
+let outboundSeqId = 1;
+const nextSeqId = (): number => {
+  const id = outboundSeqId;
+  outboundSeqId = (outboundSeqId + 1) >>> 0 || 1;
+  return id;
+};
+
+const speaker = useSpeakerPlayback({
+  channel: '[Cup]',
+  preRollBufferSec: 0.04,
+  useMasterGain: false,
+  enableAnalyser: true,
+  onChunkScheduled: ({ startTimeSec, durationSec }) => {
+    noteChunkScheduled(startTimeSec, durationSec);
+    engineRef.value?.scheduleChunk?.(startTimeSec, durationSec);
+  },
+  onPlaybackStarted: () => {
+    setVisemeClock(() => speaker.getContext()?.currentTime ?? null);
+    const ctx = speaker.getContext();
+    if (ctx && engineRef.value?.syncClock) {
+      engineRef.value.syncClock(calculateClockOffset(ctx));
+    }
+    const analyser = speaker.getAnalyser();
+    if (analyser && engineRef.value?.startAudioLipSync) {
+      engineRef.value.startAudioLipSync(analyser);
+    }
+  },
+  onQueueDrained: () => {
+    engineRef.value?.stopAudioLipSync?.();
+  },
+});
+
+interface ResolvedTransport {
+  transport: CupTransport;
+  demoMockStatus: CupControlStatusInbound | null;
+  demoCameraNotice: boolean;
+}
+
+function parseDemoMockStatus(params: URLSearchParams): CupControlStatusInbound {
+  const raw = params.get('demoState') ?? 'connected';
+  const valid: CupBridgeConnectionStatus[] = ['connected', 'reconnecting', 'unpaired', 'connecting', 'pairing'];
+  const connection: CupBridgeConnectionStatus = valid.includes(raw as CupBridgeConnectionStatus)
+    ? (raw as CupBridgeConnectionStatus)
+    : 'connected';
+  const paired = connection !== 'unpaired' && connection !== 'pairing';
+  return {
+    type: 'status',
+    connection,
+    paired,
+    server_host: paired ? '192.168.1.25' : null,
+    server_port: paired ? 9443 : null,
+    attempt: connection === 'reconnecting' ? 3 : undefined,
+    backoff_ms: connection === 'reconnecting' ? 4000 : undefined,
+  };
+}
+
+function resolveDefaultTransport(): ResolvedTransport {
+  if (props.transport) return { transport: props.transport, demoMockStatus: null, demoCameraNotice: false };
+
+  const explicitToken = props.token?.trim() ?? '';
+  const rawDevToken = import.meta.env.DEV
+    ? (import.meta.env as Record<string, string | boolean | undefined>).VITE_LIVA_CUP_TOKEN
+    : undefined;
+  const token =
+    explicitToken ||
+    readCupSessionToken({
+      isDev: import.meta.env.DEV,
+      devToken: typeof rawDevToken === 'string' ? rawDevToken : undefined,
+    });
+
+  let wsUrl = props.wsUrl ?? DEFAULT_CUP_BRIDGE_WS_URL;
+  let useMock = false;
+  let demoMockStatus: CupControlStatusInbound | null = null;
+  let demoCameraNotice = false;
+
+  if (typeof window !== 'undefined' && window.location?.search) {
+    const params = new URLSearchParams(window.location.search);
+    if (import.meta.env.DEV && !props.wsUrl && params.get('ws')) {
+      wsUrl = params.get('ws') ?? wsUrl;
+    }
+    const isLoopbackPreview = LOOPBACK_PREVIEW_HOSTS.has(window.location.hostname.toLowerCase());
+    // Chỉ cho phép ?mock=1 khi đang chạy cục bộ và KHÔNG có token cầu nối thật (an toàn cho vite preview).
+    if (params.get('mock') === '1' && !token && (import.meta.env.DEV || isLoopbackPreview)) {
+      useMock = true;
+      demoMockStatus = parseDemoMockStatus(params);
+      demoCameraNotice = params.get('demoCameraNotice') === '1';
+    }
+  }
+
+  if (useMock) {
+    return { transport: new MockCupTransport(), demoMockStatus, demoCameraNotice };
+  }
+  return {
+    transport: new WebSocketCupTransport({ url: wsUrl, token }),
+    demoMockStatus: null,
+    demoCameraNotice: false,
+  };
+}
+
+const resolvedTransport = resolveDefaultTransport();
+const activeTransport = resolvedTransport.transport;
+const transportState = ref<CupConnectionState>(activeTransport.state);
+const hasEverConnected = ref(false);
+const connectFailed = ref(false);
+
+const uiState = computed(() =>
+  deriveCupUiState(transportState.value, bridgeStatus.value, hasEverConnected.value, connectFailed.value),
+);
+const isSleeping = computed(() => uiState.value.isSleeping);
+
+// ── Nút nói (bấm để nói, giữ >= 650 ms để tắt/mở mic) ────────────────────────
+const micMode = ref<CupMicMode>('idle');
+const isPressingTalk = ref(false);
+const talkController = new CupTalkButtonController({
+  onModeChange: (next) => {
+    micMode.value = next;
+  },
+});
+
+const micButtonLabel = computed(() => {
+  if (micMode.value === 'muted') return 'Mic đang tắt';
+  if (micMode.value === 'talking') return 'Đang nói…';
+  return 'Bấm để nói';
+});
+
+const micButtonHint = computed(() => {
+  if (micMode.value === 'muted') return 'Bấm nói · Giữ mở mic (Space)';
+  if (micMode.value === 'talking') return 'Bấm dừng · Giữ tắt mic (Space)';
+  return 'Bấm nói · Giữ tắt mic (Space)';
+});
+
+function onTalkPressStart(): void {
+  isPressingTalk.value = true;
+  talkController.pressStart();
+}
+
+function onTalkPressEnd(): void {
+  isPressingTalk.value = false;
+  talkController.pressEnd();
+}
+
+function onTalkPressCancel(): void {
+  isPressingTalk.value = false;
+  talkController.pressCancel();
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+function handleWindowKeyDown(event: KeyboardEvent): void {
+  if (event.code !== 'Space' || event.repeat || isEditableElement(event.target)) return;
+  event.preventDefault();
+  onTalkPressStart();
+}
+
+function handleWindowKeyUp(event: KeyboardEvent): void {
+  if (event.code !== 'Space' || isEditableElement(event.target)) return;
+  event.preventDefault();
+  onTalkPressEnd();
+}
+
+function handleWindowBlur(): void {
+  onTalkPressCancel();
+}
+
+/** Gửi khung PCM 16 kHz (`MIC_IN`) khi và chỉ khi người dùng đang mở nói và LIVA đang kết nối. */
+function sendMicSamples(samples: number[], timestampMs: number = Date.now()): boolean {
+  if (micMode.value !== 'talking') return false;
+  if (isSleeping.value || uiState.value.connectionState !== 'connected') return false;
+  if (activeTransport.state !== 'connected') return false;
+  try {
+    activeTransport.sendFrame(nextSeqId(), {
+      type: 'mic_in',
+      data: { timestamp_ms: timestampMs, samples },
+    });
+    return true;
+  } catch (err) {
+    logger.warn('[Cup]', `Không gửi được khung MIC_IN: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+// ── Nhận diện hiện diện (`PRESENCE`, khử rung 500 ms / 15 000 ms, không gửi ảnh) ──
+const faceTracking = props.faceTracking ?? useFaceTracking();
+const presenceState = ref<PresenceState | 'unknown'>('unknown');
+const isPresenceCameraOn = computed(() => Boolean(unref(faceTracking.isTracking)));
+
+const presenceTracker = new CupPresenceTracker({
+  onEmit: (payload: PresenceData) => {
+    presenceState.value = payload.state;
+    if (activeTransport.state !== 'connected' || uiState.value.connectionState !== 'connected') {
+      return;
+    }
+    try {
+      activeTransport.sendFrame(nextSeqId(), { type: 'presence', data: payload });
+    } catch (err) {
+      logger.warn('[Cup]', `Không gửi được sự kiện PRESENCE: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+});
+
+const presenceLabel = computed(() => {
+  if (!isPresenceCameraOn.value) return 'Hiện diện: tắt';
+  if (presenceState.value === 'present') return 'Có người';
+  if (presenceState.value === 'away') return 'Vắng mặt';
+  return 'Đang quan sát…';
+});
+
+async function togglePresenceCamera(): Promise<void> {
+  if (unref(faceTracking.isTracking)) {
+    faceTracking.stopTracking();
+    presenceTracker.reset();
+    presenceState.value = 'unknown';
+    return;
+  }
+  const videoEl = presenceVideoRef.value;
+  if (!videoEl) return;
+  await faceTracking.startTracking(videoEl);
+}
+
+watch(
+  () => {
+    const tracking = Boolean(unref(faceTracking.isTracking));
+    const data = unref(faceTracking.faceData);
+    return [tracking, Boolean(data?.isDetected), data?.confidence ?? 0] as const;
+  },
+  ([tracking, isDetected, confidence]) => {
+    if (!tracking) return;
+    presenceTracker.feed({ isDetected, confidence });
+  },
+);
+
+let hasQueuedAudio = false;
+const activeExpression = ref<CupExpressionName>('neutral');
+const cameraNotice = ref<CupCameraNoticeState>({
+  visible: false,
+  phase: 'idle',
+  message: '',
+});
+
+// ── Uỷ quyền MCP từ `liva-cup-bridge` (`QD-D21-CUP-MCP` Phương án C) ──────────
+const mcpDelegate = new CupMcpUiDelegate({
+  cameraToolEnabled: props.cameraToolEnabled ?? DEFAULT_CAMERA_TOOL_ENABLED,
+  applyExpression: (emotion, intensity, holdMs) => {
+    activeExpression.value = emotion;
+    engineRef.value?.setExpression?.(emotion, intensity, holdMs);
+  },
+  getUiState: () => ({
+    sleeping: isSleeping.value,
+    connectionState: uiState.value.connectionState,
+    paired: uiState.value.paired,
+    presenceState: presenceState.value,
+    activeExpression: activeExpression.value,
+    cameraNoticeVisible: cameraNotice.value.visible,
+    shutterClosed: props.shutterClosed ?? false,
+  }),
+  onCameraNoticeChange: (next) => {
+    cameraNotice.value = next;
+  },
+  captureFrame: props.capturePhotoFrame,
+});
+
+async function handleMcpUiRequest(request: CupControlMcpUiRequestInbound): Promise<void> {
+  const response = await mcpDelegate.handleRequest(request);
+  if (!isMounted || activeTransport.state !== 'connected') return;
+  try {
+    activeTransport.sendControl(response);
+  } catch (err) {
+    logger.warn(
+      '[Cup]',
+      `Không gửi được mcp_ui_response (${request.req_id}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+// ── Ngủ / tự tỉnh khi mất hoặc phục hồi kết nối LIVA (GĐ5) ───────────────────
+watch(isSleeping, (sleeping, wasSleeping) => {
+  if (sleeping) {
+    talkController.forceIdleIfTalking();
+    if (hasQueuedAudio) {
+      speaker.flush();
+      hasQueuedAudio = false;
+    }
+    resetVisemes();
+    setAvatarRimState('idle');
+    engineRef.value?.setThinking?.(false);
+    activeExpression.value = 'relaxed';
+    engineRef.value?.setExpression?.('relaxed');
+  } else if (wasSleeping) {
+    activeExpression.value = 'neutral';
+    engineRef.value?.setExpression?.('neutral');
+  }
+});
+
+const unsubscribers: Array<() => void> = [];
+let isMounted = false;
+
+function handleControl(message: CupControlInbound): void {
+  switch (message.type) {
+    case 'status':
+      bridgeStatus.value = message;
+      bridgeError.value = null;
+      if (message.connection === 'connected') {
+        hasEverConnected.value = true;
+      }
+      break;
+    case 'error':
+      bridgeError.value = message;
+      logger.warn('[Cup]', `Bridge control error (${message.code}): ${message.message}`);
+      break;
+    case 'pairing_result':
+      if (message.ok) {
+        logger.info('[Cup]', `Ghép đôi thành công (${message.device_id ?? 'cup'})`);
+      } else {
+        logger.warn(
+          '[Cup]',
+          `Ghép đôi thất bại (${message.error_code ?? 'unknown'}): ${message.message ?? ''}`,
+        );
+      }
+      break;
+    case 'mcp_ui_request':
+      void handleMcpUiRequest(message);
+      break;
+    default:
+      break;
+  }
+}
+
+function handleEnvelope(envelope: BodyLinkEnvelope): void {
+  const { message } = envelope;
+
+  switch (message.type) {
+    case 'viseme': {
+      if (!epochGate.accepts(message.data.turn_epoch)) return;
+      const cues = mapBodyLinkVisemes(message.data.visemes);
+      setVisemeTimeline(cues);
+      engineRef.value?.setVisemeTimeline?.(message.data.turn_epoch, cues);
+      break;
+    }
+
+    case 'state': {
+      const { state } = message.data;
+      setAvatarRimState(mapBrainStateToRimState(state));
+      engineRef.value?.setThinking?.(state === 'thinking');
+      if (state === 'interrupted') {
+        speaker.flush();
+        resetVisemes();
+        engineRef.value?.flush?.();
+      }
+      break;
+    }
+
+    case 'speaker_out': {
+      if (!epochGate.accepts(message.data.turn_epoch)) return;
+      const payload = encodeSpeakerPayloadFromBodyLink(message.data);
+      hasQueuedAudio = true;
+      void speaker.enqueueSpeakerPayload(payload);
+      break;
+    }
+
+    case 'flush': {
+      epochGate.observeFlush(message.data.min_turn_epoch);
+      resetVisemes();
+      hasQueuedAudio = false;
+      speaker.flush();
+      engineRef.value?.flush?.();
+      if (message.data.reason === 'barge_in') {
+        engineRef.value?.onBargeIn?.();
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+onMounted(() => {
+  isMounted = true;
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleWindowKeyDown);
+    window.addEventListener('keyup', handleWindowKeyUp);
+    window.addEventListener('blur', handleWindowBlur);
+  }
+  unsubscribers.push(
+    activeTransport.onEnvelope(handleEnvelope),
+    activeTransport.onControl(handleControl),
+    activeTransport.onStateChange((next) => {
+      transportState.value = next;
+      if (next === 'connected') {
+        hasEverConnected.value = true;
+        connectFailed.value = false;
+      }
+    }),
+    activeTransport.onError((err) => {
+      logger.warn('[Cup]', `Transport error: ${err.message}`);
+    }),
+  );
+  void activeTransport
+    .connect()
+    .then(() => {
+      if (!isMounted) return;
+      transportState.value = activeTransport.state;
+      activeTransport.sendControl({ type: 'get_status' });
+      if (resolvedTransport.demoMockStatus && activeTransport instanceof MockCupTransport) {
+        activeTransport.emitControl(resolvedTransport.demoMockStatus);
+        if (resolvedTransport.demoCameraNotice) {
+          activeTransport.emitControl({
+            type: 'mcp_ui_request',
+            req_id: 'demo-camera-notice',
+            action: 'camera_notice',
+            params: {
+              visible: true,
+              phase: 'capturing',
+              message: DEFAULT_CAMERA_NOTICE_MESSAGE,
+            },
+          });
+        }
+      }
+    })
+    .catch((err) => {
+      if (isMounted) {
+        connectFailed.value = true;
+        transportState.value = activeTransport.state;
+      }
+      logger.warn(
+        '[Cup]',
+        `Không thể kết nối liva-cup-bridge: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+});
+
+onUnmounted(() => {
+  isMounted = false;
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleWindowKeyDown);
+    window.removeEventListener('keyup', handleWindowKeyUp);
+    window.removeEventListener('blur', handleWindowBlur);
+  }
+  while (unsubscribers.length > 0) {
+    const unsub = unsubscribers.pop();
+    unsub?.();
+  }
+  talkController.dispose();
+  presenceTracker.dispose();
+  mcpDelegate.dispose();
+  if (unref(faceTracking.isTracking)) {
+    faceTracking.stopTracking();
+  }
+  activeTransport.disconnect();
+  resetVisemes();
+  speaker.close();
+  setAvatarRimState('idle');
+});
+
+defineExpose({
+  transport: activeTransport,
+  handleEnvelope,
+  bridgeStatus,
+  bridgeError,
+  uiState,
+  isSleeping,
+  micMode,
+  presenceState,
+  isPresenceCameraOn,
+  activeExpression,
+  cameraNotice,
+  mcpDelegate,
+  sendMicSamples,
+  togglePresenceCamera,
+});
+</script>
+
+<template>
+  <main class="cup-stage" data-testid="cup-stage">
+    <div
+      class="cup-frame"
+      :class="{ 'cup-frame--sleeping': isSleeping }"
+      data-testid="cup-frame"
+      :data-sleeping="String(isSleeping)"
+    >
+      <div class="cup-avatar-layer">
+        <VRMEngine
+          ref="engineRef"
+          :model-config="modelConfig"
+          :full-screen="true"
+          :screen-pos="{ x: 0.5, y: 0.96 }"
+          :avatar-scale="0.72"
+        />
+      </div>
+
+      <!-- Thanh trạng thái nối & ghép đôi (D20) -->
+      <header
+        class="cup-status-bar"
+        data-testid="cup-status-bar"
+        :data-ui-state="uiState.connectionState"
+        :data-paired="String(uiState.paired)"
+        :data-sleeping="String(isSleeping)"
+      >
+        <span class="cup-pill" :class="`cup-pill--${uiState.connectionState}`" data-testid="cup-connection-pill">
+          <span class="cup-dot" />
+          {{ uiState.connectionLabel }}
+          <span v-if="uiState.reconnectDetail" class="cup-pill-sub">({{ uiState.reconnectDetail }})</span>
+        </span>
+        <span class="cup-pill cup-pill--paired" :class="{ 'cup-pill--unpaired-tag': !uiState.paired }" data-testid="cup-paired-pill">
+          {{ uiState.pairedLabel }}
+        </span>
+      </header>
+
+      <!-- Biểu ngữ cảnh báo riêng tư khi camera sắp/đang chụp theo yêu cầu MCP (QD-D21-CUP-MCP) -->
+      <div
+        v-if="cameraNotice.visible"
+        class="cup-camera-notice"
+        data-testid="cup-camera-notice"
+        :data-phase="cameraNotice.phase"
+        role="alert"
+        aria-live="assertive"
+      >
+        <span class="cup-camera-notice-dot" aria-hidden="true" />
+        <span class="cup-camera-notice-text">{{ cameraNotice.message }}</span>
+      </div>
+
+      <!-- Lớp phủ ngủ & màn tối dần khi mất kết nối LIVA (GĐ5) -->
+      <div v-if="isSleeping" class="cup-sleep-overlay" data-testid="cup-sleep-overlay" role="status">
+        <span class="cup-sleep-zzz" aria-hidden="true">Z z z</span>
+        <span class="cup-sleep-text">Lyra đang nghỉ — chờ nối lại với LIVA</span>
+      </div>
+
+      <!-- Cụm điều khiển đáy: nút nói / giữ tắt mic + nhận diện hiện diện cục bộ -->
+      <footer class="cup-controls" data-testid="cup-controls">
+        <button
+          type="button"
+          class="cup-presence-btn"
+          :class="{ 'cup-presence-btn--active': isPresenceCameraOn }"
+          data-testid="cup-presence-toggle"
+          :data-presence="presenceState"
+          :aria-pressed="isPresenceCameraOn"
+          @click="togglePresenceCamera"
+        >
+          <span class="cup-presence-dot" :class="`cup-presence-dot--${presenceState}`" />
+          <span data-testid="cup-presence-pill">{{ presenceLabel }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="cup-talk-btn"
+          :class="[`cup-talk-btn--${micMode}`, { 'cup-talk-btn--pressing': isPressingTalk }]"
+          data-testid="cup-talk-button"
+          :data-mic-mode="micMode"
+          :aria-pressed="micMode === 'talking'"
+          @pointerdown.prevent="onTalkPressStart"
+          @pointerup="onTalkPressEnd"
+          @pointercancel="onTalkPressCancel"
+          @pointerleave="onTalkPressCancel"
+        >
+          <span class="cup-talk-label">{{ micButtonLabel }}</span>
+          <span class="cup-talk-hint">{{ micButtonHint }}</span>
+        </button>
+      </footer>
+
+      <video
+        ref="presenceVideoRef"
+        class="cup-presence-video"
+        muted
+        playsinline
+        aria-hidden="true"
+      />
+
+      <div
+        v-if="bridgeStatus"
+        class="cup-status-indicator"
+        data-testid="cup-bridge-status"
+        :data-connection="bridgeStatus.connection"
+        :data-paired="String(bridgeStatus.paired)"
+      >
+        {{ bridgeStatus.connection }}
+      </div>
+    </div>
+  </main>
+</template>
+
+<style scoped>
+.cup-stage {
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: 0;
+  background: #000000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.cup-frame {
+  width: min(100vw, 1080px);
+  height: min(100vh, 2400px);
+  aspect-ratio: 9 / 20;
+  background: #000000;
+  position: relative;
+  overflow: hidden;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+.cup-avatar-layer {
+  position: absolute;
+  inset: 0;
+  opacity: 1;
+  filter: none;
+  transition: opacity 1.8s ease, filter 1.8s ease;
+}
+
+.cup-frame--sleeping .cup-avatar-layer {
+  opacity: 0.22;
+  filter: brightness(0.35) saturate(0.45);
+}
+
+.cup-status-bar {
+  position: absolute;
+  top: 20px;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.cup-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: rgba(240, 244, 255, 0.9);
+  background: rgba(18, 22, 32, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+}
+
+.cup-pill-sub {
+  opacity: 0.72;
+  font-size: 11px;
+}
+
+.cup-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.cup-pill--connected .cup-dot {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+}
+
+.cup-pill--connecting .cup-dot {
+  background: #38bdf8;
+}
+
+.cup-pill--reconnecting .cup-dot {
+  background: #f59e0b;
+}
+
+.cup-pill--unpaired .cup-dot,
+.cup-pill--unpaired-tag {
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.cup-pill--unpaired .cup-dot {
+  background: #f87171;
+}
+
+.cup-sleep-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: radial-gradient(circle at center, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.72) 100%);
+  pointer-events: none;
+  z-index: 8;
+}
+
+.cup-sleep-zzz {
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  color: rgba(148, 197, 255, 0.8);
+}
+
+.cup-sleep-text {
+  font-size: 13px;
+  color: rgba(226, 232, 240, 0.76);
+  letter-spacing: 0.03em;
+}
+
+.cup-controls {
+  position: absolute;
+  bottom: 42px;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  z-index: 12;
+}
+
+.cup-presence-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.72);
+  color: rgba(226, 232, 240, 0.85);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cup-presence-btn--active {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+.cup-presence-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.cup-presence-dot--present {
+  background: #34d399;
+}
+
+.cup-presence-dot--away {
+  background: #fbbf24;
+}
+
+.cup-talk-btn {
+  width: min(82%, 300px);
+  padding: 12px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(30, 41, 59, 0.82);
+  color: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  transition: transform 0.12s ease, background 0.2s ease, border-color 0.2s ease;
+}
+
+.cup-talk-btn--pressing {
+  transform: scale(0.97);
+}
+
+.cup-talk-btn--talking {
+  background: rgba(16, 185, 129, 0.28);
+  border-color: rgba(52, 211, 153, 0.85);
+  box-shadow: 0 0 22px rgba(16, 185, 129, 0.35);
+}
+
+.cup-talk-btn--muted {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.8);
+}
+
+.cup-talk-label {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.cup-talk-hint {
+  font-size: 11px;
+  color: rgba(226, 232, 240, 0.72);
+}
+
+.cup-presence-video {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.cup-camera-notice {
+  position: absolute;
+  top: 64px;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: rgba(153, 27, 27, 0.92);
+  border: 1px solid rgba(252, 165, 165, 0.85);
+  box-shadow: 0 0 24px rgba(239, 68, 68, 0.5);
+  color: #fef2f2;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.cup-camera-notice-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #fecaca;
+  box-shadow: 0 0 10px #ffffff;
+  flex-shrink: 0;
+}
+
+.cup-camera-notice-text {
+  text-align: center;
+}
+
+.cup-status-indicator {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: rgba(255, 255, 255, 0.45);
+  font-family: monospace;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: none;
+  user-select: none;
+  z-index: 10;
+}
+</style>

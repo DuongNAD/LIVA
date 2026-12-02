@@ -1,7 +1,8 @@
 ---
 title: "Crate liva-cua: tự động hoá máy tính (CUA)"
-updated: 2026-11-30
-commit: d44cfd14
+updated: 2026-12-01
+commit: 91b2eecd
+stale-ok: 8464942d
 status: living
 covers:
   - crates/liva-cua/Cargo.toml
@@ -23,7 +24,7 @@ covers:
 - Crate edition 2021, phụ thuộc `windows-sys` với các feature `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_HiDpi`, `Win32_Graphics_Dwm`, `Win32_Security`… và `liva-storage` để ghi sổ kiểm toán qua `DbActorHandle` (`crates/liva-cua/Cargo.toml:4`, `crates/liva-cua/Cargo.toml:10-28`).
 - Lõi tạo đúng một `CuaEngine` lúc khởi động, với driver Win32 và handle ghi của DB, rồi giao nó cho MCP server (`liva-native-core/src/boot.rs#build_app_state`, `crates/liva-cua/src/lib.rs#CuaEngine::new`, `liva-native-core/src/mcp/server.rs#NativeMcpServer::set_cua`). **[OK]**
 - Cấu hình lúc boot đọc từ biến môi trường: `LIVA_CUA_PERMISSION_MODE` (mặc định `bounded`), `LIVA_CUA_KILL_SWITCH` (mặc định bật), `LIVA_CUA_AUDIT_LOGGING` (mặc định bật), `LIVA_CUA_TIMEOUT_MS` (mặc định 5000) (`liva-native-core/src/boot.rs:382-408`).
-- Lệnh IPC `cua:*` đi qua `liva-native-core/src/commands/cua.rs#handle`: `list_windows`, `execute_action`, `emergency_stop`, `set_mode`, `get_status`, `query_audit_logs`, `inspect_ui_tree`, `execute_som_action`, `run_profile`, `list_devices`.
+- Lệnh IPC `cua:*` đi qua `liva-native-core/src/commands/cua.rs#handle`: `list_windows`, `execute_action`, `emergency_stop` (chỉ kích hoạt dừng, từ chối `reset: true`), `reset_emergency_stop` (chỉ cấp cho `TauriDashboard`), `set_mode`, `get_status`, `query_audit_logs`, `inspect_ui_tree`, `execute_som_action`, `run_profile`, `list_devices`.
 
 ## 2. Cấu trúc `CuaEngine`
 
@@ -57,8 +58,8 @@ Khi dừng, token huỷ được bật để cắt vòng gõ phím/kéo thả đ
 
 ### 3.3. Kiểm soát quyền và cửa sổ được bảo vệ
 
-- **Chế độ quyền** `PermissionMode`: `Standard` (chỉ đọc, từ chối mọi thao tác thay đổi), `Bounded` (mặc định: allowlist tiến trình, denylist, chặn phím nóng, giới hạn toạ độ), `Unrestricted` (`crates/liva-cua/src/types.rs#PermissionMode`, `crates/liva-cua/src/security.rs#SecurityGovernor::evaluate_permission_mode`).
-- **Denylist cửa sổ** áp dụng ở mọi chế độ: tiến trình lõi hệ điều hành (`csrss.exe`, `lsass.exe`, `dwm.exe`…, kể cả `liva-native-core.exe`), hộp thoại nâng quyền (`consent.exe`, `credentialdialoghost.exe`, `sechealthui.exe`), công cụ quản trị (`taskmgr.exe`, `regedit.exe`, `mmc.exe`), trình quản lý mật khẩu, và lớp cửa sổ taskbar/desktop (`crates/liva-cua/src/security.rs#KERNEL_PROCESS_DENYLIST`, `crates/liva-cua/src/security.rs#SECURITY_ELEVATION_DENYLIST`, `crates/liva-cua/src/security.rs#ADMIN_TOOLS_DENYLIST`, `crates/liva-cua/src/security.rs#PASSWORD_VAULT_DENYLIST`, `crates/liva-cua/src/security.rs#PROTECTED_SHELL_CLASSES`, `crates/liva-cua/src/security.rs#SecurityGovernor::evaluate_protected_denylist`).
+- **Chế độ quyền** `PermissionMode`: `Standard` (chỉ đọc, từ chối mọi thao tác thay đổi, nhưng vẫn kiểm denylist trước `BringToFront` / `RestoreWindow`), `Bounded` (mặc định: allowlist tiến trình, denylist, chặn phím nóng kể cả qua chuỗi phím nhấn giữ `PressKey`, giới hạn toạ độ), `Unrestricted` (`crates/liva-cua/src/types.rs#PermissionMode`, `crates/liva-cua/src/security.rs#SecurityGovernor::evaluate_permission_mode`).
+- **Denylist cửa sổ** áp dụng ở mọi chế độ (bao gồm `Standard` cho khôi phục/chuyển tiêu điểm): tiến trình lõi hệ điều hành (`csrss.exe`, `lsass.exe`, `dwm.exe`…, kể cả tiến trình của LIVA là `liva-native-core.exe` và `liva-desktop.exe`), hộp thoại nâng quyền (`consent.exe`, `credentialdialoghost.exe`, `sechealthui.exe`), công cụ quản trị (`taskmgr.exe`, `regedit.exe`, `mmc.exe`), trình quản lý mật khẩu, và lớp cửa sổ taskbar/desktop (`crates/liva-cua/src/security.rs#KERNEL_PROCESS_DENYLIST`, `crates/liva-cua/src/security.rs#SECURITY_ELEVATION_DENYLIST`, `crates/liva-cua/src/security.rs#ADMIN_TOOLS_DENYLIST`, `crates/liva-cua/src/security.rs#PASSWORD_VAULT_DENYLIST`, `crates/liva-cua/src/security.rs#PROTECTED_SHELL_CLASSES`, `crates/liva-cua/src/security.rs#SecurityGovernor::evaluate_protected_denylist`).
 - **UIPI**: đọc integrity level của tiến trình LIVA và của tiến trình đích từ token; thao tác vào cửa sổ có mức cao hơn bị từ chối vì Windows sẽ âm thầm bỏ `SendInput`/`PostMessage` (`crates/liva-cua/src/input/uipi.rs#check_uipi_restriction`, `crates/liva-cua/src/input/uipi.rs#IntegrityLevel::from_rid`).
 - **Guard trạng thái** trong `guards.rs`: cửa sổ thu nhỏ (`IsIconic` hoặc toạ độ -32000), HWND không thuộc PID được uỷ quyền, phần tử nằm ngoài vùng nhìn cần cuộn (`crates/liva-cua/src/guards.rs#MinimizedWindowGuard::validate`, `crates/liva-cua/src/guards.rs#ExactPidWindowTargetGuard::validate`, `crates/liva-cua/src/guards.rs#OffscreenScrollRecovery::compute_scroll_delta`).
 
@@ -73,7 +74,7 @@ Cây được đánh số Set-of-Mark để mô hình chọn phần tử theo ch
 
 ### 3.5. Hồ sơ thực thi Flash/Pro
 
-`ExecutionProfile` có hai mức: `Flash` (quan sát rồi hành động theo chỉ số SoM) và `Pro` (kiểm chứng trước/sau thao tác bằng so sánh cây UI và vùng ảnh, dò bất thường như hộp thoại bất ngờ, và tự hồi phục) (`crates/liva-cua/src/execution/profile.rs#ExecutionProfile`, `crates/liva-cua/src/execution/orchestrator.rs#CuaExecutionOrchestrator::execute_plan`). Gọi qua `cua:run_profile` và công cụ MCP `cua_run_profile`; lõi luôn truyền `visual_verifier = None` (`liva-native-core/src/commands/cua.rs:455-460`). **[MỘT PHẦN]**: chưa có bộ kiểm chứng hình ảnh nào được nối vào lõi.
+`ExecutionProfile` có hai mức: `Flash` (quan sát rồi hành động theo chỉ số SoM) và `Pro` (kiểm chứng trước/sau thao tác bằng so sánh cây UI và vùng ảnh, dò bất thường như hộp thoại bất ngờ, và tự hồi phục; mọi bước hồi phục của bộ tự hồi phục đều qua `SecurityGovernor`, kiểm tra công tắc ngắt khẩn cấp và ghi đúng `PermissionMode` hiện hành) (`crates/liva-cua/src/execution/profile.rs#ExecutionProfile`, `crates/liva-cua/src/execution/orchestrator.rs#CuaExecutionOrchestrator::execute_plan`). Gọi qua `cua:run_profile` và công cụ MCP `cua_run_profile`; lõi luôn truyền `visual_verifier = None` (`liva-native-core/src/commands/cua.rs:455-460`). **[MỘT PHẦN]**: chưa có bộ kiểm chứng hình ảnh nào được nối vào lõi.
 
 ### 3.6. Sổ kiểm toán (`audit.rs`)
 
@@ -81,7 +82,7 @@ Mỗi thao tác (kể cả bị chặn) thành một `CuaAuditEvent` (`crates/li
 
 ### 3.7. Driver Android qua ADB
 
-`AdbCuaDriver` cài `CuaDriverTrait` trên `adb shell` (chạm, vuốt, nhập chữ, phím) và có bộ test riêng (`crates/liva-cua/src/adb/driver.rs#AdbCuaDriver::new`, `crates/liva-cua/src/lib.rs#CuaEngine::new_with_adb`). **[MỘT PHẦN]**: lõi chỉ dùng phần liệt kê thiết bị (`adb devices -l` trong `liva-native-core/src/commands/cua.rs#list_devices`, phân tích bằng `crates/liva-cua/src/adb/mod.rs#parse_adb_devices`); không có call-site nào trong `liva-native-core/src` tạo `CuaEngine` với driver ADB.
+`AdbCuaDriver` cài `CuaDriverTrait` trên `adb shell` (chạm, vuốt, nhập chữ, phím — tách xuống dòng/tab thành `keyevent` 66/61, từ chối ký tự điều khiển không hợp lệ, escape ký tự đặc biệt shell và kiểm định dạng tên package Android trước khi gọi `monkey -p`) và có bộ test riêng (`crates/liva-cua/src/adb/driver.rs#AdbCuaDriver::new`, `crates/liva-cua/src/lib.rs#CuaEngine::new_with_adb`). **[MỘT PHẦN]**: lõi chỉ dùng phần liệt kê thiết bị (`adb devices -l` trong `liva-native-core/src/commands/cua.rs#list_devices`, phân tích bằng `crates/liva-cua/src/adb/mod.rs#parse_adb_devices`); không có call-site nào trong `liva-native-core/src` tạo `CuaEngine` với driver ADB.
 
 ## 4. Kiểm thử
 
@@ -91,7 +92,7 @@ Mỗi thao tác (kể cả bị chặn) thành một `CuaAuditEvent` (`crates/li
 
 ## 5. Hạn chế đã biết
 
-- **Test của crate: bước CI đã thêm, chưa chạy lần nào.** Job `native-core-and-tauri` (Windows) có bước "Run CUA Tests" chạy `cargo test -p liva-cua -j 2 -- --test-threads 2`, đặt sau test của lõi (`.github/workflows/test.yml:203-204`). Bước này chưa từng chạy trên CI; nghiệm thu N20 (a) là một lần chạy xanh trên PR thật.
+- **Test của crate: bước CI đã thêm, chưa chạy lần nào.** Job `native-core-and-tauri` (Windows) có bước "Run CUA Tests" chạy `cargo test -p liva-cua -j 2 -- --test-threads 2`, đặt sau test của lõi (`.github/workflows/test.yml:220-221`). Bước này chưa từng chạy trên CI; nghiệm thu N20 (a) là một lần chạy xanh trên PR thật.
 - **Clippy `-D warnings` ngoài Windows — đã sửa trong code, chưa xác minh bằng lần chạy CI.** Ngày 28/11/2026 `cargo clippy --all-targets -- -D warnings` trong `liva-native-core/` trên macOS báo 20 lỗi, đều đến từ import/biến trong `crates/liva-cua` chỉ được dùng ở nhánh `#[cfg(windows)]`. Commit `976ee526` đặt `#[cfg(windows)]` lên các import và mục đó (kể cả `AGENT_INTEGRITY` trong `crates/liva-cua/src/input/uipi.rs`) và đã vào `liva-body` qua merge nhánh fix-ci-red (`ac84ac27`). Thân các commit N13c, N18, N19 và N22a ghi cổng `rust/clippy=ok` (kết quả của người điều phối, không phải phép đo của đợt cập nhật tài liệu này); job `rust-check` trên CI vẫn chưa có lần chạy xanh trên một PR thật (xem N1 trong [lộ trình](../04-ke-hoach/01-lo-trinh.md)). Trên Windows chưa đo lại.
 - **Giao diện chưa hiển thị sổ kiểm toán CUA.** **[THIẾU]** Cửa sổ dashboard được cấp quyền `cua:query_audit_logs` (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) nhưng `liva-ui/src` không có chỗ nào gọi lệnh `cua:*`.
 - **Allowlist mặc định lẫn tên tiến trình dùng cho test — đã khắc phục ở N20b (`74b4c6e5`).** `crates/liva-cua/src/types.rs#CuaConfig::default` nay chỉ còn 5 tên: `notepad.exe`, `calc.exe`, `calculatorapp.exe`, `msedge.exe`, `chrome.exe`; mười tên giả (`test.exe`, `test2.exe`, `app.exe`, `app2.exe`, `bank.exe`, `low.exe`, `med.exe`, `high.exe`, `sys.exe`, `storm.exe`) đã bỏ, và test `crates/liva-cua/src/types.rs#default_allowlist_khong_co_ten_tien_trinh_test` khoá cả danh sách lẫn việc vắng mười tên đó. Các test cần tên giả tự dựng cấu hình qua `crates/liva-cua/tests/harness.rs#test_config` (cộng mười tên giả vào bản sao của mặc định; commit sửa 11 file). Lõi vẫn dùng nguyên mặc định qua `..Default::default()`. Phần (a) của N20, chạy `cargo test -p liva-cua` trong CI, đã có bước nhưng chưa được nghiệm thu (mục đầu của danh sách này).

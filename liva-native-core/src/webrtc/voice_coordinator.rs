@@ -11,7 +11,9 @@ use crate::webrtc::frame::{
     OP_FLUSH, OP_SPEAKER_OUT, OP_VISME, SpeakerEpochGate, VoiceFrame, speaker_turn_epoch,
 };
 use crate::webrtc::pipeline::{PipelineState, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle};
-use crate::webrtc::session::{TurnAudioAction, TurnAudioBuffer, VoiceSessionAudio};
+use crate::webrtc::session::{
+    TurnAudioAction, TurnAudioBuffer, VoiceSessionAudio, VoiceSessionOptions,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
@@ -24,6 +26,8 @@ pub enum VoiceIpcEvent {
     #[serde(alias = "speaker")]
     Speaker {
         turn_epoch: u32,
+        #[serde(default)]
+        seq_id: u32,
         sample_rate: u32,
         samples: Vec<f32>,
     },
@@ -74,7 +78,7 @@ pub struct VoiceCoordinator {
 impl VoiceCoordinator {
     /// Create a new VoiceCoordinator bound to the given AppState and conversation_id.
     pub async fn new(state: Arc<AppState>, conversation_id: String) -> Self {
-        Self::with_event_sink_internal(state, conversation_id, None).await
+        Self::with_options(state, conversation_id, VoiceSessionOptions::desktop(), None).await
     }
 
     /// Create a new VoiceCoordinator with an initial event sink callback.
@@ -83,19 +87,91 @@ impl VoiceCoordinator {
         conversation_id: String,
         event_sink: VoiceEventSink,
     ) -> Self {
-        Self::with_event_sink_internal(state, conversation_id, Some(event_sink)).await
+        Self::with_options(
+            state,
+            conversation_id,
+            VoiceSessionOptions::desktop(),
+            Some(event_sink),
+        )
+        .await
+    }
+
+    /// Create a VoiceCoordinator with explicit session options (e.g. Cup `hardware_aec`).
+    pub async fn with_options(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        initial_sink: Option<VoiceEventSink>,
+    ) -> Self {
+        Self::with_event_sink_internal(state, conversation_id, options, initial_sink).await
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub async fn with_options_and_test_hooks(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        initial_sink: Option<VoiceEventSink>,
+        hooks: crate::webrtc::pipeline::TestVoiceHooks,
+    ) -> Self {
+        let (speaker_tx, speaker_rx) = mpsc::channel::<VoiceFrame>(128);
+        let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(16);
+        let (text_tx, text_rx) = mpsc::channel::<String>(128);
+
+        let mut voice_session =
+            VoiceSessionAudio::from_app_state_with_options(state.as_ref(), options).await;
+        if let Some(vad_hook) = hooks.vad.clone() {
+            voice_session = voice_session.with_test_vad(vad_hook);
+        }
+        let (pipeline_handle, actor) = WebRTCActor::new(
+            state.clone(),
+            VoiceOutbound::new(speaker_tx.clone(), control_tx.clone())
+                .with_text_events(text_tx.clone()),
+            conversation_id,
+            voice_session.aec_handle(),
+        );
+        let actor = actor
+            .with_voice_session(voice_session.clone())
+            .with_test_hooks(hooks);
+        let actor_handle = tokio::spawn(actor.run());
+
+        let event_sink = Arc::new(RwLock::new(initial_sink));
+        let forwarder_handle =
+            spawn_event_forwarder(speaker_rx, control_rx, text_rx, Arc::clone(&event_sink));
+
+        let mut turn_buffer = TurnAudioBuffer::new(1536);
+        turn_buffer.set_turn_extension(
+            crate::webrtc::turn_taking::turn_extend_enabled(),
+            crate::webrtc::turn_taking::TURN_EXTEND_MAX_MS,
+        );
+        let turn_audio = Arc::new(Mutex::new(turn_buffer));
+        let wake_gate = Arc::new(Mutex::new(crate::wake::WakeGate::from_env()));
+
+        Self {
+            state,
+            pipeline_handle,
+            voice_session,
+            turn_audio,
+            wake_gate,
+            event_sink,
+            actor_handle,
+            forwarder_handle,
+        }
     }
 
     async fn with_event_sink_internal(
         state: Arc<AppState>,
         conversation_id: String,
+        options: VoiceSessionOptions,
         initial_sink: Option<VoiceEventSink>,
     ) -> Self {
-        let (speaker_tx, mut speaker_rx) = mpsc::channel::<VoiceFrame>(128);
-        let (control_tx, mut control_rx) = mpsc::channel::<VoiceFrame>(16);
-        let (text_tx, mut text_rx) = mpsc::channel::<String>(128);
+        let (speaker_tx, speaker_rx) = mpsc::channel::<VoiceFrame>(128);
+        let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(16);
+        let (text_tx, text_rx) = mpsc::channel::<String>(128);
 
-        let voice_session = VoiceSessionAudio::from_app_state(state.as_ref()).await;
+        let voice_session =
+            VoiceSessionAudio::from_app_state_with_options(state.as_ref(), options).await;
         let (pipeline_handle, actor) = WebRTCActor::new(
             state.clone(),
             VoiceOutbound::new(speaker_tx.clone(), control_tx.clone())
@@ -107,94 +183,8 @@ impl VoiceCoordinator {
         let actor_handle = tokio::spawn(actor.run());
 
         let event_sink = Arc::new(RwLock::new(initial_sink));
-        let forwarder_sink = event_sink.clone();
-
-        let forwarder_handle = tokio::spawn(async move {
-            let mut epoch_gate = SpeakerEpochGate::default();
-            let mut control_open = true;
-            let mut speaker_open = true;
-            let mut text_open = true;
-
-            while control_open || speaker_open || text_open {
-                tokio::select! {
-                    biased;
-
-                    maybe_frame = control_rx.recv(), if control_open => {
-                        match maybe_frame {
-                            Some(frame) => {
-                                if frame.op_code == OP_FLUSH {
-                                    epoch_gate.observe_flush(frame.seq_id);
-                                    if let Ok(guard) = forwarder_sink.read() {
-                                        if let Some(ref sink) = *guard {
-                                            sink(VoiceIpcEvent::Flush { seq_id: frame.seq_id });
-                                        }
-                                    }
-                                }
-                            }
-                            None => control_open = false,
-                        }
-                    }
-                    data = async {
-                        tokio::select! {
-                            frame = speaker_rx.recv(), if speaker_open => DataMessage::Speaker(frame),
-                            text = text_rx.recv(), if text_open => DataMessage::Text(text),
-                        }
-                    }, if speaker_open || text_open => match data {
-                        DataMessage::Speaker(Some(frame)) => {
-                            if frame.op_code == OP_SPEAKER_OUT {
-                                if epoch_gate.accepts(&frame) {
-                                    if let Some(turn_epoch) = speaker_turn_epoch(&frame) {
-                                        if frame.payload.len() >= 8 {
-                                            let sample_rate = u32::from_le_bytes(
-                                                frame.payload[4..8].try_into().unwrap_or([0, 0, 0, 0]),
-                                            );
-                                            let samples = bytemuck::cast_slice::<u8, f32>(&frame.payload[8..]).to_vec();
-                                            if let Ok(guard) = forwarder_sink.read() {
-                                                if let Some(ref sink) = *guard {
-                                                    sink(VoiceIpcEvent::Speaker {
-                                                        turn_epoch,
-                                                        sample_rate,
-                                                        samples,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if frame.op_code == OP_VISME {
-                                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&frame.payload) {
-                                    let turn_epoch = val.get("turn_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    let base_seq_id = val.get("base_seq_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                                    let visemes = val.get("visemes").cloned().unwrap_or(serde_json::json!([]));
-                                    if let Ok(guard) = forwarder_sink.read() {
-                                        if let Some(ref sink) = *guard {
-                                            sink(VoiceIpcEvent::Viseme {
-                                                turn_epoch,
-                                                base_seq_id,
-                                                visemes,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        DataMessage::Speaker(None) => speaker_open = false,
-                        DataMessage::Text(Some(text)) => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                                let event = val.get("event").and_then(|v| v.as_str()).unwrap_or("text_event").to_string();
-                                let payload = val.get("payload").cloned().unwrap_or(val.clone());
-                                if let Ok(guard) = forwarder_sink.read() {
-                                    if let Some(ref sink) = *guard {
-                                        sink(VoiceIpcEvent::TextEvent { event, payload });
-                                    }
-                                }
-                            }
-                        }
-                        DataMessage::Text(None) => text_open = false,
-                    }
-                }
-            }
-        });
+        let forwarder_handle =
+            spawn_event_forwarder(speaker_rx, control_rx, text_rx, Arc::clone(&event_sink));
 
         let mut turn_buffer = TurnAudioBuffer::new(1536);
         // R5-3: tắt mặc định (`LIVA_TURN_EXTEND_ENABLED`), chưa đo trên giọng thật.
@@ -730,6 +720,26 @@ impl VoiceCoordinator {
         self.pipeline_handle.state()
     }
 
+    /// Subscribe to pipeline state changes.
+    pub fn subscribe_state(&self) -> tokio::sync::watch::Receiver<PipelineState> {
+        self.pipeline_handle.subscribe_state()
+    }
+
+    /// Subscribe to sequential pipeline state transitions without coalescing.
+    pub fn subscribe_state_transitions(&self) -> tokio::sync::broadcast::Receiver<PipelineState> {
+        self.pipeline_handle.subscribe_state_transitions()
+    }
+
+    /// Query the current active turn epoch.
+    pub fn current_turn_epoch(&self) -> u32 {
+        self.pipeline_handle.current_turn_epoch()
+    }
+
+    /// Inspect whether software AEC3 is enabled on this coordinator's session.
+    pub fn has_aec(&self) -> bool {
+        self.voice_session.has_aec()
+    }
+
     /// Reset DSP states across session.
     pub fn reset_dsp(&self) -> Result<(), String> {
         self.pipeline_handle.reset_dsp()
@@ -743,6 +753,101 @@ impl Drop for VoiceCoordinator {
     }
 }
 
+fn spawn_event_forwarder(
+    mut speaker_rx: mpsc::Receiver<VoiceFrame>,
+    mut control_rx: mpsc::Receiver<VoiceFrame>,
+    mut text_rx: mpsc::Receiver<String>,
+    forwarder_sink: Arc<RwLock<Option<VoiceEventSink>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut epoch_gate = SpeakerEpochGate::default();
+        let mut control_open = true;
+        let mut speaker_open = true;
+        let mut text_open = true;
+
+        while control_open || speaker_open || text_open {
+            tokio::select! {
+                biased;
+
+                maybe_frame = control_rx.recv(), if control_open => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if frame.op_code == OP_FLUSH {
+                                epoch_gate.observe_flush(frame.seq_id);
+                                if let Ok(guard) = forwarder_sink.read() {
+                                    if let Some(ref sink) = *guard {
+                                        sink(VoiceIpcEvent::Flush { seq_id: frame.seq_id });
+                                    }
+                                }
+                            }
+                        }
+                        None => control_open = false,
+                    }
+                }
+                data = async {
+                    tokio::select! {
+                        frame = speaker_rx.recv(), if speaker_open => DataMessage::Speaker(frame),
+                        text = text_rx.recv(), if text_open => DataMessage::Text(text),
+                    }
+                }, if speaker_open || text_open => match data {
+                    DataMessage::Speaker(Some(frame)) => {
+                        if frame.op_code == OP_SPEAKER_OUT {
+                            if epoch_gate.accepts(&frame) {
+                                if let Some(turn_epoch) = speaker_turn_epoch(&frame) {
+                                    if frame.payload.len() >= 8 {
+                                        let sample_rate = u32::from_le_bytes(
+                                            frame.payload[4..8].try_into().unwrap_or([0, 0, 0, 0]),
+                                        );
+                                        let samples = bytemuck::cast_slice::<u8, f32>(&frame.payload[8..]).to_vec();
+                                        if let Ok(guard) = forwarder_sink.read() {
+                                            if let Some(ref sink) = *guard {
+                                                sink(VoiceIpcEvent::Speaker {
+                                                    turn_epoch,
+                                                    seq_id: frame.seq_id,
+                                                    sample_rate,
+                                                    samples,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if frame.op_code == OP_VISME {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&frame.payload) {
+                                let turn_epoch = val.get("turn_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let base_seq_id = val.get("base_seq_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                let visemes = val.get("visemes").cloned().unwrap_or(serde_json::json!([]));
+                                if let Ok(guard) = forwarder_sink.read() {
+                                    if let Some(ref sink) = *guard {
+                                        sink(VoiceIpcEvent::Viseme {
+                                            turn_epoch,
+                                            base_seq_id,
+                                            visemes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DataMessage::Speaker(None) => speaker_open = false,
+                    DataMessage::Text(Some(text)) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                            let event = val.get("event").and_then(|v| v.as_str()).unwrap_or("text_event").to_string();
+                            let payload = val.get("payload").cloned().unwrap_or(val.clone());
+                            if let Ok(guard) = forwarder_sink.read() {
+                                if let Some(ref sink) = *guard {
+                                    sink(VoiceIpcEvent::TextEvent { event, payload });
+                                }
+                            }
+                        }
+                    }
+                    DataMessage::Text(None) => text_open = false,
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +856,7 @@ mod tests {
     fn voice_ipc_event_serialization_round_trip() {
         let speaker_event = VoiceIpcEvent::Speaker {
             turn_epoch: 42,
+            seq_id: 9,
             sample_rate: 16000,
             samples: vec![0.1, -0.2, 0.3],
         };
@@ -793,7 +899,11 @@ mod tests {
             serde_json::from_str(json).expect("deserialize lower-case speaker");
         assert!(matches!(
             event,
-            VoiceIpcEvent::Speaker { turn_epoch: 1, .. }
+            VoiceIpcEvent::Speaker {
+                turn_epoch: 1,
+                seq_id: 0,
+                ..
+            }
         ));
 
         let json_viseme =
@@ -806,5 +916,66 @@ mod tests {
         let event: VoiceIpcEvent =
             serde_json::from_str(json_flush).expect("deserialize lower-case flush");
         assert!(matches!(event, VoiceIpcEvent::Flush { seq_id: 99 }));
+    }
+
+    #[tokio::test]
+    async fn speaker_event_qua_sink_mang_dung_seq_id_cua_khung() {
+        let (speaker_tx, speaker_rx) = mpsc::channel::<VoiceFrame>(8);
+        let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(4);
+        let (text_tx, text_rx) = mpsc::channel::<String>(4);
+
+        let received = Arc::new(Mutex::new(Vec::<VoiceIpcEvent>::new()));
+        let received_sink = Arc::clone(&received);
+        let sink: VoiceEventSink = Arc::new(move |evt| {
+            received_sink.lock().expect("lock received").push(evt);
+        });
+        let event_sink = Arc::new(RwLock::new(Some(sink)));
+
+        let handle = spawn_event_forwarder(speaker_rx, control_rx, text_rx, event_sink);
+
+        let make_speaker_frame = |turn_epoch: u32, seq_id: u32, sample_rate: u32, pcm: &[f32]| {
+            let mut payload = Vec::with_capacity(8 + pcm.len() * 4);
+            payload.extend_from_slice(&turn_epoch.to_le_bytes());
+            payload.extend_from_slice(&sample_rate.to_le_bytes());
+            payload.extend_from_slice(bytemuck::cast_slice::<f32, u8>(pcm));
+            VoiceFrame {
+                op_code: OP_SPEAKER_OUT,
+                seq_id,
+                payload: payload.into(),
+            }
+        };
+
+        speaker_tx
+            .send(make_speaker_frame(5, 11, 24_000, &[0.25, -0.5]))
+            .await
+            .expect("send frame 11");
+        speaker_tx
+            .send(make_speaker_frame(5, 12, 24_000, &[0.75]))
+            .await
+            .expect("send frame 12");
+
+        drop(speaker_tx);
+        drop(control_tx);
+        drop(text_tx);
+        handle.await.expect("forwarder join");
+
+        let events = received.lock().expect("lock received");
+        assert_eq!(
+            events.as_slice(),
+            &[
+                VoiceIpcEvent::Speaker {
+                    turn_epoch: 5,
+                    seq_id: 11,
+                    sample_rate: 24_000,
+                    samples: vec![0.25, -0.5],
+                },
+                VoiceIpcEvent::Speaker {
+                    turn_epoch: 5,
+                    seq_id: 12,
+                    sample_rate: 24_000,
+                    samples: vec![0.75],
+                },
+            ]
+        );
     }
 }

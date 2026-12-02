@@ -13,6 +13,8 @@ struct NativeCoreState(Arc<AppState>);
 #[derive(Clone)]
 pub struct VoiceCoordinatorState(pub Arc<tokio::sync::Mutex<Option<Arc<VoiceCoordinator>>>>);
 
+static VOICE_ROUTE_WATCHER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+
 /// [Phase 5.1] LIVA Tauri Host — Multi-Window Desktop Shell (Optimized)
 /// =========================================================
 /// Architecture: Tauri (Rust) → WebView (liva-ui Vue.js)
@@ -569,6 +571,23 @@ fn authorize_tauri_principal(
     Ok(principal)
 }
 
+fn route_changed_event(route: &liva_native_core::cup::ActiveVoiceRoute) -> VoiceIpcEvent {
+    let payload = match route {
+        liva_native_core::cup::ActiveVoiceRoute::Desktop => serde_json::json!({
+            "active": "desktop",
+            "device_id": serde_json::Value::Null,
+        }),
+        liva_native_core::cup::ActiveVoiceRoute::Cup { device_id, .. } => serde_json::json!({
+            "active": "cup",
+            "device_id": device_id,
+        }),
+    };
+    VoiceIpcEvent::TextEvent {
+        event: "voice:route_changed".to_string(),
+        payload,
+    }
+}
+
 #[tauri::command]
 async fn voice_subscribe(
     window: tauri::Window,
@@ -593,11 +612,38 @@ async fn voice_subscribe(
             new_coord
         }
     };
+    let forward_channel = channel.clone();
     coordinator.subscribe(Arc::new(move |evt| {
-        if let Err(err) = channel.send(evt) {
+        if let Err(err) = forward_channel.send(evt) {
             tracing::debug!("Voice IPC channel send skipped (receiver closed or dropped): {err}");
         }
     }));
+
+    let mut route_rx = liva_native_core::cup::subscribe_voice_route();
+    let route_coord = coordinator.clone();
+    let watcher_handle = tauri::async_runtime::spawn(async move {
+        let initial = route_rx.borrow_and_update().clone();
+        if matches!(initial, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+            let _ = route_coord.interrupt();
+            if channel.send(route_changed_event(&initial)).is_err() {
+                return;
+            }
+        }
+        while route_rx.changed().await.is_ok() {
+            let current = route_rx.borrow().clone();
+            if matches!(current, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+                let _ = route_coord.interrupt();
+            }
+            if channel.send(route_changed_event(&current)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Ok(mut watcher_guard) = VOICE_ROUTE_WATCHER.lock() {
+        if let Some(prev) = watcher_guard.replace(watcher_handle) {
+            prev.abort();
+        }
+    }
     Ok(())
 }
 
@@ -610,6 +656,9 @@ async fn voice_mic_chunk(
 ) -> Result<(), String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gửi audio chunk".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(());
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -627,6 +676,15 @@ async fn voice_wake_probe(
 ) -> Result<WakeProbeResponse, String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gọi wake probe".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(WakeProbeResponse {
+            matched: false,
+            score: None,
+            transcript: String::new(),
+            tier: "cup_route_active".to_string(),
+            seq_id,
+        });
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -650,13 +708,73 @@ async fn voice_interrupt(
     coordinator.interrupt()
 }
 
+/// Tên lệnh IPC đặc biệt được `native_ipc_call` chặn và chuyển thẳng tới
+/// [`VoiceCoordinator::ack_playing`] mà không cần đăng ký thêm lệnh Tauri mới (N23c).
+pub const VOICE_ACK_PLAYING_COMMAND: &str = "voice:ack_playing";
+
+/// Phân tích và kiểm quyền yêu cầu `voice:ack_playing` gửi qua `native_ipc_call`.
+///
+/// Chỉ cửa sổ `widget` được phép gọi; `payload` phải là JSON object chứa `turn_epoch`
+/// và `seq_id` dạng số nguyên không âm nằm trong phạm vi `u32`.
+pub fn parse_voice_ack_playing_request(
+    window_label: &str,
+    payload: &serde_json::Value,
+) -> Result<(u32, u32), String> {
+    if window_label != "widget" {
+        return Err("Chỉ cửa sổ widget được gọi voice:ack_playing".to_string());
+    }
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| "Payload voice:ack_playing phải là JSON object".to_string())?;
+    let parse_u32_field = |name: &str| -> Result<u32, String> {
+        let val = obj
+            .get(name)
+            .ok_or_else(|| format!("Payload voice:ack_playing thiếu trường '{name}'"))?;
+        let raw = val.as_u64().ok_or_else(|| {
+            format!(
+                "Trường '{name}' của voice:ack_playing phải là số nguyên không âm trong phạm vi u32"
+            )
+        })?;
+        u32::try_from(raw).map_err(|_| {
+            format!("Trường '{name}' của voice:ack_playing vượt quá giới hạn u32 ({raw})")
+        })
+    };
+    let turn_epoch = parse_u32_field("turn_epoch")?;
+    let seq_id = parse_u32_field("seq_id")?;
+    Ok((turn_epoch, seq_id))
+}
+
+/// Xử lý `voice:ack_playing` trong vỏ desktop: kiểm tra cửa sổ/payload rồi chuyển
+/// thẳng tới [`VoiceCoordinator::ack_playing`], không đi qua `handle_command_as`.
+pub async fn dispatch_voice_ack_playing(
+    window_label: &str,
+    payload: &serde_json::Value,
+    coordinator_state: &VoiceCoordinatorState,
+) -> Result<serde_json::Value, String> {
+    let (turn_epoch, seq_id) = parse_voice_ack_playing_request(window_label, payload)?;
+    let guard = coordinator_state.0.lock().await;
+    let coordinator = guard
+        .as_ref()
+        .ok_or_else(|| "VoiceCoordinator chưa sẵn sàng".to_string())?;
+    coordinator.ack_playing(turn_epoch, seq_id)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "turn_epoch": turn_epoch,
+        "seq_id": seq_id,
+    }))
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
     state: tauri::State<'_, NativeCoreState>,
+    coordinator_state: tauri::State<'_, VoiceCoordinatorState>,
     command: String,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if command == VOICE_ACK_PLAYING_COMMAND {
+        return dispatch_voice_ack_playing(window.label(), &payload, &coordinator_state).await;
+    }
     let principal = authorize_tauri_principal(window.label(), &command)?;
     handle_command_as(principal, state.0.clone(), &command, payload, None, None).await
 }
@@ -1178,6 +1296,31 @@ mod h2_migration_tests {
                 "label '{label}' không được phép chạm vault"
             );
         }
+    }
+
+    #[test]
+    fn route_changed_event_dinh_dang_dung_cho_desktop_va_cup() {
+        let cup_evt = super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Cup {
+            device_id: "cup-1".to_string(),
+            session_id: 7,
+        });
+        assert_eq!(
+            cup_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "cup", "device_id": "cup-1" }),
+            }
+        );
+
+        let desktop_evt =
+            super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Desktop);
+        assert_eq!(
+            desktop_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "desktop", "device_id": serde_json::Value::Null }),
+            }
+        );
     }
 
     #[test]

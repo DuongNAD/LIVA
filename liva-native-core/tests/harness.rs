@@ -30,3 +30,6 @@ pub mod adversarial;
 
 #[path = "suites/token_count.rs"]
 pub mod token_count;
+
+#[path = "suites/cup_server.rs"]
+pub mod cup_server;

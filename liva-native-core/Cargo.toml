@@ -147,6 +147,10 @@ path = "src/bin/wer_bench.rs"
 name = "token_count"
 path = "src/bin/token_count.rs"
 
+[[bin]]
+name = "smart_turn_eval"
+path = "src/bin/smart_turn_eval.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

@@ -2,6 +2,8 @@
 
 #[path = "../audio_buffer_vad_adversarial_stress.rs"]
 pub mod audio_buffer_vad_adversarial_stress;
+#[path = "../barge_in_label_tests.rs"]
+pub mod barge_in_label_tests;
 #[path = "../barge_in_threshold_tests.rs"]
 pub mod barge_in_threshold_tests;
 #[path = "../debounce_residue_adversarial_stress.rs"]

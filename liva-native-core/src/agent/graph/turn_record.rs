@@ -72,7 +72,9 @@ fn encode_dropped_slices(ids: &[String]) -> Option<String> {
 /// Phân loại lỗi của lượt thành nhãn ngắn, ổn định để ghi vào `err_kind`
 /// (không chứa nội dung người dùng).
 pub fn classify_error(err: &str) -> &'static str {
-    if err.contains("session cancelled") {
+    if err.contains("barge_in") || err.contains("barge-in") {
+        "barge_in"
+    } else if err.contains("session cancelled") {
         "session_cancelled"
     } else if err.contains("requested by user") {
         "user_cancelled"
@@ -93,8 +95,8 @@ pub fn classify_error(err: &str) -> &'static str {
 
 /// Hàm thuần: kết quả của lượt → (lý do kết thúc, `err_kind`).
 /// Thành công → `Completed` (hoặc `MaxTokens` khi dừng vì chạm trần token); huỷ → `Aborted` kèm nhãn lý do huỷ
-/// (`session_cancelled` = đổi phiên, `user_cancelled` = ngắt lời/huỷ do người
-/// dùng, `cancelled_before_generation` = huỷ trước khi sinh); còn lại → `Error`
+/// (`session_cancelled` = đổi phiên, `user_cancelled` = huỷ do người
+/// dùng, `cancelled_before_generation` = huỷ trước khi sinh, `barge_in` = ngắt lời bằng giọng); còn lại → `Error`
 /// kèm nhãn lỗi. `err_kind` khác rỗng không còn nghĩa là lỗi: xem `outcome`.
 pub fn map_turn_result(result: &Result<TurnTokens, String>) -> (TurnOutcome, Option<String>) {
     match result {
@@ -325,13 +327,14 @@ mod tests {
 
     #[test]
     fn cancellations_are_aborted_with_reason_label() {
-        // Đổi phiên, ngắt lời/huỷ do người dùng, huỷ trước khi sinh: ba nhãn khác nhau.
+        // Đổi phiên, huỷ do người dùng, huỷ trước khi sinh, ngắt lời bằng giọng: bốn nhãn khác nhau.
         for (e, kind) in [
             ("LLM stream aborted: session cancelled", "session_cancelled"),
             (
                 "LLM stream aborted: session cancelled before vision capture",
                 "session_cancelled",
             ),
+            ("LLM stream aborted: barge_in", "barge_in"),
             (
                 "LLM generation cancelled: requested by user",
                 "user_cancelled",
@@ -358,6 +361,7 @@ mod tests {
             "LLM stream aborted: session cancelled",
             "LLM generation cancelled: requested by user",
             "LLM cancelled before lock",
+            "LLM stream aborted: barge_in",
         ]
         .iter()
         .filter_map(|e| map_turn_result(&Err(e.to_string())).1)
@@ -379,6 +383,7 @@ mod tests {
                 "user_cancelled",
             ),
             ("LLM cancelled before lock", "cancelled_before_generation"),
+            ("LLM stream aborted: barge_in", "barge_in"),
         ] {
             let id = next_turn_id();
             let opened = spawn_open(&db, id.clone());

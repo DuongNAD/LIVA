@@ -79,7 +79,7 @@ export type AvatarWorkerInbound =
       ny: number;
       windowOffset?: { x: number; y: number };
     }
-  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number }
+  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -951,6 +951,18 @@ export function useAvatarWorkerBridge(
     }
   }
 
+  /**
+   * Hiện một cảm xúc (`happy`, `sad`, `angry`, `surprised`, `relaxed`; `neutral` tắt dần),
+   * giữ `holdMs` rồi tự tắt. Tên lạ bị bỏ qua.
+   */
+  function setExpression(emotion: string, intensity?: number, holdMs?: number) {
+    if (!isWorkerActive.value && fallbackModel) {
+      fallbackModel.setExpression(emotion, intensity, holdMs);
+    } else {
+      postToWorker({ type: 'SET_EXPRESSION', emotion, intensity, holdMs });
+    }
+  }
+
   function updateLookAt(yaw: number, pitch: number) {
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.updateLookAt(yaw, pitch);
@@ -1168,6 +1180,7 @@ export function useAvatarWorkerBridge(
     stopAudioDrivenLipSync,
     onBargeIn,
     triggerMotion,
+    setExpression,
     updateLookAt,
     lookAt,
     updateExpressions,

@@ -49,7 +49,8 @@ pub enum WakeMode {
 
 pub struct WakeGate {
     mode: WakeMode,
-    phrases: Vec<String>, // normalized, no spaces
+    /// Cụm đánh thức đã chuẩn hoá theo từng từ (giữ nguyên ranh giới từ).
+    phrases: Vec<Vec<String>>,
     window: Duration,
     awake_until: Option<Instant>,
     trained_detector: Option<TrainedWakeDetector>,
@@ -65,9 +66,13 @@ pub struct WakeGate {
 /// hash được pin trong `data/models-manifest.json` và kiểm tra trước khi ORT nạp model.
 const DEFAULT_PROBE_MODEL: &str = "wake_liva_en_v3.onnx";
 const DEFAULT_WAKE_THRESHOLD: f32 = 0.58;
-/// Product wake phrase. `LIVA_WAKE_PHRASES` remains an explicit operator
-/// override, but the shipped default intentionally exposes one phrase only.
-const DEFAULT_WAKE_PHRASES: &str = "hey liva";
+/// Cụm đánh thức mặc định (C16, từ kết quả thực nghiệm C12): gồm tên hiển thị Lyra,
+/// các cách Parakeet-TDT-0.6B-v3 thường chép lệch trên giọng bản ngữ (`hey lira`,
+/// `hai lyra`, `hey laira`, `laira`, `lire`), cụm hai từ tiếng Việt (`lyra oi`,
+/// `chao lyra`), và `hey liva` để tương thích ngược. Nhờ so khớp theo ranh giới từ,
+/// các cụm 1 từ như `lyra`/`laira` không còn đánh thức nhầm trên `Lý ra`/`Lại ra`.
+const DEFAULT_WAKE_PHRASES: &str =
+    "hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva";
 
 /// Minimum target audio samples for one-shot clip evaluation in `score_clip`.
 /// openWakeWord requires at least 16 embeddings (196 mel frames = 31,360 samples = 1.96s).
@@ -109,16 +114,9 @@ impl WakeGate {
             "hybrid" | "both" => WakeMode::Hybrid,
             _ => WakeMode::Off,
         };
-        // Product chỉ quảng bá và bật mặc định đúng một phrase: “Hey Liva”.
-        // Operator vẫn có thể override bằng `LIVA_WAKE_PHRASES`, nhưng biến thể
-        // đó không phải hành vi mặc định và phải tự chịu gate false-positive.
         let phrases_raw =
             std::env::var("LIVA_WAKE_PHRASES").unwrap_or_else(|_| DEFAULT_WAKE_PHRASES.to_string());
-        let phrases = phrases_raw
-            .split(',')
-            .map(|p| normalize_for_match(p).replace(' ', ""))
-            .filter(|p| !p.is_empty())
-            .collect();
+        let phrases = parse_wake_phrases(&phrases_raw);
         let window_secs = std::env::var("LIVA_WAKE_WINDOW_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -366,34 +364,52 @@ impl WakeGate {
     /// phụ thuộc mode.
     pub fn matches_phrase(&self, transcript: &str) -> bool {
         let normalized = normalize_for_match(transcript);
-        let words: Vec<_> = normalized.split_whitespace().take(8).collect();
-        let starts = [0, usize::from(words.first() == Some(&"hey"))];
+        let words: Vec<&str> = normalized.split_whitespace().take(8).collect();
+        if words.is_empty() {
+            return false;
+        }
 
-        for start in starts {
-            let mut prefix = String::new();
-            for word in words.iter().skip(start) {
-                prefix.push_str(word);
-                if self.phrases.iter().any(|phrase| {
-                    prefix.as_str() == phrase || prefix.as_str() == format!("{phrase}o")
-                }) {
-                    return true;
-                }
+        let matches_at = |start: usize| -> bool {
+            let slice = &words[start..];
+            self.phrases.iter().any(|phrase| {
+                !phrase.is_empty()
+                    && slice.len() >= phrase.len()
+                    && slice
+                        .iter()
+                        .zip(phrase.iter())
+                        .all(|(word, target)| *word == target.as_str())
+            })
+        };
 
-                let can_still_match = self.phrases.iter().any(|phrase| {
-                    phrase.starts_with(&prefix) || format!("{phrase}o").starts_with(&prefix)
-                });
-                if !can_still_match {
-                    break;
-                }
-            }
+        if matches_at(0) {
+            return true;
+        }
+        // Khi câu mở đầu bằng từ đệm "hey", vẫn kiểm tiếp tại vị trí 1 để cụm đơn
+        // như "lyra" khớp "Hey Lyra", nhưng giữ tuyệt đối ranh giới từ ("Hey lý ra"
+        // có 2 từ ["ly", "ra"] nên không khớp cụm 1 từ ["lyra"]).
+        if words.first() == Some(&"hey") && words.len() > 1 {
+            return matches_at(1);
         }
         false
     }
 }
 
+/// Tách danh sách CSV cụm đánh thức thành dãy từ đã chuẩn hoá (giữ ranh giới từ).
+fn parse_wake_phrases(csv: &str) -> Vec<Vec<String>> {
+    csv.split(',')
+        .map(|p| {
+            normalize_for_match(p)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|tokens| !tokens.is_empty())
+        .collect()
+}
+
 /// Lowercase, fold Vietnamese diacritics to ASCII, drop everything but
-/// letters/digits/spaces, collapse whitespace. ASR variants like "Lì Va" or
-/// "li-va" all normalize to a form containing "liva".
+/// letters/digits/spaces, collapse whitespace while preserving word boundaries
+/// (e.g. "Lý ra hôm qua" -> "ly ra hom qua").
 pub fn normalize_for_match(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -436,10 +452,7 @@ mod tests {
     fn gate(phrases: &str) -> WakeGate {
         WakeGate {
             mode: WakeMode::AsrPrefix,
-            phrases: phrases
-                .split(',')
-                .map(|p| normalize_for_match(p).replace(' ', ""))
-                .collect(),
+            phrases: parse_wake_phrases(phrases),
             window: Duration::from_secs(45),
             awake_until: None,
             trained_detector: None,
@@ -454,7 +467,7 @@ mod tests {
         assert!(g.try_wake("Liva ơi, nhắn tin cho Nam"));
         assert!(g.is_awake());
 
-        let mut g = gate("liva");
+        let mut g = gate("li va");
         assert!(g.try_wake("Lì Va bật nhạc lên"));
         let mut g = gate("liva");
         assert!(g.try_wake("hey liva what's the weather"));
@@ -495,7 +508,7 @@ mod tests {
     fn gate_mode(mode: WakeMode) -> WakeGate {
         WakeGate {
             mode,
-            phrases: vec!["liva".to_string()],
+            phrases: parse_wake_phrases("liva,li vao"),
             window: Duration::from_secs(45),
             awake_until: None,
             trained_detector: None,
@@ -539,7 +552,7 @@ mod tests {
     fn matches_phrase_van_chay_khi_mode_off() {
         let g = WakeGate {
             mode: WakeMode::Off,
-            phrases: vec!["liva".to_string()],
+            phrases: parse_wake_phrases("liva"),
             window: Duration::from_secs(45),
             awake_until: None,
             trained_detector: None,
@@ -553,24 +566,79 @@ mod tests {
     #[test]
     fn hybrid_tier2_catches_vietnamese_mishearing() {
         // Tier-1 classifier missed (no detector here); tier-2 STT transcript
-        // "li vào" is how Vietnamese STT mis-hears "liva" — must still wake.
+        // "li vào" matches when explicitly configured as a two-word phrase.
         let mut g = gate_mode(WakeMode::Hybrid);
         assert!(g.try_wake("li vào hôm nay thời tiết thế nào"));
         assert!(g.is_awake());
     }
 
     #[test]
-    fn default_product_phrase_is_only_hey_liva() {
+    fn preserves_word_boundaries_for_vietnamese_homophones() {
+        // C16: "Lý ra" (["ly", "ra"]) và "Lại ra" (["lai", "ra"]) gồm hai từ riêng,
+        // tuyệt đối không được khớp các cụm một từ "lyra" hay "laira".
+        let g = gate("lyra,laira");
+        assert!(!g.matches_phrase("Lý ra hôm qua anh phải gửi bản thiết kế"));
+        assert!(!g.matches_phrase("Lại ra ngoài mua cà phê nữa à?"));
+        assert!(!g.matches_phrase("ly ra"));
+        assert!(!g.matches_phrase("lai ra"));
+        assert!(!g.matches_phrase("Hey lý ra hôm qua anh phải gửi"));
+        assert!(!g.matches_phrase("Hey lại ra ngoài mua cà phê"));
+
+        // Chỉ khớp "ly ra" khi chính cụm hai từ "ly ra" nằm trong danh sách.
+        let g_explicit = gate("ly ra");
+        assert!(g_explicit.matches_phrase("Lý ra hôm qua anh phải gửi bản thiết kế"));
+        assert!(g_explicit.matches_phrase("ly ra"));
+        assert!(!g_explicit.matches_phrase("Lyra"));
+    }
+
+    #[test]
+    fn default_wake_phrases_cover_c12_variants_with_zero_vi_false_positives() {
         let g = gate(DEFAULT_WAKE_PHRASES);
 
-        assert!(g.matches_phrase("Hey Liva"));
-        assert!(g.matches_phrase("Hey Liva bật nhạc"));
-        assert!(g.matches_phrase("Hey, Lì Va bật nhạc"));
-        assert!(!g.matches_phrase("Liva ơi bật nhạc"));
-        assert!(!g.matches_phrase("Này Liva bật nhạc"));
-        assert!(!g.matches_phrase("Tôi nghĩ Hey Liva đang bị gọi nhầm"));
-        assert!(!g.matches_phrase("Hey livable systems"));
-        assert!(!g.matches_phrase("Liva"));
+        // Các trường hợp phải khớp (Lyra + biến thể Parakeet đo được ở C12 + cụm Việt 2 từ + tương thích Hey Liva)
+        for pos in [
+            "Hey Lyra",
+            "Hey Lyra, what time is it",
+            "Lyra",
+            "Lyra helped me summarize this",
+            "Lyra ơi, mấy giờ rồi",
+            "Chào Lyra, mở nhạc giúp tôi",
+            "Hey Lira, take a quick note",
+            "Hai Lyra check the weather",
+            "Hey Laira, are you listening",
+            "Laira said a timer",
+            "Lire check the weather today",
+            "Hey Liva",
+            "Hey Liva bật nhạc",
+        ] {
+            assert!(g.matches_phrase(pos), "phải khớp cụm mặc định: {pos:?}");
+        }
+
+        // Các trường hợp tuyệt đối không được khớp (gồm 20 câu âm tính C12 + từ gần âm)
+        for neg in [
+            "Lý ra hôm qua anh phải gửi bản thiết thế",
+            "Lại ra ngoài mua cà phê nữ ạ",
+            "ly ra",
+            "lai ra",
+            "Cho tôi một ly trà sữa ít đường",
+            "Cây này mới lá ra non rất xanh",
+            "Laura went to the library this morning",
+            "The Italian Liro was replaced by the Euro",
+            "Haura, can you review this document",
+            "Hey La check the server logs please",
+            "Hey, Lì Va bật nhạc",
+            "Liva ơi bật nhạc",
+            "Này Liva bật nhạc",
+            "Tôi nghĩ Hey Lyra đang bị gọi nhầm",
+            "Tôi nghĩ Hey Liva đang bị gọi nhầm",
+            "Hey livable systems",
+            "Liva",
+        ] {
+            assert!(
+                !g.matches_phrase(neg),
+                "không được đánh thức nhầm cho: {neg:?}"
+            );
+        }
     }
 
     #[test]
@@ -620,7 +688,7 @@ mod tests {
 
         let mut gate = WakeGate {
             mode: WakeMode::TrainedModel,
-            phrases: vec!["hey liva".to_string()],
+            phrases: parse_wake_phrases("hey liva"),
             window: Duration::from_secs(45),
             awake_until: None,
             trained_detector: Some(detector),

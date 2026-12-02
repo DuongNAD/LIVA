@@ -37,6 +37,7 @@ import {
   type CupConnectionState,
   type CupControlErrorInbound,
   type CupControlInbound,
+  type CupControlMcpUiRequestInbound,
   type CupControlStatusInbound,
   type CupTransport,
 } from './CupTransport';
@@ -46,6 +47,14 @@ import {
   mapBrainStateToRimState,
 } from './cupAudioBridge';
 import { deriveCupUiState } from './cupConnectionState';
+import {
+  CupMcpUiDelegate,
+  DEFAULT_CAMERA_NOTICE_MESSAGE,
+  DEFAULT_CAMERA_TOOL_ENABLED,
+  type CapturedJpegFrame,
+  type CupCameraNoticeState,
+  type CupExpressionName,
+} from './cupMcpDelegate';
 import { CupPresenceTracker } from './cupPresence';
 import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
 
@@ -54,7 +63,7 @@ interface CupAvatarEngineApi {
   stopAudioLipSync?: () => void;
   onBargeIn?: () => void;
   setThinking?: (active: boolean) => void;
-  setExpression?: (emotion: string) => void;
+  setExpression?: (emotion: string, intensity?: number, holdMs?: number) => void;
   setVisemeTimeline?: (turnEpoch: number, cues: VisemeCue[]) => void;
   scheduleChunk?: (startTimeSec: number, durationSec: number) => void;
   syncClock?: (clockOffset: number) => void;
@@ -71,6 +80,12 @@ const props = defineProps<{
   wsUrl?: string;
   /** Cho phép tiêm composable nhận diện mặt giả trong test (mặc định dùng `useFaceTracking`). */
   faceTracking?: UseFaceTrackingReturn;
+  /** Tắt cứng ở v1 (`false`, QD-BODYLINK Q7 & QD-D21-CUP-MCP); chỉ bật ở GĐ5 / test riêng tư. */
+  cameraToolEnabled?: boolean;
+  /** Trạng thái nắp che camera vật lý GĐ5 (nếu có cảm biến). */
+  shutterClosed?: boolean;
+  /** Cho phép tiêm hàm chụp đúng 1 khung ảnh khi kiểm thử GĐ5. */
+  capturePhotoFrame?: (opts: { maxWidth: number; quality: number }) => Promise<CapturedJpegFrame | null>;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -121,6 +136,7 @@ const speaker = useSpeakerPlayback({
 interface ResolvedTransport {
   transport: CupTransport;
   demoMockStatus: CupControlStatusInbound | null;
+  demoCameraNotice: boolean;
 }
 
 function parseDemoMockStatus(params: URLSearchParams): CupControlStatusInbound {
@@ -142,7 +158,7 @@ function parseDemoMockStatus(params: URLSearchParams): CupControlStatusInbound {
 }
 
 function resolveDefaultTransport(): ResolvedTransport {
-  if (props.transport) return { transport: props.transport, demoMockStatus: null };
+  if (props.transport) return { transport: props.transport, demoMockStatus: null, demoCameraNotice: false };
 
   const explicitToken = props.token?.trim() ?? '';
   const rawDevToken = import.meta.env.DEV
@@ -158,6 +174,7 @@ function resolveDefaultTransport(): ResolvedTransport {
   let wsUrl = props.wsUrl ?? DEFAULT_CUP_BRIDGE_WS_URL;
   let useMock = false;
   let demoMockStatus: CupControlStatusInbound | null = null;
+  let demoCameraNotice = false;
 
   if (typeof window !== 'undefined' && window.location?.search) {
     const params = new URLSearchParams(window.location.search);
@@ -169,13 +186,18 @@ function resolveDefaultTransport(): ResolvedTransport {
     if (params.get('mock') === '1' && !token && (import.meta.env.DEV || isLoopbackPreview)) {
       useMock = true;
       demoMockStatus = parseDemoMockStatus(params);
+      demoCameraNotice = params.get('demoCameraNotice') === '1';
     }
   }
 
   if (useMock) {
-    return { transport: new MockCupTransport(), demoMockStatus };
+    return { transport: new MockCupTransport(), demoMockStatus, demoCameraNotice };
   }
-  return { transport: new WebSocketCupTransport({ url: wsUrl, token }), demoMockStatus: null };
+  return {
+    transport: new WebSocketCupTransport({ url: wsUrl, token }),
+    demoMockStatus: null,
+    demoCameraNotice: false,
+  };
 }
 
 const resolvedTransport = resolveDefaultTransport();
@@ -315,6 +337,47 @@ watch(
 );
 
 let hasQueuedAudio = false;
+const activeExpression = ref<CupExpressionName>('neutral');
+const cameraNotice = ref<CupCameraNoticeState>({
+  visible: false,
+  phase: 'idle',
+  message: '',
+});
+
+// ── Uỷ quyền MCP từ `liva-cup-bridge` (`QD-D21-CUP-MCP` Phương án C) ──────────
+const mcpDelegate = new CupMcpUiDelegate({
+  cameraToolEnabled: props.cameraToolEnabled ?? DEFAULT_CAMERA_TOOL_ENABLED,
+  applyExpression: (emotion, intensity, holdMs) => {
+    activeExpression.value = emotion;
+    engineRef.value?.setExpression?.(emotion, intensity, holdMs);
+  },
+  getUiState: () => ({
+    sleeping: isSleeping.value,
+    connectionState: uiState.value.connectionState,
+    paired: uiState.value.paired,
+    presenceState: presenceState.value,
+    activeExpression: activeExpression.value,
+    cameraNoticeVisible: cameraNotice.value.visible,
+    shutterClosed: props.shutterClosed ?? false,
+  }),
+  onCameraNoticeChange: (next) => {
+    cameraNotice.value = next;
+  },
+  captureFrame: props.capturePhotoFrame,
+});
+
+async function handleMcpUiRequest(request: CupControlMcpUiRequestInbound): Promise<void> {
+  const response = await mcpDelegate.handleRequest(request);
+  if (!isMounted || activeTransport.state !== 'connected') return;
+  try {
+    activeTransport.sendControl(response);
+  } catch (err) {
+    logger.warn(
+      '[Cup]',
+      `Không gửi được mcp_ui_response (${request.req_id}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 // ── Ngủ / tự tỉnh khi mất hoặc phục hồi kết nối LIVA (GĐ5) ───────────────────
 watch(isSleeping, (sleeping, wasSleeping) => {
@@ -327,8 +390,10 @@ watch(isSleeping, (sleeping, wasSleeping) => {
     resetVisemes();
     setAvatarRimState('idle');
     engineRef.value?.setThinking?.(false);
+    activeExpression.value = 'relaxed';
     engineRef.value?.setExpression?.('relaxed');
   } else if (wasSleeping) {
+    activeExpression.value = 'neutral';
     engineRef.value?.setExpression?.('neutral');
   }
 });
@@ -358,6 +423,9 @@ function handleControl(message: CupControlInbound): void {
           `Ghép đôi thất bại (${message.error_code ?? 'unknown'}): ${message.message ?? ''}`,
         );
       }
+      break;
+    case 'mcp_ui_request':
+      void handleMcpUiRequest(message);
       break;
     default:
       break;
@@ -442,6 +510,18 @@ onMounted(() => {
       activeTransport.sendControl({ type: 'get_status' });
       if (resolvedTransport.demoMockStatus && activeTransport instanceof MockCupTransport) {
         activeTransport.emitControl(resolvedTransport.demoMockStatus);
+        if (resolvedTransport.demoCameraNotice) {
+          activeTransport.emitControl({
+            type: 'mcp_ui_request',
+            req_id: 'demo-camera-notice',
+            action: 'camera_notice',
+            params: {
+              visible: true,
+              phase: 'capturing',
+              message: DEFAULT_CAMERA_NOTICE_MESSAGE,
+            },
+          });
+        }
       }
     })
     .catch((err) => {
@@ -469,6 +549,7 @@ onUnmounted(() => {
   }
   talkController.dispose();
   presenceTracker.dispose();
+  mcpDelegate.dispose();
   if (unref(faceTracking.isTracking)) {
     faceTracking.stopTracking();
   }
@@ -488,6 +569,9 @@ defineExpose({
   micMode,
   presenceState,
   isPresenceCameraOn,
+  activeExpression,
+  cameraNotice,
+  mcpDelegate,
   sendMicSamples,
   togglePresenceCamera,
 });
@@ -528,6 +612,19 @@ defineExpose({
           {{ uiState.pairedLabel }}
         </span>
       </header>
+
+      <!-- Biểu ngữ cảnh báo riêng tư khi camera sắp/đang chụp theo yêu cầu MCP (QD-D21-CUP-MCP) -->
+      <div
+        v-if="cameraNotice.visible"
+        class="cup-camera-notice"
+        data-testid="cup-camera-notice"
+        :data-phase="cameraNotice.phase"
+        role="alert"
+        aria-live="assertive"
+      >
+        <span class="cup-camera-notice-dot" aria-hidden="true" />
+        <span class="cup-camera-notice-text">{{ cameraNotice.message }}</span>
+      </div>
 
       <!-- Lớp phủ ngủ & màn tối dần khi mất kết nối LIVA (GĐ5) -->
       <div v-if="isSleeping" class="cup-sleep-overlay" data-testid="cup-sleep-overlay" role="status">
@@ -805,6 +902,41 @@ defineExpose({
   height: 1px;
   opacity: 0;
   pointer-events: none;
+}
+
+.cup-camera-notice {
+  position: absolute;
+  top: 64px;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: rgba(153, 27, 27, 0.92);
+  border: 1px solid rgba(252, 165, 165, 0.85);
+  box-shadow: 0 0 24px rgba(239, 68, 68, 0.5);
+  color: #fef2f2;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.cup-camera-notice-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #fecaca;
+  box-shadow: 0 0 10px #ffffff;
+  flex-shrink: 0;
+}
+
+.cup-camera-notice-text {
+  text-align: center;
 }
 
 .cup-status-indicator {

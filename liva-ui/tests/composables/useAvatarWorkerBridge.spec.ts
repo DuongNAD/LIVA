@@ -672,4 +672,57 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       expect(bridge.isLoaded.value).toBe(false);
     });
   });
+
+  // ═════════════════════════════════════════════════════════════════
+  // 8. Worker Entry Resolution & Async onerror Rejection
+  // ═════════════════════════════════════════════════════════════════
+  describe('Worker Entry Resolution & Error Rejection', () => {
+    it('passes explicit workerUrl or inline URL(avatarWorker.ts) with type module', () => {
+      const canvas1 = document.createElement('canvas');
+      const customUrl = new URL('http://localhost/custom-worker.js');
+      const b1 = useAvatarWorkerBridge({ width: 400, height: 700, workerUrl: customUrl });
+      expect(b1.initBridge(canvas1)).toBe(true);
+      expect(MockWorker.instances[0].url).toBe(customUrl);
+      expect(MockWorker.instances[0].options).toEqual({ type: 'module' });
+
+      const canvas2 = document.createElement('canvas');
+      const b2 = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(b2.initBridge(canvas2)).toBe(true);
+      const defaultUrl = MockWorker.instances[1].url;
+      expect(defaultUrl).toBeInstanceOf(URL);
+      expect(String(defaultUrl)).toContain('avatarWorker.ts');
+      expect(MockWorker.instances[1].options).toEqual({ type: 'module' });
+    });
+
+    it('rejects pending loadModel and invokes onError on worker.onerror (ErrorEvent & plain Event)', async () => {
+      const onError = vi.fn();
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+        onError,
+      });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+
+      const loadPromise1 = bridge.loadModel('/models/vrm/Liva.vrm');
+      expect(bridge.isLoading.value).toBe(true);
+      worker.simulateError(new Error('Failed to fetch dynamically imported module'));
+
+      await expect(loadPromise1).rejects.toThrow('Failed to fetch dynamically imported module');
+      expect(bridge.isLoading.value).toBe(false);
+      expect(bridge.error.value).toBe('Failed to fetch dynamically imported module');
+      expect(onError).toHaveBeenCalledTimes(1);
+
+      const loadPromise2 = bridge.loadModel('/models/vrm/Liva.vrm');
+      expect(bridge.isLoading.value).toBe(true);
+      worker.onerror?.(new Event('error') as ErrorEvent);
+
+      await expect(loadPromise2).rejects.toThrow('Worker error');
+      expect(bridge.isLoading.value).toBe(false);
+      expect(bridge.error.value).toBe('Worker error');
+      expect(onError).toHaveBeenCalledTimes(2);
+    });
+  });
 });

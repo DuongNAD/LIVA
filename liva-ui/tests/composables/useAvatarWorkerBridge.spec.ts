@@ -562,6 +562,32 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
         visible: false,
       });
     });
+
+    it('forwards SET_EXPRESSION with the emotion itself (not a random TRIGGER_MOTION)', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      bridge.setExpression('sad');
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_EXPRESSION',
+        emotion: 'sad',
+        intensity: undefined,
+        holdMs: undefined,
+      });
+
+      bridge.setExpression('angry', 0.5, 2000);
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_EXPRESSION',
+        emotion: 'angry',
+        intensity: 0.5,
+        holdMs: 2000,
+      });
+    });
   });
 
   // ═════════════════════════════════════════════════════════════════

@@ -14,4 +14,10 @@ dung là bịa để test). Qua MCP cả hai tool chỉ trả văn bản (`text(
   `getDueQueue` trong `scheduler.ts`. Dòng `7-day forecast` là phần
   tóm tắt phụ, bộ phân tích bỏ qua; nội dung dòng đó trong fixture là phỏng đoán.
 
+- `sirius_today.txt`, `sirius_today_empty.txt`: dạng của `runToday` trong
+  `~/.smart-drive/mcp/sirius-mcp/src/today.ts` (dòng `# Hôm nay (…)`, mục
+  `## Lịch theo tuần mẫu` với dòng `- Chính:`/`- Phụ:`, mục `## Hôm nay đã học`).
+  Dựng tay từ mã nguồn, không phải đầu ra thật. Dòng đầu là chú thích, bộ phân
+  tích bỏ qua mọi dòng trước `# Hôm nay`.
+
 Server đổi định dạng thì cập nhật fixture cùng bộ phân tích.

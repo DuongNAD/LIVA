@@ -226,6 +226,7 @@ async fn challenge_completion_stream_lifecycle_and_cancellation() {
             stop_reason: liva_native_core::llm::engine::StopReason::EndOfTurn,
             reused_prefix_tokens: 0,
             prefill_ms: None,
+            dropped_slice_ids: Vec::new(),
         }))
     })
     .await

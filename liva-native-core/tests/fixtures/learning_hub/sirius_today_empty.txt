@@ -1,0 +1,12 @@
+(Fixture dựng tay theo `runToday` trong ~/.smart-drive/mcp/sirius-mcp/src/today.ts, không chép từ lần chạy thật. Ngày không có buổi nào và chưa học phút nào.)
+# Hôm nay (2026-12-01, Thứ ba)
+
+## Lịch theo tuần mẫu (Giai đoạn 2, Thứ ba)
+Không có buổi nào trong tuần mẫu cho ngày này.
+
+## Cam kết hôm nay
+Chưa có cam kết nào. Mẫu: Khi <giờ> ở <nơi>, mình sẽ <bước đầu tiên cụ thể> trong <N> phút. -> sirius_commit
+
+## Hôm nay đã học
+Chưa có phiên nào được ghi cho ngày này.
+- Mức tối thiểu hằng ngày: 120 phút (còn 120 phút)

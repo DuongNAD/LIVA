@@ -229,3 +229,46 @@ async fn test_llama_router_manager_maybe_auto_swap_execution() {
         assert_eq!(mgr.governor.current_role, ModelRole::Router);
     }
 }
+
+// N16b: hàm thuần quyết định làm nóng lại persona sau khi tự tráo (không cần GGUF).
+// Phần nối thật với `finish_auto_swap` được test trong `mod tests` của engine.rs.
+mod swap_warmup {
+    use liva_native_core::llm::engine::{warm_up_after_swap, warmup_enabled};
+    use std::cell::Cell;
+
+    #[test]
+    fn warmup_enabled_theo_gia_tri_env() {
+        assert!(warmup_enabled(None));
+        assert!(warmup_enabled(Some("1")));
+        assert!(warmup_enabled(Some("")));
+        assert!(!warmup_enabled(Some("0")));
+        assert!(!warmup_enabled(Some(" 0 ")));
+    }
+
+    fn so_lan_goi(env: Option<&str>) -> (u32, Option<Result<usize, String>>) {
+        let calls = Cell::new(0u32);
+        let r = warm_up_after_swap(env, || {
+            calls.set(calls.get() + 1);
+            Ok(42)
+        });
+        (calls.get(), r)
+    }
+
+    #[test]
+    fn warm_up_goi_dung_mot_lan_khi_bat() {
+        for env in [None, Some("1")] {
+            assert_eq!(so_lan_goi(env), (1, Some(Ok(42))));
+        }
+    }
+
+    #[test]
+    fn warm_up_khong_goi_khi_tat_bang_env() {
+        assert_eq!(so_lan_goi(Some("0")), (0, None));
+    }
+
+    #[test]
+    fn loi_warm_up_duoc_tra_ve_de_nguoi_goi_chi_canh_bao() {
+        let r = warm_up_after_swap(None, || Err("hỏng".to_string()));
+        assert_eq!(r, Some(Err("hỏng".to_string())));
+    }
+}

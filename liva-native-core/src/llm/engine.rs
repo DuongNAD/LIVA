@@ -289,6 +289,10 @@ pub struct CompletionOutput {
     /// Thời gian prefill phần đuôi (ms), đo bằng `Instant` quanh `decode`;
     /// `None` khi đường sinh không có bước prefill riêng (vision).
     pub prefill_ms: Option<u64>,
+    /// ID các lát ngữ cảnh bị ngân sách bỏ (nhãn do bộ dựng prompt đặt, dạng
+    /// `turn_N`/`msg_N`, không chứa lời người dùng). Rỗng = có ngân sách mà
+    /// không bỏ lát nào, hoặc đường sinh không đi qua ngân sách (vision).
+    pub dropped_slice_ids: Vec<String>,
 }
 
 /// Độ dài tiền tố chung của hai dãy token.
@@ -638,6 +642,25 @@ fn swap_with_fallback<E>(
     }
 }
 
+/// N16b: Warm-up persona có bật không, theo giá trị `LIVA_LLM_WARMUP` (đã đọc sẵn).
+/// Giống `warm_up_router_prefix` ở lib.rs: chỉ `0` (sau khi cắt khoảng trắng) là tắt.
+pub fn warmup_enabled(env_value: Option<&str>) -> bool {
+    env_value.is_none_or(|v| v.trim() != "0")
+}
+
+/// N16b: Phần nối "tráo xong thì làm nóng lại", tách khỏi llama để test không cần GGUF.
+/// Cả `Target` lẫn `RolledBack` đều làm KV trống nên dùng chung hàm này, gọi `warm_up` đúng một lần;
+/// tắt bằng `LIVA_LLM_WARMUP=0` thì không gọi (trả `None`).
+pub fn warm_up_after_swap(
+    env_value: Option<&str>,
+    warm_up: impl FnOnce() -> Result<usize, String>,
+) -> Option<Result<usize, String>> {
+    if !warmup_enabled(env_value) {
+        return None;
+    }
+    Some(warm_up())
+}
+
 /// N27: Thao tác chụp/khôi phục KV của chuỗi chính; trait để test guard không cần model.
 pub trait KvSeqOps {
     /// Kiểu bản chụp (với llama.cpp là bộ đệm bytes của `state_seq_get`).
@@ -695,6 +718,114 @@ pub fn kv_snapshot_enabled() -> bool {
 /// Quyết định có chụp không: bật, không vocab-only, và KV chính đang có token để giữ.
 pub fn should_snapshot(enabled: bool, vocab_only: bool, last_tokens_len: usize) -> bool {
     enabled && !vocab_only && last_tokens_len > 0
+}
+
+/// N27/N16: dãy token dựng khoá — `warm` token đầu (persona), hoặc toàn bộ
+/// `tokens` khi `warm == 0`.
+pub fn snapshot_key_tokens(tokens: &[LlamaToken], warm: usize) -> &[LlamaToken] {
+    if warm == 0 {
+        tokens
+    } else {
+        &tokens[..warm.min(tokens.len())]
+    }
+}
+
+/// N27/N16: bản chụp còn dùng được không. Hai khoá cùng có thì phải bằng nhau;
+/// thiếu khoá (không đọc được metadata model) thì theo `same_path_and_ctx`.
+pub fn snapshot_still_valid(
+    before: Option<&super::kv_cache_file::KvCacheKey>,
+    after: Option<&super::kv_cache_file::KvCacheKey>,
+    same_path_and_ctx: bool,
+) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) => b == a,
+        _ => same_path_and_ctx,
+    }
+}
+
+/// N27h: kết cục xử lý bản chụp KV sau khi lời gọi phụ `f` trả về.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotAction {
+    /// Model/ngữ cảnh/persona không đổi -> khôi phục bản chụp về KV + `last_tokens`.
+    Restore,
+    /// Persona đổi trong lời gọi phụ -> bỏ bản chụp, giữ nguyên KV và `last_tokens` mới.
+    KeepNewPersona,
+    /// Model hoặc `n_ctx` đổi -> bỏ bản chụp và xoá sạch KV cùng `last_tokens`.
+    DiscardAndClear,
+}
+
+/// N27h: kiểm tra xem persona hiện tại sau lời gọi phụ `f` có khác persona đã chụp không.
+///
+/// - Nếu `warm_up_prefix` chạy trong `f` (`warmed_after` khác `warmed_before`, hoặc khác
+///   `before_key_tokens` khi `warmed_before == None`), coi là đã đổi persona kể cả khi
+///   persona mới là tiền tố ngắn hơn hoặc sau đó `f` có sinh thêm lượt phụ.
+/// - Nếu `after_warm > 0`, tiền tố `after_last_tokens[..after_warm]` phải là tiền tố của
+///   `before_key_tokens` (một lời gọi phụ thông thường dùng `reuse_prefix_with` chỉ có thể
+///   kẹp `warm_up_token_count` xuống `common_len <= before_warm`, không thể đặt dãy token
+///   persona khác).
+pub fn persona_changed_in_side_call(
+    before_key_tokens: &[LlamaToken],
+    after_last_tokens: &[LlamaToken],
+    after_warm: usize,
+    warmed_before: Option<&[LlamaToken]>,
+    warmed_after: Option<&[LlamaToken]>,
+) -> bool {
+    if let Some(after_w) = warmed_after {
+        match warmed_before {
+            Some(before_w) if before_w != after_w => return true,
+            None if before_key_tokens != after_w => return true,
+            _ => {}
+        }
+    }
+    if after_warm == 0 {
+        return false;
+    }
+    let prefix_len = after_warm.min(after_last_tokens.len());
+    !before_key_tokens.starts_with(&after_last_tokens[..prefix_len])
+}
+
+/// N27h: quyết định khôi phục, giữ KV mới (đổi persona), hay xoá sạch (đổi model/`n_ctx`).
+pub fn decide_snapshot_action(
+    before: Option<&super::kv_cache_file::KvCacheKey>,
+    after: Option<&super::kv_cache_file::KvCacheKey>,
+    same_path_and_ctx: bool,
+    persona_changed: bool,
+) -> SnapshotAction {
+    if !snapshot_still_valid(before, after, same_path_and_ctx) {
+        return SnapshotAction::DiscardAndClear;
+    }
+    if persona_changed {
+        return SnapshotAction::KeepNewPersona;
+    }
+    SnapshotAction::Restore
+}
+
+/// N27h: áp dụng [`SnapshotAction`] lên KV context, `last_tokens` và `warm_up_token_count`.
+pub fn finish_kv_snapshot<C: KvSeqOps>(
+    ctx: Option<&mut C>,
+    saved: KvSaved<C::Snap>,
+    last_tokens: &mut Vec<LlamaToken>,
+    warm_up_token_count: &mut usize,
+    action: SnapshotAction,
+) {
+    match (ctx, action) {
+        (Some(c), SnapshotAction::Restore) => {
+            restore_kv_snapshot(c, saved, last_tokens, warm_up_token_count);
+        }
+        (Some(_), SnapshotAction::KeepNewPersona) => {
+            tracing::info!(
+                "KV snapshot: persona đã đổi trong lời gọi phụ; bỏ bản chụp, giữ KV và last_tokens mới"
+            );
+        }
+        (other, _) => {
+            tracing::warn!("KV snapshot: model đã đổi hoặc không còn engine; bỏ bản chụp");
+            if let Some(c) = other {
+                c.kv_clear();
+            }
+            last_tokens.clear();
+            *warm_up_token_count = 0;
+        }
+    }
 }
 
 /// Chụp KV; lỗi chụp chỉ `warn` và trả `None` (lời gọi phụ vẫn chạy như cũ).
@@ -784,6 +915,9 @@ pub struct LlamaRouterManager {
     /// N10e: id lát bị bỏ do ngân sách của lượt sắp sinh. Đường dựng theo ngân sách
     /// đặt trước khi gọi sinh; `generate_completion*` lấy ra (`take`) để log.
     pending_dropped_slice_ids: Vec<String>,
+    /// N27h: dãy token persona gần nhất được làm nóng qua [`Self::warm_up_prefix`],
+    /// dùng để phát hiện persona đổi trong [`Self::with_kv_snapshot`].
+    warmed_persona_tokens: Option<Vec<LlamaToken>>,
 }
 
 unsafe impl Send for LlamaRouterManager {}
@@ -1162,6 +1296,7 @@ impl LlamaRouterManager {
             request_max_tokens: None,
             ahead_mark: None,
             pending_dropped_slice_ids: Vec::new(),
+            warmed_persona_tokens: None,
         })
     }
 
@@ -1281,6 +1416,8 @@ impl LlamaRouterManager {
         if self.engine.is_some() {
             self.engine = None;
             self.last_tokens.clear();
+            self.warm_up_token_count = 0;
+            self.warmed_persona_tokens = None;
         }
 
         // 2. Yield to Tokio runtime without artificial sleep penalty
@@ -1389,6 +1526,7 @@ impl LlamaRouterManager {
         self.vocab_only = target_vocab_only;
         self.can_shift_kv = can_shift;
         self.warm_up_token_count = 0;
+        self.warmed_persona_tokens = None;
         update_active_metadata(
             &new_model_path.to_string_lossy(),
             true,
@@ -1427,6 +1565,8 @@ impl LlamaRouterManager {
             )
         });
         self.last_tokens.clear();
+        self.warm_up_token_count = 0;
+        self.warmed_persona_tokens = None;
         // Giải phóng VRAM của model cũ trước khi nạp (không giữ hai model cùng lúc).
         self.engine = None;
         std::thread::yield_now();
@@ -1452,6 +1592,7 @@ impl LlamaRouterManager {
                 self.vocab_only = target.vocab_only;
                 self.can_shift_kv = can_shift;
                 self.warm_up_token_count = 0;
+                self.warmed_persona_tokens = None;
                 update_active_metadata(
                     &new_model_path.to_string_lossy(),
                     true,
@@ -1468,6 +1609,7 @@ impl LlamaRouterManager {
                 self.engine = Some(engine);
                 self.can_shift_kv = can_shift;
                 self.warm_up_token_count = 0;
+                self.warmed_persona_tokens = None;
                 update_active_metadata(
                     &self.current_model_path.to_string_lossy(),
                     true,
@@ -1618,6 +1760,39 @@ impl LlamaRouterManager {
         outcome: SwapOutcome,
         target_role: super::expert_governor::ModelRole,
     ) -> Result<PathBuf, String> {
+        let env = std::env::var("LIVA_LLM_WARMUP").ok();
+        self.finish_auto_swap_with(outcome, target_role, env.as_deref(), Self::warm_up_persona)
+    }
+
+    /// N16b: làm nóng persona thật (nạp file KV nếu có) sau khi tráo; `finish_auto_swap` gọi hàm này.
+    fn warm_up_persona(&mut self) -> Result<usize, String> {
+        #[cfg(test)]
+        tests::WARM_UP_PERSONA_CALLS.with(|c| c.set(c.get() + 1));
+        if self.engine.is_none() {
+            return Err("chưa có model".to_string());
+        }
+        self.warm_up_prefix(crate::llm::persona::PERSONA_LIVA)
+    }
+
+    /// Phần nối thật của `finish_auto_swap`; `warm_up` được tiêm vào để test không cần GGUF.
+    /// N16b: tráo xong KV trống (cả Target lẫn RolledBack) → làm nóng lại persona
+    /// (nạp file KV nếu có). Lỗi chỉ cảnh báo, không làm hỏng lượt.
+    fn finish_auto_swap_with(
+        &mut self,
+        outcome: SwapOutcome,
+        target_role: super::expert_governor::ModelRole,
+        warmup_env: Option<&str>,
+        warm_up: impl FnOnce(&mut Self) -> Result<usize, String>,
+    ) -> Result<PathBuf, String> {
+        let started = std::time::Instant::now();
+        match warm_up_after_swap(warmup_env, || warm_up(self)) {
+            Some(Ok(tokens)) => tracing::info!(
+                "LLM warm-up after swap: {tokens} persona tokens ready in {} ms",
+                started.elapsed().as_millis()
+            ),
+            Some(Err(e)) => tracing::warn!("LLM warm-up after swap skipped: {e}"),
+            None => {}
+        }
         match outcome {
             SwapOutcome::Target => {
                 self.swap_backoff_until = None;
@@ -1825,8 +2000,11 @@ impl LlamaRouterManager {
     /// N27: Chạy lời gọi phụ `f` (làm đổi KV chuỗi chính) rồi đưa KV, `last_tokens`
     /// và `warm_up_token_count` về như trước khi gọi, kể cả khi `f` trả lỗi hay panic.
     /// Không chụp khi `LIVA_KV_SNAPSHOT=0`, model vocab-only hoặc KV chính đang rỗng.
-    /// Model/`n_ctx` đổi giữa chừng (không xảy ra khi giữ khoá) → bỏ bản chụp, xoá KV.
+    /// N27g/N27h: khôi phục chỉ khi khoá N16 (`KvCacheKey`) trước/sau bằng nhau và
+    /// persona không đổi; model/`n_ctx` đổi → bỏ bản chụp, xoá KV; persona đổi →
+    /// bỏ bản chụp nhưng giữ nguyên KV và `last_tokens` của persona mới.
     pub fn with_kv_snapshot<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut key_tokens: Vec<LlamaToken> = Vec::new();
         let saved = if should_snapshot(
             kv_snapshot_enabled(),
             self.vocab_only,
@@ -1834,6 +2012,7 @@ impl LlamaRouterManager {
         ) {
             let warm = self.warm_up_token_count;
             let tokens = self.last_tokens.clone();
+            key_tokens = snapshot_key_tokens(&tokens, warm).to_vec();
             self.engine
                 .as_mut()
                 .and_then(|e| take_kv_snapshot(&mut e.context, &tokens, warm))
@@ -1845,24 +2024,35 @@ impl LlamaRouterManager {
         };
         let model_path = self.current_model_path.clone();
         let n_ctx = self.n_ctx;
+        let warmed_before = self.warmed_persona_tokens.clone();
+        let key_before = super::kv_cache_file::key_for_model(&model_path, &key_tokens, n_ctx);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
-        let same_model = self.current_model_path == model_path && self.n_ctx == n_ctx;
-        match self.engine.as_mut() {
-            Some(engine) if same_model => restore_kv_snapshot(
-                &mut engine.context,
-                saved,
-                &mut self.last_tokens,
-                &mut self.warm_up_token_count,
-            ),
-            other => {
-                tracing::warn!("KV snapshot: model đã đổi hoặc không còn engine; bỏ bản chụp");
-                if let Some(engine) = other {
-                    engine.context.clear_kv_cache();
-                }
-                self.last_tokens.clear();
-                self.warm_up_token_count = 0;
-            }
+        let same_path_and_ctx = self.current_model_path == model_path && self.n_ctx == n_ctx;
+        let key_after =
+            super::kv_cache_file::key_for_model(&self.current_model_path, &key_tokens, self.n_ctx);
+        let persona_changed = persona_changed_in_side_call(
+            &key_tokens,
+            &self.last_tokens,
+            self.warm_up_token_count,
+            warmed_before.as_deref(),
+            self.warmed_persona_tokens.as_deref(),
+        );
+        let action = decide_snapshot_action(
+            key_before.as_ref(),
+            key_after.as_ref(),
+            same_path_and_ctx,
+            persona_changed,
+        );
+        if action == SnapshotAction::DiscardAndClear || self.engine.is_none() {
+            self.warmed_persona_tokens = None;
         }
+        finish_kv_snapshot(
+            self.engine.as_mut().map(|e| &mut e.context),
+            saved,
+            &mut self.last_tokens,
+            &mut self.warm_up_token_count,
+            action,
+        );
         match result {
             Ok(r) => r,
             Err(p) => std::panic::resume_unwind(p),
@@ -1902,6 +2092,7 @@ impl LlamaRouterManager {
                 engine.context.clear_kv_cache();
                 self.last_tokens.clear();
                 self.warm_up_token_count = 0;
+                self.warmed_persona_tokens = None;
                 let loaded = engine
                     .context
                     .state_seq_load_file(&path, 0, tokens.len())
@@ -1915,6 +2106,7 @@ impl LlamaRouterManager {
                         tracing::info!("KV persona: nạp {n} token từ file {path:?}");
                         self.last_tokens = tokens;
                         self.warm_up_token_count = n;
+                        self.warmed_persona_tokens = Some(self.last_tokens.clone());
                         return Ok(n);
                     }
                     super::kv_cache_file::LoadDecision::Discard => {
@@ -1938,6 +2130,7 @@ impl LlamaRouterManager {
         engine.context.clear_kv_cache();
         self.last_tokens.clear();
         self.warm_up_token_count = 0;
+        self.warmed_persona_tokens = None;
         prefill_tail(
             &mut engine.context,
             &mut self.last_tokens,
@@ -1947,6 +2140,7 @@ impl LlamaRouterManager {
         )?;
         self.last_tokens = tokens;
         self.warm_up_token_count = self.last_tokens.len();
+        self.warmed_persona_tokens = Some(self.last_tokens.clone());
 
         // N16: lưu KV vừa prefill; lỗi chỉ cảnh báo.
         if let Some(key) = &cache_key {
@@ -2319,8 +2513,9 @@ impl LlamaRouterManager {
             stop_reason,
             reused_prefix_tokens: common_len,
             prefill_ms,
+            dropped_slice_ids,
         };
-        log_llm_turn(&output, self.n_ctx, &dropped_slice_ids);
+        log_llm_turn(&output, self.n_ctx, &output.dropped_slice_ids);
         Ok(output)
     }
 
@@ -2527,8 +2722,9 @@ impl LlamaRouterManager {
             stop_reason,
             reused_prefix_tokens: common_len,
             prefill_ms,
+            dropped_slice_ids,
         };
-        log_llm_turn(&output, self.n_ctx, &dropped_slice_ids);
+        log_llm_turn(&output, self.n_ctx, &output.dropped_slice_ids);
         Ok(output)
     }
 
@@ -2760,6 +2956,7 @@ impl LlamaRouterManager {
             stop_reason: StopReason::EndOfTurn,
             reused_prefix_tokens: 0,
             prefill_ms: None,
+            dropped_slice_ids: Vec::new(),
         })
     }
 }
@@ -2767,6 +2964,11 @@ impl LlamaRouterManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Đếm số lần `warm_up_persona` thật được gọi (test nối dây của `finish_auto_swap`).
+        pub(super) static WARM_UP_PERSONA_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
     use std::path::Path;
 
     #[test]
@@ -2936,6 +3138,7 @@ mod tests {
             stop_reason: StopReason::EndOfTurn,
             reused_prefix_tokens: 300,
             prefill_ms: None,
+            dropped_slice_ids: Vec::new(),
         };
         let dropped = vec!["history-3".to_string(), "history-4".to_string()];
         let f = llm_turn_fields(&out, 8192, &dropped);
@@ -3018,6 +3221,55 @@ mod tests {
         assert!(r.is_ok());
         assert_eq!(m.governor.current_role, ModelRole::Expert);
         assert!(m.swap_backoff_until.is_none());
+    }
+
+    #[test]
+    fn finish_auto_swap_calls_warm_up_once_per_outcome_and_never_when_disabled() {
+        use crate::llm::expert_governor::ModelRole;
+        for (env, expected) in [(None, 1), (Some("1"), 1), (Some("0"), 0)] {
+            for outcome in [SwapOutcome::Target, SwapOutcome::RolledBack("x".into())] {
+                let mut m = LlamaRouterManager::new(128, 0).expect("manager");
+                let mut calls = 0;
+                let _ = m.finish_auto_swap_with(outcome, ModelRole::Expert, env, |_| {
+                    calls += 1;
+                    Ok(5)
+                });
+                assert_eq!(calls, expected, "env={env:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_auto_swap_real_wiring_calls_warm_up_persona() {
+        use crate::llm::expert_governor::ModelRole;
+        for outcome in [SwapOutcome::Target, SwapOutcome::RolledBack("x".into())] {
+            WARM_UP_PERSONA_CALLS.with(|c| c.set(0));
+            let mut m = LlamaRouterManager::new(128, 0).expect("manager");
+            let _ = m.finish_auto_swap(outcome, ModelRole::Expert);
+            let n = WARM_UP_PERSONA_CALLS.with(|c| c.get());
+            // Nếu môi trường chạy test đặt LIVA_LLM_WARMUP=0 thì không gọi; ngược lại đúng một lần.
+            let off = std::env::var("LIVA_LLM_WARMUP").is_ok_and(|v| v.trim() == "0");
+            assert_eq!(n, if off { 0 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn finish_auto_swap_warm_up_error_keeps_result_semantics() {
+        use crate::llm::expert_governor::ModelRole;
+        let mut m = LlamaRouterManager::new(128, 0).expect("manager");
+        let r = m.finish_auto_swap_with(SwapOutcome::Target, ModelRole::Expert, None, |_| {
+            Err("hỏng".into())
+        });
+        assert!(r.is_ok());
+        assert_eq!(m.governor.current_role, ModelRole::Expert);
+        let r = m.finish_auto_swap_with(
+            SwapOutcome::RolledBack("x".into()),
+            ModelRole::Expert,
+            None,
+            |_| Err("hỏng".into()),
+        );
+        assert!(r.unwrap_err().contains('x'));
+        assert!(m.swap_backoff_until.is_some());
     }
 
     #[test]

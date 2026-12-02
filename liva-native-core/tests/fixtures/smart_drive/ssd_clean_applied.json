@@ -1,0 +1,1 @@
+{"target_root": "/bia/gia", "dry_run": false, "tier": "TIER_1_SAFE", "detected_count": 42, "purged_count": 42, "deleted_count": 40, "freed_bytes": 52428800, "quarantined_count": 2, "quarantined_bytes": 1024, "batch_id": "b-0002", "kept": {}, "protected_by_system": []}

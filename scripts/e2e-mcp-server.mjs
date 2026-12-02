@@ -42,9 +42,31 @@ const ghiLog = (msg) => process.stderr.write(`[mock-mcp] ${msg}\n`)
 // Client KHÔNG drain stderr sẽ treo tiến trình này ở đây vô hạn, và người gọi
 // chỉ biết khi hết timeout 30s. Đó chính là bẫy số 1 của G0, và đây là chỗ duy
 // nhất trong repo bắt được nó.
+//
+// Bẫy riêng của macOS: ở đó Node để pipe stdio ở chế độ async, nên lần đầu chạm
+// `process.stderr` (`ghiLog` lúc khởi động) libuv đặt fd 2 sang O_NONBLOCK. Khi
+// pipe đầy, `writeSync(2, …)` không block mà ném `EAGAIN` — xảy ra mỗi khi bên
+// drain chậm hơn vòng ghi, tức hay gặp lúc máy tải nặng. Lỗi đó từng bị khối
+// `try/catch` của vòng đọc nuốt, nên `noisy` không bao giờ trả lời và test hỏng
+// vì hết 30s dù client drain đúng. `ghiDuChan` giữ nguyên ngữ nghĩa "block cho
+// tới khi bên kia đọc": gặp `EAGAIN` thì ngủ 1ms rồi ghi tiếp phần còn lại.
+const nguChoPipe = new Int32Array(new SharedArrayBuffer(4))
+const ghiDuChan = (fd, chuoi) => {
+  const buf = Buffer.from(chuoi)
+  let daGhi = 0
+  while (daGhi < buf.length) {
+    try {
+      daGhi += writeSync(fd, buf, daGhi)
+    } catch (e) {
+      if (e.code !== 'EAGAIN') throw e
+      Atomics.wait(nguChoPipe, 0, 0, 1)
+    }
+  }
+}
+
 const bomStderr = (soDong) => {
   const dong = `[mock-mcp] rac de lam day pipe stderr ${'x'.repeat(120)}\n`
-  for (let i = 0; i < soDong; i += 1) writeSync(2, dong)
+  for (let i = 0; i < soDong; i += 1) ghiDuChan(2, dong)
 }
 
 const guiThô = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`)
@@ -176,9 +198,20 @@ ghiLog('san sang (stdio)')
 createInterface({ input: process.stdin }).on('line', (line) => {
   const text = line.trim()
   if (!text) return
+  let msg
   try {
-    xuLy(JSON.parse(text))
+    msg = JSON.parse(text)
   } catch (e) {
     ghiLog(`bo dong khong phan tich duoc: ${e.message}`)
+    return
+  }
+  // Lỗi khi XỬ LÝ (khác dòng hỏng) phải tới người gọi ngay dưới dạng lỗi
+  // JSON-RPC, không được im lặng: im lặng thì test chỉ thấy "quá 30000 ms không
+  // hồi âm" và mất dấu nguyên nhân thật (đã xảy ra với `EAGAIN` ở `bomStderr`).
+  try {
+    xuLy(msg)
+  } catch (e) {
+    ghiLog(`loi khi xu ly ${msg?.method}: ${e.message}`)
+    if (msg && msg.id !== undefined) guiLoi(msg.id, -32603, `mock loi noi bo: ${e.message}`)
   }
 })

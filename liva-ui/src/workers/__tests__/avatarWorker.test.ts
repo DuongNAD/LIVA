@@ -460,7 +460,16 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'SET_INSPECTING', active: true });
     expect(mockAnimApi.setInspecting).toHaveBeenCalledWith(true);
     await dispatchWorkerMessage({ type: 'SET_EXPRESSION', emotion: 'happy', intensity: 0.6 });
-    expect(latestVrm?.expressionManager.values.happy).toBe(0.6);
+    // EmotionLayer: không đặt ngay khi nhận tin — lên dần theo từng frame render.
+    expect(latestVrm?.expressionManager.values.happy ?? 0).toBe(0);
+    mockDeltaQueue = [0.1];
+    for (let step = 1; step <= 8; step++) {
+      const cb = rafQueue.shift();
+      if (!cb) break;
+      nowMs += 120;
+      cb(nowMs);
+    }
+    expect(latestVrm?.expressionManager.values.happy).toBeCloseTo(0.6, 3);
 
     await dispatchWorkerMessage({
       type: 'SET_FACE_TRACKING_ACTIVE',
@@ -525,6 +534,48 @@ describe('avatarWorker.ts', () => {
     expect(mockRendererDispose).toHaveBeenCalledOnce();
     expect(mockRendererForceContextLoss).toHaveBeenCalledOnce();
     expect(mockClose).toHaveBeenCalledOnce();
+  });
+
+  it('cảm xúc lên dần, giữ rồi tự tắt; TRIGGER_MOTION lặp lại không cộng dồn', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+    const values = latestVrm!.expressionManager.values;
+    mockDeltaQueue = [0.1];
+    const runFrames = (frames: number) => {
+      for (let i = 0; i < frames; i++) {
+        const cb = rafQueue.shift();
+        if (!cb) break;
+        nowMs += 120;
+        cb(nowMs);
+      }
+    };
+
+    // Thẻ cảm xúc của LLM: đúng tên được yêu cầu, giữ ~4 s rồi về 0.
+    await dispatchWorkerMessage({ type: 'SET_EXPRESSION', emotion: 'sad' });
+    runFrames(10);
+    expect(values.sad).toBeGreaterThan(0.6);
+    expect(values.happy ?? 0).toBe(0);
+    runFrames(60);
+    expect(values.sad).toBe(0);
+
+    // Trước đây mỗi TRIGGER_MOTION gọi setValue một lần rồi bỏ đó → kẹt mãi.
+    for (let i = 0; i < 5; i++) {
+      await dispatchWorkerMessage({ type: 'TRIGGER_MOTION' });
+      runFrames(2);
+    }
+    expect(values.happy).toBeGreaterThan(0);
+    runFrames(30);
+    expect(values.happy ?? 0).toBe(0);
+    expect(values.surprised ?? 0).toBe(0);
+    expect(values.relaxed ?? 0).toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 
   it('chạy renderLoop qua các chu kỳ chớp mắt, lip-sync, micro-expression, bounds và FPS telemetry', async () => {

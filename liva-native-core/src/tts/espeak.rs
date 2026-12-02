@@ -54,15 +54,117 @@ impl G2pCache {
 
 static G2P_CACHE: LazyLock<RwLock<G2pCache>> = LazyLock::new(|| RwLock::new(G2pCache::new()));
 
+/// Single-syllable rare ASCII sentinel tokens probed once when spawning
+/// `EspeakDaemon`. Any multi-clause / general input is framed as
+/// `{text}\n{sentinel}\n` so `phonemize` reads every clause emitted by
+/// `espeak-ng` up to the known sentinel IPA line without stripping punctuation
+/// or leaving unread clauses in the stdout pipe.
+const SENTINEL_PRIMARY: &str = "zox";
+const SENTINEL_SECONDARY: &str = "jux";
+
+/// Upper bound (UTF-8 bytes) for inputs eligible for the zero-overhead
+/// single-line fast path. Longer strings always use sentinel framing so any
+/// internal `espeak-ng` clause wrap is drained completely.
+const MAX_FAST_PATH_BYTES: usize = 120;
+
+/// Maximum consecutive ASCII digits allowed on the fast path; longer digit
+/// runs expand into long number phrases that may split internally.
+const MAX_FAST_PATH_DIGIT_RUN: usize = 4;
+
+/// Returns `true` only when `trimmed` is guaranteed to make `espeak-ng -q --ipa`
+/// emit strictly one non-empty IPA line: short Latin/Vietnamese words and spaces
+/// with at most one terminal `.` / `!` / `?` at the very end.
+///
+/// Everything else (commas, semicolons, colons, quotes, parentheses, ellipses,
+/// internal periods, symbols, exotic scripts, or long inputs) takes the
+/// sentinel-framed path that collects `0..N` clause lines cleanly.
+fn is_guaranteed_single_clause(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.len() > MAX_FAST_PATH_BYTES {
+        return false;
+    }
+
+    let body = match trimmed.chars().last() {
+        Some('.' | '!' | '?') => {
+            let without_last = &trimmed[..trimmed.len() - 1];
+            match without_last.chars().last() {
+                Some(prev) if is_fast_path_word_char(prev) => without_last,
+                _ => return false,
+            }
+        }
+        _ => trimmed,
+    };
+
+    let mut has_letter = false;
+    let mut digit_run = 0usize;
+    for ch in body.chars() {
+        if ch == ' ' {
+            digit_run = 0;
+        } else if ch.is_alphabetic() && ch <= '\u{1EFF}' {
+            has_letter = true;
+            digit_run = 0;
+        } else if ch.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run > MAX_FAST_PATH_DIGIT_RUN {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    has_letter
+}
+
+fn is_fast_path_word_char(ch: char) -> bool {
+    (ch.is_alphabetic() && ch <= '\u{1EFF}') || ch.is_ascii_digit()
+}
+
+/// Joins non-empty trimmed IPA lines emitted by `espeak-ng` with a single space,
+/// preserving every clause in order.
+fn join_ipa_lines(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 struct EspeakDaemon {
     voice: String,
     child: Child,
     stdin: ChildStdin,
     rx: std::sync::mpsc::Receiver<Result<String, String>>,
     reader_thread: Option<std::thread::JoinHandle<()>>,
+    sentinel_primary_ipa: String,
+    sentinel_secondary_ipa: String,
 }
 
 impl EspeakDaemon {
+    fn probe_sentinel(&mut self, token: &str, timeout: Duration) -> Result<String, String> {
+        writeln!(self.stdin, "{}", token)
+            .map_err(|e| format!("espeak sentinel write error: {}", e))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("espeak sentinel flush error: {}", e))?;
+        match self.rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => {
+                let trimmed = line.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(format!("espeak sentinel '{}' returned empty IPA", token));
+                }
+                Ok(trimmed)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "espeak sentinel '{}' probe timed out after {:?}",
+                token, timeout
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("espeak daemon reader thread disconnected during sentinel probe".to_string())
+            }
+        }
+    }
+
     fn spawn(voice: &str) -> Result<Self, String> {
         let mut cmd = espeak_command();
         cmd.args(["-q", "--ipa", "-v", voice]);
@@ -117,13 +219,21 @@ impl EspeakDaemon {
             })
             .map_err(|e| format!("Failed to spawn espeak daemon reader thread: {}", e))?;
 
-        Ok(Self {
+        let mut daemon = Self {
             voice: voice.to_string(),
             child,
             stdin,
             rx,
             reader_thread: Some(reader_thread),
-        })
+            sentinel_primary_ipa: String::new(),
+            sentinel_secondary_ipa: String::new(),
+        };
+
+        let probe_timeout = Duration::from_millis(2000);
+        daemon.sentinel_primary_ipa = daemon.probe_sentinel(SENTINEL_PRIMARY, probe_timeout)?;
+        daemon.sentinel_secondary_ipa = daemon.probe_sentinel(SENTINEL_SECONDARY, probe_timeout)?;
+
+        Ok(daemon)
     }
 
     fn phonemize(&mut self, text: &str) -> Result<String, String> {
@@ -133,14 +243,8 @@ impl EspeakDaemon {
             return Ok(String::new());
         }
 
-        // Drain any stale messages from prior timeouts or unexpected outputs
+        // Drain any stale messages from prior unexpected outputs
         while self.rx.try_recv().is_ok() {}
-
-        writeln!(self.stdin, "{}", trimmed)
-            .map_err(|e| format!("espeak stdin write error: {}", e))?;
-        self.stdin
-            .flush()
-            .map_err(|e| format!("espeak stdin flush error: {}", e))?;
 
         let timeout = std::env::var("LIVA_ESPEAK_DAEMON_TIMEOUT_MS")
             .ok()
@@ -148,21 +252,84 @@ impl EspeakDaemon {
             .map(Duration::from_millis)
             .unwrap_or(Duration::from_millis(1500));
 
-        match self.rx.recv_timeout(timeout) {
-            Ok(Ok(out_line)) => {
-                let trimmed_out = out_line.trim().to_string();
-                if trimmed_out.is_empty() {
-                    return Err("espeak daemon returned empty output line".to_string());
+        // Fast path: guaranteed single-clause input emits strictly 1 IPA line
+        // with zero extra sentinel work.
+        if is_guaranteed_single_clause(trimmed) {
+            writeln!(self.stdin, "{}", trimmed)
+                .map_err(|e| format!("espeak stdin write error: {}", e))?;
+            self.stdin
+                .flush()
+                .map_err(|e| format!("espeak stdin flush error: {}", e))?;
+
+            return match self.rx.recv_timeout(timeout) {
+                Ok(Ok(out_line)) => {
+                    let trimmed_out = out_line.trim().to_string();
+                    if trimmed_out.is_empty() {
+                        return Err("espeak daemon returned empty output line".to_string());
+                    }
+                    Ok(trimmed_out)
                 }
-                Ok(trimmed_out)
+                Ok(Err(err)) => Err(err),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                    "espeak daemon phonemize timed out after {:?}",
+                    timeout
+                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err("espeak daemon reader thread disconnected".to_string())
+                }
+            };
+        }
+
+        // General / multi-clause path: frame with a sentinel line so espeak-ng
+        // emits one IPA line per clause (preserving punctuation prosody) and we
+        // collect every clause up to the sentinel with zero pipe residue.
+        let lower = trimmed.to_ascii_lowercase();
+        let (sentinel_token, sentinel_ipa) = if !lower.contains(SENTINEL_PRIMARY) {
+            (SENTINEL_PRIMARY, self.sentinel_primary_ipa.as_str())
+        } else if !lower.contains(SENTINEL_SECONDARY) {
+            (SENTINEL_SECONDARY, self.sentinel_secondary_ipa.as_str())
+        } else {
+            // Input literally contains both sentinels: run oneshot directly
+            // without touching or resetting the healthy daemon pipe.
+            return espeak_ipa_oneshot(&self.voice, trimmed);
+        };
+
+        write!(self.stdin, "{}\n{}\n", trimmed, sentinel_token)
+            .map_err(|e| format!("espeak stdin write error: {}", e))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("espeak stdin flush error: {}", e))?;
+
+        let deadline = Instant::now() + timeout;
+        let mut clauses = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "espeak daemon phonemize timed out after {:?}",
+                    timeout
+                ));
             }
-            Ok(Err(err)) => Err(err),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                "espeak daemon phonemize timed out after {:?}",
-                timeout
-            )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("espeak daemon reader thread disconnected".to_string())
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(out_line)) => {
+                    let trimmed_out = out_line.trim();
+                    if trimmed_out == sentinel_ipa {
+                        return Ok(clauses.join(" "));
+                    }
+                    if !trimmed_out.is_empty() {
+                        clauses.push(trimmed_out.to_string());
+                    }
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "espeak daemon phonemize timed out after {:?}",
+                        timeout
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("espeak daemon reader thread disconnected".to_string());
+                }
             }
         }
     }
@@ -302,22 +469,42 @@ pub(crate) fn espeak_ipa(voice: &str, text: &str) -> Result<String, String> {
 }
 
 /// One-shot subprocess fallback implementation with timeout and process tree cleanup.
+///
+/// Feeds UTF-8 text via `stdin` (not CLI argv) so Windows ANSI codepage
+/// conversion never corrupts Vietnamese diacritics, and normalizes multi-clause
+/// output with [`join_ipa_lines`] to match the daemon contract.
 fn espeak_ipa_oneshot(voice: &str, text: &str) -> Result<String, String> {
     let timeout_secs = std::env::var("LIVA_ESPEAK_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(10);
 
-    let mut child = espeak_command()
-        .args(["-q", "--ipa", "-v", voice, "--", text])
+    let mut cmd = espeak_command();
+    cmd.args(["-q", "--ipa", "-v", voice])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("espeak-ng spawn failed: {}", e))?;
 
+    let stdin_handle = child.stdin.take();
     let mut stdout_handle = child.stdout.take();
     let mut stderr_handle = child.stderr.take();
 
+    let payload = format!("{}\n", text.replace(['\r', '\n'], " ").trim());
+    let stdin_thread = std::thread::spawn(move || {
+        if let Some(mut input) = stdin_handle {
+            let _ = input.write_all(payload.as_bytes());
+            let _ = input.flush();
+        }
+    });
     let stdout_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut out) = stdout_handle.take() {
@@ -340,6 +527,7 @@ fn espeak_ipa_oneshot(voice: &str, text: &str) -> Result<String, String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let _ = stdin_thread.join();
                 let stdout = stdout_thread.join().unwrap_or_default();
                 let stderr = stderr_thread.join().unwrap_or_default();
 
@@ -351,7 +539,7 @@ fn espeak_ipa_oneshot(voice: &str, text: &str) -> Result<String, String> {
                     ));
                 }
 
-                return Ok(String::from_utf8_lossy(&stdout).trim().to_string());
+                return Ok(join_ipa_lines(&String::from_utf8_lossy(&stdout)));
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
@@ -368,6 +556,7 @@ fn espeak_ipa_oneshot(voice: &str, text: &str) -> Result<String, String> {
                     }
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdin_thread.join();
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
                     return Err(format!(
@@ -380,6 +569,7 @@ fn espeak_ipa_oneshot(voice: &str, text: &str) -> Result<String, String> {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdin_thread.join();
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
                 return Err(format!("espeak-ng wait failed: {}", e));
@@ -508,5 +698,160 @@ mod tests {
 
         // Restore normal timeout
         unsafe { std::env::remove_var("LIVA_ESPEAK_DAEMON_TIMEOUT_MS") };
+    }
+
+    #[test]
+    fn test_espeak_multiline_vietnamese_and_english_clauses() {
+        let mut vi_daemon = match EspeakDaemon::spawn("vi") {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skip: espeak-ng not available: {}", e);
+                return;
+            }
+        };
+        let vi_c1 = vi_daemon.phonemize("Xin chào").expect("vi clause 1");
+        let vi_c3 = vi_daemon
+            .phonemize("hôm nay trời rất đẹp")
+            .expect("vi clause 3");
+        let vi_multi = vi_daemon
+            .phonemize("Xin chào, tôi là trợ lý, hôm nay trời rất đẹp.")
+            .expect("vi multi-clause");
+        assert!(
+            vi_multi.contains(vi_c1.trim()) && vi_multi.contains(vi_c3.trim()),
+            "Vietnamese multi-clause IPA must include first and last clauses; got={:?}, c1={:?}, c3={:?}",
+            vi_multi,
+            vi_c1,
+            vi_c3
+        );
+
+        let mut en_daemon = EspeakDaemon::spawn("en-us").expect("spawn en-us daemon");
+        let en_c1 = en_daemon.phonemize("Hello").expect("en clause 1");
+        let en_c3 = en_daemon
+            .phonemize("your local desktop assistant")
+            .expect("en clause 3");
+        let en_multi = en_daemon
+            .phonemize("Hello, I am LIVA, your local desktop assistant.")
+            .expect("en multi-clause");
+        assert!(
+            en_multi.contains(en_c1.trim()) && en_multi.contains(en_c3.trim()),
+            "English multi-clause IPA must include first and last clauses; got={:?}, c1={:?}, c3={:?}",
+            en_multi,
+            en_c1,
+            en_c3
+        );
+    }
+
+    #[test]
+    fn test_espeak_consecutive_calls_leave_zero_stale_lines_in_pipe() {
+        let mut daemon = match EspeakDaemon::spawn("vi") {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skip: espeak-ng not available: {}", e);
+                return;
+            }
+        };
+        let expected_next = daemon.phonemize("mặt trời").expect("baseline mặt trời");
+
+        // 1. After a multi-clause query returns, wait briefly for espeak-ng to finish flushing
+        //    and assert ZERO unread lines leaked into the daemon channel.
+        let _ = daemon
+            .phonemize("một, hai, ba, bốn, năm.")
+            .expect("multi-clause");
+        std::thread::sleep(Duration::from_millis(30));
+        let leaked_line = daemon.rx.try_recv().ok();
+        assert!(
+            leaked_line.is_none(),
+            "Unread stale line leaked into daemon pipe after multi-clause call: {:?}",
+            leaked_line
+        );
+
+        // 2. Immediately run 10 back-to-back pairs (long multi-clause -> "mặt trời")
+        //    and assert every single follow-up returns exact ground-truth IPA.
+        for i in 0..10 {
+            let multi = format!(
+                "câu số {}, hôm nay trời đẹp, gió nhẹ, nắng vàng, chim hót, nước trong.",
+                i
+            );
+            let _ = daemon.phonemize(&multi).expect("back-to-back multi");
+            let next = daemon.phonemize("mặt trời").expect("back-to-back next");
+            assert_eq!(
+                next, expected_next,
+                "Iteration {} leaked stale clause into follow-up call",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_guaranteed_single_clause_and_join_ipa_lines() {
+        assert!(is_guaranteed_single_clause("xin chào việt nam"));
+        assert!(is_guaranteed_single_clause("Cảm ơn bạn."));
+        assert!(is_guaranteed_single_clause("Hello world 2026!"));
+        assert!(is_guaranteed_single_clause("Có khỏe không?"));
+
+        // Any clause separator, ellipsis, quotes, parens, long digits, or long text -> sentinel path
+        assert!(!is_guaranteed_single_clause(""));
+        assert!(!is_guaranteed_single_clause("..."));
+        assert!(!is_guaranteed_single_clause("Xin chào, tôi là LIVA."));
+        assert!(!is_guaranteed_single_clause("Một; hai: ba!"));
+        assert!(!is_guaranteed_single_clause("Dr. Smith went home."));
+        assert!(!is_guaranteed_single_clause("123456789"));
+        assert!(!is_guaranteed_single_clause("こんにちは世界"));
+        assert!(!is_guaranteed_single_clause(&"a ".repeat(80)));
+
+        assert_eq!(
+            join_ipa_lines("  sˈi1n tʃˈaː2w \r\n\n t̪ˈo1j lˌaː2  \n"),
+            "sˈi1n tʃˈaː2w t̪ˈo1j lˌaː2"
+        );
+        assert_eq!(join_ipa_lines("  \r\n  "), "");
+    }
+
+    #[test]
+    fn test_espeak_punctuation_only_and_sentinel_collision_safety() {
+        let mut daemon = match EspeakDaemon::spawn("vi") {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skip: espeak-ng not available: {}", e);
+                return;
+            }
+        };
+        let expected_next = daemon.phonemize("mặt trời").expect("baseline");
+
+        // Punctuation-only produces empty IPA without desyncing the daemon
+        let punct = daemon.phonemize("...").expect("punctuation-only");
+        assert_eq!(punct, "");
+        assert_eq!(
+            daemon.phonemize("mặt trời").expect("after punctuation"),
+            expected_next
+        );
+
+        // Text literally containing the primary sentinel ("zox") switches to secondary sentinel
+        let with_primary = daemon
+            .phonemize("zox, xin chào việt nam.")
+            .expect("input containing primary sentinel");
+        let tail_ipa = daemon.phonemize("xin chào việt nam").expect("tail ipa");
+        assert!(
+            with_primary.contains(tail_ipa.trim()),
+            "Input containing primary sentinel must still return all clauses; got={:?}",
+            with_primary
+        );
+        assert_eq!(
+            daemon.phonemize("mặt trời").expect("after sentinel text"),
+            expected_next
+        );
+
+        // Text containing BOTH sentinels falls back cleanly to oneshot without corrupting daemon
+        let with_both = daemon
+            .phonemize("zox, jux, xin chào việt nam.")
+            .expect("input containing both sentinels");
+        assert!(
+            with_both.contains(tail_ipa.trim()),
+            "Input containing both sentinels must return full IPA via oneshot; got={:?}",
+            with_both
+        );
+        assert_eq!(
+            daemon.phonemize("mặt trời").expect("after both sentinels"),
+            expected_next
+        );
     }
 }

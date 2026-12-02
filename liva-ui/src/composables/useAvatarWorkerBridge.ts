@@ -65,6 +65,7 @@ export type AvatarWorkerInbound =
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
   | { type: 'SET_SCREEN_POSITION'; nx: number; ny: number }
@@ -966,6 +967,8 @@ export function useAvatarWorkerBridge(
       getFallbackModel().startAudioDrivenLipSync(analyser);
       return;
     }
+    // Idempotent: gọi lại trên cùng analyser đang chạy không được reset smoothedBandRMS hay mở thêm vòng RAF.
+    if (audioRafId !== null && audioAnalyserNode === analyser) return;
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.4;
     audioAnalyserNode = analyser;
@@ -988,13 +991,12 @@ export function useAvatarWorkerBridge(
     audioAnalyserNode = null;
     audioFreqData = null;
     smoothedBandRMS.fill(0);
-    postToWorker({ type: 'AUDIO_RMS', bands: new Float32Array(5) });
+    postToWorker({ type: 'STOP_AUDIO_LIP_SYNC' });
   }
 
   function onBargeIn() {
     stopAudioDrivenLipSync();
     stopLipSync();
-    flush();
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.onBargeIn();
     } else {

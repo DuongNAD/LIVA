@@ -512,6 +512,66 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       });
     });
 
+    it('keeps startAudioDrivenLipSync idempotent for the same analyser and sends STOP_AUDIO_LIP_SYNC on stop', () => {
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+      const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      const analyser = {
+        fftSize: 0,
+        smoothingTimeConstant: 0,
+        frequencyBinCount: 128,
+        getByteFrequencyData: vi.fn((arr: Uint8Array) => arr.fill(180)),
+      } as unknown as AnalyserNode;
+
+      bridge.startAudioDrivenLipSync(analyser);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+      expect(MockWorker.lastMessage.type).toBe('AUDIO_RMS');
+
+      // Gọi lại trên cùng analyser đang hoạt động -> không tạo RAF thứ hai và không reset bộ lọc
+      bridge.startAudioDrivenLipSync(analyser);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+
+      bridge.stopAudioDrivenLipSync();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(MockWorker.lastMessage).toEqual({ type: 'STOP_AUDIO_LIP_SYNC' });
+
+      bridge.dispose();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    });
+
+    it('sends ON_BARGE_IN without duplicating FLUSH when onBargeIn is triggered', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+      bridge.initBridge(canvas);
+      const countBefore = MockWorker.postedMessages.length;
+
+      bridge.onBargeIn();
+
+      const sent = MockWorker.postedMessages.slice(countBefore).map((r) => r.message.type);
+      expect(sent).toContain('STOP_AUDIO_LIP_SYNC');
+      expect(sent).toContain('STOP_LIP_SYNC');
+      expect(sent).toContain('ON_BARGE_IN');
+      expect(sent).not.toContain('FLUSH');
+
+      bridge.dispose();
+    });
+
     it('wires audio clock hooks correctly using wireAudioClockToBridge', () => {
       const mockAudioCtx = { currentTime: 1.0 } as AudioContext;
       const bridgeSpy: any = {

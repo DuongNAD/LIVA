@@ -765,6 +765,210 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
     runStep(0.05, 50);
     expect(mockRendererRender.mock.calls.length).toBe(beforePreempt + 1);
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('STOP_AUDIO_LIP_SYNC đưa isAudioActive về false để micro-expression và idle throttle chạy lại (Điểm 8)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    const runStep = (dtSec: number, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Khi đang có AUDIO_RMS: isAudioActive = true, không bị throttle 33 ms và micro-expression bị chặn
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.6, 0.4, 0.3, 0.2, 0.1]),
+    });
+    const rendersDuringAudio = mockRendererRender.mock.calls.length;
+    runStep(0.05, 16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersDuringAudio + 1);
+    expect(latestVrm?.expressionManager.values.aa).toBeCloseTo(0.6, 5);
+    expect(latestVrm?.expressionManager.values.happy ?? 0).toBe(0);
+
+    // Gửi STOP_AUDIO_LIP_SYNC -> 5 band về 0, isAudioActive về false
+    await dispatchWorkerMessage({ type: 'STOP_AUDIO_LIP_SYNC' });
+    expect(latestVrm?.expressionManager.values.aa).toBe(0);
+    expect(latestVrm?.expressionManager.values.oh).toBe(0);
+    expect(latestVrm?.expressionManager.values.ee).toBe(0);
+    expect(latestVrm?.expressionManager.values.ih).toBe(0);
+    expect(latestVrm?.expressionManager.values.ou).toBe(0);
+
+    // Kiểm chứng idle throttle 33 ms hoạt động lại (frame cách 16 ms bị bỏ qua)
+    runStep(0.05, 50);
+    const rendersIdle = mockRendererRender.mock.calls.length;
+    runStep(0.016, 16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersIdle);
+
+    // Đẩy đủ thời gian (> nextMicroExprAt = 5 + 0.1*8 = 5.8s) -> updateMicroExpressions phải chạy lại
+    for (let i = 0; i < 70; i++) {
+      runStep(0.1, 50);
+    }
+    expect(latestVrm?.expressionManager.values.happy ?? 0).toBeGreaterThan(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('AUDIO_RMS không nhân đôi BAND_SENSITIVITY và kết hợp VC-8 phonemeViseme khớp use3DModel (Điểm 9)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    const runStep = (dtSec = 0.016, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // 1. RMS thuần (không có viseme): giữ nguyên giá trị đã scale từ bridge, không nhân BAND_SENSITIVITY lần hai
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.6, 0.4, 0.3, 0.2, 0.1]),
+    });
+    runStep();
+    expect(latestVrm?.expressionManager.values.aa).toBeCloseTo(0.6, 5);
+    expect(latestVrm?.expressionManager.values.oh).toBeCloseTo(0.4, 5);
+    expect(latestVrm?.expressionManager.values.ee).toBeCloseTo(0.3, 5);
+    expect(latestVrm?.expressionManager.values.ih).toBeCloseTo(0.2, 5);
+    expect(latestVrm?.expressionManager.values.ou).toBeCloseTo(0.1, 5);
+
+    // 2. VC-8 + RMS: khớp công thức use3DModel.ts (khớp: *1.35 + 0.25, khác: *0.55, nil: *0.12)
+    const timeOrigin = performance.timeOrigin || 0;
+    const baseAudioSec = (timeOrigin + nowMs) / 1000;
+    await dispatchWorkerMessage({ type: 'SYNC_CLOCK', clockOffset: 0 });
+    await dispatchWorkerMessage({
+      type: 'SET_VISEME_TIMELINE',
+      turnEpoch: 1,
+      cues: [
+        { v: 'aa', tMs: 0 },
+        { v: 'nil', tMs: 200 },
+      ],
+    });
+    await dispatchWorkerMessage({
+      type: 'SCHEDULE_CHUNK',
+      startTimeSec: baseAudioSec,
+      durationSec: 0.6,
+    });
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.4, 0.4, 0.4, 0.4, 0.4]),
+    });
+
+    // t = +50 ms -> cue 'aa'
+    runStep(0.016, 50);
+    expect(latestVrm?.expressionManager.values.aa).toBeCloseTo(0.4 * 1.35 + 0.25, 5);
+    expect(latestVrm?.expressionManager.values.oh).toBeCloseTo(0.4 * 0.55, 5);
+    expect(latestVrm?.expressionManager.values.ee).toBeCloseTo(0.4 * 0.55, 5);
+
+    // t = +250 ms -> cue 'nil', ngay cả khi RMS cao 0.8 miệng vẫn bị ép * 0.12 = 0.096
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.8, 0.8, 0.8, 0.8, 0.8]),
+    });
+    runStep(0.016, 200);
+    expect(latestVrm?.expressionManager.values.aa).toBeCloseTo(0.8 * 0.12, 5);
+    expect(latestVrm?.expressionManager.values.oh).toBeCloseTo(0.8 * 0.12, 5);
+
+    // 3. Không có RMS nhưng có phonemeViseme -> fallback cố định 0.85
+    await dispatchWorkerMessage({ type: 'STOP_AUDIO_LIP_SYNC' });
+    await dispatchWorkerMessage({
+      type: 'SET_VISEME_TIMELINE',
+      turnEpoch: 2,
+      cues: [{ v: 'oh', tMs: 0 }],
+    });
+    const nextAudioSec = (timeOrigin + nowMs) / 1000;
+    await dispatchWorkerMessage({
+      type: 'SCHEDULE_CHUNK',
+      startTimeSec: nextAudioSec,
+      durationSec: 0.5,
+    });
+    runStep(0.016, 50);
+    expect(latestVrm?.expressionManager.values.oh).toBeCloseTo(0.85, 5);
+    expect(latestVrm?.expressionManager.values.aa).toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('START_LIP_SYNC / STOP_LIP_SYNC chạy đủ 4 kênh aa/ih/ou/ee và FLUSH không kích surprised barge-in (Điểm 10 & 11)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    const runStep = (dtSec: number, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Điểm 10: lip-sync thủ tục 4 kênh (chạy > 2 chu kỳ vowelPhase để jaw > 0 ở cả 4 pha)
+    await dispatchWorkerMessage({ type: 'START_LIP_SYNC' });
+    let maxAa = 0;
+    let maxIh = 0;
+    let maxOu = 0;
+    let maxEe = 0;
+    for (let i = 0; i < 48; i++) {
+      runStep(0.05, 50);
+      const vals = latestVrm!.expressionManager.values;
+      maxAa = Math.max(maxAa, vals.aa ?? 0);
+      maxIh = Math.max(maxIh, vals.ih ?? 0);
+      maxOu = Math.max(maxOu, vals.ou ?? 0);
+      maxEe = Math.max(maxEe, vals.ee ?? 0);
+    }
+    expect(maxAa).toBeGreaterThan(0);
+    expect(maxIh).toBeGreaterThan(0);
+    expect(maxOu).toBeGreaterThan(0);
+    expect(maxEe).toBeGreaterThan(0);
+
+    await dispatchWorkerMessage({ type: 'STOP_LIP_SYNC' });
+    expect(latestVrm?.expressionManager.values.aa).toBe(0);
+    expect(latestVrm?.expressionManager.values.ih).toBe(0);
+    expect(latestVrm?.expressionManager.values.ou).toBe(0);
+    expect(latestVrm?.expressionManager.values.ee).toBe(0);
+
+    // Điểm 11: FLUSH chỉ xoá khẩu hình/timeline, KHÔNG đặt surprised = 0.45
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.7, 0.5, 0.3, 0.2, 0.1]),
+    });
+    runStep(0.016, 50);
+    expect(latestVrm?.expressionManager.values.aa).toBeCloseTo(0.7, 5);
+    await dispatchWorkerMessage({ type: 'FLUSH', seq_id: 9 });
+    expect(latestVrm?.expressionManager.values.aa).toBe(0);
+    expect(latestVrm?.expressionManager.values.oh).toBe(0);
+    expect(latestVrm?.expressionManager.values.surprised ?? 0).toBe(0);
+
+    // Ngược lại, ON_BARGE_IN CÓ kích surprised = 0.45 rồi hạ dần về 0
+    await dispatchWorkerMessage({ type: 'ON_BARGE_IN' });
+    expect(latestVrm?.expressionManager.values.surprised).toBe(0.45);
+    for (let i = 0; i < 6; i++) {
+      runStep(0.1, 100);
+    }
+    expect(latestVrm?.expressionManager.values.surprised).toBe(0);
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });

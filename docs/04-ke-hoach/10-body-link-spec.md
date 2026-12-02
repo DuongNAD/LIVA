@@ -1,7 +1,7 @@
 ---
 title: "Đặc tả giao thức Body Link v1 (Lyra trong cốc — giai đoạn 2)"
 updated: 2026-12-02
-commit: d9a3cbe7
+commit: 497ba586
 status: living
 covers:
   - liva-native-core/src/webrtc/frame.rs
@@ -19,7 +19,7 @@ Tài liệu này là bản đặc tả dây dẫn (wire protocol) cho **Body Lin
 
 > **Ranh giới thiết kế:** Đặc tả này chỉ mô tả giao thức và các giao diện biên; **không sửa** mã nguồn trong `liva-native-core` ở đợt M15. Các tham chiếu tới mã nguồn LIVA hiện tại dùng để bảo đảm hợp đồng dây dẫn ánh xạ thẳng 1-1 khi nối vào lõi ở thẻ sau.
 >
-> **Trạng thái B6a & B6b:** B6a (`liva-native-core/src/cup/server.rs`) và định tuyến âm thanh B6b (`liva-native-core/src/cup/audio.rs`) đã được nối vào `liva-native-core`. Trên dây dẫn: `SpeakerOut.chunk_seq` giữ nguyên `seq_id` khung lõi (`N23b`/`N23c`, tách khỏi `Envelope.seq_id`); `MIC_IN` đi qua hàng đợi 64 gói (tràn trả `ERR_BACKPRESSURE` không chí mạng để không nghẽn `PING`/`FLUSH`); `hardware_aec` tắt AEC3 riêng cho phiên Cốc theo `QD-CUP-SPEAKER` (cốc không có `hardware_aec` dùng `SelfEchoCanceller::push_render`, tinh chỉnh trễ lớn ~150 ms là việc nối tiếp).
+> **Trạng thái B6a & B6b:** B6a (`liva-native-core/src/cup/server.rs`) và định tuyến âm thanh B6b (`liva-native-core/src/cup/audio.rs`) đã được nối vào `liva-native-core`. Trên dây dẫn: `SpeakerOut.chunk_seq` giữ nguyên `seq_id` khung lõi (`N23b`/`N23c`, tách khỏi `Envelope.seq_id`); `MIC_IN` đi qua hàng đợi 64 gói (tràn bỏ gói mới nhất, trả `ERR_BACKPRESSURE` không chí mạng để không nghẽn `PING`/`FLUSH`); `SPEAKER_OUT`/`VISEME` giữ backpressure thật qua `VoiceAsyncMediaSink` và `FLUSH` đi qua `FlushSignal` nguyên tử; `hardware_aec` tắt AEC3 riêng cho phiên Cốc theo `QD-CUP-SPEAKER` (cốc không có `hardware_aec` dùng `SelfEchoCanceller::push_render`, tinh chỉnh trễ lớn ~150 ms là việc nối tiếp).
 
 ---
 

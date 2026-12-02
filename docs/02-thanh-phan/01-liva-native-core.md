@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-02
-commit: d9a3cbe7
+commit: 497ba586
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -29,7 +29,7 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 | Cổng Body Link v1 ("Lyra trong cốc") | Chỉ mở khi `LIVA_CUP_ENABLE=1`; mặc định `127.0.0.1:9443` (`liva-native-core/src/boot.rs#spawn_background_services` → `liva-native-core/src/cup/mod.rs#serve_global_with_app_state_until_cancelled`) | TLS 1.3 mTLS ghim vân tay + SPAKE2 (`liva-native-core/src/cup/server.rs`) |
 
-Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào khác. **[MỘT PHẦN]** cho API OpenAI và cổng Body Link: cả hai đều tắt mặc định. Từ B6b (`d9a3cbe7`), khi có Cốc xác thực nối vào, `liva-native-core/src/cup/audio.rs#CupAudioSession::start` giành tuyến thoại độc quyền (`liva-native-core/src/cup/audio.rs#ActiveVoiceRoute` — Option A `Desktop` vs `Cup`), nối `MIC_IN` (kênh giới hạn 64 gói, tràn gửi `ERR_BACKPRESSURE` không chí mạng), `SPEAKER_OUT`/`VISEME`/`STATE`/`FLUSH` và `ACK_PLAYING` thẳng vào `VoiceCoordinator`. Theo `QD-CUP-SPEAKER`, Cốc v1 khai báo capability `"hardware_aec"` tắt AEC3 phần mềm riêng cho phiên Cốc qua `liva-native-core/src/webrtc/session.rs#VoiceSessionAudio::from_app_state_with_options` với `VoiceSessionOptions` (cốc không có `"hardware_aec"` dùng `SelfEchoCanceller::push_render`, tinh chỉnh trễ lớn ~150 ms làm ở bước sau). Feature dev không mặc định `test-voice-hooks` (`liva-native-core/Cargo.toml`) chỉ phục vụ test tích hợp `cup_audio_route` (tuyệt đối không bật ở bản release).
+Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào khác. **[MỘT PHẦN]** cho API OpenAI và cổng Body Link: cả hai đều tắt mặc định. Từ B6b (`d9a3cbe7`), khi có Cốc xác thực nối vào, `liva-native-core/src/cup/server.rs#run_authenticated_session` giành tuyến thoại độc quyền (`liva-native-core/src/cup/audio.rs#ActiveVoiceRoute` — Option A `Desktop` vs `Cup`) trước khi mở `liva-native-core/src/cup/audio.rs#CupAudioSession::start`, nối `MIC_IN` (kênh giới hạn 64 gói, tràn bỏ gói mới nhất và gửi `ERR_BACKPRESSURE` không chí mạng), `SPEAKER_OUT`/`VISEME` (hàng đợi `VoiceAsyncMediaSink` có backpressure thật khi Cốc đọc chậm), `STATE`, `FLUSH` (qua `FlushSignal` nguyên tử) và `ACK_PLAYING` thẳng vào `VoiceCoordinator`. Theo `QD-CUP-SPEAKER`, Cốc v1 khai báo capability `"hardware_aec"` tắt AEC3 phần mềm riêng cho phiên Cốc qua `liva-native-core/src/webrtc/session.rs#VoiceSessionAudio::from_app_state_with_options` với `VoiceSessionOptions` (cốc không có `"hardware_aec"` dùng `SelfEchoCanceller::push_render`, tinh chỉnh trễ lớn ~150 ms làm ở bước sau). Feature dev không mặc định `test-voice-hooks` (`liva-native-core/Cargo.toml`) chỉ phục vụ test tích hợp `cup_audio_route` (tuyệt đối không bật ở bản release).
 
 ## 2. Trạng thái dùng chung `AppState`
 

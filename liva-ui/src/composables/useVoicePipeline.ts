@@ -21,6 +21,8 @@ export type VoicePipelineErrorKind =
   | 'unsupported'
   | 'failure';
 
+export type VoiceRoute = 'desktop' | 'cup';
+
 export interface WakeProbeFeedback {
   outcome: 'idle' | 'accepted' | 'rejected';
   score: number | null;
@@ -68,6 +70,12 @@ export interface UseVoicePipelineReturn {
   activateWebSpeechFallback: () => void;
   deactivateWebSpeechFallback: () => void;
   webSpeechFallbackActive: Ref<boolean>;
+  /** Tuyến thoại hiện hoạt (`desktop` hay `cup` từ sự kiện `voice:route_changed`, D22). */
+  voiceRoute: Ref<VoiceRoute>;
+  /** `device_id` của cốc đang giữ tuyến thoại (nếu `voiceRoute === 'cup'`). */
+  cupRouteDeviceId: Ref<string | null>;
+  /** Chuyển tuyến thoại: sang `cup` thì dừng hẳn track mic OS, về `desktop` thì thu lại. */
+  setVoiceRoute: (route: VoiceRoute, deviceId?: string | null) => Promise<void>;
 }
 
 // Global worker to avoid reloading
@@ -609,7 +617,20 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     }, 15000);
   }
 
+  const voiceRoute = ref<VoiceRoute>('desktop');
+  const cupRouteDeviceId = ref<string | null>(null);
+  const isCupRoute = () => voiceRoute.value === 'cup';
+  let resumeOnDesktopReturn = false;
+  let lastSocketRef: unknown = null;
+
   function startPipeline(ws?: unknown): Promise<void> {
+    if (ws !== undefined) lastSocketRef = ws;
+    if (voiceRoute.value === 'cup') {
+      // Quyền riêng tư (D22): tuyệt đối không mở getUserMedia khi cốc đang giữ tuyến thoại;
+      // ghi nhớ để tự thu lại ngay khi tuyến quay về desktop.
+      resumeOnDesktopReturn = true;
+      return Promise.resolve();
+    }
     if (state.value !== 'OFF') return Promise.resolve();
     if (startInFlight) return startInFlight;
 
@@ -682,6 +703,13 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
         throw err; // catch ngoài lo phần dọn tài nguyên, ở một chỗ duy nhất
       }
 
+      if (generation !== lifecycleGeneration || isCupRoute()) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+        wsRef = null;
+        return;
+      }
+
       const AudioCtx =
         globalThis.AudioContext ||
         ((globalThis as unknown as Record<string, unknown>)
@@ -696,7 +724,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
       await audioContext.audioWorklet.addModule(
         new URL('../worklets/mic-capture.worklet.js', import.meta.url)
       );
-      if (generation !== lifecycleGeneration) {
+      if (generation !== lifecycleGeneration || isCupRoute()) {
         await releaseAudioResources();
         wsRef = null;
         return;
@@ -709,9 +737,8 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
           frameSize: 256, // 16 ms at 16 kHz (2 Web Audio render quanta)
         },
       });
-      if (generation !== lifecycleGeneration) {
-        mediaStream.getTracks().forEach((track) => track.stop());
-        mediaStream = null;
+      if (generation !== lifecycleGeneration || isCupRoute()) {
+        await releaseAudioResources();
         wsRef = null;
         return;
       }
@@ -828,7 +855,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
       globalThis.document?.addEventListener('click', resumeContext);
       globalThis.document?.addEventListener('keydown', resumeContext);
 
-      if (generation !== lifecycleGeneration) {
+      if (generation !== lifecycleGeneration || isCupRoute()) {
         await releaseAudioResources();
         wsRef = null;
         return;
@@ -926,8 +953,12 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     volumeRAF = requestAnimationFrame(monitorVolume);
   }
 
-  async function stopPipeline() {
+  async function stopPipelineInternal(clearResumeFlag: boolean) {
     lifecycleGeneration += 1;
+    startInFlight = null;
+    if (clearResumeFlag) {
+      resumeOnDesktopReturn = false;
+    }
     state.value = 'OFF';
     isReady.value = false;
     pipelineError.value = '';
@@ -960,6 +991,42 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     detachCoreListener();
     wsRef = null;
     logger.info('[VoicePipeline]', 'Stopped entirely');
+  }
+
+  async function stopPipeline() {
+    await stopPipelineInternal(true);
+  }
+
+  async function setVoiceRoute(route: VoiceRoute, deviceId: string | null = null): Promise<void> {
+    if (route === 'cup') {
+      const wasActiveOrStarting = state.value !== 'OFF' || startInFlight !== null;
+      const savedSocket = wsRef ?? lastSocketRef;
+      voiceRoute.value = 'cup';
+      cupRouteDeviceId.value = deviceId ?? null;
+      if (wasActiveOrStarting) {
+        resumeOnDesktopReturn = true;
+      }
+      if (savedSocket !== null) {
+        lastSocketRef = savedSocket;
+      }
+      if (webSpeechFallbackActive.value) {
+        deactivateWebSpeechFallback();
+      }
+      if (wasActiveOrStarting || mediaStream !== null || audioContext !== null) {
+        await stopPipelineInternal(false);
+      }
+      logger.info('[VoicePipeline]', `Switched voice route to cup (${deviceId ?? 'unknown'}) — desktop mic tracks stopped`);
+      return;
+    }
+
+    const wasCup = voiceRoute.value === 'cup';
+    voiceRoute.value = 'desktop';
+    cupRouteDeviceId.value = null;
+    if (wasCup && resumeOnDesktopReturn) {
+      resumeOnDesktopReturn = false;
+      logger.info('[VoicePipeline]', 'Voice route returned to desktop — resuming desktop microphone capture');
+      await startPipeline(lastSocketRef ?? undefined);
+    }
   }
 
   function toggleVoice() {
@@ -1083,6 +1150,9 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     activateWebSpeechFallback,
     deactivateWebSpeechFallback,
     webSpeechFallbackActive,
+    voiceRoute,
+    cupRouteDeviceId,
+    setVoiceRoute,
   };
 }
 

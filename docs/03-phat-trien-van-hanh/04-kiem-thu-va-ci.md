@@ -78,7 +78,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 
 ## 3. Workflow `test.yml` — 4 job
 
-Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:157`).
+Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`; trên `main` đặt `false` để không huỷ lượt đang chạy, còn lượt đang chờ có thể bị lượt mới hơn thay theo ngữ nghĩa `concurrency` của GitHub). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:166`).
 
 ```
 lint-and-docs (ubuntu) ─┐
@@ -88,12 +88,12 @@ rust-check    (ubuntu) ─┘
 
 | Job | Các bước theo thứ tự | Nguồn |
 |---|---|---|
-| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:10-61` |
-| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:63-95` |
-| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:97-153` |
-| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci` → build `liva-ui` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", mới thêm, chưa chạy lần nào trên CI) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:155-216` |
+| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:14-65` |
+| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → `check-ui-dist` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:67-104` |
+| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:106-162` |
+| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci --ignore-scripts` → build `liva-ui` → `check-ui-dist` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", mới thêm, chưa chạy lần nào trên CI) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:164-233` |
 
-Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:56-57`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
+Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:60-61`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
 
 Phạm vi mà CI **không** phủ:
 

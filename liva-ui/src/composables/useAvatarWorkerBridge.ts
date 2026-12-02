@@ -327,6 +327,26 @@ export function checkOffscreenCanvasSupport(): boolean {
   );
 }
 
+/** Trần tổng số pixel vẽ giống `use3DModel.ts` (1920×1080) để không quá tải GPU trên màn 4K/HiDPI. */
+export const MAX_RENDER_PIXELS = 1920 * 1080;
+
+/** Tính DPR bị kẹp theo trần `MAX_RENDER_PIXELS` cho cả `INIT` lẫn `RESIZE`. */
+export function getRenderPixelRatio(
+  width: number,
+  height: number,
+  requestedDpr?: number
+): number {
+  const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
+  const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
+  const baseDpr =
+    requestedDpr !== undefined && Number.isFinite(requestedDpr) && requestedDpr > 0
+      ? requestedDpr
+      : typeof window !== 'undefined'
+        ? Math.min(Math.max(window.devicePixelRatio || 1, 1), 2)
+        : 1;
+  return Math.min(baseDpr, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+}
+
 // ═══════════════════════════════════════════════════════
 //  Bridge Options & Return Type
 // ═══════════════════════════════════════════════════════
@@ -360,7 +380,7 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   error: Ref<string | null>;
 
   // Lifecycle & High-Resolution Clock Sync APIs
-  initBridge: (canvasEl?: HTMLCanvasElement | null) => boolean;
+  initBridge: (canvasEl?: HTMLCanvasElement | null, width?: number, height?: number) => boolean;
   syncClock: (clockOffset: number) => void;
   scheduleChunk: (startTimeSec: number, durationSec: number) => void;
   setVisemeTimeline: (turnEpoch: number, cues: VisemeCue[]) => void;
@@ -619,7 +639,11 @@ export function useAvatarWorkerBridge(
   //  Bridge Lifecycle & Canvas Handover
   // ─────────────────────────────────────────────────────────────
 
-  function initBridge(targetCanvas?: HTMLCanvasElement | null): boolean {
+  function initBridge(
+    targetCanvas?: HTMLCanvasElement | null,
+    width?: number,
+    height?: number
+  ): boolean {
     if (!isSupported.value) {
       return false;
     }
@@ -659,14 +683,12 @@ export function useAvatarWorkerBridge(
       workerRef.value = worker;
       isWorkerActive.value = true;
 
-      const w = options.width ? unref(options.width) : 400;
-      const h = options.height ? unref(options.height) : 700;
-      const dpr =
-        options.dpr !== undefined
-          ? unref(options.dpr)
-          : typeof window !== 'undefined'
-            ? Math.min(window.devicePixelRatio || 1, 2)
-            : 1;
+      const validW = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : undefined;
+      const validH = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : undefined;
+      const w = validW ?? (options.width ? unref(options.width) : 400);
+      const h = validH ?? (options.height ? unref(options.height) : 700);
+      const requestedDpr = options.dpr !== undefined ? unref(options.dpr) : undefined;
+      const dpr = getRenderPixelRatio(w, h, requestedDpr);
       const modelPath = options.modelPath ? unref(options.modelPath) : undefined;
 
       postToWorker(
@@ -709,7 +731,7 @@ export function useAvatarWorkerBridge(
       return;
     }
 
-    const success = initBridge(canvasEl);
+    const success = initBridge(canvasEl, width, height);
     if (!success) {
       getFallbackModel().initRenderer(canvasEl, width, height);
     }
@@ -720,8 +742,7 @@ export function useAvatarWorkerBridge(
       getFallbackModel().resize(width, height);
       return;
     }
-    const finalDpr =
-      dpr ?? (typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1);
+    const finalDpr = getRenderPixelRatio(width, height, dpr);
     postToWorker({ type: 'RESIZE', width, height, dpr: finalDpr });
   }
 

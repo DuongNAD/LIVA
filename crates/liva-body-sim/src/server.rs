@@ -5,19 +5,22 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use liva_body_link::{
-    BodyLinkMessage, BrainState, ErrorCode, ErrorPayload, Flush, FrameType, HelloAck, McpMessage,
-    PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, PresenceState, SpeakerOut, StatePayload,
-    Viseme, VisemeCue, validate_plaintext_loopback_addr,
+    BodyLinkMessage, BrainState, CertFingerprint, ClientCertPolicy, ErrorCode, ErrorPayload, Flush,
+    FrameType, HelloAck, McpMessage, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR,
+    PairedDeviceRecord, PairingError, PairingWindow, PresenceState, SelfSignedIdentity,
+    ServerPairingSession, SpeakerOut, StatePayload, Viseme, VisemeCue, build_server_config,
+    ct_eq_32, extract_peer_fingerprint, validate_plaintext_loopback_addr, verify_auth_token,
 };
 use serde_json::Value;
-use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, WriteHalf};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use crate::wav::{WavAudio, parse_wav_pcm16_mono, synthesize_demo_reply_wav};
@@ -103,18 +106,21 @@ struct ActiveSessionHandle {
     session_id: u64,
     device_id: String,
     lo_tx: mpsc::Sender<BodyLinkMessage>,
-    supersede_tx: watch::Sender<bool>,
+    disconnect_tx: watch::Sender<Option<(ErrorCode, &'static str)>>,
 }
 
 struct ServerShared {
     config: SimConfig,
+    server_fingerprint: Option<CertFingerprint>,
+    pairing_window: Mutex<PairingWindow>,
+    paired_devices: Mutex<HashMap<String, PairedDeviceRecord>>,
     stats: Mutex<SimStats>,
     active_session: Mutex<Option<ActiveSessionHandle>>,
     next_session_id: AtomicU64,
     pending_mcp: Mutex<HashMap<String, oneshot::Sender<Value>>>,
 }
 
-/// Server giả lập LIVA lắng nghe trên một địa chỉ loopback duy nhất.
+/// Server giả lập LIVA lắng nghe trên một cổng TCP duy nhất (loopback dev hoặc TLS 1.3 mTLS).
 pub struct SimServer {
     local_addr: SocketAddr,
     shared: Arc<ServerShared>,
@@ -122,6 +128,22 @@ pub struct SimServer {
 }
 
 impl SimServer {
+    fn new_shared(
+        config: SimConfig,
+        server_fingerprint: Option<CertFingerprint>,
+    ) -> Arc<ServerShared> {
+        Arc::new(ServerShared {
+            config,
+            server_fingerprint,
+            pairing_window: Mutex::new(PairingWindow::new()),
+            paired_devices: Mutex::new(HashMap::new()),
+            stats: Mutex::new(SimStats::default()),
+            active_session: Mutex::new(None),
+            next_session_id: AtomicU64::new(1),
+            pending_mcp: Mutex::new(HashMap::new()),
+        })
+    }
+
     /// Mở listener TCP thuần trên loopback cho phát triển B3 (`QD-BODYLINK` Q5).
     ///
     /// Từ chối mặc định nếu `!config.allow_insecure_loopback_dev` hoặc địa chỉ
@@ -145,23 +167,17 @@ impl SimServer {
             .local_addr()
             .map_err(|e| format!("không lấy được local_addr: {e}"))?;
 
-        let shared = Arc::new(ServerShared {
-            config,
-            stats: Mutex::new(SimStats::default()),
-            active_session: Mutex::new(None),
-            next_session_id: AtomicU64::new(1),
-            pending_mcp: Mutex::new(HashMap::new()),
-        });
-
+        let shared = Self::new_shared(config, None);
         let accept_shared = Arc::clone(&shared);
         let accept_handle = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
                         let conn_shared = Arc::clone(&accept_shared);
                         tokio::spawn(async move {
                             if let Err(err) =
-                                handle_connection(stream, peer_addr, conn_shared).await
+                                handle_connection(stream, peer_addr, None, conn_shared).await
                             {
                                 warn!(%peer_addr, "phiên liva-sim kết thúc: {err}");
                             }
@@ -183,8 +199,139 @@ impl SimServer {
         })
     }
 
+    /// Mở listener TLS 1.3 mTLS + SPAKE2 trên một cổng duy nhất (B5).
+    pub async fn bind_tls(
+        addr: SocketAddr,
+        identity: SelfSignedIdentity,
+        config: SimConfig,
+    ) -> Result<Self, String> {
+        let server_fp = identity.fingerprint();
+        let tls_cfg = build_server_config(&identity, ClientCertPolicy::AnySelfSignedWithKeyProof)
+            .map_err(|e| e.to_string())?;
+        let acceptor = TlsAcceptor::from(tls_cfg);
+
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("không bind được liva-sim TLS tại {addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("không lấy được local_addr: {e}"))?;
+
+        let shared = Self::new_shared(config, Some(server_fp));
+        let accept_shared = Arc::clone(&shared);
+        let accept_handle = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let conn_acceptor = acceptor.clone();
+                        let conn_shared = Arc::clone(&accept_shared);
+                        tokio::spawn(async move {
+                            let tls_stream = match conn_acceptor.accept(stream).await {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    warn!(%peer_addr, "từ chối bắt tay TLS 1.3: {e}");
+                                    return;
+                                }
+                            };
+                            let fp_cup = match extract_peer_fingerprint(
+                                tls_stream.get_ref().1.peer_certificates(),
+                            ) {
+                                Ok(fp) => fp,
+                                Err(e) => {
+                                    warn!(%peer_addr, "thiếu chứng chỉ client hợp lệ: {e}");
+                                    return;
+                                }
+                            };
+                            if let Err(err) =
+                                handle_connection(tls_stream, peer_addr, Some(fp_cup), conn_shared)
+                                    .await
+                            {
+                                warn!(%peer_addr, "phiên TLS liva-sim kết thúc: {err}");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!("accept loop TLS liva-sim lỗi: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+
+        info!(%local_addr, "liva-sim đang lắng nghe (TLS 1.3 mTLS)");
+        Ok(Self {
+            local_addr,
+            shared,
+            accept_handle,
+        })
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn server_fingerprint(&self) -> Option<CertFingerprint> {
+        self.shared.server_fingerprint
+    }
+
+    pub fn open_pairing_window(&self, ttl: Duration) -> String {
+        self.shared
+            .pairing_window
+            .lock()
+            .expect("pairing_window mutex")
+            .open(ttl)
+            .to_string()
+    }
+
+    pub fn close_pairing_window(&self) {
+        self.shared
+            .pairing_window
+            .lock()
+            .expect("pairing_window mutex")
+            .close();
+    }
+
+    pub fn insert_paired_device(&self, record: PairedDeviceRecord) {
+        self.shared
+            .paired_devices
+            .lock()
+            .expect("paired_devices mutex")
+            .insert(record.device_id.clone(), record);
+    }
+
+    pub fn is_paired(&self, device_id: &str) -> bool {
+        self.shared
+            .paired_devices
+            .lock()
+            .expect("paired_devices mutex")
+            .contains_key(device_id)
+    }
+
+    /// Gỡ ghép đôi thiết bị; nếu thiết bị đang nối thì lập tức gửi `ErrUnauthorized` và cắt socket.
+    pub fn unpair_device(&self, device_id: &str) -> bool {
+        let removed = self
+            .shared
+            .paired_devices
+            .lock()
+            .expect("paired_devices mutex")
+            .remove(device_id)
+            .is_some();
+
+        let active = self
+            .shared
+            .active_session
+            .lock()
+            .expect("active_session mutex");
+        if let Some(sess) = active.as_ref()
+            && sess.device_id == device_id
+        {
+            let _ = sess.disconnect_tx.send(Some((
+                ErrorCode::ErrUnauthorized,
+                "thiết bị vừa bị gỡ ghép đôi (unpair)",
+            )));
+        }
+        removed
     }
 
     pub fn stats(&self) -> SimStats {
@@ -265,8 +412,8 @@ impl Drop for SimServer {
     }
 }
 
-async fn send_error_and_close(
-    writer: &mut OwnedWriteHalf,
+async fn send_error_and_close<S: AsyncWrite + Unpin>(
+    writer: &mut WriteHalf<S>,
     seq: &mut u32,
     code: ErrorCode,
     message: &str,
@@ -281,29 +428,195 @@ async fn send_error_and_close(
     let _ = write_message(writer, seq, &err_msg).await;
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+struct ConnIo<'a, S> {
+    reader: &'a mut tokio::io::ReadHalf<S>,
+    writer: &'a mut WriteHalf<S>,
+    read_buf: &'a mut BytesMut,
+    out_seq: &'a mut u32,
+}
+
+async fn handle_pairing_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    io: ConnIo<'_, S>,
+    peer_fp: Option<CertFingerprint>,
+    start: liva_body_link::PairStart,
+    start_seq_id: u32,
+    shared: &ServerShared,
+) -> Result<(), String> {
+    let ConnIo {
+        reader,
+        writer,
+        read_buf,
+        out_seq,
+    } = io;
+    let (Some(fp_cup), Some(fp_liva)) = (peer_fp, shared.server_fingerprint) else {
+        send_error_and_close(
+            writer,
+            out_seq,
+            ErrorCode::ErrPairDisabled,
+            "ghép đôi SPAKE2 chỉ khả dụng khi server bật TLS 1.3",
+            Some(start_seq_id),
+        )
+        .await;
+        return Ok(());
+    };
+
+    if start.protocol_major != PROTOCOL_VERSION_MAJOR {
+        send_error_and_close(
+            writer,
+            out_seq,
+            ErrorCode::ErrUnsupportedVersion,
+            "phiên bản giao thức ghép đôi không được hỗ trợ",
+            Some(start_seq_id),
+        )
+        .await;
+        return Ok(());
+    }
+
+    let attempt = shared
+        .pairing_window
+        .lock()
+        .expect("pairing_window mutex")
+        .claim_attempt(Instant::now());
+    let code_digits = match attempt {
+        Ok(c) => c,
+        Err(code) => {
+            let msg = match code {
+                ErrorCode::ErrPairDisabled => "cửa sổ ghép đôi chưa bật trên LIVA",
+                _ => "mã ghép đôi đã hết hạn hoặc bị huỷ sau 1 lần thử",
+            };
+            send_error_and_close(writer, out_seq, code, msg, Some(start_seq_id)).await;
+            return Ok(());
+        }
+    };
+
+    let (session, challenge) =
+        match ServerPairingSession::respond(&code_digits, fp_cup, fp_liva, &start) {
+            Ok(pair) => pair,
+            Err(err) => {
+                send_error_and_close(
+                    writer,
+                    out_seq,
+                    ErrorCode::ErrPairInvalid,
+                    &err.to_string(),
+                    Some(start_seq_id),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+    write_message(writer, out_seq, &BodyLinkMessage::PairChallenge(challenge)).await?;
+
+    let next_env = match tokio::time::timeout(
+        Duration::from_secs(15),
+        read_envelope(reader, read_buf),
+    )
+    .await
+    {
+        Ok(Ok(Some(env))) => env,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            send_error_and_close(
+                writer,
+                out_seq,
+                ErrorCode::ErrPairLocked,
+                "quá hạn chờ PAIR_CONFIRM; mã ghép đôi đã bị huỷ",
+                None,
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let confirm = match next_env.message {
+        BodyLinkMessage::PairConfirm(c) => c,
+        _ => {
+            send_error_and_close(
+                writer,
+                out_seq,
+                ErrorCode::ErrPairInvalid,
+                "chờ PAIR_CONFIRM ở vòng 2 SPAKE2",
+                Some(next_env.seq_id),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    match session.verify_confirm(&confirm) {
+        Ok((record, result)) => {
+            shared
+                .paired_devices
+                .lock()
+                .expect("paired_devices mutex")
+                .insert(record.device_id.clone(), record);
+            write_message(writer, out_seq, &BodyLinkMessage::PairResult(result)).await?;
+            Ok(())
+        }
+        Err(PairingError::ConfirmMismatch) => {
+            send_error_and_close(
+                writer,
+                out_seq,
+                ErrorCode::ErrPairLocked,
+                "sai mã ghép đôi 6 số hoặc lệch vân tay chứng chỉ TLS; mã đã bị huỷ",
+                Some(next_env.seq_id),
+            )
+            .await;
+            Ok(())
+        }
+        Err(err) => {
+            send_error_and_close(
+                writer,
+                out_seq,
+                ErrorCode::ErrPairInvalid,
+                &err.to_string(),
+                Some(next_env.seq_id),
+            )
+            .await;
+            Ok(())
+        }
+    }
+}
+
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: S,
     peer_addr: SocketAddr,
+    peer_fp: Option<CertFingerprint>,
     shared: Arc<ServerShared>,
 ) -> Result<(), String> {
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(io);
     let mut read_buf = BytesMut::with_capacity(8192);
     let mut out_seq = 0u32;
 
-    // 1. Khung đầu tiên bắt buộc là HELLO
+    // 1. Khung đầu tiên bắt buộc là HELLO hoặc PAIR_START
     let first = match read_envelope(&mut reader, &mut read_buf).await? {
         Some(env) => env,
         None => return Ok(()),
     };
     let hello = match first.message {
+        BodyLinkMessage::PairStart(start) => {
+            return handle_pairing_handshake(
+                ConnIo {
+                    reader: &mut reader,
+                    writer: &mut writer,
+                    read_buf: &mut read_buf,
+                    out_seq: &mut out_seq,
+                },
+                peer_fp,
+                start,
+                first.seq_id,
+                &shared,
+            )
+            .await;
+        }
         BodyLinkMessage::Hello(h) => h,
         _ => {
             send_error_and_close(
                 &mut writer,
                 &mut out_seq,
                 ErrorCode::ErrHandshakeRequired,
-                "phải gửi HELLO trước khi gửi gói khác",
+                "phải gửi HELLO hoặc PAIR_START trước khi gửi gói khác",
                 Some(first.seq_id),
             )
             .await;
@@ -311,12 +624,34 @@ async fn handle_connection(
         }
     };
 
-    if hello.auth_token != shared.config.expected_auth_token {
+    if hello.protocol_major != PROTOCOL_VERSION_MAJOR {
+        send_error_and_close(
+            &mut writer,
+            &mut out_seq,
+            ErrorCode::ErrUnsupportedVersion,
+            "phiên bản giao thức HELLO không được hỗ trợ",
+            Some(first.seq_id),
+        )
+        .await;
+        return Ok(());
+    }
+
+    let authorized = if let Some(fp_cup) = peer_fp {
+        let paired = shared.paired_devices.lock().expect("paired_devices mutex");
+        paired.get(&hello.device_id).is_some_and(|record| {
+            verify_auth_token(&hello.auth_token, &record.token_sha256)
+                && ct_eq_32(&fp_cup, &record.client_cert_sha256)
+        })
+    } else {
+        hello.auth_token == shared.config.expected_auth_token
+    };
+
+    if !authorized {
         send_error_and_close(
             &mut writer,
             &mut out_seq,
             ErrorCode::ErrUnauthorized,
-            "auth_token không hợp lệ",
+            "thiết bị chưa ghép đôi, sai auth_token hoặc sai vân tay chứng chỉ TLS",
             Some(first.seq_id),
         )
         .await;
@@ -327,7 +662,8 @@ async fn handle_connection(
     let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
     let (hi_tx, mut hi_rx) = mpsc::channel::<BodyLinkMessage>(32);
     let (lo_tx, mut lo_rx) = mpsc::channel::<BodyLinkMessage>(32);
-    let (supersede_tx, mut supersede_rx) = watch::channel(false);
+    let (disconnect_tx, mut disconnect_rx) =
+        watch::channel::<Option<(ErrorCode, &'static str)>>(None);
 
     let install_result = {
         let mut active = shared.active_session.lock().expect("active_session mutex");
@@ -341,7 +677,7 @@ async fn handle_connection(
                 session_id,
                 device_id: hello.device_id.clone(),
                 lo_tx: lo_tx.clone(),
-                supersede_tx,
+                disconnect_tx,
             });
             Ok(kicked)
         }
@@ -363,7 +699,10 @@ async fn handle_connection(
     };
 
     if let Some(prev) = previous_to_kick {
-        let _ = prev.supersede_tx.send(true);
+        let _ = prev.disconnect_tx.send(Some((
+            ErrorCode::ErrSessionSuperseded,
+            "kết nối mới cùng device_id vừa thay thế phiên này",
+        )));
     }
 
     {
@@ -441,24 +780,32 @@ async fn handle_connection(
     let mut active_turn_cancel: Option<watch::Sender<bool>> = None;
     let mut active_turn_handle: Option<JoinHandle<()>> = None;
 
+    let mut disconnect_open = true;
+
     loop {
         tokio::select! {
             biased;
-            res = supersede_rx.changed() => {
-                if res.is_ok() && *supersede_rx.borrow() {
-                    if let Some(cancel) = active_turn_cancel.take() {
-                        let _ = cancel.send(true);
+            res = disconnect_rx.changed(), if disconnect_open => {
+                match res {
+                    Ok(()) => {
+                        let reason = *disconnect_rx.borrow();
+                        if let Some((code, msg)) = reason {
+                            if let Some(cancel) = active_turn_cancel.take() {
+                                let _ = cancel.send(true);
+                            }
+                            if let Some(h) = active_turn_handle.take() {
+                                h.abort();
+                            }
+                            let _ = hi_tx.send(BodyLinkMessage::Error(ErrorPayload {
+                                code,
+                                message: msg.to_string(),
+                                fatal: true,
+                                ref_seq_id: None,
+                            })).await;
+                            break;
+                        }
                     }
-                    if let Some(h) = active_turn_handle.take() {
-                        h.abort();
-                    }
-                    let _ = hi_tx.send(BodyLinkMessage::Error(ErrorPayload {
-                        code: ErrorCode::ErrSessionSuperseded,
-                        message: "kết nối mới cùng device_id vừa thay thế phiên này".to_string(),
-                        fatal: true,
-                        ref_seq_id: None,
-                    })).await;
-                    break;
+                    Err(_) => disconnect_open = false,
                 }
             }
             incoming = read_envelope(&mut reader, &mut read_buf) => {

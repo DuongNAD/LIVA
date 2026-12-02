@@ -43,7 +43,7 @@ Phụ thuộc chỉ gồm `tokio` (features `sync`, `rt`, `rt-multi-thread`, `ma
 4. Kết quả (kể cả lỗi do bị huỷ) trả về người gọi qua `oneshot`. Lượt bị huỷ không được xếp lại.
 5. Gặp `Shutdown` khi đã tới lượt xử lý, vòng lặp thoát.
 
-Việc dừng sinh token phụ thuộc backend có đọc cờ huỷ hay không. Backend do `build_app_state` cắm vào đọc cờ này cùng `llm::engine::is_cancel_requested()` (từ N11, `92850962`, kiểm vé huỷ của lượt đang giữ engine thay vì một cờ toàn cục) sau mỗi mẩu chữ (`liva-native-core/src/boot.rs:311-345`).
+Việc dừng sinh token phụ thuộc backend có đọc cờ huỷ hay không. Backend do `build_app_state` cắm vào đọc cờ này cùng `llm::engine::is_cancel_requested()` (từ N11, `92850962`, kiểm vé huỷ của lượt đang giữ engine thay vì một cờ toàn cục) sau mỗi mẩu chữ (`liva-native-core/src/boot.rs#build_app_state`).
 
 **Không có backend:** actor trả `"Simulated response to: <prompt>"` (và stream ba mẩu chữ giả nếu có `token_tx`). Đây là nguồn của lỗi lịch sử từ `f041c08` tới 10/10/2026, khi mọi câu trả lời chat đều là chuỗi này. `liva-native-core/src/lib.rs#AppState::mock_llm` vẫn dựng actor không backend cho test.
 
@@ -67,7 +67,7 @@ Hai hàm đầu ủy quyền cho `crates/liva-llm/src/actor.rs#LlmActorHandle::g
 
 ## 4. Cách `liva-native-core` dùng crate này
 
-- `build_app_state` tạo kênh 128 phần tử, dựng `LlmActor::new(rx).with_streaming_backend(backend)` với backend khoá engine llama.cpp dùng chung, `tokio::spawn` vòng lặp, rồi gói handle vào `LlmService` (`liva-native-core/src/boot.rs:309-349`).
+- `build_app_state` tạo kênh 128 phần tử, dựng `LlmActor::new(rx).with_streaming_backend(backend)` với backend khoá engine llama.cpp dùng chung, `tokio::spawn` vòng lặp, rồi gói handle vào `LlmService` (`liva-native-core/src/boot.rs#build_app_state`).
 - `LlmService` `Deref` sang `LlmActorHandle`, nhưng các lệnh cần model lấy thẳng engine qua `liva-native-core/src/llm/service.rs#LlmService::require_router` rồi gọi `liva-native-core/src/llm/engine.rs#LlamaRouterManager::generate_completion`.
 - Ở HEAD không có call-site `generate_text*` nào trong `liva-native-core/src` hay `liva-desktop/src-tauri/src` (tìm bằng grep ngày 28/11/2026). Nơi duy nhất gọi là hai lệnh đo của `crates/liva-tools/src/main.rs`, với `Priority::Normal` và actor **không backend**, tức chỉ đo chi phí điều phối trên câu trả lời giả.
 

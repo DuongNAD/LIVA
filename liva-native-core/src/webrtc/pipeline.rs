@@ -196,15 +196,39 @@ pub enum PipelineEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VoiceCancelReason {
+    SessionCancelled = 0,
+    BargeIn = 1,
+}
+
+impl VoiceCancelReason {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::BargeIn,
+            _ => Self::SessionCancelled,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WebRTCPipelineHandle {
     pub event_tx: mpsc::Sender<PipelineEvent>,
     pub state_rx: watch::Receiver<PipelineState>,
+    last_cancel_reason: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl WebRTCPipelineHandle {
     pub fn state(&self) -> PipelineState {
         *self.state_rx.borrow()
+    }
+
+    pub fn last_cancel_reason(&self) -> VoiceCancelReason {
+        VoiceCancelReason::from_u8(
+            self.last_cancel_reason
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     pub fn on_vad_start(&self) -> Result<(), String> {
@@ -281,6 +305,7 @@ pub struct WebRTCActor {
     /// mất sạch trí nhớ đa lượt.
     conversation_id: String,
     active_session_id: Arc<std::sync::atomic::AtomicU64>,
+    last_cancel_reason: Arc<std::sync::atomic::AtomicU8>,
     event_rx: mpsc::Receiver<PipelineEvent>,
     event_tx: mpsc::Sender<PipelineEvent>,
     state_tx: watch::Sender<PipelineState>,
@@ -362,10 +387,14 @@ impl WebRTCActor {
     ) -> (WebRTCPipelineHandle, Self) {
         let (event_tx, event_rx) = mpsc::channel(128);
         let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let last_cancel_reason = Arc::new(std::sync::atomic::AtomicU8::new(
+            VoiceCancelReason::SessionCancelled as u8,
+        ));
 
         let handle = WebRTCPipelineHandle {
             event_tx: event_tx.clone(),
             state_rx,
+            last_cancel_reason: Arc::clone(&last_cancel_reason),
         };
 
         let actor = Self {
@@ -373,6 +402,7 @@ impl WebRTCActor {
             session_id: 0,
             conversation_id,
             active_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_cancel_reason,
             event_rx,
             event_tx,
             state_tx,
@@ -555,7 +585,15 @@ impl WebRTCActor {
         let t_cancel = Instant::now();
         let threshold_wait_us = t_cancel.duration_since(t_start).as_micros() as u64;
         self.ahead.cancel();
-        self.cancel_active_operations().await;
+        let cancel_reason = if matches!(
+            from_state,
+            PipelineState::LlmGenerating | PipelineState::TtsSpeaking
+        ) {
+            VoiceCancelReason::BargeIn
+        } else {
+            VoiceCancelReason::SessionCancelled
+        };
+        self.cancel_active_operations(cancel_reason, true).await;
         info!(
             threshold_wait_us,
             cancel_flush_us = t_cancel.elapsed().as_micros() as u64,
@@ -723,7 +761,20 @@ impl WebRTCActor {
             }
         }
         info!("🎙️ [VAD] Speech END detected. Processing audio...");
-        let session_id = self.cancel_active_operations().await;
+        let (cancel_reason, record_on_handle) = if matches!(
+            self.state,
+            PipelineState::LlmGenerating | PipelineState::TtsSpeaking
+        ) {
+            (VoiceCancelReason::BargeIn, true)
+        } else {
+            (
+                VoiceCancelReason::SessionCancelled,
+                self.state != PipelineState::VadStart,
+            )
+        };
+        let session_id = self
+            .cancel_active_operations(cancel_reason, record_on_handle)
+            .await;
         self.turn_origin = Some((session_id, turn_t0));
         self.ms_stt_done = TurnMilestone::at_turn(session_id, turn_t0);
         info!(
@@ -829,7 +880,8 @@ impl WebRTCActor {
     async fn handle_interrupted(&mut self) {
         info!("🎙️ [Pipeline] Interruption requested.");
         self.ahead.cancel();
-        self.cancel_active_operations().await;
+        self.cancel_active_operations(VoiceCancelReason::SessionCancelled, true)
+            .await;
         self.reset_turn_dsp();
         self.transition_to(PipelineState::Interrupted);
         self.transition_to(PipelineState::Idle);
@@ -837,7 +889,8 @@ impl WebRTCActor {
 
     async fn handle_speak_text(&mut self, text: String) {
         self.ahead.cancel();
-        self.cancel_active_operations().await;
+        self.cancel_active_operations(VoiceCancelReason::SessionCancelled, true)
+            .await;
         self.transition_to(PipelineState::LlmGenerating);
 
         let session_id = self.session_id;
@@ -1175,7 +1228,8 @@ impl WebRTCActor {
         }
         if let Err(e) = result {
             error!("[LLM] Error: {}", e);
-            self.cancel_active_operations().await;
+            self.cancel_active_operations(VoiceCancelReason::SessionCancelled, true)
+                .await;
             self.reset_turn_dsp();
             self.transition_to(PipelineState::Idle);
         }
@@ -1195,9 +1249,22 @@ impl WebRTCActor {
     /// Huỷ mọi tác vụ đang chạy của lượt cũ và **tăng `session_id`** — giá trị
     /// trả về là epoch mới, gọi ngay sau lời gọi này thì chắc chắn ghép đúng
     /// epoch sau khi huỷ (bẫy 1 VC-4: đọc epoch trước khi huỷ = lệch epoch).
-    async fn cancel_active_operations(&mut self) -> u64 {
+    ///
+    /// `reason` được ghi vào `tracker` và (khi `record_on_handle = true`) vào
+    /// `last_cancel_reason` **trước** khi tăng `active_session_id` (N13j).
+    async fn cancel_active_operations(
+        &mut self,
+        reason: VoiceCancelReason,
+        record_on_handle: bool,
+    ) -> u64 {
         self.speculative_prompt = None;
         self.pending_barge_in = None;
+        self.tracker
+            .mark_cancel_reason(reason == VoiceCancelReason::BargeIn);
+        if record_on_handle {
+            self.last_cancel_reason
+                .store(reason as u8, std::sync::atomic::Ordering::SeqCst);
+        }
         self.session_id += 1;
         self.active_session_id
             .store(self.session_id, std::sync::atomic::Ordering::SeqCst);
@@ -1350,7 +1417,13 @@ mod outbound_tests {
     fn cau_tra_loi_truc_tiep_duoc_xep_vao_actor_tts() {
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (_state_tx, state_rx) = watch::channel(PipelineState::Idle);
-        let handle = WebRTCPipelineHandle { event_tx, state_rx };
+        let handle = WebRTCPipelineHandle {
+            event_tx,
+            state_rx,
+            last_cancel_reason: Arc::new(std::sync::atomic::AtomicU8::new(
+                VoiceCancelReason::SessionCancelled as u8,
+            )),
+        };
 
         handle
             .speak_text("Bạn muốn nhắn bằng Messenger hay Telegram?".to_string())

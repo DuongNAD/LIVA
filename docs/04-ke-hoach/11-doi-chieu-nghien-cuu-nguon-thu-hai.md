@@ -120,7 +120,7 @@ Cột "Mức tin" nói mức chắc chắn của **điểm đó áp vào LIVA**,
 | Parakeet INT8 so với FP32 | `wer_bench --engine parakeet` | `liva-case` | N31 |
 | RTF của VieNeu khi LLM đang sinh, và RAM đỉnh | `vieneu_probe` | `liva-case` | R3-3 (3), R7-6 |
 | Nemotron với đoạn dưới 1 s | Mục 7, R7-5 | Bất kỳ | R7-5, N35 |
-| `release.yml` chạy trên `main` sau QD-VCRT-STATIC và QD-WAITONADDRESS | `workflow_dispatch`. Lần chạy gần nhất trên `main` là 46544406662 (đỏ, 01/12/2026). Lần xanh duy nhất sau bản sửa là 46639136875, trên nhánh `case/vcrt-fix` | CI | N36 (3), (4) |
+| `release.yml` chạy trên `main` sau QD-VCRT-STATIC và QD-WAITONADDRESS | `workflow_dispatch`. Lần chạy gần nhất trên `main` là 46544406662 (đỏ, 01/12/2026). Lần xanh duy nhất sau bản sửa là 46639136875, trên nhánh `case/vcrt-fix` | CI | U2 (N36 đã đóng ngày 02/12/2026 bằng hai run này, [lộ trình §4.4](./01-lo-trinh.md#44-từ-các-hàng-n-của-đợt-đối-chiếu-30112026)) |
 | Checklist máy sạch | Windows Sandbox theo QD-U2-SANDBOX, thêm các mục của R7-3 | `liva-case` | U2 |
 
 ### 6.2 Cần quyết định

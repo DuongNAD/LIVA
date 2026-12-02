@@ -5,7 +5,7 @@ mod tests {
     use super::*;
     // Các module này chỉ còn TEST cần (test tự dựng AppState tối thiểu); mã
     // production dựng state qua `boot::build_app_state`.
-    use liva_native_core::{AppState, crypto, db, stt, tts};
+    use liva_native_core::{AppState, crypto, db, handle_command, stt, tts};
     use std::sync::Arc;
 
     #[tokio::test]

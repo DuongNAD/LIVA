@@ -5,6 +5,7 @@ interface MockExpressionManager {
   values: Record<string, number>;
   setValue: ReturnType<typeof vi.fn>;
   getValue: ReturnType<typeof vi.fn>;
+  getExpression?: ReturnType<typeof vi.fn>;
 }
 
 interface MockBoneNode {
@@ -67,9 +68,11 @@ const mockAnimApi = {
 };
 
 let latestVrm: MockVrmInstance | null = null;
+let mockSupportedExpressions: string[] | null = null;
 
 function createMockVrm(): MockVrmInstance {
   const values: Record<string, number> = {};
+  const supportedSet = mockSupportedExpressions ? new Set(mockSupportedExpressions) : null;
   const bones: Record<string, MockBoneNode> = {
     spine: { rotation: { x: 0, y: 0, z: 0 } },
     chest: { rotation: { x: 0, y: 0, z: 0 } },
@@ -102,6 +105,9 @@ function createMockVrm(): MockVrmInstance {
         values[name] = val;
       }),
       getValue: vi.fn((name: string) => values[name] ?? 0),
+      ...(supportedSet
+        ? { getExpression: vi.fn((name: string) => (supportedSet.has(name) ? { name } : null)) }
+        : {}),
     },
     lookAt: {
       target: { name: 'old-target' },
@@ -227,6 +233,7 @@ describe('avatarWorker.ts', () => {
     mockLoadBehavior = 'ok';
     mockRendererShouldThrow = false;
     latestVrm = null;
+    mockSupportedExpressions = null;
     mockAnimApi.getState.mockReturnValue('idle');
     mockAnimApi.getMotionWeight.mockReturnValue(0);
     mockAnimApi.getThinkingWeight.mockReturnValue(0);
@@ -623,6 +630,141 @@ describe('avatarWorker.ts', () => {
       freezeCb(nowMs);
     }
     expect(mockRendererRender.mock.calls.length).toBe(renderCountBeforeFreeze);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('SET_RIM_STATE chuyển mượt rimListen/rimThink/rimSpeak [0,1] và không gọi setValue khi VRM thiếu rim*', async () => {
+    // 1. Model có đủ biểu cảm rim*
+    mockSupportedExpressions = ['rimListen', 'rimThink', 'rimSpeak'];
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+    });
+    // Gửi SET_RIM_STATE trước khi LOAD_MODEL hoàn tất để chắc không bị reset mất trạng thái
+    await dispatchWorkerMessage({ type: 'SET_RIM_STATE', state: 'listen' });
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/models/lyra-rim.vrm' });
+
+    const runStep = (dtSec: number, stepMs = 16) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Trong lúc rim đang chuyển (isTransitioning === true), isAvatarIdle phải là false nên frame 16 ms không bị throttle 33 ms
+    const rendersBefore = mockRendererRender.mock.calls.length;
+    runStep(0.1, 16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersBefore + 1);
+    expect(latestVrm?.expressionManager.values.rimListen).toBeCloseTo(0.5, 5);
+    expect(latestVrm?.expressionManager.values.rimThink ?? 0).toBe(0);
+    expect(latestVrm?.expressionManager.values.rimSpeak ?? 0).toBe(0);
+
+    runStep(0.1, 16);
+    expect(latestVrm?.expressionManager.values.rimListen).toBe(1);
+
+    // Chuyển listen -> think -> speak -> idle
+    await dispatchWorkerMessage({ type: 'SET_RIM_STATE', state: 'think' });
+    runStep(0.1, 16);
+    runStep(0.1, 16);
+    expect(latestVrm?.expressionManager.values.rimListen).toBe(0);
+    expect(latestVrm?.expressionManager.values.rimThink).toBe(1);
+    expect(latestVrm?.expressionManager.values.rimSpeak ?? 0).toBe(0);
+
+    await dispatchWorkerMessage({ type: 'SET_RIM_STATE', state: 'speak' });
+    runStep(0.1, 16);
+    runStep(0.1, 16);
+    expect(latestVrm?.expressionManager.values.rimThink).toBe(0);
+    expect(latestVrm?.expressionManager.values.rimSpeak).toBe(1);
+
+    await dispatchWorkerMessage({ type: 'SET_RIM_STATE', state: 'idle' });
+    runStep(0.1, 16);
+    runStep(0.1, 16);
+    expect(latestVrm?.expressionManager.values.rimListen).toBe(0);
+    expect(latestVrm?.expressionManager.values.rimThink).toBe(0);
+    expect(latestVrm?.expressionManager.values.rimSpeak).toBe(0);
+
+    // Mọi trọng số rim* đã ghi đều nằm trong [0, 1]
+    const rimCalls = latestVrm!.expressionManager.setValue.mock.calls.filter(
+      (call) => typeof call[0] === 'string' && call[0].startsWith('rim')
+    );
+    expect(rimCalls.length).toBeGreaterThan(0);
+    for (const call of rimCalls) {
+      const weight = call[1] as number;
+      expect(weight).toBeGreaterThanOrEqual(0);
+      expect(weight).toBeLessThanOrEqual(1);
+    }
+
+    // 2. Đổi sang model mặc định không có rim* — không gọi setValue('rim*') và không ném lỗi
+    mockSupportedExpressions = ['happy', 'blink'];
+    await dispatchWorkerMessage({ type: 'LOAD_MODEL', modelPath: '/models/default.vrm' });
+    await dispatchWorkerMessage({ type: 'SET_RIM_STATE', state: 'speak' });
+    runStep(0.1, 50);
+    runStep(0.1, 50);
+    const noRimCalls = latestVrm!.expressionManager.setValue.mock.calls.filter(
+      (call) => typeof call[0] === 'string' && call[0].startsWith('rim')
+    );
+    expect(noRimCalls).toEqual([]);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('SET_SACCADES_ENABLED và TRIGGER_SACCADE điều khiển saccade trong worker đúng như use3DModel', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    const runStep = (dtSec: number, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Kích nhảy saccade có đích rõ ràng (vượt biên ±0.85° để kiểm clamp)
+    await dispatchWorkerMessage({ type: 'TRIGGER_SACCADE', targetYaw: 5, targetPitch: -5 });
+    runStep(0.05, 50);
+    const afterTrigger = latestVrm!.lookAt.applier.applyYawPitch.mock.calls.at(-1) as [
+      number,
+      number,
+    ];
+    expect(afterTrigger[0]).toBeCloseTo(0.85, 4);
+    expect(afterTrigger[1]).toBeCloseTo(-0.85, 4);
+
+    // Kích nhảy ngẫu nhiên (không truyền đích)
+    await dispatchWorkerMessage({ type: 'TRIGGER_SACCADE' });
+    runStep(0.05, 50);
+
+    // Tắt saccades -> offset phải lập tức về 0
+    await dispatchWorkerMessage({ type: 'SET_SACCADES_ENABLED', enabled: false });
+    runStep(0.05, 50);
+    const afterDisable = latestVrm!.lookAt.applier.applyYawPitch.mock.calls.at(-1) as [
+      number,
+      number,
+    ];
+    expect(afterDisable[0]).toBeCloseTo(0, 6);
+    expect(afterDisable[1]).toBeCloseTo(0, 6);
+
+    // Bật lại saccades rồi kiểm tra SET_ECO_MODE preempted dừng render và normal khôi phục
+    await dispatchWorkerMessage({ type: 'SET_SACCADES_ENABLED', enabled: true });
+    const beforePreempt = mockRendererRender.mock.calls.length;
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'preempted' });
+    runStep(0.05, 50);
+    expect(mockRendererRender.mock.calls.length).toBe(beforePreempt);
+
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
+    runStep(0.05, 50);
+    expect(mockRendererRender.mock.calls.length).toBe(beforePreempt + 1);
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });

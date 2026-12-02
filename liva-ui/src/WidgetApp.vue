@@ -485,6 +485,11 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
     } else if (data.event === 'eco_mode_changed') {
       const enabled = !!data.payload?.enabled;
       (window as LivaWindow).LIVA_ECO_MODE = enabled;
+      (
+        engineRef.value as (AvatarEngineApi & {
+          setEcoMode?: (eco: boolean, demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted') => void;
+        }) | null
+      )?.setEcoMode?.(enabled);
       logger.info(
         '[Widget]',
         `Eco Mode status changed: ${enabled}. Throttling avatar renderer.`
@@ -493,23 +498,34 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       // [Phase 3] Graduated VRAM Protection — reduce avatar rendering to free GPU resources
       const level = data.payload?.level as string;
       const fps = data.payload?.fps as number;
+      const ecoEngine = engineRef.value as (AvatarEngineApi & {
+        setEcoMode?: (eco: boolean, demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted') => void;
+      }) | null;
       if (level === 'eco') {
         (window as LivaWindow).LIVA_ECO_MODE = true;
         (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'eco';
+        ecoEngine?.setEcoMode?.(true, 'eco');
         logger.info('[Widget]', `VRAM Protection: Avatar demoted to ECO (${fps}fps)`);
       } else if (level === 'freeze') {
         (window as LivaWindow).LIVA_ECO_MODE = true;
         (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+        ecoEngine?.setEcoMode?.(true, 'freeze');
         logger.info('[Widget]', 'VRAM Protection: Avatar FROZEN (0fps)');
       } else if (level === 'preempted') {
         (window as LivaWindow).LIVA_ECO_MODE = true;
         (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'preempted';
+        ecoEngine?.setEcoMode?.(true, 'preempted');
         logger.warn('[Widget]', 'VRAM Protection: Avatar PREEMPTED (hard stop)');
       }
     } else if (data.event === 'avatar_restore') {
       // [Phase 3] Restore avatar rendering after VRAM pressure relieved
       (window as LivaWindow).LIVA_ECO_MODE = false;
       (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'normal';
+      (
+        engineRef.value as (AvatarEngineApi & {
+          setEcoMode?: (eco: boolean, demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted') => void;
+        }) | null
+      )?.setEcoMode?.(false, 'normal');
       logger.info('[Widget]', 'VRAM Protection: Avatar restored to normal rendering');
     } else if (data.event === 'debug_log') {
       logger.info('[Widget]', 'Gateway debug', data.payload ?? data);

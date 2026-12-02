@@ -193,11 +193,11 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai | `liva-native-core/src/wake.rs#WakeGate::from_env` |
+| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai (nếu thiếu file classifier cục bộ thì cả `trained_model` và `hybrid` tự lùi về `asr_prefix` kèm `WARN` nêu tên file thiếu) | `liva-native-core/src/wake.rs#WakeGate::from_env` |
 | `LIVA_WAKE_PHRASES` | `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` | Câu gọi (CSV, so khớp theo ranh giới từ) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES` |
 | `LIVA_WAKE_WINDOW_SECS` | `45` | Thời gian giữ trạng thái thức sau câu gọi | `liva-native-core/src/wake.rs#WakeGate::from_env` |
-| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD` |
-| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
+| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier mặc định (đặt `0.80` nếu chọn opt-in `wake_lyra_best_medium.onnx`; cảnh báo nhạc nền 23,96 FPPH trên `musan_music`) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD`, `liva-native-core/src/wake.rs#OPT_IN_LYRA_MEDIUM_THRESHOLD` |
+| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier; có thể chọn opt-in `models/wake_lyra_best_medium.onnx` (chỉ dùng cục bộ, `url: null`, cảnh báo 23,96 FPPH trên nhạc nền `musan_music` ở `0.80`) | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector_from`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
 | `LIVA_WAKE_MELSPEC_PATH` | `wakeword_melspec.onnx` trong `models/` | Model mel-spectrogram dùng chung | `liva-native-core/src/wake_model.rs#MelspectrogramModel::new` |
 | `LIVA_WAKE_EMBEDDING_PATH` | `wakeword_embedding.onnx` trong `models/` | Model embedding dùng chung | `liva-native-core/src/wake_model.rs#EmbeddingModel::new` |
 

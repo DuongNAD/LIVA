@@ -166,6 +166,43 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await.expect("flush frame");
 }
 
+async fn read_http_request_body(sock: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = sock.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            return if buf.is_empty() {
+                None
+            } else {
+                Some(
+                    String::from_utf8_lossy(&buf)
+                        .split_once("\r\n\r\n")
+                        .map(|x| x.1.to_string())
+                        .unwrap_or_default(),
+                )
+            };
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]);
+            let cl = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if buf.len() >= pos + 4 + cl {
+                return Some(String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]).into_owned());
+            }
+        }
+    }
+}
+
 async fn read_next_envelope<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
@@ -493,16 +530,11 @@ async fn t3_cup_set_led_and_anti_ssrf() {
     let srv_redir = Arc::clone(&return_redirect);
     let wled_task = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
+            let Some(body) = read_http_request_body(&mut sock).await else {
                 continue;
-            }
+            };
             srv_hits.fetch_add(1, Ordering::SeqCst);
-            let txt = String::from_utf8_lossy(&buf[..n]).to_string();
-            if let Some((_, body)) = txt.split_once("\r\n\r\n") {
-                *srv_body.lock().await = body.to_string();
-            }
+            *srv_body.lock().await = body;
             let resp = if srv_redir.load(Ordering::SeqCst) {
                 "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
             } else {
@@ -514,6 +546,7 @@ async fn t3_cup_set_led_and_anti_ssrf() {
                 )
             };
             let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
         }
     });
 
@@ -768,31 +801,7 @@ async fn t5_in_flight_cap_16_and_timeout() {
             let e = Arc::clone(&srv_entered);
             let g = Arc::clone(&srv_gate);
             tokio::spawn(async move {
-                let mut buf = Vec::with_capacity(2048);
-                let mut tmp = [0u8; 1024];
-                loop {
-                    let n = sock.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&buf[..pos]);
-                        let cl = head
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim()
-                                    .eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= pos + 4 + cl {
-                            break;
-                        }
-                    }
-                }
+                let _ = read_http_request_body(&mut sock).await;
                 let idx = e.fetch_add(1, Ordering::SeqCst);
                 if idx < MAX_CUP_MCP_IN_FLIGHT {
                     g.wait().await;
@@ -943,12 +952,8 @@ async fn t6_gd5_camera_privacy_sequence_and_limits() {
     let srv_events = Arc::clone(&wled_events);
     let wled_task = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            if n > 0 {
-                let txt = String::from_utf8_lossy(&buf[..n]);
-                let body = txt.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
-                srv_events.lock().await.push(body.to_string());
+            if let Some(body) = read_http_request_body(&mut sock).await {
+                srv_events.lock().await.push(body);
             }
             let b = r#"{"ok":true}"#;
             let resp = format!(
@@ -957,6 +962,7 @@ async fn t6_gd5_camera_privacy_sequence_and_limits() {
                 b
             );
             let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
         }
     });
 

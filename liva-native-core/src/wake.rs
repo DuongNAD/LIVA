@@ -236,10 +236,10 @@ impl WakeGate {
     /// other mode). On a hit the gate opens exactly like `try_wake` and the
     /// classifier name + score is returned for logging.
     pub fn check_streaming(&mut self, samples: &[f32]) -> Option<(String, f32)> {
-        // `uses_model()` là bắt buộc: từ khi `score_clip` nạp detector theo kiểu
-        // lười cho đường probe của widget, `trained_detector` có thể tồn tại
-        // ngay cả ở mode Off. Thiếu chốt này thì quét streaming sẽ tự mở gate
-        // trong đúng cái mode mà hợp đồng nói là "gate trong suốt".
+        // `uses_model()` là bắt buộc: nếu caller gọi trực tiếp `score_clip`
+        // (nạp lười detector cho benchmark/test) thì `trained_detector` có thể
+        // tồn tại ngay cả ở mode Off/AsrPrefix. Thiếu chốt này thì quét
+        // streaming sẽ tự mở gate trong chế độ không cho dùng classifier.
         if !self.uses_model() {
             return None;
         }
@@ -249,17 +249,21 @@ impl WakeGate {
     }
 
     /// Chấm điểm MỘT clip bằng classifier đã train — một phát, không đụng vòng
-    /// đệm streaming, không mở gate. Dành cho `OP_WAKE_PROBE`.
+    /// đệm streaming, không mở gate. Trên đường `OP_WAKE_PROBE`
+    /// (`VoiceCoordinator::evaluate_wake_probe`), hàm này chỉ được gọi khi
+    /// `uses_model()` là `true` (`TrainedModel` hoặc `Hybrid`, C30b); ở `Off`
+    /// và `AsrPrefix` đường probe bỏ qua classifier và chỉ dựa vào STT.
     ///
-    /// Vì sao tồn tại song song với so-cụm-từ bằng STT: hai tầng hỏng độc lập
-    /// nhau. Đường STT (`transcribe_for_wake`) **nhạy với cách clip rơi vào
-    /// biên chunk** — đo 2026-07-27 trên cùng một nội dung dịch đầu 0/60/120/
-    /// 200/300 ms cho ra chữ / rỗng / rỗng / rỗng / chữ, tái lập y hệt qua các
-    /// lần chạy. Classifier chạy trên cửa sổ mel 2,5 s nên không dính kiểu hỏng
-    /// đó. Một trong hai bắt được là đủ.
+    /// Vì sao tồn tại song song với so-cụm-từ bằng STT ở chế độ dùng model:
+    /// hai tầng hỏng độc lập nhau. Đường STT (`transcribe_for_wake`) **nhạy
+    /// với cách clip rơi vào biên chunk** — đo 2026-07-27 trên cùng một nội
+    /// dung dịch đầu 0/60/120/200/300 ms cho ra chữ / rỗng / rỗng / rỗng /
+    /// chữ, tái lập y hệt qua các lần chạy. Classifier chạy trên cửa sổ mel
+    /// 2,5 s nên không dính kiểu hỏng đó.
     ///
-    /// Nạp lười: mô hình chỉ tải ở lần probe đầu, nên kết nối không bao giờ
-    /// probe (Telegram, e2e) không phải trả ~70 ms + vài MB.
+    /// Nạp lười: nếu `trained_detector` chưa sẵn sàng (vd. caller ngoài gọi
+    /// trực tiếp `score_clip` trong benchmark/test), mô hình chỉ tải ở lần gọi
+    /// đầu để kết nối không dùng classifier không phải trả ~70 ms + vài MB.
     pub fn score_clip(&mut self, audio: &[f32]) -> Option<(String, f32)> {
         if audio.is_empty() {
             return None;

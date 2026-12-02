@@ -6,10 +6,16 @@
 // là test đỏ.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import {
   collectTurns,
   decompose,
+  isDirectCliInvocation,
   parseMilestoneLine,
   percentile,
   renderReport,
@@ -234,4 +240,56 @@ test('báo cáo nói ra lượt bị loại, bản sao, và cảnh báo n<20', (
   assert.match(report, /1 dòng mốc lặp đã bỏ/)
   assert.match(report, /Turn latency \/ TTFA/)
   assert.match(report, /Huỷ lượt cũ \+ flush/)
+})
+
+test('CLI chạy trực tiếp in báo cáo đủ (không im lặng thoát 0 trên đường dẫn Windows/tương đối)', () => {
+  const scriptPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    'voice-turn-latency.mjs',
+  )
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liva-vtl-cli-'))
+  try {
+    const logPath = path.join(dir, 'core.log')
+    fs.writeFileSync(logPath, `${FIXTURE_LINES.join('\n')}\n`, 'utf8')
+
+    // Đường dẫn đầy đủ (trên Windows chứa ổ đĩa và dấu '\').
+    const resAbs = spawnSync(process.execPath, [scriptPath, logPath], {
+      encoding: 'utf8',
+    })
+    assert.equal(resAbs.status, 0, resAbs.stderr)
+    assert.match(resAbs.stdout, /Turn latency \/ TTFA/)
+    assert.match(resAbs.stdout, /p50=\s*610 ms/)
+    assert.match(resAbs.stdout, /Loại 2 lượt thiếu mốc/)
+
+    // Đường dẫn tương đối từ thư mục chứa script cũng phải kích hoạt CLI.
+    const resRel = spawnSync(
+      process.execPath,
+      [path.join('scripts', 'voice-turn-latency.mjs'), logPath],
+      {
+        cwd: path.resolve(path.dirname(scriptPath), '..'),
+        encoding: 'utf8',
+      },
+    )
+    assert.equal(resRel.status, 0, resRel.stderr)
+    assert.match(resRel.stdout, /Turn latency \/ TTFA/)
+
+    // Log không có mốc phải thoát mã 1 kèm thông báo lỗi — không thoát 0 im lặng.
+    const emptyLog = path.join(dir, 'empty.log')
+    fs.writeFileSync(emptyLog, 'INFO no milestones here\n', 'utf8')
+    const resEmpty = spawnSync(process.execPath, [scriptPath, emptyLog], {
+      encoding: 'utf8',
+    })
+    assert.equal(resEmpty.status, 1)
+    assert.match(resEmpty.stderr, /KHÔNG có lượt nào đủ cả 4 mốc/)
+
+    assert.equal(
+      isDirectCliInvocation(
+        new URL('./voice-turn-latency.mjs', import.meta.url).href,
+        scriptPath,
+      ),
+      true,
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -32,6 +32,18 @@ pub const KERNEL_PROCESS_DENYLIST: &[&str] = &[
     "dwm.exe",
     "smss.exe",
     "liva-native-core.exe",
+    "liva-native-core",
+    "liva-desktop.exe",
+    "liva-desktop",
+];
+
+const DANGEROUS_HOTKEY_COMBINATIONS: &[&[&str]] = &[
+    &["win", "l"],             // Lock Workstation
+    &["ctrl", "alt", "del"],   // Windows Security Screen
+    &["win", "r"],             // Run Dialog (Process Execution)
+    &["win", "x"],             // Power User / Quick Link Menu
+    &["ctrl", "shift", "esc"], // Task Manager Direct Shortcut
+    &["alt", "f4"],            // Close Active Window
 ];
 
 /// Windows Security & UAC elevation dialog executables.
@@ -74,6 +86,7 @@ pub struct SecurityGovernor {
     protected_denylist: RwLock<Vec<String>>,
     simulated_uipi_rids: RwLock<HashMap<u64, u32>>,
     simulated_agent_rid: AtomicU32,
+    held_keys: RwLock<HashSet<String>>,
 }
 
 impl SecurityGovernor {
@@ -85,7 +98,13 @@ impl SecurityGovernor {
             protected_denylist: RwLock::new(config.protected_denylist.clone()),
             simulated_uipi_rids: RwLock::new(HashMap::new()),
             simulated_agent_rid: AtomicU32::new(0x2000), // Medium integrity (0x2000)
+            held_keys: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Clears tracked modifier keys (e.g., on emergency halt or session reset).
+    pub fn clear_held_keys(&self) {
+        self.held_keys.write().clear();
     }
 
     /// Set permission mode at runtime.
@@ -153,16 +172,22 @@ impl SecurityGovernor {
         // Step 3: Mode-specific policy rules
         let mode = self.get_permission_mode();
         match mode {
-            PermissionMode::Standard => Ok(()),
+            PermissionMode::Standard => {
+                // Standard mode still enforces protected denylist before BringToFront/RestoreWindow.
+                self.evaluate_protected_denylist(target)?;
+                Ok(())
+            }
             PermissionMode::Bounded => {
-                // Dangerous hotkeys checked first so dangerous keys are rejected across all apps
-                self.evaluate_dangerous_hotkeys(action)?;
+                // Dangerous hotkeys/modifier chords checked read-only first across all apps.
+                self.check_dangerous_keys(action)?;
                 // Protected window denylist takes precedence over allowlist
                 self.evaluate_protected_denylist(target)?;
                 // Process allowlist containment
                 self.evaluate_process_allowlist(target)?;
                 // Client coordinate containment
                 self.evaluate_coordinate_containment(action, target)?;
+                // Only update held modifier state once all checks pass.
+                self.update_held_keys(action);
                 Ok(())
             }
             PermissionMode::Unrestricted => {
@@ -359,33 +384,62 @@ impl SecurityGovernor {
         Ok(())
     }
 
-    /// Evaluates hotkey combinations against dangerous system hotkey rules.
-    pub fn evaluate_dangerous_hotkeys(&self, action: &CuaAction) -> Result<(), CuaError> {
-        if let CuaAction::Hotkey { keys, .. } = action {
-            let canonical_keys: HashSet<String> =
-                keys.iter().map(|k| canonicalize_key_token(k)).collect();
+    fn check_dangerous_keys(&self, action: &CuaAction) -> Result<(), CuaError> {
+        match action {
+            CuaAction::Hotkey { keys, .. } => {
+                let mut canonical_keys: HashSet<String> = self.held_keys.read().clone();
+                canonical_keys.extend(keys.iter().map(|k| canonicalize_key_token(k)));
 
-            // List of forbidden dangerous key combinations
-            let dangerous_combinations: &[&[&str]] = &[
-                &["win", "l"],             // Lock Workstation
-                &["ctrl", "alt", "del"],   // Windows Security Screen
-                &["win", "r"],             // Run Dialog (Process Execution)
-                &["win", "x"],             // Power User / Quick Link Menu
-                &["ctrl", "shift", "esc"], // Task Manager Direct Shortcut
-                &["alt", "f4"],            // Close Active Window
-            ];
-
-            for dangerous_set in dangerous_combinations {
-                if dangerous_set.iter().all(|dk| canonical_keys.contains(*dk)) {
-                    warn!(
-                        hotkey = keys.join("+"),
-                        "Dangerous hotkey rejected by Bounded policy"
-                    );
-                    return Err(CuaError::DangerousHotkeyRejected(keys.join("+")));
+                for dangerous_set in DANGEROUS_HOTKEY_COMBINATIONS {
+                    if dangerous_set.iter().all(|dk| canonical_keys.contains(*dk)) {
+                        warn!(
+                            hotkey = keys.join("+"),
+                            "Dangerous hotkey rejected by Bounded policy"
+                        );
+                        return Err(CuaError::DangerousHotkeyRejected(keys.join("+")));
+                    }
                 }
             }
+            CuaAction::PressKey {
+                key, down: true, ..
+            } => {
+                let mut candidate_keys = self.held_keys.read().clone();
+                candidate_keys.insert(canonicalize_key_token(key));
+
+                for dangerous_set in DANGEROUS_HOTKEY_COMBINATIONS {
+                    if dangerous_set.iter().all(|dk| candidate_keys.contains(*dk)) {
+                        let combo = dangerous_set.join("+");
+                        warn!(
+                            hotkey = combo.as_str(),
+                            "Dangerous key combination via PressKey rejected by Bounded policy"
+                        );
+                        return Err(CuaError::DangerousHotkeyRejected(combo));
+                    }
+                }
+            }
+            _ => {}
         }
 
+        Ok(())
+    }
+
+    fn update_held_keys(&self, action: &CuaAction) {
+        if let CuaAction::PressKey { key, down, .. } = action {
+            let canonical = canonicalize_key_token(key);
+            let mut held = self.held_keys.write();
+            if *down {
+                held.insert(canonical);
+            } else {
+                held.remove(&canonical);
+            }
+        }
+    }
+
+    /// Evaluates hotkey combinations (including held modifier chords via `PressKey`)
+    /// against dangerous system hotkey rules.
+    pub fn evaluate_dangerous_hotkeys(&self, action: &CuaAction) -> Result<(), CuaError> {
+        self.check_dangerous_keys(action)?;
+        self.update_held_keys(action);
         Ok(())
     }
 

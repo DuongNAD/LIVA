@@ -2,6 +2,7 @@
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-12-01
 commit: f6c4f315
+stale-ok: 01e14d92
 status: living
 covers:
   - Cargo.toml
@@ -52,7 +53,7 @@ Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_stat
 |---|---|---|
 | Vỏ Tauri `liva-desktop` | Gọi hàm trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as`, có kiểm quyền theo cửa sổ | **[OK]** |
 | Binary độc lập `liva-native-core` | Mỗi dòng stdin là một JSON `{id, command, payload}` (`liva-native-core/src/main.rs#IpcRequest`), trả một dòng `{id, status, data?, error?}` trên stdout (`liva-native-core/src/main.rs#IpcResponse`); thoát khi stdin đóng (EOF) | **[OK]** |
-| API HTTP tương thích OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/audio/speech`; chỉ mở khi đặt `LIVA_OPENAI_PORT`, host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`); không có xác thực. Request có `max_completion_tokens` (ưu tiên) hoặc `max_tokens` thì giá trị đó là trần token sinh, và lượt dừng vì chạm trần trả `finish_reason: "length"` (`liva-native-core/src/openai_api.rs#doc_tran_token`, `liva-native-core/src/openai_api.rs#finish_reason`) | **[MỘT PHẦN]** — tắt mặc định |
+| API HTTP tương thích OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/audio/speech`; chỉ mở khi đặt `LIVA_OPENAI_PORT` kèm `LIVA_OPENAI_TOKEN` (tối thiểu 32 ký tự, xác thực Bearer so theo thời gian hằng), host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`); từ chối request có `Origin`, kiểm `Host` loopback khi bind loopback, bắt buộc `Content-Type: application/json` và cắt thân request vượt 4 MiB theo từng chunk (`liva-native-core/src/openai_api.rs#read_body_with_limit`). Request có `max_completion_tokens` (ưu tiên) hoặc `max_tokens` thì giá trị đó là trần token sinh, và lượt dừng vì chạm trần trả `finish_reason: "length"` (`liva-native-core/src/openai_api.rs#doc_tran_token`, `liva-native-core/src/openai_api.rs#finish_reason`) | **[MỘT PHẦN]** — tắt mặc định |
 
 Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn đường nào dùng nó.
 
@@ -63,7 +64,6 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 | `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-121`) |
 | `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:122`) |
 | `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:123-124`) |
-| `openblas` | **Feature rỗng**, không phải backend: `openblas = []` (`liva-native-core/Cargo.toml:125`), không bật gì của `llama-cpp-2` và grep `openblas` trong `liva-native-core/src`: 0 kết quả (30/11/2026); `--features openblas` cho ra đúng bản CPU mặc định. Việc gỡ hoặc ghi chú feature này là R2-2 ở [nghiên cứu prefill CPU](../04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md) |
 
 ## 5. Ranh giới an toàn như đang có
 
@@ -91,7 +91,7 @@ Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; t�
 ## 7. Hạn chế đã biết
 
 - `liva-voice` không có xác thực. Mặc định bind `127.0.0.1:8765` (từ `e0cd2dc3`); ai truyền `--host 0.0.0.0` là chủ động mở một cổng không xác thực ra mạng LAN.
-- API HTTP tương thích OpenAI không xác thực; đặt `LIVA_SERVER_HOST` khác `127.0.0.1` là mở cho cả mạng.
+- API HTTP tương thích OpenAI yêu cầu `Authorization: Bearer <LIVA_OPENAI_TOKEN>` (`>= 32` ký tự) và chỉ mặc định bind loopback (`127.0.0.1`); đặt `LIVA_SERVER_HOST` khác `127.0.0.1` sẽ mở cổng ra mạng ngoài mà bản thân server chưa bật TLS nội tại, nên cần đặt sau reverse proxy TLS.
 - Thông báo lỗi DB vẫn khuyên chạy `npm ci` để lấy `vec0.dll` (`liva-native-core/src/lib.rs#db_error_hint`), trong khi sqlite-vec đã được biên dịch tĩnh vào binary.
 - Các mục **[THIẾU]** ở mục 5 và 6 (`action_audit_ledger`, Job Object, gỡ VLM) là code có sẵn nhưng chưa nối dây.
 

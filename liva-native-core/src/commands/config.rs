@@ -96,6 +96,25 @@ fn ensure_config_patch_has_no_secrets(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_config_patch_has_no_skills_override(value: &Value) -> Result<(), String> {
+    if value
+        .as_object()
+        .is_some_and(|object| object.contains_key("skills"))
+    {
+        return Err(
+            "Field 'skills' (including 'skills.policies' and 'skills.disabled') cannot be modified via update_config; use toggle_skill or toggle_all_skills"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_update_config_patch(value: &Value) -> Result<(), String> {
+    ensure_config_patch_has_no_secrets(value)?;
+    ensure_config_patch_has_no_skills_override(value)?;
+    Ok(())
+}
+
 /// Tên lệnh thuộc miền này. Giữ nguyên tên phẳng do UI đặt — xem ghi chú đầu module.
 const OWNED: &[&str] = &[
     "ping",
@@ -356,11 +375,17 @@ fn get_ai_config() -> Result<Value, String> {
     ))
 }
 
+pub fn update_config_at(path: &std::path::Path, payload: &Value) -> Result<Value, String> {
+    validate_update_config_patch(payload)?;
+    update_config_file_at(path, payload)?;
+    Ok(json!({ "success": true }))
+}
+
 async fn update_config(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
-    ensure_config_patch_has_no_secrets(&payload)?;
+    validate_update_config_patch(&payload)?;
     let path = config_file_path();
     let reload_ai = payload.get("ai").is_some();
-    tokio::task::spawn_blocking(move || update_config_file_at(&path, &payload))
+    tokio::task::spawn_blocking(move || update_config_at(&path, &payload))
         .await
         .map_err(|error| format!("Config writer task failed: {error}"))??;
 
@@ -863,8 +888,28 @@ pub fn get_user_profile_from(path: &std::path::Path) -> Result<Value, String> {
     }))
 }
 
+/// Đường dẫn tuyệt đối tới `user_profile.json` dưới thư mục dữ liệu của lõi
+/// (`crate::data_dir()`), không phụ thuộc đường dẫn tương đối `"data/user_profile.json"` theo CWD.
+pub fn user_profile_path() -> std::path::PathBuf {
+    user_profile_path_in(&crate::data_dir())
+}
+
+fn user_profile_path_in(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let abs_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else if let Ok(canonical) = data_dir.canonicalize() {
+        canonical
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(data_dir)
+    } else {
+        data_dir.to_path_buf()
+    };
+    abs_dir.join("user_profile.json")
+}
+
 fn get_user_profile() -> Result<Value, String> {
-    get_user_profile_from(std::path::Path::new("data/user_profile.json"))
+    let path = user_profile_path();
+    get_user_profile_from(&path)
 }
 
 pub fn update_user_profile_at(payload: &Value, path: &std::path::Path) -> Result<Value, String> {
@@ -895,8 +940,12 @@ pub fn update_user_profile_at(payload: &Value, path: &std::path::Path) -> Result
 }
 
 fn update_user_profile(payload: &Value) -> Result<Value, String> {
-    update_user_profile_at(payload, std::path::Path::new("data/user_profile.json"))
+    let path = user_profile_path();
+    update_user_profile_at(payload, &path)
 }
+
+const MAX_AVATAR_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_AVATAR_IMPORT_TOTAL_BYTES: u64 = 500 * 1024 * 1024;
 
 pub fn import_avatar_folder(payload: &Value) -> Result<Value, String> {
     let dest_dir = resolve_resource_path("models/vrm");
@@ -904,6 +953,53 @@ pub fn import_avatar_folder(payload: &Value) -> Result<Value, String> {
 }
 
 fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Result<Value, String> {
+    import_avatar_folder_to_with_limits(
+        payload,
+        dest_dir,
+        MAX_AVATAR_FILE_BYTES,
+        MAX_AVATAR_IMPORT_TOTAL_BYTES,
+    )
+}
+
+fn copy_bounded_avatar_file(
+    src_path: &std::path::Path,
+    dest_path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    use std::io::Read;
+
+    let src =
+        std::fs::File::open(src_path).map_err(|e| format!("Failed to open source file: {e}"))?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .map_err(|e| format!("Failed to create destination file: {e}"))?;
+
+    let mut limited = src.take(max_bytes.saturating_add(1));
+    match std::io::copy(&mut limited, &mut dst) {
+        Ok(copied) if copied <= max_bytes => Ok(copied),
+        Ok(_) => {
+            drop(dst);
+            let _ = std::fs::remove_file(dest_path);
+            Err(format!(
+                "File exceeds maximum avatar size limit of {max_bytes} bytes"
+            ))
+        }
+        Err(e) => {
+            drop(dst);
+            let _ = std::fs::remove_file(dest_path);
+            Err(format!("Failed to copy file: {e}"))
+        }
+    }
+}
+
+fn import_avatar_folder_to_with_limits(
+    payload: &Value,
+    dest_dir: &std::path::Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Value, String> {
     let folder_path_str = payload
         .get("folderPath")
         .and_then(Value::as_str)
@@ -947,6 +1043,12 @@ fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Resul
     let mut skipped: Vec<Value> = Vec::new();
     const MAX_FILES: usize = 200;
     let mut stopped_early = false;
+    let mut skipped_non_vrm_count: usize = 0;
+    let mut skipped_dir_count: usize = 0;
+    let mut skipped_other_count: usize = 0;
+    let mut skipped_oversized_count: usize = 0;
+    let mut skipped_existing_count: usize = 0;
+    let mut total_imported_bytes: u64 = 0;
 
     for (inspected_count, entry_res) in entries.enumerate() {
         if inspected_count >= MAX_FILES {
@@ -956,11 +1058,8 @@ fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Resul
 
         let entry = match entry_res {
             Ok(e) => e,
-            Err(e) => {
-                skipped.push(json!({
-                    "name": "<unknown>",
-                    "reason": format!("Failed to read entry: {}", e)
-                }));
+            Err(_) => {
+                skipped_other_count += 1;
                 continue;
             }
         };
@@ -970,28 +1069,19 @@ fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Resul
 
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
-            Err(e) => {
-                skipped.push(json!({
-                    "name": name_str,
-                    "reason": format!("Failed to get file type: {}", e)
-                }));
+            Err(_) => {
+                skipped_other_count += 1;
                 continue;
             }
         };
 
         if file_type.is_dir() {
-            skipped.push(json!({
-                "name": name_str,
-                "reason": "Subdirectories are skipped"
-            }));
+            skipped_dir_count += 1;
             continue;
         }
 
         if !file_type.is_file() {
-            skipped.push(json!({
-                "name": name_str,
-                "reason": "Not a regular file"
-            }));
+            skipped_other_count += 1;
             continue;
         }
 
@@ -1001,21 +1091,13 @@ fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Resul
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if !ext.eq_ignore_ascii_case("vrm") {
-            let reason = if ext.eq_ignore_ascii_case("fbx") {
-                "FBX format is currently not supported for 3D avatars; only .vrm files are imported"
-            } else {
-                "Unsupported file extension (only .vrm files are imported)"
-            };
-            skipped.push(json!({
-                "name": name_str,
-                "reason": reason
-            }));
+            skipped_non_vrm_count += 1;
             continue;
         }
 
         let dest_file_path = dest_dir.join(&file_name);
-
         if dest_file_path.exists() {
+            skipped_existing_count += 1;
             skipped.push(json!({
                 "name": name_str,
                 "reason": "File already exists in destination"
@@ -1023,19 +1105,89 @@ fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Resul
             continue;
         }
 
-        match std::fs::copy(&entry_path, &dest_file_path) {
-            Ok(_) => {
+        let metadata = match std::fs::metadata(&entry_path) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) | Err(_) => {
+                skipped_other_count += 1;
+                continue;
+            }
+        };
+        let file_size = metadata.len();
+        if file_size > max_file_bytes {
+            skipped_oversized_count += 1;
+            skipped.push(json!({
+                "name": name_str,
+                "reason": format!("File exceeds maximum avatar size limit of {} bytes", max_file_bytes)
+            }));
+            continue;
+        }
+
+        if total_imported_bytes
+            .checked_add(file_size)
+            .is_none_or(|n| n > max_total_bytes)
+        {
+            skipped.push(json!({
+                "name": "<size_limit_reached>",
+                "reason": format!(
+                    "Import stopped: total import size exceeds limit of {} bytes",
+                    max_total_bytes
+                )
+            }));
+            break;
+        }
+
+        match copy_bounded_avatar_file(&entry_path, &dest_file_path, max_file_bytes) {
+            Ok(copied) => {
+                if total_imported_bytes
+                    .checked_add(copied)
+                    .is_none_or(|n| n > max_total_bytes)
+                {
+                    let _ = std::fs::remove_file(&dest_file_path);
+                    skipped.push(json!({
+                        "name": "<size_limit_reached>",
+                        "reason": format!(
+                            "Import stopped: total import size exceeds limit of {} bytes",
+                            max_total_bytes
+                        )
+                    }));
+                    break;
+                }
+                total_imported_bytes += copied;
                 imported.push(name_str);
             }
-            Err(e) => {
+            Err(reason) => {
+                if reason.contains("exceeds maximum avatar size") {
+                    skipped_oversized_count += 1;
+                }
                 skipped.push(json!({
                     "name": name_str,
-                    "reason": format!("Failed to copy file: {}", e)
+                    "reason": reason
                 }));
             }
         }
     }
 
+    if skipped_non_vrm_count > 0 {
+        skipped.push(json!({
+            "name": "<non_vrm_files>",
+            "count": skipped_non_vrm_count,
+            "reason": "Unsupported file extensions skipped (only .vrm files are imported)"
+        }));
+    }
+    if skipped_dir_count > 0 {
+        skipped.push(json!({
+            "name": "<subdirectories>",
+            "count": skipped_dir_count,
+            "reason": "Subdirectories are skipped"
+        }));
+    }
+    if skipped_other_count > 0 {
+        skipped.push(json!({
+            "name": "<other_entries>",
+            "count": skipped_other_count,
+            "reason": "Non-regular or unreadable entries were skipped"
+        }));
+    }
     if stopped_early {
         skipped.push(json!({
             "name": "<limit_reached>",
@@ -1046,6 +1198,14 @@ fn import_avatar_folder_to(payload: &Value, dest_dir: &std::path::Path) -> Resul
     Ok(json!({
         "imported": imported,
         "skipped": skipped,
+        "skippedCounts": {
+            "nonVrm": skipped_non_vrm_count,
+            "directories": skipped_dir_count,
+            "other": skipped_other_count,
+            "oversized": skipped_oversized_count,
+            "existing": skipped_existing_count,
+        },
+        "importedBytes": total_imported_bytes,
         "destination": dest_dir.display().to_string(),
     }))
 }
@@ -1217,6 +1377,84 @@ mod tests {
     }
 
     #[test]
+    fn update_config_tu_choi_va_thang_skills_policies_va_disabled() {
+        let (_guard, temp_dir) = tao_thu_muc_tam("update_config_skills_guard");
+        let config_file = temp_dir.join("liva-config.json");
+        let initial = json!({
+            "ui": { "dashboardTheme": "dark" },
+            "skills": {
+                "disabled": [],
+                "policies": { "write_markdown": "ask" }
+            }
+        });
+        std::fs::write(
+            &config_file,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        for bad_patch in [
+            json!({ "skills": { "policies": { "write_markdown": "auto" } } }),
+            json!({ "skills": { "disabled": ["read_markdown"] } }),
+            json!({ "skills": null }),
+            json!({
+                "ui": { "dashboardTheme": "light" },
+                "skills": { "policies": { "write_markdown": "auto" } }
+            }),
+        ] {
+            let err = update_config_at(&config_file, &bad_patch)
+                .expect_err("update_config khong duoc phep va thang nhanh skills");
+            assert!(err.contains("toggle_skill"), "unexpected error: {err}");
+        }
+
+        // File tren dia phai giu nguyen sau các patch bi tu choi
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(persisted["ui"]["dashboardTheme"], "dark");
+        assert_eq!(persisted["skills"]["policies"]["write_markdown"], "ask");
+
+        // Patch hop le (khong co "skills") van ghi duoc binh thuong
+        let ok = update_config_at(
+            &config_file,
+            &json!({ "ui": { "dashboardTheme": "light" } }),
+        )
+        .expect("patch hop le phai thanh cong");
+        assert_eq!(ok["success"], true);
+        let after_ok: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(after_ok["ui"]["dashboardTheme"], "light");
+        assert_eq!(after_ok["skills"]["policies"]["write_markdown"], "ask");
+
+        // toggle_skill_at van doi policy binh thuong
+        let state = test_state();
+        let toggled = toggle_skill_at(
+            &state,
+            &json!({ "name": "write_markdown", "policy": "block" }),
+            &config_file,
+        )
+        .expect("toggle_skill_at phai hoat dong binh thuong");
+        assert_eq!(toggled["policy"], "block");
+        let after_toggle: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(
+            after_toggle["skills"]["policies"]["write_markdown"],
+            "block"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_config_qua_handle_tu_choi_skills_policies() {
+        let err = handle(
+            test_state(),
+            "update_config",
+            json!({ "skills": { "policies": { "write_markdown": "auto" } } }),
+        )
+        .await
+        .expect_err("handle(update_config) phai tu choi nhanh skills");
+        assert!(err.contains("toggle_skill"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn import_avatar_folder_thanh_cong_vrm() {
         let (_src_guard, src_dir) = tao_thu_muc_tam("import_vrm_src");
         let (_dst_guard, dst_dir) = tao_thu_muc_tam("import_vrm_dst");
@@ -1262,25 +1500,19 @@ mod tests {
         let res = import_avatar_folder_to(&payload, &dst_dir).unwrap();
         let imported = res["imported"].as_array().unwrap();
         let skipped = res["skipped"].as_array().unwrap();
+        let serialized = res.to_string();
 
         assert!(imported.is_empty());
-        assert_eq!(skipped.len(), 3);
-
-        let skipped_names: Vec<&str> = skipped
-            .iter()
-            .map(|s| s["name"].as_str().unwrap())
-            .collect();
-        assert!(skipped_names.contains(&"model.fbx"));
-        assert!(skipped_names.contains(&"readme.txt"));
-        assert!(skipped_names.contains(&"subfolder"));
-
-        let fbx_skipped = skipped.iter().find(|s| s["name"] == "model.fbx").unwrap();
+        assert_eq!(res["skippedCounts"]["nonVrm"], 2);
+        assert_eq!(res["skippedCounts"]["directories"], 1);
         assert!(
-            fbx_skipped["reason"]
-                .as_str()
-                .unwrap()
-                .contains("FBX format is currently not supported")
+            !serialized.contains("model.fbx")
+                && !serialized.contains("readme.txt")
+                && !serialized.contains("subfolder"),
+            "non-VRM filenames and directory names must not be echoed: {serialized}"
         );
+        assert!(skipped.iter().any(|s| s["name"] == "<non_vrm_files>"));
+        assert!(skipped.iter().any(|s| s["name"] == "<subdirectories>"));
 
         assert!(!dst_dir.join("model.fbx").exists());
         assert!(!dst_dir.join("readme.txt").exists());
@@ -1574,6 +1806,39 @@ mod tests {
     }
 
     #[test]
+    fn user_profile_path_tuyet_doi_duoi_thu_muc_du_lieu_loi() {
+        let profile_path = user_profile_path();
+        assert!(
+            profile_path.is_absolute(),
+            "user_profile_path phai la duong dan tuyet doi, nhan duoc: {}",
+            profile_path.display()
+        );
+        assert_eq!(
+            profile_path.file_name().and_then(|n| n.to_str()),
+            Some("user_profile.json")
+        );
+        if let Ok(canon_data_dir) = crate::data_dir().canonicalize() {
+            let parent_canon = profile_path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .expect("parent cua user_profile_path phai ton tai");
+            assert_eq!(parent_canon, canon_data_dir);
+        }
+
+        let (_guard, temp_dir) = tao_thu_muc_tam("user_profile_data_dir");
+        let anchored = user_profile_path_in(&temp_dir);
+        assert!(anchored.is_absolute());
+        assert_eq!(anchored, temp_dir.join("user_profile.json"));
+        let sample = json!({ "name": "Anchored Profile" });
+        update_user_profile_at(&sample, &anchored).unwrap();
+        assert_eq!(get_user_profile_from(&anchored).unwrap(), sample);
+
+        let rel_resolved = user_profile_path_in(std::path::Path::new("data"));
+        assert!(rel_resolved.is_absolute());
+        assert!(rel_resolved.ends_with("data/user_profile.json"));
+    }
+
+    #[test]
     fn select_voice_profile_cap_nhat_dung_active_profile() {
         let (_guard, temp_dir) = tao_thu_muc_tam("select_voice_profile");
         let config_file = temp_dir.join("liva-config.json");
@@ -1830,5 +2095,76 @@ mod tests {
             .unwrap();
         assert_eq!(sh3["policy"], "block");
         assert_eq!(sh3["enabled"], false);
+    }
+
+    #[test]
+    fn import_avatar_folder_khong_lo_ten_file_khong_phai_vrm() {
+        let (_src_guard, src_dir) = tao_thu_muc_tam("import_red_src");
+        let (_dst_guard, dst_dir) = tao_thu_muc_tam("import_red_dst");
+        std::fs::write(src_dir.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(src_dir.join("secret_notes.txt"), b"CONFIDENTIAL").unwrap();
+        std::fs::create_dir(src_dir.join("private_dir")).unwrap();
+        std::fs::write(src_dir.join("ok.vrm"), b"VRM").unwrap();
+
+        let res = import_avatar_folder_to(
+            &json!({ "folderPath": src_dir.to_str().unwrap() }),
+            &dst_dir,
+        )
+        .unwrap();
+        let serialized = res.to_string();
+        assert_eq!(res["imported"], json!(["ok.vrm"]));
+        assert!(
+            !serialized.contains(".env")
+                && !serialized.contains("secret_notes.txt")
+                && !serialized.contains("private_dir"),
+            "import_avatar_folder must not leak non-VRM filenames or directory names: {serialized}"
+        );
+        assert_eq!(res["skippedCounts"]["nonVrm"], 2);
+        assert_eq!(res["skippedCounts"]["directories"], 1);
+    }
+
+    #[test]
+    fn import_avatar_folder_chan_file_qua_lon_va_tong_dung_luong() {
+        // Phase A: single file exceeding per-file limit (64 B) is skipped without copying
+        let (_src_guard, src_dir) = tao_thu_muc_tam("import_size_src");
+        let (_dst_guard, dst_dir) = tao_thu_muc_tam("import_size_dst");
+        std::fs::write(src_dir.join("huge.vrm"), vec![b'X'; 70]).unwrap();
+        std::fs::write(src_dir.join("valid.vrm"), vec![b'V'; 40]).unwrap();
+
+        let res = import_avatar_folder_to_with_limits(
+            &json!({ "folderPath": src_dir.to_str().unwrap() }),
+            &dst_dir,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(res["imported"], json!(["valid.vrm"]));
+        assert_eq!(res["importedBytes"], 40);
+        assert_eq!(res["skippedCounts"]["oversized"], 1);
+        assert!(!dst_dir.join("huge.vrm").exists());
+        assert!(dst_dir.join("valid.vrm").exists());
+
+        // Phase B: cumulative total cap (100 B) stops after first 60 B file and never copies second 60 B file
+        let (_src2_guard, src2_dir) = tao_thu_muc_tam("import_tot_src");
+        let (_dst2_guard, dst2_dir) = tao_thu_muc_tam("import_tot_dst");
+        std::fs::write(src2_dir.join("a.vrm"), vec![b'A'; 60]).unwrap();
+        std::fs::write(src2_dir.join("b.vrm"), vec![b'B'; 60]).unwrap();
+
+        let res2 = import_avatar_folder_to_with_limits(
+            &json!({ "folderPath": src2_dir.to_str().unwrap() }),
+            &dst2_dir,
+            64,
+            100,
+        )
+        .unwrap();
+        assert_eq!(res2["imported"].as_array().unwrap().len(), 1);
+        assert_eq!(res2["importedBytes"], 60);
+        assert!(
+            res2["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "<size_limit_reached>")
+        );
     }
 }

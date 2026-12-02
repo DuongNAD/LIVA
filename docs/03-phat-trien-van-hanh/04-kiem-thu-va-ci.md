@@ -1,13 +1,14 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-11-30
-commit: cf9c5299
+updated: 2026-12-02
+commit: f03b9894
 status: living
 covers:
   - .github/workflows/test.yml
   - .github/workflows/release.yml
   - scripts/check-dll-deps.mjs
   - scripts/dll-allowlist.json
+  - scripts/stage-vc-runtime.mjs
   - liva-native-core/tests/harness.rs
   - liva-native-core/Cargo.toml
   - crates/liva-cua/Cargo.toml
@@ -28,7 +29,7 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:143-145`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:146-148`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
@@ -99,14 +100,15 @@ Phạm vi mà CI **không** phủ:
 
 Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng tuần lúc 03:00 UTC thứ Hai (`.github/workflows/release.yml:3-9`). Một job trên `windows-latest`:
 
-1. `npm run check:installer` và `npm run test:installer`.
+1. `npm run check:installer` và `npm run test:installer` (chạy `scripts/check-installer-config.test.mjs`, `scripts/stage-vc-runtime.test.mjs` và `scripts/check-dll-deps.test.mjs`).
 2. `cargo build --release -j 2` trong `liva-native-core` (bản CPU, không bật `cuda`).
 3. `node scripts/e2e-gateway-ci.mjs --release` trên binary release.
-4. `npx tauri build` trong `liva-desktop`.
-5. Từ R6-1 (`fac346da`): `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe` và `target/release/liva-desktop.exe` (cả DLL nằm cạnh chúng) rồi so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Danh sách cố ý không có `vcruntime140.dll`, `msvcp140.dll` và `webview2loader.dll` (máy sạch không có sẵn, bộ cài không đóng kèm). **Chưa có bằng chứng:** bước này chưa chạy trên CI Windows, danh sách DLL hệ thống dựng từ tên phổ biến và chưa đối chiếu với binary thật, nên lần chạy đầu có thể đỏ vì thiếu DLL hệ thống hoặc vì binary thật import VC++ runtime (khi đó phải bật `crt-static` hoặc cho bộ cài đóng kèm redist, người điều phối quyết). Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`. Test của script: `node --test scripts/check-dll-deps.test.mjs`.
-6. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
+4. **Đóng gói runtime VC++ app-local (`QD-VCRT`, phương án A):** `node scripts/stage-vc-runtime.mjs` (`scripts/stage-vc-runtime.mjs#timThuMucRedist`, `scripts/stage-vc-runtime.mjs#danDung`) dò thư mục redist chính thức mới nhất của Visual Studio / VS Build Tools (`VCToolsRedistDir` → `vswhere.exe` → đường dẫn mặc định, bỏ qua `debug_nonredist` và `onecore`) và chép 4 DLL retail x64 (`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) vào `liva-desktop/src-tauri/vc-runtime/`, rồi kiểm lại bằng `--verify-staged`. Trong `liva-desktop/src-tauri/tauri.conf.json`, `"vc-runtime": "./"` đặt 4 DLL cạnh `liva-desktop.exe`; `liva-desktop/src-tauri/build.rs#main` tạo sẵn thư mục rỗng và `.gitignore` loại trừ nó để `cargo check --workspace` trên hệ điều hành khác không lỗi và không commit nhầm DLL của Microsoft.
+5. `npx tauri build` trong `liva-desktop`.
+6. Từ R6-1 (`fac346da`) và C2 (`60c2fbcb`): kiểm tra `target/release/nsis/x64/installer.nsi` đã đóng đúng 4 DLL VC++ vào thư mục gốc `$INSTDIR` (`File /a "/oname=<dll>"`, không phụ thuộc `target/release/$dll` do lỗi `OUT_DIR` 4 tầng của `tauri-build` 2.6.3 trên Cargo 1.100), rồi `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe`, `target/release/liva-desktop.exe` và chính 4 DLL trong `liva-desktop/src-tauri/vc-runtime/` (quét đệ quy cả DLL nằm cạnh chúng) và so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Nhóm `vc-runtime-dong-kem` cho phép đúng 4 DLL retail bộ cài đóng kèm (bản debug `*d.dll` và `webview2loader.dll` vẫn bị chặn); `directml.dll` nằm trong nhóm `windows-he-thong` vì `ort-sys` / ONNX Runtime `ms@1.23.2` chỉ kéo tĩnh ký hiệu `DMLCreateDevice1` (LIVA chạy CPU EP), đã có sẵn trong `System32\DirectML.dll` từ DirectML 1.1.0 trên Windows 10 bản 2004 (Build 19041) trở lên. Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`. Theo `QD-VCRT-STATIC`, `liva-desktop/src-tauri/build.rs#main` đặt `static_vc_runtime(false)` để giữ CRT động đồng nhất (tránh mặc định `true` từ `tauri-build` 2.7.6 / `tauri-utils` 2.10.4), và mọi lần nâng `tauri-build` hay `tauri-utils` phải chạy `scripts/check-dll-deps.mjs` trên cả bản debug lẫn bản release.
+7. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
-Nguồn: `.github/workflows/release.yml:38-120`.
+Nguồn: `.github/workflows/release.yml:38-145`.
 
 ## 5. Hiện trạng đo được
 
@@ -139,10 +141,12 @@ Các số trong hai bảng trên là số của ngày 28/11/2026, trước các 
 - **[THIẾU]** Không có branch protection trên `main`; CI chỉ báo, không chặn.
 - **[MỘT PHẦN]** Clippy `-D warnings` ngoài Windows: 20 lỗi ở `crates/liva-cua` (đo 28/11/2026 trên macOS) đã được sửa bằng `cfg(windows)` ở `976ee526`, và `b2199abc` xử lý lỗi clippy riêng của Linux; thân các commit N13c, N18, N19, N22a ghi `rust/clippy=ok`. Chưa có lần chạy `rust-check` trên CI sau các commit này, và chưa đo lại trên Windows.
 - **[MỘT PHẦN]** Build Windows phụ thuộc phiên bản Cargo: với Cargo từ 1.100, `ort-sys` (rc.11) panic vì build script tìm sai thư mục `target`; workspace tắt feature `copy-dylibs` của `ort` để tránh (xem chú thích ở `Cargo.toml` gốc, `8780714a`). Hệ quả: build không sao chép `DirectML.dll` cạnh binary; bộ cài NSIS vốn không đóng DLL đó (ứng dụng dùng `System32\DirectML.dll`, theo chú thích trong `Cargo.toml`).
+- **Liên kết `synchronization.lib` trên Windows MSVC (QD-WAITONADDRESS, `rust-lang/rust#165915`):** Từ Rust 1.100, `std` phân giải `WaitOnAddress`/`WakeByAddress*` theo thứ tự thư viện import trên dòng lệnh `link.exe`. Vì `liva-desktop` kéo theo `windows_x86_64_msvc` 0.36.1 (qua `tauri-plugin-stronghold` → `stronghold-runtime` 2.0.1) có `windows.lib` ánh xạ nhầm ba hàm này vào `vertdll.dll`, nếu `windows.lib` thắng thì binary sập `0xc0000005` ngay lần park luồng đầu tiên. `liva-desktop/src-tauri/build.rs#main` phát `cargo:rustc-link-lib=synchronization` (đưa `synchronization.lib` lên đầu dòng lệnh `link.exe`) kèm ba cờ `cargo:rustc-link-arg=/INCLUDE:__imp_WaitOnAddress`, `/INCLUDE:__imp_WakeByAddressSingle`, `/INCLUDE:__imp_WakeByAddressAll` trên x64/arm64 MSVC (để `link.exe` giải quyết ngay ba ký hiệu từ `synchronization.lib` trước khi đọc tới `libstd.rlib` và `windows.lib` 0.36.1; chỉ phát `rustc-link-lib` mà không có `/INCLUDE` vẫn sập trên `rustc 1.100.1`). Không ghim toolchain CI; theo dõi `rust-lang/rust#165915` để gỡ khi upstream đã vá.
 - **[THIẾU]** `npm run test:e2e` dùng gateway WebSocket đã xoá; kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`.
 - **Chạy e2e hay đo `llm turn` với model thật trên máy không phải Windows phải đổi tạm cấu hình.** `data/liva-config.json` đặt `ai.localModelsDir` là `E:\AI_Models` (cũng là `DEFAULT_MODELS_DIR` ở `liva-native-core/src/paths.rs`), và lõi đọc vị trí model chat từ file đó; grep `LIVA_MODELS_DIR` và `MODELS_DIR` trong `*.rs`, `*.mjs` không thấy biến môi trường nào ghi đè. Ngày 30/11/2026 trên macOS phải tạm đổi `ai.localModelsDir` sang thư mục chứa model rồi trả lại sau khi đo (ghi theo lời người điều phối, chưa dựng lại trong đợt này).
 - **macOS ghi file `._<tên>` (metadata AppleDouble) cạnh model trên ổ exFAT.** Quan sát ngày 30/11/2026 với model nằm trên SSD ngoài: vô hại với việc chạy, xoá được bằng `dot_clean`.
 - **Test vòng đời `trust_cache` ghi một dòng vào `data/db.sqlite` thật nếu máy có file đó.** Do phản biện của T5 nêu; đã chấp nhận vì không đổi kết quả test. Chưa kiểm lại bằng chạy.
+- **Ghim `overrides.tar` lên `8.0.5` để vượt cổng `npm audit --audit-level=high` (C20, `QD-LEAD-HANDOFF`).** Nếu `gitnexus` hay `@ladybugdb/core` cài lỗi `dest.on is not a function` (khi phải build addon native từ mã nguồn qua `lib/downloader.js` của `cmake-js`, dòng 86–87), nguyên nhân là `overrides.tar` đang ghim `8.0.5`; gỡ ghim khi `cmake-js` hỗ trợ `tar` 8.
 
 ## Liên quan
 

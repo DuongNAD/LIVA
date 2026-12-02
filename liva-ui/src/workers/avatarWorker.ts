@@ -32,6 +32,7 @@ import {
 } from '../utils/avatarMath';
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
+import { EmotionLayer } from '../utils/avatarEmotionLayer';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -80,7 +81,7 @@ export type AvatarWorkerInbound =
   | { type: 'SET_THINKING'; active: boolean }
   | { type: 'PLAY_GESTURE'; name: 'wave' | 'nod' | 'shake' }
   | { type: 'SET_INSPECTING'; active: boolean }
-  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number }
+  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -119,7 +120,7 @@ const STRETCH_2D = (Math.sqrt(3) - 1) / 2;
 const SQUISH_2D = (1 / Math.sqrt(3) - 1) / 2;
 const GRADIENTS_2D = [5, 2, 2, 5, -5, 2, -2, 5, 5, -2, 2, -5, -5, -2, -2, -5];
 
-function buildPerm(seed: number): Int16Array {
+export function buildPerm(seed: number): Int16Array {
   const perm = new Int16Array(256);
   const source = new Int16Array(256);
   for (let i = 0; i < 256; i++) source[i] = i;
@@ -136,12 +137,12 @@ function buildPerm(seed: number): Int16Array {
 
 const PERM = buildPerm(42);
 
-function extrapolate(xsb: number, ysb: number, dx: number, dy: number): number {
+export function extrapolate(xsb: number, ysb: number, dx: number, dy: number): number {
   const index = (PERM[(PERM[xsb & 0xff] + ysb) & 0xff] % 8) * 2;
   return GRADIENTS_2D[index] * dx + GRADIENTS_2D[index + 1] * dy;
 }
 
-function simplex2D(x: number, y: number): number {
+export function simplex2D(x: number, y: number): number {
   const stretchOffset = (x + y) * STRETCH_2D;
   const xs = x + stretchOffset;
   const ys = y + stretchOffset;
@@ -290,13 +291,13 @@ function ensureLighting() {
 }
 
 // Projection math
-function getViewSize(): { width: number; height: number } {
+export function getViewSize(): { width: number; height: number } {
   const distance = Math.abs(camera.position.z);
   const height = 2 * distance * Math.tan((camera.fov * Math.PI) / 360);
   return { width: height * camera.aspect, height };
 }
 
-function applyScreenPosition() {
+export function applyScreenPosition() {
   const view = getViewSize();
   const worldX = (avatarScreenX - 0.5) * view.width;
   const topY = camera.position.y + view.height / 2;
@@ -346,6 +347,9 @@ let nextMicroExprAt = 5 + Math.random() * 8;
 let activeMicroExpr: string | null = null;
 let microExprIntensity = 0;
 let microExprFading = false;
+// Cảm xúc do LLM (SET_EXPRESSION) hoặc phản ứng ngắn (TRIGGER_MOTION): lên, giữ, tự tắt.
+const emotionLayer = new EmotionLayer();
+const TRIGGER_MOTION_HOLD_S = 0.6;
 
 // Audio & Lip-sync
 let audioClockOffset = 0;
@@ -602,6 +606,15 @@ function updateMicroExpressions(delta: number) {
     return;
   }
   const em = vrm.expressionManager;
+  if (emotionLayer.isActive()) {
+    // Cảm xúc thật đang hiện: bỏ vi biểu cảm đang dở (nếu không nó kẹt ở giá trị cuối).
+    if (activeMicroExpr) {
+      em.setValue(activeMicroExpr, 0);
+      activeMicroExpr = null;
+      microExprTimer = 0;
+    }
+    return;
+  }
   microExprTimer += delta;
 
   if (!activeMicroExpr) {
@@ -639,6 +652,13 @@ function updateMicroExpressions(delta: number) {
   }
 }
 
+function updateEmotions(delta: number) {
+  emotionLayer.update(delta, vrm?.expressionManager ?? null, {
+    paused: faceTrackingActive,
+    speaking: isAudioActive || proceduralLipSyncActive,
+  });
+}
+
 function updateBargeIn(delta: number) {
   if (bargeInTimer <= 0 || !vrm?.expressionManager) return;
   bargeInTimer -= delta;
@@ -661,7 +681,7 @@ function updateBargeIn(delta: number) {
 // 6. Interactive Screen Bounds Calculation
 // ─────────────────────────────────────────────────────────────────────────────
 
-function computeScreenBounds(): ScreenBoundsRect | null {
+export function computeScreenBounds(): ScreenBoundsRect | null {
   if (!vrm?.scene) return null;
   avatarRoot.updateMatrixWorld(true);
 
@@ -778,6 +798,7 @@ function renderLoop(now: number) {
     updateEyeSaccades(delta);
     updateSpringLookAt(delta);
     updateMicroExpressions(delta);
+    updateEmotions(delta);
     updateBargeIn(delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
@@ -870,6 +891,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
           avatarRoot.remove(vrm.scene);
           vrm = null;
         }
+        emotionLayer.reset();
 
         VRMUtils.removeUnnecessaryVertices(gltf.scene);
         VRMUtils.combineSkeletons(gltf.scene);
@@ -909,7 +931,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
   });
 }
 
-function deepDispose(root: THREE.Object3D) {
+export function deepDispose(root: THREE.Object3D) {
   root.traverse((object) => {
     const obj = object as THREE.Object3D & {
       geometry?: { dispose: () => void };
@@ -948,6 +970,7 @@ function disposeAll() {
     avatarRoot.remove(vrm.scene);
     vrm = null;
   }
+  emotionLayer.reset();
   if (contactShadowMesh) {
     avatarRoot.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
@@ -1197,9 +1220,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'SET_EXPRESSION': {
-      if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue(msg.emotion, msg.intensity ?? 0.5);
-      }
+      emotionLayer.set(
+        msg.emotion,
+        msg.intensity,
+        msg.holdMs === undefined ? undefined : msg.holdMs / 1000
+      );
       break;
     }
 
@@ -1301,13 +1326,9 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'TRIGGER_MOTION': {
-      if (!vrm?.expressionManager) break;
-      const em = vrm.expressionManager;
-      const options = ['happy', 'surprised', 'relaxed'];
-      const weights = [0.45, 0.3, 0.25];
-      const expr = weightedRandom(options, weights);
-      const peakIntensity = 0.4 + Math.random() * 0.4;
-      em.setValue(expr, peakIntensity);
+      // Phản ứng ngắn rồi tự tắt; không đè lên cảm xúc SET_EXPRESSION còn đang giữ.
+      const expr = weightedRandom(['happy', 'surprised', 'relaxed'], [0.45, 0.3, 0.25]);
+      emotionLayer.pulse(expr, 0.4 + Math.random() * 0.4, TRIGGER_MOTION_HOLD_S);
       break;
     }
 

@@ -336,8 +336,8 @@ async fn test_full_appstate_50_cycles_non_regression() {
         let reset_res = handle_command_as(
             CommandPrincipal::TauriDashboard,
             state.clone(),
-            "cua:emergency_stop",
-            json!({ "reset": true }),
+            "cua:reset_emergency_stop",
+            json!({}),
             None,
             None,
         )

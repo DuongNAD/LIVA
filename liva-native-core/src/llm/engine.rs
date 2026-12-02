@@ -515,16 +515,45 @@ pub fn ahead_reuse_gain(mark: AheadMark, real_common: usize) -> usize {
 }
 
 /// Một dòng log mỗi lượt sinh, có trường tên để `grep`.
-fn log_llm_turn(o: &CompletionOutput) {
+fn log_llm_turn(o: &CompletionOutput, n_ctx: usize, dropped_slice_ids: &[String]) {
+    let fields = llm_turn_fields(o, n_ctx, dropped_slice_ids);
     tracing::info!(
-        prompt_tokens = o.prompt_tokens,
-        reused_prefix_tokens = o.reused_prefix_tokens,
-        prefill_tokens = o.prompt_tokens.saturating_sub(o.reused_prefix_tokens),
+        n_ctx = fields.n_ctx,
+        prompt_tokens = fields.prompt_tokens,
+        reused_prefix_tokens = fields.reused_prefix_tokens,
+        prefill_tokens = fields.prefill_tokens,
         prefill_ms = ?o.prefill_ms,
-        completion_tokens = o.completion_tokens,
+        completion_tokens = fields.completion_tokens,
+        dropped_slice_ids = ?fields.dropped_slice_ids,
         stop_reason = ?o.stop_reason,
         "llm turn"
     );
+}
+
+/// Các trường số/danh sách của dòng `"llm turn"`, tách ra để test được.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LlmTurnFields {
+    n_ctx: usize,
+    prompt_tokens: usize,
+    reused_prefix_tokens: usize,
+    prefill_tokens: usize,
+    completion_tokens: usize,
+    dropped_slice_ids: Vec<String>,
+}
+
+fn llm_turn_fields(
+    o: &CompletionOutput,
+    n_ctx: usize,
+    dropped_slice_ids: &[String],
+) -> LlmTurnFields {
+    LlmTurnFields {
+        n_ctx,
+        prompt_tokens: o.prompt_tokens,
+        reused_prefix_tokens: o.reused_prefix_tokens,
+        prefill_tokens: o.prompt_tokens.saturating_sub(o.reused_prefix_tokens),
+        completion_tokens: o.completion_tokens,
+        dropped_slice_ids: dropped_slice_ids.to_vec(),
+    }
 }
 
 /// Token hoá tiền tố persona đúng như warm-up (`compile_prompt` +
@@ -752,6 +781,9 @@ pub struct LlamaRouterManager {
     /// N25: dấu vết prefill trước; lượt sinh kế tiếp lấy ra (`take`) để log số
     /// token dùng lại nhờ nó.
     pub ahead_mark: Option<AheadMark>,
+    /// N10e: id lát bị bỏ do ngân sách của lượt sắp sinh. Đường dựng theo ngân sách
+    /// đặt trước khi gọi sinh; `generate_completion*` lấy ra (`take`) để log.
+    pending_dropped_slice_ids: Vec<String>,
 }
 
 unsafe impl Send for LlamaRouterManager {}
@@ -1129,6 +1161,7 @@ impl LlamaRouterManager {
             warm_up_token_count: 0,
             request_max_tokens: None,
             ahead_mark: None,
+            pending_dropped_slice_ids: Vec::new(),
         })
     }
 
@@ -1661,6 +1694,7 @@ impl LlamaRouterManager {
             },
         )
         .map_err(|error| error.to_string())?;
+        self.pending_dropped_slice_ids = compiled.dropped_slice_ids.clone();
         self.generate_completion(&compiled.prompt, temperature, top_p, token_callback)
     }
 
@@ -1702,6 +1736,7 @@ impl LlamaRouterManager {
             },
         )
         .map_err(|error| error.to_string())?;
+        self.pending_dropped_slice_ids = compiled.dropped_slice_ids.clone();
         self.generate_completion_dual_channel(&compiled.prompt, temperature, top_p, token_callback)
     }
 
@@ -1742,6 +1777,7 @@ impl LlamaRouterManager {
             },
         )
         .map_err(|error| error.to_string())?;
+        self.pending_dropped_slice_ids = compiled.dropped_slice_ids.clone();
         self.generate_completion(&compiled.prompt, temperature, top_p, token_callback)
     }
 
@@ -1782,6 +1818,7 @@ impl LlamaRouterManager {
             },
         )
         .map_err(|error| error.to_string())?;
+        self.pending_dropped_slice_ids = compiled.dropped_slice_ids.clone();
         self.generate_completion_dual_channel(&compiled.prompt, temperature, top_p, token_callback)
     }
 
@@ -2077,6 +2114,7 @@ impl LlamaRouterManager {
     {
         // N14: lấy trần của request NGAY, trước mọi `return Err`, để không rò sang lượt sau.
         let request_cap = self.request_max_tokens.take();
+        let dropped_slice_ids = std::mem::take(&mut self.pending_dropped_slice_ids);
         if self.vocab_only {
             return Err("Cannot generate completions on a vocab-only model".to_string());
         }
@@ -2282,7 +2320,7 @@ impl LlamaRouterManager {
             reused_prefix_tokens: common_len,
             prefill_ms,
         };
-        log_llm_turn(&output);
+        log_llm_turn(&output, self.n_ctx, &dropped_slice_ids);
         Ok(output)
     }
 
@@ -2303,6 +2341,7 @@ impl LlamaRouterManager {
     {
         // N14: lấy trần của request NGAY, trước mọi `return Err`, để không rò sang lượt sau.
         let request_cap = self.request_max_tokens.take();
+        let dropped_slice_ids = std::mem::take(&mut self.pending_dropped_slice_ids);
         if self.vocab_only {
             return Err("Cannot generate completions on a vocab-only model".to_string());
         }
@@ -2489,7 +2528,7 @@ impl LlamaRouterManager {
             reused_prefix_tokens: common_len,
             prefill_ms,
         };
-        log_llm_turn(&output);
+        log_llm_turn(&output, self.n_ctx, &dropped_slice_ids);
         Ok(output)
     }
 
@@ -2894,6 +2933,31 @@ mod tests {
 
     fn fake_params() -> SwapLoadParams {
         params(128)
+    }
+
+    #[test]
+    fn llm_turn_fields_mang_n_ctx_va_dropped_slice_ids() {
+        let out = CompletionOutput {
+            text: String::new(),
+            prompt_tokens: 900,
+            completion_tokens: 40,
+            stop_reason: StopReason::EndOfTurn,
+            reused_prefix_tokens: 300,
+            prefill_ms: None,
+        };
+        let dropped = vec!["history-3".to_string(), "history-4".to_string()];
+        let f = llm_turn_fields(&out, 8192, &dropped);
+        assert_eq!(f.n_ctx, 8192);
+        assert_eq!(f.prompt_tokens, 900);
+        assert_eq!(f.reused_prefix_tokens, 300);
+        assert_eq!(f.prefill_tokens, 600);
+        assert_eq!(f.completion_tokens, 40);
+        assert_eq!(f.dropped_slice_ids, dropped);
+        assert!(
+            llm_turn_fields(&out, 4096, &[])
+                .dropped_slice_ids
+                .is_empty()
+        );
     }
 
     fn params(n_ctx: usize) -> SwapLoadParams {

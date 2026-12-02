@@ -1,5 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as THREE from "three";
+
+function createSeededRandom(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 import { useAvatarAnimation, STRIDE_LENGTH, STRIDE_HZ, WALK_SPEED } from "../../src/composables/useAvatarAnimation";
 import { FootPlantIK } from "../../src/composables/footPlantIK";
 import { parseVisemePayload } from "../../src/utils/speakerFrame";
@@ -63,8 +73,13 @@ vi.mock("@pixiv/three-vrm", () => ({
 describe("Adversarial Verification � Avatar Locomotion & Lip-sync Interaction", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(Math, "random").mockImplementation(createSeededRandom(0x10c01234));
     resetVisemes();
     setVisemeClock(null);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   // ---------------------------------------------------------------

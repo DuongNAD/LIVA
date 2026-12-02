@@ -201,11 +201,21 @@ pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) 
     format!("\n[HippoRAG Knowledge Graph]\n{}", lines.join("\n"))
 }
 
-/// Ghép phần RAG và phần đồ thị thành một chuỗi ký ức. Phần đồ thị (sự thật ngắn,
-/// quan trọng cho suy luận nhiều bước) đứng TRƯỚC: trần ký tự của khối ký ức cắt từ
-/// đuôi, nên đoạn RAG dài chỉ làm mất chính nó, không làm mất sự thật đồ thị (U13c).
-/// Không có đồ thị → trả nguyên phần RAG như cũ.
+/// Ghép phần RAG và phần đồ thị thành một chuỗi ký ức: RAG TRƯỚC, đồ thị SAU.
+///
+/// Lý do thứ tự: U13c (`f10f1ab2`) đặt đồ thị trước để trần `MAX_RECALLED_MEMORY_CHARS`
+/// không cắt mất nó, nhưng đo bằng model thật (gemma-4-E4B, 5 lần/bản, tiêu chí nhắc đủ
+/// Zeta Labs + Đà Lạt + bánh tráng nướng) cho thấy hồi quy: cha trực tiếp `148b4a43` 4/5,
+/// U13b `dfbf9df4` 4/5, còn U13c `f10f1ab2` 0/5 và đầu nhánh `f58957f3` 1/5 (model hay
+/// bỏ tên "Zeta Labs"). Nên quay về bố cục RAG trước, đồ thị sau.
+///
+/// Lý do cắt RAG theo dòng: đồ thị vẫn không được bị trần cắt, nên khi RAG + `\n` + đồ
+/// thị vượt trần (đo như `recalled_memory_block`: số ký tự sau `neutralize_block_tags`)
+/// thì bỏ dần các dòng (mục) CUỐI của RAG tới khi vừa, không cắt giữa dòng để không
+/// làm hỏng một ký ức. Nếu riêng đồ thị đã vượt trần thì trả chỉ đồ thị (để
+/// `recalled_memory_block` cắt như cũ). Một trong hai phần rỗng → giữ nguyên hành vi cũ.
 pub fn combine_memory_parts(rag_text: &str, graph_context: &str) -> String {
+    use crate::llm::prompt::chat_prompt::{MAX_RECALLED_MEMORY_CHARS, neutralize_block_tags};
     let graph = graph_context.trim();
     if graph.is_empty() {
         return rag_text.to_string();
@@ -213,7 +223,18 @@ pub fn combine_memory_parts(rag_text: &str, graph_context: &str) -> String {
     if rag_text.is_empty() {
         return graph.to_string();
     }
-    format!("{graph}\n{rag_text}")
+    let fits = |s: &str| neutralize_block_tags(s).chars().count() <= MAX_RECALLED_MEMORY_CHARS;
+    let mut rag = rag_text;
+    loop {
+        let combined = format!("{rag}\n{graph}");
+        if fits(&combined) {
+            return combined;
+        }
+        match rag.rfind('\n') {
+            Some(pos) => rag = &rag[..pos],
+            None => return graph.to_string(),
+        }
+    }
 }
 
 pub async fn recall_context(state: &Arc<AppState>, query: &str) -> Option<String> {
@@ -432,6 +453,46 @@ mod tests {
             .join("\n");
         assert!(rag.chars().count() > MAX_RECALLED_MEMORY_CHARS);
         let block = recalled_memory_block(&combine_memory_parts(&rag, &graph));
+        for fact in [
+            "Trâm works_at Zeta Labs",
+            "Zeta Labs located_in Đà Lạt",
+            "Bánh tráng nướng part_of Đà Lạt",
+        ] {
+            assert!(block.contains(fact), "thiếu {fact} trong:\n{block}");
+        }
+    }
+
+    #[test]
+    fn ca_hai_vua_tran_thi_rag_dung_truoc_do_thi() {
+        use super::combine_memory_parts;
+        let graph = graph_context_block(&do_thi_ba_canh(), CAU_HOI_PHIEN_4);
+        let out = combine_memory_parts("- Trâm thích cà phê\n- Trâm ở Hà Nội", &graph);
+        let rag_pos = out.find("- Trâm thích cà phê").expect("thiếu RAG");
+        let graph_pos = out
+            .find("[HippoRAG Knowledge Graph]")
+            .expect("thiếu đồ thị");
+        assert!(rag_pos < graph_pos, "{out}");
+        assert!(out.contains("- Trâm ở Hà Nội"), "{out}");
+    }
+
+    #[test]
+    fn rag_dai_chi_bo_nguyen_dong_va_khong_cat_do_thi() {
+        use super::combine_memory_parts;
+        use crate::llm::prompt::chat_prompt::{MAX_RECALLED_MEMORY_CHARS, recalled_memory_block};
+        let graph = graph_context_block(&do_thi_ba_canh(), CAU_HOI_PHIEN_4);
+        let lines: Vec<String> = (0..30)
+            .map(|i| format!("- mục {i:02} {}", "nội dung ".repeat(8)))
+            .collect();
+        let rag = lines.join("\n");
+        assert!(rag.chars().count() > MAX_RECALLED_MEMORY_CHARS);
+        let out = combine_memory_parts(&rag, &graph);
+        let kept: Vec<&str> = out.lines().take_while(|l| l.starts_with("- mục")).collect();
+        assert!(!kept.is_empty() && kept.len() < lines.len());
+        for (got, want) in kept.iter().zip(lines.iter()) {
+            assert_eq!(got, want, "dòng RAG bị cắt giữa chừng");
+        }
+        assert!(out.ends_with(graph.trim()), "{out}");
+        let block = recalled_memory_block(&out);
         for fact in [
             "Trâm works_at Zeta Labs",
             "Zeta Labs located_in Đà Lạt",

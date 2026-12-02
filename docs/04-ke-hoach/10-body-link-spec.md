@@ -1,12 +1,14 @@
 ---
 title: "Đặc tả giao thức Body Link v1 (Lyra trong cốc — giai đoạn 2)"
-updated: 2026-12-01
-commit: 86907b15
+updated: 2026-12-02
+commit: d9a3cbe7
 status: living
 covers:
   - liva-native-core/src/webrtc/frame.rs
   - liva-native-core/src/tts/viseme.rs
   - liva-native-core/src/webrtc/voice_coordinator.rs
+  - liva-native-core/src/cup/audio.rs
+  - liva-native-core/src/cup/server.rs
   - liva-native-core/src/mcp/client.rs
   - liva-native-core/src/mcp/protocol.rs
 ---
@@ -16,6 +18,8 @@ covers:
 Tài liệu này là bản đặc tả dây dẫn (wire protocol) cho **Body Link v1** — giao thức hai chiều giữa **Cốc phần cứng ("thân thể" của Lyra)** và **LIVA ("bộ não" trên máy Windows)** qua Wi-Fi LAN trong giai đoạn 2 của dự án "Lyra trong cốc" (`QD-CUP-P2`). Đây là đầu ra của bước **B1** (đã chốt toàn bộ các điểm thiết kế Q1–Q8 theo **`QD-BODYLINK`** ngày 01/12/2026 ở [Mục 9](#9-các-quyết-định-đã-chốt-theo-qd-bodylink)); các bước **B2–B5** (crate giao thức, `liva-sim`, CI 3 hệ điều hành, TLS 1.3 và ghép đôi SPAKE2) sẽ hiện thực đúng đặc tả này.
 
 > **Ranh giới thiết kế:** Đặc tả này chỉ mô tả giao thức và các giao diện biên; **không sửa** mã nguồn trong `liva-native-core` ở đợt M15. Các tham chiếu tới mã nguồn LIVA hiện tại dùng để bảo đảm hợp đồng dây dẫn ánh xạ thẳng 1-1 khi nối vào lõi ở thẻ sau.
+>
+> **Trạng thái B6a & B6b:** B6a (`liva-native-core/src/cup/server.rs`) và định tuyến âm thanh B6b (`liva-native-core/src/cup/audio.rs`) đã được nối vào `liva-native-core`. Trên dây dẫn: `SpeakerOut.chunk_seq` giữ nguyên `seq_id` khung lõi (`N23b`/`N23c`, tách khỏi `Envelope.seq_id`); `MIC_IN` đi qua hàng đợi 64 gói (tràn trả `ERR_BACKPRESSURE` không chí mạng để không nghẽn `PING`/`FLUSH`); `hardware_aec` tắt AEC3 riêng cho phiên Cốc theo `QD-CUP-SPEAKER` (cốc không có `hardware_aec` dùng `SelfEchoCanceller::push_render`, tinh chỉnh trễ lớn ~150 ms là việc nối tiếp).
 
 ---
 

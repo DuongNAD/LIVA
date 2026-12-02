@@ -110,7 +110,7 @@ Trần độ dài kết quả công cụ (N26, `c367280e`): mọi nhánh đẩy 
 
 Gửi tin nhắn đi theo hai pha: nút `message_draft` của đồ thị chỉ gọi `message:draft`; việc gửi chỉ xảy ra khi UI phát `message:confirm`. **[OK]**
 
-Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-28`) có năm mức: R0 (chỉ đọc), R1 (thay đổi hoàn tác được), R2 (quyền cấp sẵn trong phạm vi hẹp), R3 (bắt buộc người dùng duyệt), R4 (cấm hẳn). Bộ phân loại `liva-native-core/src/cognitive/policy.rs#PolicyEngine::classify_tool` chỉ được gọi từ `ScopedToolRegistry` và `ExecutorPolicy`, mà cả hai không có call-site runtime. **[THIẾU]** trên đường chạy.
+Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-29`) có năm mức: R0 (chỉ đọc), R1 (thay đổi hoàn tác được), R2 (quyền cấp sẵn trong phạm vi hẹp), R3 (bắt buộc người dùng duyệt), R4 (cấm hẳn). Bộ phân loại `liva-native-core/src/cognitive/policy.rs#PolicyEngine::classify_tool` chỉ được gọi từ `ScopedToolRegistry` và `ExecutorPolicy`, mà cả hai không có call-site runtime. **[THIẾU]** trên đường chạy.
 
 ## 6. Hạn chế đã biết
 

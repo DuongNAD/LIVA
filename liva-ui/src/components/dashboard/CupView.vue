@@ -15,6 +15,7 @@ import {
   useCup,
   type PairedDeviceSummary,
 } from './cup/useCup';
+import CupOnboardingWizard from './cup/CupOnboardingWizard.vue';
 
 const { t } = useI18n();
 const {
@@ -34,6 +35,35 @@ const {
 
 const pairingHost = ref('');
 const confirmUnpairAll = ref(false);
+const showOnboarding = ref(false);
+const onboardingDismissed = ref(false);
+
+const isOnboardingVisible = computed(
+  () =>
+    showOnboarding.value ||
+    (!onboardingDismissed.value &&
+      Boolean(status.value && !status.value.connected && status.value.pairedDevices.length === 0)),
+);
+
+const toggleOnboarding = () => {
+  if (isOnboardingVisible.value) {
+    showOnboarding.value = false;
+    onboardingDismissed.value = true;
+  } else {
+    onboardingDismissed.value = false;
+    showOnboarding.value = true;
+  }
+};
+
+const onWizardPairStart = async (host: string) => {
+  confirmUnpairAll.value = false;
+  await startPairing(host);
+};
+
+const onWizardComplete = () => {
+  showOnboarding.value = false;
+  onboardingDismissed.value = true;
+};
 
 const statusTone = computed<'disabled' | 'error' | 'connected' | 'waiting'>(() => {
   if (!status.value || !status.value.enabled) return 'disabled';
@@ -124,6 +154,14 @@ onActivated(() => {
         <button
           type="button"
           class="btn btn-secondary btn-sm"
+          data-test="cup-onboarding-toggle"
+          @click="toggleOnboarding"
+        >
+          {{ isOnboardingVisible ? '✕ Ẩn hướng dẫn' : '🧭 Thiết lập lần đầu' }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
           data-test="cup-refresh"
           :disabled="loading"
           @click="loadStatus"
@@ -132,6 +170,21 @@ onActivated(() => {
         </button>
       </div>
     </div>
+
+    <CupOnboardingWizard
+      v-if="isOnboardingVisible"
+      :status="status"
+      :loading="loading"
+      :load-error="error"
+      :action-error="actionError"
+      :busy-action="busyAction"
+      :ticket="ticket"
+      :remaining-secs="remainingSecs"
+      @refresh="loadStatus"
+      @pair-start="onWizardPairStart"
+      @pair-cancel="onCancelPairing"
+      @complete="onWizardComplete"
+    />
 
     <div v-if="error" class="cup-alert cup-alert-error" data-test="cup-error" role="alert">
       <span>{{ t('cup_load_error', { error }) }}</span>

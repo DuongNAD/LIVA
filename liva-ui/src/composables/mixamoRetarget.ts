@@ -1,9 +1,16 @@
-/** Các xương mà lớp animation điều khiển. Cố tình không có spine/head/neck. */
+/**
+ * Các xương mà lớp animation điều khiển. Cố tình không có spine/head/neck.
+ *
+ * Có cả cổ tay: thiếu chúng thì bàn tay giữ nguyên góc T-pose khi clip gập
+ * khuỷu, nên lúc chạy cẳng tay chĩa ra trước với bàn tay úp phẳng như tay bị
+ * gãy. Tư thế công thức không đặt cổ tay, nên khi không có clip thì cổ tay
+ * vẫn đứng yên như trước.
+ */
 export const CONTROLLED_BONES = [
   "leftUpperLeg", "leftLowerLeg", "leftFoot",
   "rightUpperLeg", "rightLowerLeg", "rightFoot",
-  "leftUpperArm", "leftLowerArm",
-  "rightUpperArm", "rightLowerArm",
+  "leftUpperArm", "leftLowerArm", "leftHand",
+  "rightUpperArm", "rightLowerArm", "rightHand",
   "hips",
 ] as const;
 
@@ -56,8 +63,10 @@ const MIXAMO_TO_VRM: Record<string, ControlledBone> = {
   rightfoot: "rightFoot",
   leftarm: "leftUpperArm",
   leftforearm: "leftLowerArm",
+  lefthand: "leftHand",
   rightarm: "rightUpperArm",
   rightforearm: "rightLowerArm",
+  righthand: "rightHand",
 };
 
 export function mixamoBoneToVrm(name: string): ControlledBone | null {

@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-12-02
-commit: 4faa0a5c
+commit: 497ba586
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -73,9 +73,9 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 | Vault | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | Kiểm/lưu/xoá bí mật trong `liva_vault.app` (`liva-desktop/src-tauri/src/lib.rs#store_vault_secret`) | **[OK]** |
 | IPC lõi | `native_ipc_call` | Chặn `voice:ack_playing` (chỉ cửa sổ `widget`, payload `{"turn_epoch": u32, "seq_id": u32}` kiểm bằng `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`) chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing`; các lệnh khác gọi `handle_command_as` (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`) | **[OK]** |
 | | `native_ipc_call_stream` | Chuyển từng thông điệp thành sự kiện `ipc-stream:{req_id}` trên cửa sổ gọi (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`) | **[OK]** |
-| Thoại | `voice_subscribe` | Tạo `VoiceCoordinator` (nếu chưa có) và đẩy sự kiện qua `tauri::ipc::Channel` | **[OK]** |
-| | `voice_mic_chunk` | Đẩy khung âm thanh mic vào coordinator (`liva-desktop/src-tauri/src/lib.rs#voice_mic_chunk`) | **[OK]** |
-| | `voice_wake_probe` | Chấm điểm wake-word trên một đoạn âm thanh (`liva-desktop/src-tauri/src/lib.rs#voice_wake_probe`) | **[OK]** |
+| Thoại | `voice_subscribe` | Tạo `VoiceCoordinator` (nếu chưa có), đẩy sự kiện qua `tauri::ipc::Channel`, và theo dõi `liva_native_core::cup::subscribe_voice_route` (`liva-desktop/src-tauri/src/lib.rs#voice_subscribe`) — khi chuyển sang Cốc thì gọi `coordinator.interrupt()` dừng loa desktop và phát sự kiện `voice:route_changed` | **[OK]** |
+| | `voice_mic_chunk` | Đẩy khung âm thanh mic vào coordinator (`liva-desktop/src-tauri/src/lib.rs#voice_mic_chunk`); bỏ qua chunk khi tuyến Cốc đang hoạt động | **[OK]** |
+| | `voice_wake_probe` | Chấm điểm wake-word trên một đoạn âm thanh (`liva-desktop/src-tauri/src/lib.rs#voice_wake_probe`); trả `matched = false` (`tier = "cup_route_active"`) khi Cốc đang nắm tuyến thoại | **[OK]** |
 | | `voice_interrupt` | Ngắt câu trả lời đang phát (`liva-desktop/src-tauri/src/lib.rs#voice_interrupt`) | **[OK]** |
 
 ## 6. Kho bí mật (vault)

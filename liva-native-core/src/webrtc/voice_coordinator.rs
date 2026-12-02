@@ -11,9 +11,12 @@ use crate::webrtc::frame::{
     OP_FLUSH, OP_SPEAKER_OUT, OP_VISME, SpeakerEpochGate, VoiceFrame, speaker_turn_epoch,
 };
 use crate::webrtc::pipeline::{PipelineState, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle};
-use crate::webrtc::session::{TurnAudioAction, TurnAudioBuffer, VoiceSessionAudio};
+use crate::webrtc::session::{
+    TurnAudioAction, TurnAudioBuffer, VoiceSessionAudio, VoiceSessionOptions,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
@@ -59,7 +62,16 @@ enum DataMessage {
     Text(Option<String>),
 }
 
+const CUP_SPEAKER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub type VoiceEventSink = Arc<dyn Fn(VoiceIpcEvent) + Send + Sync>;
+
+/// Kênh truyền media có backpressure thực sự + callback `FLUSH` tức thì cho phiên Cốc (N2/N3).
+#[derive(Clone)]
+pub struct VoiceAsyncMediaSink {
+    pub media_tx: mpsc::Sender<VoiceIpcEvent>,
+    pub on_flush: Arc<dyn Fn(u32) + Send + Sync>,
+}
 
 /// In-process Voice Coordinator managing WebRTCActor and audio pipeline.
 pub struct VoiceCoordinator {
@@ -76,7 +88,7 @@ pub struct VoiceCoordinator {
 impl VoiceCoordinator {
     /// Create a new VoiceCoordinator bound to the given AppState and conversation_id.
     pub async fn new(state: Arc<AppState>, conversation_id: String) -> Self {
-        Self::with_event_sink_internal(state, conversation_id, None).await
+        Self::with_options(state, conversation_id, VoiceSessionOptions::desktop(), None).await
     }
 
     /// Create a new VoiceCoordinator with an initial event sink callback.
@@ -85,32 +97,142 @@ impl VoiceCoordinator {
         conversation_id: String,
         event_sink: VoiceEventSink,
     ) -> Self {
-        Self::with_event_sink_internal(state, conversation_id, Some(event_sink)).await
+        Self::with_options(
+            state,
+            conversation_id,
+            VoiceSessionOptions::desktop(),
+            Some(event_sink),
+        )
+        .await
     }
 
-    async fn with_event_sink_internal(
+    /// Create a VoiceCoordinator with explicit session options (e.g. Cup `hardware_aec`).
+    pub async fn with_options(
         state: Arc<AppState>,
         conversation_id: String,
+        options: VoiceSessionOptions,
         initial_sink: Option<VoiceEventSink>,
+    ) -> Self {
+        Self::build_coordinator_internal(
+            state,
+            conversation_id,
+            options,
+            initial_sink,
+            None,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            None,
+        )
+        .await
+    }
+
+    /// Tạo VoiceCoordinator dùng kênh async có backpressure cho Cốc (N2/N3).
+    pub async fn with_async_media_sink(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        async_sink: VoiceAsyncMediaSink,
+    ) -> Self {
+        Self::build_coordinator_internal(
+            state,
+            conversation_id,
+            options,
+            None,
+            Some(async_sink),
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub async fn with_options_and_test_hooks(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        initial_sink: Option<VoiceEventSink>,
+        hooks: crate::webrtc::pipeline::TestVoiceHooks,
+    ) -> Self {
+        Self::build_coordinator_internal(
+            state,
+            conversation_id,
+            options,
+            initial_sink,
+            None,
+            Some(hooks),
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub async fn with_async_media_sink_and_test_hooks(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        async_sink: VoiceAsyncMediaSink,
+        hooks: crate::webrtc::pipeline::TestVoiceHooks,
+    ) -> Self {
+        Self::build_coordinator_internal(
+            state,
+            conversation_id,
+            options,
+            None,
+            Some(async_sink),
+            Some(hooks),
+        )
+        .await
+    }
+
+    async fn build_coordinator_internal(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        initial_sink: Option<VoiceEventSink>,
+        async_sink: Option<VoiceAsyncMediaSink>,
+        #[cfg(any(test, feature = "test-voice-hooks"))] test_hooks: Option<
+            crate::webrtc::pipeline::TestVoiceHooks,
+        >,
     ) -> Self {
         let (speaker_tx, speaker_rx) = mpsc::channel::<VoiceFrame>(128);
         let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(16);
         let (text_tx, text_rx) = mpsc::channel::<String>(128);
 
-        let voice_session = VoiceSessionAudio::from_app_state(state.as_ref()).await;
-        let (pipeline_handle, actor) = WebRTCActor::new(
+        #[allow(unused_mut)]
+        let mut voice_session =
+            VoiceSessionAudio::from_app_state_with_options(state.as_ref(), options).await;
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        if let Some(vad_hook) = test_hooks.as_ref().and_then(|h| h.vad.clone()) {
+            voice_session = voice_session.with_test_vad(vad_hook);
+        }
+
+        let mut outbound = VoiceOutbound::new(speaker_tx.clone(), control_tx.clone())
+            .with_text_events(text_tx.clone());
+        if async_sink.is_some() {
+            outbound = outbound.with_speaker_backpressure_timeout(CUP_SPEAKER_BACKPRESSURE_TIMEOUT);
+        }
+
+        let (pipeline_handle, mut actor) = WebRTCActor::new(
             state.clone(),
-            VoiceOutbound::new(speaker_tx.clone(), control_tx.clone())
-                .with_text_events(text_tx.clone()),
+            outbound,
             conversation_id,
             voice_session.aec_handle(),
         );
-        let actor = actor.with_voice_session(voice_session.clone());
+        actor = actor.with_voice_session(voice_session.clone());
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        if let Some(hooks) = test_hooks {
+            actor = actor.with_test_hooks(hooks);
+        }
         let actor_handle = tokio::spawn(actor.run());
 
         let event_sink = Arc::new(RwLock::new(initial_sink));
-        let forwarder_handle =
-            spawn_event_forwarder(speaker_rx, control_rx, text_rx, Arc::clone(&event_sink));
+        let forwarder_handle = spawn_event_forwarder(
+            speaker_rx,
+            control_rx,
+            text_rx,
+            Arc::clone(&event_sink),
+            async_sink,
+        );
 
         let mut turn_buffer = TurnAudioBuffer::new(1536);
         // R5-3: tắt mặc định (`LIVA_TURN_EXTEND_ENABLED`), chưa đo trên giọng thật.
@@ -646,6 +768,26 @@ impl VoiceCoordinator {
         self.pipeline_handle.state()
     }
 
+    /// Subscribe to pipeline state changes.
+    pub fn subscribe_state(&self) -> tokio::sync::watch::Receiver<PipelineState> {
+        self.pipeline_handle.subscribe_state()
+    }
+
+    /// Subscribe to sequential pipeline state transitions without coalescing.
+    pub fn subscribe_state_transitions(&self) -> tokio::sync::broadcast::Receiver<PipelineState> {
+        self.pipeline_handle.subscribe_state_transitions()
+    }
+
+    /// Query the current active turn epoch.
+    pub fn current_turn_epoch(&self) -> u32 {
+        self.pipeline_handle.current_turn_epoch()
+    }
+
+    /// Inspect whether software AEC3 is enabled on this coordinator's session.
+    pub fn has_aec(&self) -> bool {
+        self.voice_session.has_aec()
+    }
+
     /// Reset DSP states across session.
     pub fn reset_dsp(&self) -> Result<(), String> {
         self.pipeline_handle.reset_dsp()
@@ -659,11 +801,53 @@ impl Drop for VoiceCoordinator {
     }
 }
 
+async fn deliver_async_media(
+    media_tx: &mpsc::Sender<VoiceIpcEvent>,
+    on_flush: &Arc<dyn Fn(u32) + Send + Sync>,
+    control_rx: &mut mpsc::Receiver<VoiceFrame>,
+    control_open: &mut bool,
+    epoch_gate: &mut SpeakerEpochGate,
+    event: VoiceIpcEvent,
+    event_epoch: u32,
+) -> bool {
+    loop {
+        if event_epoch < epoch_gate.minimum_epoch() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            maybe_ctrl = control_rx.recv(), if *control_open => {
+                match maybe_ctrl {
+                    Some(frame) => {
+                        if frame.op_code == OP_FLUSH {
+                            epoch_gate.observe_flush(frame.seq_id);
+                            on_flush(frame.seq_id);
+                        }
+                    }
+                    None => *control_open = false,
+                }
+            }
+            permit = media_tx.reserve() => {
+                match permit {
+                    Ok(permit) => {
+                        if event_epoch >= epoch_gate.minimum_epoch() {
+                            permit.send(event);
+                        }
+                        return true;
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+}
+
 fn spawn_event_forwarder(
     mut speaker_rx: mpsc::Receiver<VoiceFrame>,
     mut control_rx: mpsc::Receiver<VoiceFrame>,
     mut text_rx: mpsc::Receiver<String>,
     forwarder_sink: Arc<RwLock<Option<VoiceEventSink>>>,
+    async_media_sink: Option<VoiceAsyncMediaSink>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut epoch_gate = SpeakerEpochGate::default();
@@ -680,10 +864,12 @@ fn spawn_event_forwarder(
                         Some(frame) => {
                             if frame.op_code == OP_FLUSH {
                                 epoch_gate.observe_flush(frame.seq_id);
-                                if let Ok(guard) = forwarder_sink.read() {
-                                    if let Some(ref sink) = *guard {
-                                        sink(VoiceIpcEvent::Flush { seq_id: frame.seq_id });
-                                    }
+                                if let Some(ref async_sink) = async_media_sink {
+                                    (async_sink.on_flush)(frame.seq_id);
+                                } else if let Ok(guard) = forwarder_sink.read()
+                                    && let Some(ref sink) = *guard
+                                {
+                                    sink(VoiceIpcEvent::Flush { seq_id: frame.seq_id });
                                 }
                             }
                         }
@@ -705,15 +891,30 @@ fn spawn_event_forwarder(
                                             frame.payload[4..8].try_into().unwrap_or([0, 0, 0, 0]),
                                         );
                                         let samples = bytemuck::cast_slice::<u8, f32>(&frame.payload[8..]).to_vec();
-                                        if let Ok(guard) = forwarder_sink.read() {
-                                            if let Some(ref sink) = *guard {
-                                                sink(VoiceIpcEvent::Speaker {
-                                                    turn_epoch,
-                                                    seq_id: frame.seq_id,
-                                                    sample_rate,
-                                                    samples,
-                                                });
+                                        let event = VoiceIpcEvent::Speaker {
+                                            turn_epoch,
+                                            seq_id: frame.seq_id,
+                                            sample_rate,
+                                            samples,
+                                        };
+                                        if let Some(ref async_sink) = async_media_sink {
+                                            if !deliver_async_media(
+                                                &async_sink.media_tx,
+                                                &async_sink.on_flush,
+                                                &mut control_rx,
+                                                &mut control_open,
+                                                &mut epoch_gate,
+                                                event,
+                                                turn_epoch,
+                                            )
+                                            .await
+                                            {
+                                                break;
                                             }
+                                        } else if let Ok(guard) = forwarder_sink.read()
+                                            && let Some(ref sink) = *guard
+                                        {
+                                            sink(event);
                                         }
                                     }
                                 }
@@ -723,14 +924,29 @@ fn spawn_event_forwarder(
                                 let turn_epoch = val.get("turn_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
                                 let base_seq_id = val.get("base_seq_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                                 let visemes = val.get("visemes").cloned().unwrap_or(serde_json::json!([]));
-                                if let Ok(guard) = forwarder_sink.read() {
-                                    if let Some(ref sink) = *guard {
-                                        sink(VoiceIpcEvent::Viseme {
-                                            turn_epoch,
-                                            base_seq_id,
-                                            visemes,
-                                        });
+                                let event = VoiceIpcEvent::Viseme {
+                                    turn_epoch,
+                                    base_seq_id,
+                                    visemes,
+                                };
+                                if let Some(ref async_sink) = async_media_sink {
+                                    if !deliver_async_media(
+                                        &async_sink.media_tx,
+                                        &async_sink.on_flush,
+                                        &mut control_rx,
+                                        &mut control_open,
+                                        &mut epoch_gate,
+                                        event,
+                                        turn_epoch as u32,
+                                    )
+                                    .await
+                                    {
+                                        break;
                                     }
+                                } else if let Ok(guard) = forwarder_sink.read()
+                                    && let Some(ref sink) = *guard
+                                {
+                                    sink(event);
                                 }
                             }
                         }
@@ -837,7 +1053,7 @@ mod tests {
         });
         let event_sink = Arc::new(RwLock::new(Some(sink)));
 
-        let handle = spawn_event_forwarder(speaker_rx, control_rx, text_rx, event_sink);
+        let handle = spawn_event_forwarder(speaker_rx, control_rx, text_rx, event_sink, None);
 
         let make_speaker_frame = |turn_epoch: u32, seq_id: u32, sample_rate: u32, pcm: &[f32]| {
             let mut payload = Vec::with_capacity(8 + pcm.len() * 4);

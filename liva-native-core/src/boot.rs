@@ -619,6 +619,17 @@ pub fn spawn_background_services(
         }));
     }
 
+    // 5c. Cổng Body Link v1 ("Lyra trong cốc", TLS 1.3 mTLS) — tắt mặc định.
+    //
+    //     Khi `LIVA_CUP_ENABLE` không đặt hoặc false: 0 socket, 0 task nền.
+    //     Khi bật mà chưa đặt `LIVA_CUP_BIND`, mặc định bind `127.0.0.1:9443`.
+    if let Some(addr) = crate::cup::configured_bind_addr() {
+        let cup_state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            crate::cup::serve_global_with_app_state_until_cancelled(addr, cup_state).await;
+        }));
+    }
+
     // 6. Multi-Model Idle Memory Reclamation (TTS & STT).
     //
     //    Periodically checks both TTS (Kokoro ~80MB, VieNeu ~500MB) and STT (Parakeet ~2.4GB)

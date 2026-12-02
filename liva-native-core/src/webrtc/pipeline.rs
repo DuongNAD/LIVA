@@ -3,7 +3,7 @@ use crate::agent::graph::SpokenTracker;
 use crate::webrtc::frame::{OP_FLUSH, VoiceFrame, speaker_frames};
 use crate::webrtc::session::{SessionAec, VoiceSessionAudio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -100,6 +100,7 @@ pub struct VoiceOutbound {
     speaker_tx: mpsc::Sender<VoiceFrame>,
     control_tx: mpsc::Sender<VoiceFrame>,
     text_event_tx: Option<mpsc::Sender<String>>,
+    speaker_backpressure_timeout: Option<Duration>,
 }
 
 impl VoiceOutbound {
@@ -108,6 +109,7 @@ impl VoiceOutbound {
             speaker_tx,
             control_tx,
             text_event_tx: None,
+            speaker_backpressure_timeout: None,
         }
     }
 
@@ -116,7 +118,13 @@ impl VoiceOutbound {
         self
     }
 
-    /// Fail fast on backpressure and check cancellation around the enqueue side effect.
+    /// Bật chờ có hạn khi hàng đợi loa đầy (dùng cho Cốc đọc chậm qua LAN).
+    pub fn with_speaker_backpressure_timeout(mut self, timeout: Duration) -> Self {
+        self.speaker_backpressure_timeout = Some(timeout);
+        self
+    }
+
+    /// Fail fast on backpressure (or wait boundedly when configured) and check cancellation around the enqueue side effect.
     fn blocking_send_speaker_if_current(
         &self,
         active_session_id: &std::sync::atomic::AtomicU64,
@@ -126,12 +134,37 @@ impl VoiceOutbound {
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
             return Err("Session cancelled before speaker enqueue".to_string());
         }
-        let permit = self.speaker_tx.try_reserve().map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                "Speaker output queue full; aborting real-time turn".to_string()
+        let permit = match self.speaker_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err("Speaker output channel closed".to_string());
             }
-            mpsc::error::TrySendError::Closed(_) => "Speaker output channel closed".to_string(),
-        })?;
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let Some(max_wait) = self.speaker_backpressure_timeout else {
+                    return Err("Speaker output queue full; aborting real-time turn".to_string());
+                };
+                let deadline = Instant::now() + max_wait;
+                loop {
+                    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                        return Err("Session cancelled while waiting for speaker queue".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(
+                            "Speaker output queue full (backpressure timeout); aborting turn"
+                                .to_string(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    match self.speaker_tx.try_reserve() {
+                        Ok(permit) => break permit,
+                        Err(mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Err("Speaker output channel closed".to_string());
+                        }
+                    }
+                }
+            }
+        };
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
             return Err("Session cancelled before speaker enqueue".to_string());
         }
@@ -196,15 +229,62 @@ pub enum PipelineEvent {
     },
 }
 
+#[cfg(any(test, feature = "test-voice-hooks"))]
+#[derive(Clone, Debug)]
+pub struct TestTtsAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub phonemes: Option<String>,
+}
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestSttHook = Arc<dyn Fn(&[f32]) -> Result<Option<String>, String> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestLlmHook = Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestTtsHook = Arc<dyn Fn(&str) -> Result<TestTtsAudio, String> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestAckHook = Arc<dyn Fn(u32, u32, bool, Option<String>) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+#[derive(Clone, Default)]
+pub struct TestVoiceHooks {
+    pub vad: Option<crate::webrtc::session::TestVadHook>,
+    pub stt: Option<TestSttHook>,
+    pub llm: Option<TestLlmHook>,
+    pub tts: Option<TestTtsHook>,
+    pub on_ack_playing: Option<TestAckHook>,
+    pub tts_chunk_delay: Option<std::time::Duration>,
+}
+
 #[derive(Clone)]
 pub struct WebRTCPipelineHandle {
     pub event_tx: mpsc::Sender<PipelineEvent>,
     pub state_rx: watch::Receiver<PipelineState>,
+    state_events_tx: tokio::sync::broadcast::Sender<PipelineState>,
+    active_session_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WebRTCPipelineHandle {
     pub fn state(&self) -> PipelineState {
         *self.state_rx.borrow()
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<PipelineState> {
+        self.state_rx.clone()
+    }
+
+    /// Đăng ký nhận tuần tự từng chuyển trạng thái (không gộp như `watch`, tránh mất `TtsSpeaking` khi câu ngắn).
+    pub fn subscribe_state_transitions(&self) -> tokio::sync::broadcast::Receiver<PipelineState> {
+        self.state_events_tx.subscribe()
+    }
+
+    pub fn current_turn_epoch(&self) -> u32 {
+        self.active_session_id
+            .load(std::sync::atomic::Ordering::SeqCst) as u32
     }
 
     pub fn on_vad_start(&self) -> Result<(), String> {
@@ -284,6 +364,7 @@ pub struct WebRTCActor {
     event_rx: mpsc::Receiver<PipelineEvent>,
     event_tx: mpsc::Sender<PipelineEvent>,
     state_tx: watch::Sender<PipelineState>,
+    state_events_tx: tokio::sync::broadcast::Sender<PipelineState>,
 
     // Background task handles
     stt_handle: Option<JoinHandle<()>>,
@@ -321,6 +402,8 @@ pub struct WebRTCActor {
     /// Tác vụ canh việc đồ thị của lượt bị huỷ chạy nốt móc phục hồi (ghi tin
     /// "đã nghe" vào checkpoint). Lượt sau đợi nó trước khi đọc checkpoint.
     draining_llm: Option<JoinHandle<()>>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_hooks: Option<TestVoiceHooks>,
 }
 
 /// STT đồng bộ cho đoạn ngắn (R5-2): mẫu → bản chép.
@@ -362,20 +445,25 @@ impl WebRTCActor {
     ) -> (WebRTCPipelineHandle, Self) {
         let (event_tx, event_rx) = mpsc::channel(128);
         let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let (state_events_tx, _) = tokio::sync::broadcast::channel(64);
+        let active_session_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let handle = WebRTCPipelineHandle {
             event_tx: event_tx.clone(),
             state_rx,
+            state_events_tx: state_events_tx.clone(),
+            active_session_id: Arc::clone(&active_session_id),
         };
 
         let actor = Self {
             state: PipelineState::Idle,
             session_id: 0,
             conversation_id,
-            active_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            active_session_id,
             event_rx,
             event_tx,
             state_tx,
+            state_events_tx,
             stt_handle: None,
             llm_handle: None,
             tts_handle: None,
@@ -392,6 +480,8 @@ impl WebRTCActor {
             stop_stt: None,
             tracker: SpokenTracker::new(),
             draining_llm: None,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_hooks: None,
         };
 
         (handle, actor)
@@ -434,6 +524,13 @@ impl WebRTCActor {
     /// state reset on session/turn completion.
     pub fn with_voice_session(mut self, voice_session: VoiceSessionAudio) -> Self {
         self.voice_session = Some(voice_session);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub fn with_test_hooks(mut self, hooks: TestVoiceHooks) -> Self {
+        self.test_hooks = Some(hooks);
         self
     }
 
@@ -481,8 +578,23 @@ impl WebRTCActor {
                     self.reset_turn_dsp();
                 }
                 PipelineEvent::AckPlaying { turn_epoch, seq_id } => {
-                    if turn_epoch == self.session_id as u32 {
+                    let accepted = turn_epoch == self.session_id as u32;
+                    if accepted {
                         self.tracker.mark_played(seq_id);
+                    }
+                    #[cfg(any(test, feature = "test-voice-hooks"))]
+                    if let Some(cb) = self
+                        .test_hooks
+                        .as_ref()
+                        .and_then(|h| h.on_ack_playing.as_ref())
+                    {
+                        let heard = self.tracker.heard_reply().and_then(|hr| {
+                            hr.message
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        });
+                        cb(turn_epoch, seq_id, accepted, heard);
                     }
                 }
                 PipelineEvent::SttCompleted { session_id, result } => {
@@ -510,6 +622,7 @@ impl WebRTCActor {
         let old = self.state;
         self.state = new_state;
         let _ = self.state_tx.send(new_state);
+        let _ = self.state_events_tx.send(new_state);
         info!("🔄 [State Transition] {:?} ➡️ {:?}", old, new_state);
     }
 
@@ -738,11 +851,17 @@ impl WebRTCActor {
         let state_shared = Arc::clone(&self.state_shared);
         let event_tx = self.event_tx.clone();
         let active_session_id_stt = Arc::clone(&self.active_session_id);
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_stt = self.test_hooks.as_ref().and_then(|h| h.stt.clone());
 
         let handle = tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("STT cancelled before start".to_string());
+                }
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                if let Some(hook) = test_stt {
+                    return hook(&audio_data);
                 }
                 let mut manager = state_shared.stt.blocking_lock();
                 if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
@@ -936,11 +1055,36 @@ impl WebRTCActor {
         let state_llm = Arc::clone(&state_clone);
         let event_tx_llm = event_tx.clone();
         let active_session_id_llm_task = Arc::clone(&active_session_id_llm);
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_llm = self.test_hooks.as_ref().and_then(|h| h.llm.clone());
         let llm_handle = tokio::spawn(async move {
             // Đợi đồ thị của lượt bị huỷ ghi xong tin "đã nghe" để lượt này
             // đọc checkpoint đã có nó.
             if let Some(d) = draining {
                 let _ = d.await;
+            }
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            if let Some(hook) = test_llm {
+                let result = match hook(&text) {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            if active_session_id_llm_task.load(std::sync::atomic::Ordering::SeqCst)
+                                != session_id
+                            {
+                                break;
+                            }
+                            if !chunk.is_empty() && llm_chunk_tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = event_tx_llm
+                    .send(PipelineEvent::LlmCompleted { session_id, result })
+                    .await;
+                return;
             }
             let checkpointer = Arc::new(crate::agent::memory::SqliteCheckpointer::new(
                 Arc::new(state_llm.db.clone()),
@@ -1015,11 +1159,18 @@ impl WebRTCActor {
         let outgoing = self.outgoing.clone();
         let active_session_id_tts = Arc::clone(&self.active_session_id);
         let session_aec = Arc::clone(&self.session_aec);
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_tts = self.test_hooks.as_ref().and_then(|h| h.tts.clone());
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_tts_delay = self.test_hooks.as_ref().and_then(|h| h.tts_chunk_delay);
         let tts_handle = tokio::task::spawn_blocking(move || {
             let mut chunker = crate::tts::TtsChunker::new();
             let mut avatar_speech_filter = crate::tts::AvatarSpeechFilter::default();
             let mut seq_id = 0u32;
             let mut is_speaking = false;
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            let lipsync_phonemes = lipsync_phoneme_enabled() || test_tts.is_some();
+            #[cfg(not(any(test, feature = "test-voice-hooks")))]
             let lipsync_phonemes = lipsync_phoneme_enabled();
             // Hai mốc phát muộn của lượt. Mỗi cái MỘT biến riêng: chúng bị hai
             // closure khác nhau mượn `&mut` (`run_tts` dùng first_token,
@@ -1032,17 +1183,75 @@ impl WebRTCActor {
                 if active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("Session cancelled".to_string());
                 }
-                let plan = {
-                    let tts_opt = state_tts.tts.blocking_lock();
-                    let tts_mgr = tts_opt.as_ref().ok_or("TTS manager not initialized")?;
-                    tts_mgr.synthesis_plan(chunk)
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                let synthesized = if let Some(ref hook) = test_tts {
+                    if let Some(delay) = test_tts_delay {
+                        let step = std::time::Duration::from_millis(5);
+                        let mut elapsed = std::time::Duration::ZERO;
+                        while elapsed < delay {
+                            if active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst)
+                                != session_id
+                            {
+                                return Err("Session cancelled".to_string());
+                            }
+                            let d = step.min(delay.saturating_sub(elapsed));
+                            std::thread::sleep(d);
+                            elapsed += d;
+                        }
+                    }
+                    let audio = hook(chunk)?;
+                    (
+                        audio.samples,
+                        audio.sample_rate,
+                        audio.phonemes,
+                        "test_hook".to_string(),
+                        0usize,
+                    )
+                } else {
+                    let plan = {
+                        let tts_opt = state_tts.tts.blocking_lock();
+                        let tts_mgr = tts_opt.as_ref().ok_or("TTS manager not initialized")?;
+                        tts_mgr.synthesis_plan(chunk)
+                    };
+                    let Some(plan) = plan else {
+                        return Ok(());
+                    };
+                    let outcome = plan.synthesize(|| {
+                        active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst)
+                            != session_id
+                    })?;
+                    (
+                        outcome.samples,
+                        outcome.sample_rate,
+                        outcome.phonemes,
+                        outcome.backend.as_str().to_string(),
+                        outcome.fallback_count,
+                    )
                 };
-                let Some(plan) = plan else {
-                    return Ok(());
+                #[cfg(not(any(test, feature = "test-voice-hooks")))]
+                let synthesized = {
+                    let plan = {
+                        let tts_opt = state_tts.tts.blocking_lock();
+                        let tts_mgr = tts_opt.as_ref().ok_or("TTS manager not initialized")?;
+                        tts_mgr.synthesis_plan(chunk)
+                    };
+                    let Some(plan) = plan else {
+                        return Ok(());
+                    };
+                    let outcome = plan.synthesize(|| {
+                        active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst)
+                            != session_id
+                    })?;
+                    (
+                        outcome.samples,
+                        outcome.sample_rate,
+                        outcome.phonemes,
+                        outcome.backend.as_str().to_string(),
+                        outcome.fallback_count,
+                    )
                 };
-                let outcome = plan.synthesize(|| {
-                    active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst) != session_id
-                })?;
+                let (audio_samples, sample_rate, phonemes, backend_name, fallback_count) =
+                    synthesized;
 
                 if active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("Session cancelled post-inference".to_string());
@@ -1052,10 +1261,9 @@ impl WebRTCActor {
                 // cùng mẩu (cùng kênh FIFO ⇒ client nhận timeline trước khi có
                 // audio để áp). Kokoro fallback không có phoneme tin cậy → không
                 // phát, client tự rơi về đường RMS cũ.
-                if lipsync_phonemes && let Some(ref phonemes) = outcome.phonemes {
-                    let duration_ms = (outcome.samples.len() as f64
-                        / f64::from(outcome.sample_rate)
-                        * 1000.0) as u64;
+                if lipsync_phonemes && let Some(ref phonemes) = phonemes {
+                    let duration_ms =
+                        (audio_samples.len() as f64 / f64::from(sample_rate) * 1000.0) as u64;
                     let cues = crate::tts::viseme::build_viseme_timeline(phonemes, duration_ms);
                     if !cues.is_empty() {
                         let payload = serde_json::json!({
@@ -1080,12 +1288,10 @@ impl WebRTCActor {
                     }
                 }
 
-                let audio_samples = outcome.samples;
-                let sample_rate = outcome.sample_rate;
                 info!(
                     turn_epoch = session_id,
-                    backend = outcome.backend.as_str(),
-                    fallback_count = outcome.fallback_count,
+                    backend = backend_name.as_str(),
+                    fallback_count,
                     sample_rate,
                     "TTS clause synthesized for voice stream"
                 );
@@ -1094,11 +1300,13 @@ impl WebRTCActor {
                 // `DEFAULT_AEC_ENABLED` in session.rs) the same audio we're
                 // about to play, so it can cancel LIVA's own voice back out
                 // of the mic during barge-in — see webrtc::aec module docs.
-                let mut aec_guard = session_aec
-                    .lock()
-                    .map_err(|_| "WebSocket AEC mutex poisoned".to_string())?;
-                if let Some(ref mut aec) = *aec_guard {
-                    aec.push_render(&audio_samples, sample_rate);
+                {
+                    let mut aec_guard = session_aec
+                        .lock()
+                        .map_err(|_| "WebSocket AEC mutex poisoned".to_string())?;
+                    if let Some(ref mut aec) = *aec_guard {
+                        aec.push_render(&audio_samples, sample_rate);
+                    }
                 }
 
                 if !is_speaking {
@@ -1244,6 +1452,8 @@ impl WebRTCActor {
 
 impl Drop for WebRTCActor {
     fn drop(&mut self) {
+        self.active_session_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.reset_turn_dsp();
         if let Some(h) = self.stt_handle.take() {
             h.abort();
@@ -1350,7 +1560,13 @@ mod outbound_tests {
     fn cau_tra_loi_truc_tiep_duoc_xep_vao_actor_tts() {
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (_state_tx, state_rx) = watch::channel(PipelineState::Idle);
-        let handle = WebRTCPipelineHandle { event_tx, state_rx };
+        let (state_events_tx, _) = tokio::sync::broadcast::channel(8);
+        let handle = WebRTCPipelineHandle {
+            event_tx,
+            state_rx,
+            state_events_tx,
+            active_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
 
         handle
             .speak_text("Bạn muốn nhắn bằng Messenger hay Telegram?".to_string())
@@ -1462,5 +1678,58 @@ mod outbound_tests {
 
         assert!(result.is_err());
         assert!(speaker_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speaker_backpressure_waits_for_slow_consumer_and_cancels_on_epoch_change() {
+        // 1. Khi bật `with_speaker_backpressure_timeout`, bên gửi chờ consumer rút hàng đợi thay vì bỏ gói.
+        let (speaker_tx, mut speaker_rx) = mpsc::channel(1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        speaker_tx.try_send(frame(OP_SPEAKER_OUT)).unwrap();
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx)
+            .with_speaker_backpressure_timeout(Duration::from_secs(2));
+        let active_epoch = Arc::new(AtomicU64::new(7));
+        let epoch_sender = Arc::clone(&active_epoch);
+
+        let send = tokio::task::spawn_blocking(move || {
+            outbound.blocking_send_speaker_if_current(&epoch_sender, 7, frame(OP_SPEAKER_OUT))
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let first = speaker_rx.recv().await.expect("first queued frame");
+        assert_eq!(first.op_code, OP_SPEAKER_OUT);
+        let send_res = tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .expect("send completes after queue drains")
+            .unwrap();
+        assert!(send_res.is_ok(), "unexpected error: {send_res:?}");
+        let second = speaker_rx.recv().await.expect("backpressured second frame");
+        assert_eq!(second.op_code, OP_SPEAKER_OUT);
+
+        // 2. Khi epoch tăng trong lúc đang chờ backpressure -> thoát ngay với Err.
+        let (speaker_tx2, _speaker_rx2) = mpsc::channel(1);
+        let (control_tx2, _control_rx2) = mpsc::channel(1);
+        speaker_tx2.try_send(frame(OP_SPEAKER_OUT)).unwrap();
+        let outbound2 = VoiceOutbound::new(speaker_tx2, control_tx2)
+            .with_speaker_backpressure_timeout(Duration::from_secs(5));
+        let epoch2 = Arc::new(AtomicU64::new(10));
+        let epoch2_sender = Arc::clone(&epoch2);
+
+        let cancel_send = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let res = outbound2.blocking_send_speaker_if_current(
+                &epoch2_sender,
+                10,
+                frame(OP_SPEAKER_OUT),
+            );
+            (res, started.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        epoch2.store(11, std::sync::atomic::Ordering::SeqCst);
+        let (res2, elapsed) = tokio::time::timeout(Duration::from_secs(2), cancel_send)
+            .await
+            .expect("cancelled send must not wait for 5s timeout")
+            .unwrap();
+        assert!(res2.is_err());
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
     }
 }

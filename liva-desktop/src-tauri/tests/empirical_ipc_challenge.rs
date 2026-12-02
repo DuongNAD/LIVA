@@ -265,6 +265,7 @@ async fn challenge_voice_ipc_sink_high_frequency_drop_churn() {
                     },
                     1 => VoiceIpcEvent::Speaker {
                         turn_epoch: 1,
+                        seq_id: i as u32,
                         sample_rate: 24000,
                         samples: vec![0.02; 240], // 10ms frame
                     },

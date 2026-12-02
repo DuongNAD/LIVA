@@ -2733,10 +2733,13 @@ impl LlamaRouterManager {
     /// `mmproj_path` on first use. Streams pieces to `token_callback` (return
     /// false to stop).
     ///
-    /// NOTE: on Windows this requires a **release** build — see the CRT guard
-    /// at the top of the body. (The doc link here used to point at
-    /// `quiet_crt_assert`, a function that has never existed; rustdoc would
-    /// flag it, but `cargo doc` is not a CI step so nothing did.)
+    /// NOTE: commit `1bfc4c37` previously blocked debug builds on Windows
+    /// because older `llama-cpp-sys-2` linked the debug CRT (`/MDd`) while
+    /// Rust linked the release CRT (`/MD`), triggering an fd-table assertion
+    /// in the `mtmd` loader. On `llama-cpp-sys-2` 0.1.156 (`LLAMA_LIB_PROFILE`
+    /// defaults to `Release` with `-MD`), debug builds link cleanly and pass
+    /// `vision:ask` end-to-end (verified by C10/C21; do not force
+    /// `LLAMA_LIB_PROFILE=Debug` on Windows).
     ///
     /// Measured 2026-07-26 on release, Qwen3-VL-2B + mmproj-F16, CPU only:
     /// **~80 s per call** and flat across calls (80.2 / 81.3 / 79.0 s), i.e.
@@ -2756,17 +2759,6 @@ impl LlamaRouterManager {
     {
         if self.vocab_only {
             return Err("Cannot generate on a vocab-only model".to_string());
-        }
-        // Vision needs a RELEASE build on Windows: the debug CRT asserts in the
-        // clip/mmproj file loader (llama.cpp links the debug CRT, Rust the release
-        // one → fd-table mismatch) and aborts the process. Return a clean error
-        // instead of crashing (callers surface it as a spoken/UI apology).
-        if cfg!(all(windows, debug_assertions)) {
-            return Err(
-                "Vision requires a release build (debug CRT assertion in the mmproj loader) — \
-                 run the core with `cargo build --release`."
-                    .to_string(),
-            );
         }
         let _guard = GeneratingGuard::enter();
         let n_gpu_layers = self.n_gpu_layers;

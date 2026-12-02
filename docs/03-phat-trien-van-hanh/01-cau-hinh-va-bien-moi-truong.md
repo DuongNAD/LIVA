@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-12-02
-commit: b36fa25b
+commit: c6798490
 status: living
 covers:
   - .env.example

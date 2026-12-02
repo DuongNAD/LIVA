@@ -205,11 +205,10 @@ for (let i = 1; i <= SO_LUOT; i++) {
 const loi = (r) => String(r.obj?.error ?? r.obj?.data?.error ?? '')
 const chuoiOk = (r) => r.obj?.status === 'ok' && typeof r.obj?.data?.text === 'string'
 
-// Ba kết cục PHẢI phân biệt được với nhau — gộp chúng lại chính là lỗi mà bộ
+// Hai kết cục PHẢI phân biệt được với nhau — gộp chúng lại chính là lỗi mà bộ
 // e2e cũ mắc phải:
-//   1. trả lời thật              ⇒ ĐẠT, có số đo
-//   2. lỗi "cần build release"   ⇒ ĐẠT ở profile debug, đó là hành vi có chủ đích
-//   3. lỗi phân quyền / im lặng  ⇒ TRƯỢT, bộ kiểm đang không đo thứ nó tưởng
+//   1. trả lời thật                       ⇒ ĐẠT, có số đo (cả debug lẫn release sau C21)
+//   2. lỗi phân quyền / im lặng / từ chối ⇒ TRƯỢT, bộ kiểm đang không đo thứ nó tưởng
 const thatBaiPhanQuyen = doLuot.filter((r) => loi(r).includes('not authorized'))
 ghi(
   'KHÔNG bị chặn phân quyền (principal stdin phải là LocalCli)',
@@ -227,27 +226,22 @@ ghi(
 )
 
 const thanhCong = doLuot.filter(chuoiOk)
-const canRelease = doLuot.filter((r) => /release build/i.test(loi(r)))
 
-if (profile === 'debug' && canRelease.length === doLuot.length) {
-  // Hành vi có chủ đích: guard `cfg!(all(windows, debug_assertions))` trong
-  // `llm/engine.rs` biến một CRT assertion (abort) thành `Err` sạch.
-  ghi('Debug: vision từ chối RÕ RÀNG thay vì abort', true,
-    `${doLuot.length}/${doLuot.length} lượt trả "requires a release build"`)
-} else {
-  ghi('Vision trả nội dung thật', thanhCong.length === doLuot.length,
-    `${thanhCong.length}/${doLuot.length} lượt có text`)
-  for (const [i, r] of doLuot.entries()) {
-    const t = r.obj?.data?.text
-    console.log(
-      `   lượt ${i + 1}: ${r.dt} ms — ${t ? `${String(t).replace(/\s+/g, ' ').slice(0, 70)}…` : loi(r) || 'không hồi âm'}`,
-    )
-  }
-  if (thanhCong.length) {
-    const ms = thanhCong.map((r) => r.dt).sort((a, b) => a - b)
-    const p50 = ms[Math.floor(ms.length / 2)]
-    console.log(`   p50 = ${p50} ms · min ${ms[0]} · max ${ms[ms.length - 1]}`)
-  }
+ghi(
+  'Vision trả nội dung thật',
+  thanhCong.length === doLuot.length,
+  `${thanhCong.length}/${doLuot.length} lượt có text`,
+)
+for (const [i, r] of doLuot.entries()) {
+  const t = r.obj?.data?.text
+  console.log(
+    `   lượt ${i + 1}: ${r.dt} ms — ${t ? `${String(t).replace(/\s+/g, ' ').slice(0, 70)}…` : loi(r) || 'không hồi âm'}`,
+  )
+}
+if (thanhCong.length) {
+  const ms = thanhCong.map((r) => r.dt).sort((a, b) => a - b)
+  const p50 = ms[Math.floor(ms.length / 2)]
+  console.log(`   p50 = ${p50} ms · min ${ms[0]} · max ${ms[ms.length - 1]}`)
 }
 
 // Chứng GPU. U1a nói thẳng: thiếu hai dòng này thì con số đo được là của CPU.

@@ -56,7 +56,10 @@
     "gitnexus:index": "node .gitnexus/run.cjs analyze --force --pdg --embeddings",
     "prepare": "husky",
     "test:citations": "node --test scripts/docs-citations.test.mjs",
-    "test:license-policy": "node --test scripts/license-policy.test.mjs"
+    "test:license-policy": "node --test scripts/license-policy.test.mjs",
+    "e2e:live-models": "node scripts/e2e-live-models.mjs",
+    "e2e:live-models:release": "node scripts/e2e-live-models.mjs --release",
+    "test:e2e-live-models": "node --test scripts/e2e-live-models.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -90,7 +93,7 @@
       "gh-pages": "$gh-pages"
     },
     "sharp": "0.35.5",
-    "tar": "7.5.22",
+    "tar": "8.0.5",
     "vite": "8.1.7",
     "zod": "^4.6.6"
   }

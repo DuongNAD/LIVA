@@ -18,7 +18,12 @@ import {
   type AvatarDemoteLevel,
 } from '../composables/useAvatarWorkerBridge';
 import { avatarRimState } from '../composables/useAvatarRimState';
-import { useAvatarLocomotion } from '../composables/useAvatarLocomotion';
+import {
+  useAvatarLocomotion,
+  type LocomotionSnapshot,
+  type MoveOptions,
+} from '../composables/useAvatarLocomotion';
+import { createFixedLocomotionStepper } from '../composables/fixedLocomotionStep';
 import { useFaceTracking } from '../composables/useFaceTracking';
 import { logger } from '../utils/logger';
 
@@ -50,6 +55,7 @@ const props = defineProps<{
 // Uses Web pointer events instead of Electron IPC
 
 const {
+  isWorkerActive,
   currentModelFormat,
   initRenderer,
   resize,
@@ -60,6 +66,14 @@ const {
   setInspecting,
   setThinking,
   setLocomotionState,
+  stepLocomotion,
+  locomotionMoveTo,
+  locomotionTeleport,
+  locomotionJump,
+  locomotionStop,
+  locomotionSetWander,
+  onLocomotionSnapshot,
+  getLocomotionSnapshot,
   setDangleState,
   playGesture,
   getScreenBounds,
@@ -363,6 +377,61 @@ function unobserveContainer() {
 const locomotion = useAvatarLocomotion({
   start: { x: props.screenPos?.x ?? 0.85, y: props.screenPos?.y ?? 1 },
 });
+const fallbackStepper = createFixedLocomotionStepper((fixedDelta) => {
+  const snap = locomotion.update(fixedDelta);
+  stepLocomotion(snap.stepDistance, snap.speed, snap.airborne, fixedDelta);
+  return snap;
+}, locomotion.snapshot());
+let wanderEnabled = false;
+
+function moveToAvatar(x: number, y: number, options?: MoveOptions) {
+  if (isWorkerActive.value) {
+    locomotionMoveTo(x, y, options);
+  } else {
+    locomotion.moveTo(x, y, options);
+  }
+}
+
+function teleportAvatar(x: number, y: number) {
+  locomotion.teleport(x, y);
+  fallbackStepper.snapTo(locomotion.snapshot());
+  if (isWorkerActive.value) {
+    locomotionTeleport(x, y);
+  } else {
+    setScreenPosition(x, y);
+  }
+}
+
+function jumpAvatar() {
+  if (isWorkerActive.value) {
+    locomotionJump();
+  } else {
+    locomotion.jump();
+  }
+}
+
+function stopAvatarMoving() {
+  locomotion.stop();
+  fallbackStepper.snapTo(locomotion.snapshot());
+  if (isWorkerActive.value) {
+    locomotionStop();
+  }
+}
+
+function setAvatarWander(enabled: boolean) {
+  wanderEnabled = enabled;
+  locomotion.setWander(enabled);
+  if (isWorkerActive.value) {
+    locomotionSetWander(enabled);
+  }
+}
+
+function getAvatarLocomotionSnapshot(): LocomotionSnapshot {
+  if (isWorkerActive.value) {
+    return getLocomotionSnapshot() ?? locomotion.snapshot();
+  }
+  return locomotion.snapshot();
+}
 
 let inspectionPoint: { x: number; y: number } | null = null;
 
@@ -382,9 +451,19 @@ function clearInspection() {
   updateLookAt(0, 0);
 }
 
+function syncInspectionForSnapshot(snap: LocomotionSnapshot) {
+  if (inspectionPoint && snap.state === 'idle') {
+    setInspecting(true);
+    lookAtScreenPoint(inspectionPoint.x, inspectionPoint.y);
+  } else if (inspectionPoint) {
+    setInspecting(false);
+  }
+}
+
 function locomotionLoop(delta: number) {
-  const snap = locomotion.update(delta);
-  setScreenPosition(snap.x, snap.y);
+  const stepped = fallbackStepper.advance(delta);
+  const snap = stepped.latest;
+  setScreenPosition(stepped.interpolated.x, stepped.interpolated.y);
   setLocomotionState(snap.state, snap.motion);
   if (inspectionPoint && snap.state === 'idle') {
     setInspecting(true);
@@ -396,10 +475,17 @@ function locomotionLoop(delta: number) {
 }
 
 function startLocomotion() {
+  if (isWorkerActive.value) {
+    // U33: worker tự chạy vòng tích phân 120 Hz; main thread chỉ gửi lệnh ý định.
+    locomotionTeleport(props.screenPos?.x ?? 0.85, props.screenPos?.y ?? 1);
+    onLocomotionSnapshot(syncInspectionForSnapshot);
+    return;
+  }
   setFrameUpdate(locomotionLoop);
 }
 
 function stopLocomotion() {
+  onLocomotionSnapshot(null);
   setFrameUpdate(null);
 }
 
@@ -407,8 +493,7 @@ watch(
   () => props.screenPos,
   (pos) => {
     if (pos) {
-      locomotion.teleport(pos.x, pos.y);
-      setScreenPosition(pos.x, pos.y);
+      teleportAvatar(pos.x, pos.y);
     }
   },
   { deep: true, immediate: true }
@@ -530,21 +615,21 @@ let wanderCooldownTimer: ReturnType<typeof setTimeout> | null = null;
 
 function suppressWanderTemporarily(durationMs = 30000) {
   if (wanderCooldownTimer) clearTimeout(wanderCooldownTimer);
-  locomotion.setWander(false);
+  setAvatarWander(false);
   wanderCooldownTimer = setTimeout(() => {
     wanderCooldownTimer = null;
     if (wasWanderingBeforeDrag) {
-      locomotion.setWander(true);
+      setAvatarWander(true);
     }
   }, durationMs);
 }
 
 function dockToCorner(corner: 'left' | 'right' | 'auto' = 'auto') {
-  const current = locomotion.snapshot();
+  const current = getAvatarLocomotionSnapshot();
   const targetX =
     corner === 'left' ? 0.08 : corner === 'right' ? 0.9 : current.x < 0.5 ? 0.08 : 0.9;
   suppressWanderTemporarily(30000);
-  locomotion.moveTo(targetX, 1.0, { run: true });
+  moveToAvatar(targetX, 1.0, { run: true });
   triggerMotion();
 }
 
@@ -568,8 +653,8 @@ function onAvatarPointerMove(e: PointerEvent) {
 
   if (!isAvatarDragging.value && distance > 6) {
     isAvatarDragging.value = true;
-    wasWanderingBeforeDrag = locomotion.isWandering();
-    locomotion.setWander(false);
+    wasWanderingBeforeDrag = wanderEnabled || locomotion.isWandering();
+    setAvatarWander(false);
   }
 
   if (isAvatarDragging.value) {
@@ -591,8 +676,7 @@ function onAvatarPointerMove(e: PointerEvent) {
     setDangleState(true, pointerVelocityX);
     lookAtScreenPoint(nx, Math.max(0, ny - 0.45));
 
-    locomotion.teleport(nx, ny);
-    setScreenPosition(nx, ny);
+    teleportAvatar(nx, ny);
   }
 }
 
@@ -604,7 +688,7 @@ function onAvatarPointerUp() {
   if (isAvatarDragging.value) {
     isAvatarDragging.value = false;
     setDangleState(false, 0);
-    const current = locomotion.snapshot();
+    const current = getAvatarLocomotionSnapshot();
 
     // Ném theo quán tính hoặc vị trí thả
     const targetX =
@@ -612,7 +696,7 @@ function onAvatarPointerUp() {
 
     // Hạ cánh êm ái xuống mặt sàn góc màn hình
     suppressWanderTemporarily(30000);
-    locomotion.moveTo(targetX, 1.0, { run: true });
+    moveToAvatar(targetX, 1.0, { run: true });
     playGesture('nod');
   } else {
     // Click thông thường mà không kéo: kích hoạt tương tác
@@ -622,7 +706,7 @@ function onAvatarPointerUp() {
 
 function onAvatarDoubleClick() {
   // Click đúp: nhanh chóng né sang góc đối diện
-  const current = locomotion.snapshot();
+  const current = getAvatarLocomotionSnapshot();
   const oppositeCorner = current.x < 0.5 ? 'right' : 'left';
   dockToCorner(oppositeCorner);
 }
@@ -707,11 +791,11 @@ defineExpose({
   setScale,
   getScreenBounds,
   // Locomotion — điều khiển LIVA đi lại
-  moveTo: locomotion.moveTo,
-  jump: locomotion.jump,
-  stopMoving: locomotion.stop,
-  setWander: locomotion.setWander,
-  locomotionSnapshot: locomotion.snapshot,
+  moveTo: moveToAvatar,
+  jump: jumpAvatar,
+  stopMoving: stopAvatarMoving,
+  setWander: setAvatarWander,
+  locomotionSnapshot: getAvatarLocomotionSnapshot,
   isDragging: isAvatarDragging,
   dockToCorner,
   playGesture,

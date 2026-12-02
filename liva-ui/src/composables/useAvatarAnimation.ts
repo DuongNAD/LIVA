@@ -1,17 +1,17 @@
 /**
- * useAvatarAnimation.ts — Tư thế thân thể của avatar
- * ====================================================
- * Sinh tư thế đi/chạy/nhảy/vẫy bằng công thức (procedural) và áp thẳng lên
- * xương humanoid đã chuẩn hoá của VRM. Không cần file animation nào — VRoid
- * xuất ra model có rig nhưng KHÔNG kèm clip, nên nếu chờ clip ngoài thì nhân
- * vật đứng im.
+ * useAvatarAnimation.ts — Tư thế thân thể của avatar (U33: Blendspace 1D + pha theo quãng đường)
+ * ==============================================================================================
+ * Sinh tư thế đi/chạy/nhảy/vẫy bằng công thức (procedural) hoặc clip ngoài (Mixamo/VRMA)
+ * và áp thẳng lên xương humanoid đã chuẩn hoá của VRM.
  *
- * Chỗ này chỉ quản lý CHI (tay, chân) và độ nghiêng hông. Mặt (chớp mắt, biểu
- * cảm, khẩu hình), đầu và cột sống do use3DModel lo — hai bên không giẫm chân
- * nhau, nên thở và nhìn theo chuột vẫn chạy trong lúc đang bước.
- *
- * Clip ngoài (Mixamo, VRMA) khi có sẽ nạp qua registerClip() và được ưu tiên
- * hơn tư thế công thức cho đúng trạng thái đó.
+ * U33:
+ * - Một biến pha chuẩn hoá dùng chung `gaitPhase ∈ [0, 1)` tiến theo quãng đường dịch chuyển
+ *   thực tế (`stepDist / effectiveStride`), dùng chung cho cả tư thế công thức lẫn clip
+ *   `walk`/`run` đã đo độ lệch pha lúc `registerClip()` — không bao giờ reset pha khi chuyển
+ *   `walk ↔ run`.
+ * - Blendspace 1D theo vận tốc thực `v`:
+ *   `[0, WALK_SPEED]` trộn `idle ↔ walk`, `[WALK_SPEED, RUN_SPEED]` trộn `walk ↔ run`.
+ * - Giữ tương thích ngược 100% cho lời gọi `setState`/`setMotionWeight` (CupApp.vue & test cũ).
  */
 import type { VRM } from "@pixiv/three-vrm";
 import { Vector3 } from "three";
@@ -39,8 +39,6 @@ export {
   type Pose,
 };
 
-
-
 /** Tần số bước mỗi giây cho từng trạng thái */
 export const STRIDE_HZ: Record<LocomotionState, number> = {
   idle: 0,
@@ -62,7 +60,7 @@ export const LOCOMOTION_SPEED: Record<LocomotionState, number> = {
   dangle: 0,
 };
 
-/** Độ dài bước chuẩn hoá cho từng trạng thái (quãng đường di chuyển / chu kỳ bước 2π) */
+/** Độ dài bước chuẩn hoá cho từng trạng thái (quãng đường di chuyển / chu kỳ bước) */
 export const STRIDE_LENGTH: Record<LocomotionState, number> = {
   idle: 0,
   walk: WALK_SPEED / 1.05,
@@ -74,24 +72,106 @@ export const STRIDE_LENGTH: Record<LocomotionState, number> = {
 /** Thời gian chuyển mượt giữa hai trạng thái (giây) */
 const CROSSFADE_SECONDS = 0.28;
 
+export interface AvatarAnimationOptions {
+  /**
+   * Bật mặc định trong build sản phẩm (U33).
+   * Tham số này chỉ để test đối chứng âm tái hiện hành vi reset `stateTime` cũ.
+   */
+  blendspace?: boolean;
+}
+
+export interface BlendspaceWeights {
+  walkWeight: number;
+  runWeight: number;
+  effectiveStride: number;
+}
+
 /**
  * Foot-plant có đang bật không — công tắc A/B của mục U30.
- *
- * Đọc `globalThis.LIVA_FOOT_PLANT` theo đúng lối `LIVA_ECO_MODE` /
- * `LIVA_AVATAR_DEMOTE_LEVEL` trong `use3DModel.ts`. So sánh với `false` chứ
- * không ép về boolean: chưa đặt biến ⇒ `undefined` ⇒ **bật**, nên hành vi mặc
- * định không đổi và không ai vô tình tắt nó bằng cách quên khai báo.
  */
 export function footPlantEnabled(): boolean {
   return (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT !== false;
+}
+
+function smoothstep01(value: number): number {
+  const clamped = Math.min(1, Math.max(0, value));
+  return clamped * clamped * (3 - 2 * clamped);
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+/**
+ * Tính trọng số blendspace 1D và độ dài bước hiệu dụng theo vận tốc thực `speed`.
+ */
+export function computeBlendspaceWeights(speed: number): BlendspaceWeights {
+  const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 0;
+  const walkWeight = safeSpeed <= WALK_SPEED ? smoothstep01(safeSpeed / WALK_SPEED) : 1;
+  const runWeight = safeSpeed <= WALK_SPEED
+    ? 0
+    : smoothstep01((safeSpeed - WALK_SPEED) / (RUN_SPEED - WALK_SPEED));
+
+  const effectiveStride = lerp(STRIDE_LENGTH.walk, STRIDE_LENGTH.run, runWeight);
+  return { walkWeight, runWeight, effectiveStride };
+}
+
+/**
+ * Đo độ lệch pha chuẩn hoá `[0, 1)` của một clip `walk`/`run` để đồng bộ với quy ước
+ * `gaitPhase = 0.25` tương ứng cực đại vung đùi trái ra trước (`leftUpperLeg.x` nhỏ nhất).
+ * Clip hằng hoặc thiếu track `leftUpperLeg` trả về `0`.
+ */
+export function measureClipPhaseOffset(clip: RetargetedClip): number {
+  if (!Number.isFinite(clip.duration) || clip.duration <= 0) return 0;
+  const legTrack = clip.tracks.leftUpperLeg;
+  if (!legTrack || legTrack.times.length < 2) return 0;
+
+  const SAMPLES = 32;
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let minIdx = 0;
+
+  for (let i = 0; i < SAMPLES; i++) {
+    const t = (i / SAMPLES) * clip.duration;
+    const pose = sampleRetargetedClip(clip, t, true);
+    const x = pose.leftUpperLeg?.[0];
+    if (x === undefined || !Number.isFinite(x)) continue;
+    if (x < minVal) {
+      minVal = x;
+      minIdx = i;
+    }
+    if (x > maxVal) {
+      maxVal = x;
+    }
+  }
+
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal) || maxVal - minVal < 1e-4) {
+    return 0;
+  }
+
+  const uPeak = minIdx / SAMPLES;
+  return ((uPeak - 0.25) % 1 + 1) % 1;
 }
 
 export interface AvatarAnimationApi {
   setState: (state: LocomotionState) => void;
   /** Tốc độ hiện tại / tốc độ cực đại, dùng để đồng bộ nhịp và độ rộng bước. */
   setMotionWeight: (weight: number) => void;
+  /**
+   * U33: đồng bộ 1:1 bước cố định locomotion vào pha bước & blendspace 1D.
+   * `stepDistance` là quãng đường mặt phẳng thực sự đi được trong bước cố định `fixedDelta`.
+   */
+  updateLocomotionStep?: (
+    stepDistance: number,
+    speed: number,
+    airborne: boolean,
+    fixedDelta: number,
+  ) => void;
   getMotionWeight: () => number;
   getStridePhase: () => number;
+  getGaitPhase?: () => number;
+  getBlendspaceWeights?: () => BlendspaceWeights;
+  getClipPhaseOffset?: (state: "walk" | "run") => number;
   getThinkingWeight?: () => number;
   motionWeight?: number;
   stridePhase?: number;
@@ -114,26 +194,10 @@ export interface AvatarAnimationApi {
 //  Các tư thế công thức
 // ═══════════════════════════════════════════
 
-/**
- * Quy ước dấu. VRM nhìn theo +Z, tay trái ở phía +X, T-pose là tay dang ngang.
- *
- *   upperLeg.x  âm    → đùi đưa ra TRƯỚC
- *   lowerLeg.x  dương → gập gối ra SAU (đúng sinh lý, gối không bẻ ngược)
- *
- *   Vai xoay quanh Z. Tay trái xuất phát từ +X, quay góc θ đi tới (cos θ, sin θ):
- *     θ = 0      → dang ngang (T-pose)
- *     θ = −π/2   → buông thẳng xuống
- *     θ = +π/2   → giơ thẳng lên trời
- *   Tay phải xuất phát từ −X nên dấu ngược lại hoàn toàn.
- *
- *   ⚠ Dấu này từng bị đảo và làm nhân vật đứng giơ hai tay lên như đầu hàng.
- *   Có test khoá: ở idle, leftUpperArm.z phải ÂM và rightUpperArm.z phải DƯƠNG.
- */
 const ARM_DOWN_LEFT = -1.22;
 const ARM_DOWN_RIGHT = 1.22;
 
 function poseIdle(t: number): Pose {
-  // Đứng yên vẫn phải "sống": dồn trọng tâm rất nhẹ, chu kỳ dài để không thấy lặp
   const sway = Math.sin(t * 0.55) * 0.012;
   const armIdle = Math.sin(t * 0.42) * 0.02;
   return {
@@ -151,30 +215,22 @@ function poseIdle(t: number): Pose {
   };
 }
 
-/**
- * Một chu kỳ bước = 2π. Chân trái và chân phải lệch pha đúng nửa chu kỳ,
- * tay đánh ngược pha với chân cùng bên — đó là dáng đi tự nhiên của người.
- */
 function poseStride(phase: number, intensity: number): Pose {
   const s = Math.sin(phase);
   const sOpposite = Math.sin(phase + Math.PI);
 
-  // Gối chỉ gập khi chân đang ở pha sau (không bao giờ bẻ ngược)
   const kneeLeft = (Math.max(0, -s) * 1.15 + 0.05) * intensity;
   const kneeRight = (Math.max(0, -sOpposite) * 1.15 + 0.05) * intensity;
 
-  // Ankle contact roll: ngửa mũi chân khi chạm gót (s > 0), duỗi gót khi đẩy sau (s < 0)
   const footLeft = (s > 0 ? s * 0.22 : s * 0.28) * intensity;
   const footRight = (sOpposite > 0 ? sOpposite * 0.22 : sOpposite * 0.28) * intensity;
 
-  // Cẳng tay gập tự nhiên quanh trục X khi vung tay ra trước
   const elbowLeft = -Math.max(0, -sOpposite) * 0.45 * intensity;
   const elbowRight = -Math.max(0, -s) * 0.45 * intensity;
 
-  const lean = 0.22 * intensity; // chạy thì chúi về trước nhiều hơn
+  const lean = 0.22 * intensity;
 
   return {
-    // Chậu xoay đối trọng và chuyển tải trái/phải đúng một lần mỗi chu kỳ bước.
     hips: [-lean, -s * 0.06 * intensity, s * 0.045 * intensity],
     leftUpperLeg: [-s * 0.72 * intensity, 0, 0.02],
     rightUpperLeg: [-sOpposite * 0.72 * intensity, 0, -0.02],
@@ -182,7 +238,6 @@ function poseStride(phase: number, intensity: number): Pose {
     rightLowerLeg: [kneeRight, 0, 0],
     leftFoot: [footLeft, 0, 0],
     rightFoot: [footRight, 0, 0],
-    // Tay ngược pha chân cùng bên; đi càng nhanh tay càng hơi rời thân
     leftUpperArm: [-sOpposite * 0.55 * intensity, 0, ARM_DOWN_LEFT + 0.22 * intensity],
     rightUpperArm: [-s * 0.55 * intensity, 0, ARM_DOWN_RIGHT - 0.22 * intensity],
     leftLowerArm: [elbowLeft, 0, -0.22 - 0.4 * intensity],
@@ -190,7 +245,6 @@ function poseStride(phase: number, intensity: number): Pose {
   };
 }
 
-/** Co chân, hơi dang tay — dùng suốt thời gian ở trên không */
 function poseJump(): Pose {
   return {
     hips: [-0.12, 0, 0],
@@ -200,7 +254,6 @@ function poseJump(): Pose {
     rightLowerLeg: [0.95, 0, 0],
     leftFoot: [-0.25, 0, 0],
     rightFoot: [-0.25, 0, 0],
-    // Nhảy thì tay dang rộng hơn lúc đứng (z gần 0 hơn = gần phương ngang)
     leftUpperArm: [-0.5, 0, -0.75],
     rightUpperArm: [-0.5, 0, 0.75],
     leftLowerArm: [0, 0, -0.35],
@@ -208,11 +261,6 @@ function poseJump(): Pose {
   };
 }
 
-/**
- * Tư thế bị xách gáy (Kitten Scruff-Grab Dangle Pose):
- * Chân co gập rủ xuống đung đưa nhẹ, hai tay quắp về phía trước ngực chới với,
- * lưng uốn cong nhẹ tự nhiên theo trọng lực.
- */
 function poseDangle(t: number): Pose {
   const legFlutter = Math.sin(t * 3.6) * 0.08;
   const legFlutterAlt = Math.sin(t * 3.6 + Math.PI) * 0.08;
@@ -220,7 +268,7 @@ function poseDangle(t: number): Pose {
   const bodySway = Math.sin(t * 1.8) * 0.03;
 
   return {
-    hips: [-0.20, 0, bodySway],
+    hips: [-0.2, 0, bodySway],
     leftUpperLeg: [-0.42 + legFlutter, 0, 0.04],
     rightUpperLeg: [-0.42 + legFlutterAlt, 0, -0.04],
     leftLowerLeg: [0.78 + legFlutter * 0.5, 0, 0],
@@ -232,11 +280,6 @@ function poseDangle(t: number): Pose {
     leftLowerArm: [-0.48, 0, -0.42],
     rightLowerArm: [-0.48, 0, 0.42],
   };
-}
-
-function smoothstep01(value: number): number {
-  const clamped = Math.min(1, Math.max(0, value));
-  return clamped * clamped * (3 - 2 * clamped);
 }
 
 function basePose(state: LocomotionState, t: number, phase: number, motionWeight: number): Pose {
@@ -259,11 +302,6 @@ function basePose(state: LocomotionState, t: number, phase: number, motionWeight
 //  Trộn tư thế
 // ═══════════════════════════════════════════
 
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
-
-/** Trộn hai tư thế; xương chỉ có ở một bên vẫn được nội suy từ 0. */
 function blendPose(from: Pose, to: Pose, weight: number): Pose {
   const out: Record<string, Euler3> = {};
   for (const bone of CONTROLLED_BONES) {
@@ -281,11 +319,9 @@ function blendPose(from: Pose, to: Pose, weight: number): Pose {
   return out as Pose;
 }
 
-/** Cử chỉ được cộng THÊM vào tư thế nền, để vẫy tay được cả khi đang đi. */
 function applyGesture(pose: Pose, gesture: GestureName | null, progress: number): Pose {
   if (!gesture) return pose;
 
-  // Vào nhanh, giữ, rồi ra chậm — tránh giật ở hai đầu
   const envelope = progress < 0.18
     ? progress / 0.18
     : progress > 0.72
@@ -294,7 +330,6 @@ function applyGesture(pose: Pose, gesture: GestureName | null, progress: number)
 
   if (gesture === "wave") {
     const swing = Math.sin(progress * Math.PI * 8) * 0.42 * envelope;
-    // Giơ tay phải lên cạnh đầu: z chạy từ ARM_DOWN_RIGHT (buông) về âm (giơ lên)
     const raised = -1.5;
     return {
       ...pose,
@@ -309,7 +344,6 @@ function applyGesture(pose: Pose, gesture: GestureName | null, progress: number)
     return { ...pose, hips: [hips[0], hips[1] + shake, hips[2]] };
   }
 
-  // nod: gật bằng hông vì đầu do use3DModel giữ
   const nod = Math.sin(progress * Math.PI * 4) * 0.06 * envelope;
   const hips = pose.hips ?? ([0, 0, 0] as const);
   return { ...pose, hips: [hips[0] + nod, hips[1], hips[2]] };
@@ -320,8 +354,6 @@ function applyInspection(pose: Pose): Pose {
   return {
     ...pose,
     hips: [Math.min(hips[0], -0.12), hips[1], hips[2]],
-    // Tay phải vẫn giữ z DƯƠNG (đúng phía hạ tay của xương ở -X), còn xoay
-    // mạnh quanh x để đưa cánh tay ra trước như đang chỉ vào kết quả.
     rightUpperArm: [-0.92, 0, 0.38],
     rightLowerArm: [-0.18, 0, 0.2],
   };
@@ -329,15 +361,27 @@ function applyInspection(pose: Pose): Pose {
 
 const GESTURE_SECONDS = 1.6;
 
-export function useAvatarAnimation(): AvatarAnimationApi {
+function isGroundState(s: LocomotionState): s is "idle" | "walk" | "run" {
+  return s === "idle" || s === "walk" || s === "run";
+}
+
+export function useAvatarAnimation(options: AvatarAnimationOptions = {}): AvatarAnimationApi {
+  const useBlendspace = options.blendspace !== false;
+
   let state: LocomotionState = "idle";
   let previousState: LocomotionState = "idle";
-  let crossfade = 1; // 1 = đã chuyển xong sang `state`
+  let crossfade = 1;
   let clock = 0;
+  let gaitPhase = 0;
   let stridePhase = 0;
   let stateTime = 0;
   let previousStateTime = 0;
   let motionWeight = 1;
+
+  let drivenByFixedStep = false;
+  let lastBlendWeights: BlendspaceWeights = computeBlendspaceWeights(0);
+  let walkPhaseOffset = 0;
+  let runPhaseOffset = 0;
 
   let gesture: GestureName | null = null;
   let gestureTime = 0;
@@ -353,6 +397,7 @@ export function useAvatarAnimation(): AvatarAnimationApi {
   let hipsRestPosition: readonly [number, number, number] | null = null;
 
   function setState(next: LocomotionState) {
+    drivenByFixedStep = false;
     if (next === state) return;
     previousState = state;
     previousStateTime = stateTime;
@@ -366,6 +411,57 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     motionWeight = Math.min(1, Math.max(0, safe));
   }
 
+  function updateLocomotionStep(
+    stepDistance: number,
+    speed: number,
+    airborne: boolean,
+  ) {
+    drivenByFixedStep = true;
+    const safeStep = Number.isFinite(stepDistance) && stepDistance > 0 ? stepDistance : 0;
+    const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 0;
+    const weights = computeBlendspaceWeights(safeSpeed);
+    lastBlendWeights = weights;
+
+    if (state === "dangle") return;
+
+    const nextState: LocomotionState = airborne
+      ? "jump"
+      : safeSpeed <= 1e-4
+        ? "idle"
+        : weights.runWeight >= 0.5
+          ? "run"
+          : "walk";
+
+    if (nextState !== state) {
+      if (!useBlendspace || !isGroundState(nextState) || !isGroundState(state)) {
+        previousState = state;
+        previousStateTime = stateTime;
+        state = nextState;
+        stateTime = 0;
+        crossfade = 0;
+      } else {
+        // Trong blendspace 1D, chuyển đổi giữa idle/walk/run diễn ra liên tục theo `actualSpeed`
+        // trên cùng một `gaitPhase`, không reset pha hay nhảy thời gian clip.
+        state = nextState;
+      }
+    }
+
+    if (airborne) {
+      motionWeight = 1;
+    } else if (safeSpeed <= 1e-4) {
+      motionWeight = 0;
+    } else if (weights.runWeight >= 0.5) {
+      motionWeight = Math.min(1, safeSpeed / RUN_SPEED);
+    } else {
+      motionWeight = Math.min(1, safeSpeed / WALK_SPEED);
+    }
+
+    if (!airborne && safeStep > 0 && weights.effectiveStride > 0) {
+      gaitPhase = (gaitPhase + safeStep / weights.effectiveStride) % 1;
+      stridePhase = gaitPhase * Math.PI * 2;
+    }
+  }
+
   function playGesture(name: GestureName) {
     gesture = name;
     gestureTime = 0;
@@ -376,32 +472,39 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     thinking = active;
   }
 
+  function registerClip(clipState: AvatarClipState, clip: RetargetedClip) {
+    clips.set(clipState, clip);
+    if (clipState === "walk") {
+      walkPhaseOffset = measureClipPhaseOffset(clip);
+    } else if (clipState === "run") {
+      runPhaseOffset = measureClipPhaseOffset(clip);
+    }
+  }
+
+  function hasActiveLocomotionClip(): boolean {
+    if (clips.has(state)) return true;
+    if (useBlendspace && (state === "walk" || state === "run")) {
+      return (lastBlendWeights.walkWeight > 0 && clips.has("walk"))
+        || (lastBlendWeights.runWeight > 0 && clips.has("run"));
+    }
+    return false;
+  }
+
   function applyFootPlant(vrm: VRM, delta: number) {
     const humanoid = vrm.humanoid;
     const scene = vrm.scene;
 
-    // ── Công tắc A/B cho mục U30 ─────────────────────────────────────────
-    // Bù foot-plant hiện dịch cả `hips` theo phương NGANG để giữ bàn chân
-    // đứng yên, và bị kẹp ở 0.14 rồi nhả khi đổi chân trụ — nghi là nguồn của
-    // hiện tượng "khựng theo từng bước chân". Đây là phép thử rẻ nhất để xác
-    // nhận: bật/tắt rồi nhìn, không cần dựng bộ đo.
-    //
-    //   LIVA_FOOT_PLANT = false   // trong console — tắt ngay, không build lại
-    //   LIVA_FOOT_PLANT = true    // bật lại để so sánh
-    //
-    // Mặc định BẬT, nên không đặt gì thì hành vi y như trước.
     if (!footPlantEnabled()) {
       footPlantIk.reset();
-      // Phải TRẢ `hips` về tư thế gốc khi không ở trạng thái di chuyển
-      if (footPlantVrm === vrm && hipsRestPosition && (state !== "walk" && state !== "run")) {
+      if (footPlantVrm === vrm && hipsRestPosition && state !== "walk" && state !== "run") {
         humanoid?.getNormalizedBoneNode("hips")?.position.set(...hipsRestPosition);
       }
       return;
     }
 
-    if (!humanoid || !scene || !clips.has(state) || (state !== "walk" && state !== "run")) {
+    if (!humanoid || !scene || !hasActiveLocomotionClip() || (state !== "walk" && state !== "run")) {
       footPlantIk.reset();
-      if (footPlantVrm === vrm && hipsRestPosition && (state !== "walk" && state !== "run")) {
+      if (footPlantVrm === vrm && hipsRestPosition && state !== "walk" && state !== "run") {
         humanoid?.getNormalizedBoneNode("hips")?.position.set(...hipsRestPosition);
       }
       return;
@@ -429,36 +532,53 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     if (correction.x === 0 && correction.y === 0 && correction.z === 0) return;
 
     const currentLocal = hips.parent.worldToLocal(leftWorld.clone());
-    const correctedLocal = hips.parent.worldToLocal(leftWorld.clone().add(
-      new Vector3(correction.x, correction.y, correction.z),
-    ));
+    const correctedLocal = hips.parent.worldToLocal(
+      leftWorld.clone().add(new Vector3(correction.x, correction.y, correction.z)),
+    );
     correctedLocal.sub(currentLocal);
     hips.position.set(
       hipsRestPosition[0] + correctedLocal.x,
       hipsRestPosition[1] + correctedLocal.y,
       hipsRestPosition[2] + correctedLocal.z,
     );
-    // U31(a): KHÔNG duyệt lại đồ thị ở đây.
-    //
-    // Trước đây có `scene.updateWorldMatrix(true, true)` lần thứ hai ngay chỗ
-    // này. Nó thừa vì ba lý do độc lập, mỗi lý do đủ để bỏ:
-    //
-    //   1. Ngay sau `animation.update()`, vòng render còn chạy idle sway,
-    //      blink, lookAt và micro-expression — tất cả đều GHI thêm rotation,
-    //      nên ma trận vừa dựng lại đã cũ trước khi có ai đọc.
-    //   2. Spring bone của three-vrm tự lo ma trận của chính nó
-    //      (`_ancestors[i].updateWorldMatrix(...)` trong three-vrm-springbone),
-    //      không dựa vào việc ai đó đã duyệt scene trước.
-    //   3. `WebGLRenderer.render()` gọi `scene.updateMatrixWorld()` trước khi
-    //      vẽ, nên kết quả nhìn thấy vẫn đúng.
-    //
-    // Lần duyệt CÒN LẠI ở trên thì cần thật: phải làm mới ma trận sau khi đặt
-    // `hips` về tư thế gốc, trước khi đọc vị trí thế giới của hai bàn chân.
+  }
+
+  function sampleClipAtPhase(clipState: "walk" | "run"): Pose {
+    const intensity = clipState === "run" ? 1 : 0.72;
+    const procedural = poseStride(stridePhase, intensity);
+    const clip = clips.get(clipState);
+    if (!clip || clip.duration <= 0) return procedural;
+    const offset = clipState === "walk" ? walkPhaseOffset : runPhaseOffset;
+    const syncedTime = ((gaitPhase + offset) % 1) * clip.duration;
+    return { ...procedural, ...sampleRetargetedClip(clip, syncedTime, true) };
+  }
+
+  function sampleIdlePose(time: number): Pose {
+    const procedural = poseIdle(clock);
+    const clip = clips.get("idle");
+    if (!clip) return procedural;
+    return { ...procedural, ...sampleRetargetedClip(clip, time, true) };
+  }
+
+  function evaluateGroundBlendspace(weights: BlendspaceWeights, idleTime: number): Pose {
+    if (weights.runWeight > 0) {
+      const runPose = sampleClipAtPhase("run");
+      if (weights.runWeight >= 1) return runPose;
+      const walkPose = sampleClipAtPhase("walk");
+      return blendPose(walkPose, runPose, weights.runWeight);
+    }
+
+    const idlePose = sampleIdlePose(idleTime);
+    if (weights.walkWeight <= 0) return idlePose;
+    const walkPose = sampleClipAtPhase("walk");
+    if (weights.walkWeight >= 1) return walkPose;
+    return blendPose(idlePose, walkPose, weights.walkWeight);
   }
 
   function update(vrm: VRM | null, delta: number) {
     const safeDelta = Number.isFinite(delta) && delta > 0 ? Math.min(delta, 1.0) : 0;
     clock += safeDelta;
+
     const currentPlaybackRate = state === "walk" || state === "run" ? motionWeight : 1;
     const previousPlaybackRate = previousState === "walk" || previousState === "run"
       ? motionWeight
@@ -466,32 +586,34 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     stateTime += safeDelta * currentPlaybackRate;
     previousStateTime += safeDelta * previousPlaybackRate;
 
-    // Nhịp bước tiến theo quãng đường di chuyển thực tế (currentSpeed * delta / STRIDE_LENGTH)
-    // thay vì trôi theo thời gian thực (wall-clock time), để triệt tiêu hiện tượng trượt chân.
-    const isCurrentLocomotion = state === "walk" || state === "run";
-    const isPrevLocomotion = previousState === "walk" || previousState === "run";
+    if (!drivenByFixedStep) {
+      const isCurrentLocomotion = state === "walk" || state === "run";
+      const isPrevLocomotion = previousState === "walk" || previousState === "run";
 
-    const activeStrideLength = isCurrentLocomotion
-      ? crossfade < 1 && isPrevLocomotion
-        ? lerp(STRIDE_LENGTH[previousState], STRIDE_LENGTH[state], crossfade)
-        : STRIDE_LENGTH[state]
-      : crossfade < 1 && isPrevLocomotion
-        ? STRIDE_LENGTH[previousState]
-        : 0;
+      const activeStrideLength = isCurrentLocomotion
+        ? crossfade < 1 && isPrevLocomotion
+          ? lerp(STRIDE_LENGTH[previousState], STRIDE_LENGTH[state], crossfade)
+          : STRIDE_LENGTH[state]
+        : crossfade < 1 && isPrevLocomotion
+          ? STRIDE_LENGTH[previousState]
+          : 0;
 
-    const nominalSpeed = isCurrentLocomotion
-      ? crossfade < 1 && isPrevLocomotion
-        ? lerp(LOCOMOTION_SPEED[previousState], LOCOMOTION_SPEED[state], crossfade)
-        : LOCOMOTION_SPEED[state]
-      : crossfade < 1 && isPrevLocomotion
-        ? (1 - crossfade) * LOCOMOTION_SPEED[previousState]
-        : 0;
+      const nominalSpeed = isCurrentLocomotion
+        ? crossfade < 1 && isPrevLocomotion
+          ? lerp(LOCOMOTION_SPEED[previousState], LOCOMOTION_SPEED[state], crossfade)
+          : LOCOMOTION_SPEED[state]
+        : crossfade < 1 && isPrevLocomotion
+          ? (1 - crossfade) * LOCOMOTION_SPEED[previousState]
+          : 0;
 
-    const currentSpeed = nominalSpeed * motionWeight;
+      const currentSpeed = nominalSpeed * motionWeight;
+      lastBlendWeights = computeBlendspaceWeights(currentSpeed);
 
-    if (activeStrideLength > 0 && currentSpeed > 0 && safeDelta > 0) {
-      const deltaDistance = currentSpeed * safeDelta;
-      stridePhase = (stridePhase + (deltaDistance / activeStrideLength) * Math.PI * 2) % (Math.PI * 2);
+      if (activeStrideLength > 0 && currentSpeed > 0 && safeDelta > 0) {
+        const deltaDistance = currentSpeed * safeDelta;
+        gaitPhase = (gaitPhase + deltaDistance / activeStrideLength) % 1;
+        stridePhase = gaitPhase * Math.PI * 2;
+      }
     }
 
     if (crossfade < 1) {
@@ -505,16 +627,50 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     }
     if (thinking || thinkingWeight > 0) thinkingTime += safeDelta;
 
-    const poseForState = (poseState: LocomotionState, time: number): Pose => {
+    const legacyPoseForState = (poseState: LocomotionState, time: number): Pose => {
       const procedural = basePose(poseState, clock, stridePhase, motionWeight);
       const clip = clips.get(poseState);
       if (!clip) return procedural;
       return { ...procedural, ...sampleRetargetedClip(clip, time, poseState !== "jump") };
     };
-    const target = poseForState(state, stateTime);
-    let pose = crossfade >= 1
-      ? target
-      : blendPose(poseForState(previousState, previousStateTime), target, crossfade);
+
+    let pose: Pose;
+    if (!useBlendspace) {
+      const target = legacyPoseForState(state, stateTime);
+      pose = crossfade >= 1
+        ? target
+        : blendPose(legacyPoseForState(previousState, previousStateTime), target, crossfade);
+    } else if (drivenByFixedStep && isGroundState(state)) {
+      const groundPose = evaluateGroundBlendspace(lastBlendWeights, clock);
+      if (crossfade < 1 && !isGroundState(previousState)) {
+        pose = blendPose(legacyPoseForState(previousState, previousStateTime), groundPose, crossfade);
+      } else {
+        pose = groundPose;
+      }
+    } else {
+      const phaseSyncedPose = (poseState: LocomotionState, time: number): Pose => {
+        if (poseState === "walk" || poseState === "run") {
+          const speedForState = LOCOMOTION_SPEED[poseState] * motionWeight;
+          const weights = computeBlendspaceWeights(speedForState);
+          if (poseState === "walk") {
+            const walkPose = sampleClipAtPhase("walk");
+            return weights.walkWeight >= 1
+              ? walkPose
+              : blendPose(sampleIdlePose(time), walkPose, weights.walkWeight);
+          }
+          return evaluateGroundBlendspace(weights, time);
+        }
+        if (poseState === "idle") {
+          return sampleIdlePose(time);
+        }
+        return legacyPoseForState(poseState, time);
+      };
+
+      const target = phaseSyncedPose(state, stateTime);
+      pose = crossfade >= 1
+        ? target
+        : blendPose(phaseSyncedPose(previousState, previousStateTime), target, crossfade);
+    }
 
     const thinkingClip = clips.get("thinking");
     if (thinkingClip && thinkingWeight > 0) {
@@ -563,7 +719,7 @@ export function useAvatarAnimation(): AvatarAnimationApi {
 
     // Procedural pelvis vertical bobbing (nhấp nhô trọng tâm 2x theo chu kỳ bước)
     const hipsNode = humanoid.getNormalizedBoneNode("hips");
-    if (hipsNode?.position && !clips.has(state)) {
+    if (hipsNode?.position && !hasActiveLocomotionClip()) {
       if (footPlantVrm !== vrm || !hipsRestPosition) {
         footPlantVrm = vrm;
         hipsRestPosition = [hipsNode.position.x, hipsNode.position.y, hipsNode.position.z];
@@ -586,10 +742,13 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     previousState = "idle";
     crossfade = 1;
     clock = 0;
+    gaitPhase = 0;
     stridePhase = 0;
     stateTime = 0;
     previousStateTime = 0;
     motionWeight = 1;
+    drivenByFixedStep = false;
+    lastBlendWeights = computeBlendspaceWeights(0);
     gesture = null;
     gestureTime = 0;
     inspecting = false;
@@ -605,8 +764,12 @@ export function useAvatarAnimation(): AvatarAnimationApi {
   return {
     setState,
     setMotionWeight,
+    updateLocomotionStep,
     getMotionWeight: () => motionWeight,
     getStridePhase: () => stridePhase,
+    getGaitPhase: () => gaitPhase,
+    getBlendspaceWeights: () => ({ ...lastBlendWeights }),
+    getClipPhaseOffset: (s) => (s === "walk" ? walkPhaseOffset : runPhaseOffset),
     getThinkingWeight: () => thinkingWeight,
     get motionWeight() {
       return motionWeight;
@@ -622,7 +785,7 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     setInspecting: (active) => { inspecting = active; },
     setThinking,
     update,
-    registerClip: (s, clip) => { clips.set(s, clip); },
+    registerClip,
     hasClip: (s) => clips.has(s),
     debugPose: () => lastApplied,
     reset,

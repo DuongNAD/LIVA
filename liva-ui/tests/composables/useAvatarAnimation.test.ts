@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from "vitest";
 import * as THREE from "three";
 import {
   useAvatarAnimation,
+  computeBlendspaceWeights,
+  measureClipPhaseOffset,
   type ControlledBone,
   WALK_SPEED,
   RUN_SPEED,
@@ -847,6 +849,119 @@ describe("useAvatarAnimation", () => {
       expect(leftUpperLeg).toBeLessThan(-0.2); // Đùi co về trước
       expect(leftLowerLeg).toBeGreaterThan(0.5); // Gối gập tự nhiên
       expect(leftLowerArm).toBeLessThan(-0.2); // Tay quắp trước ngực
+    });
+  });
+
+  describe("U33 — Blendspace 1D và đồng pha clip Mixamo walk/run", () => {
+    /** Tạo clip tuần hoàn sin cho đùi trái với độ dịch pha tuỳ ý `phaseShiftCycles ∈ [0, 1)`. */
+    function makePeriodicLegClip(name: string, duration: number, amplitude: number, phaseShiftCycles: number) {
+      const steps = 32;
+      const times: number[] = [];
+      const values: number[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        times.push(u * duration);
+        // Quy ước poseStride: leftUpperLeg.x = -sin(2π·(u - shift)) * amp -> cực tiểu tại u = (0.25 + shift) % 1
+        const angle = -Math.sin(Math.PI * 2 * (u - phaseShiftCycles)) * amplitude;
+        const half = angle / 2;
+        values.push(Math.sin(half), 0, 0, Math.cos(half));
+      }
+      return {
+        name,
+        duration,
+        tracks: {
+          leftUpperLeg: { times, values },
+        },
+      };
+    }
+
+    it("computeBlendspaceWeights trộn liên tục idle ↔ walk ↔ run theo vận tốc thực", () => {
+      const atZero = computeBlendspaceWeights(0);
+      expect(atZero.walkWeight).toBe(0);
+      expect(atZero.runWeight).toBe(0);
+
+      const atHalfWalk = computeBlendspaceWeights(WALK_SPEED * 0.5);
+      expect(atHalfWalk.walkWeight).toBeCloseTo(0.5, 4);
+      expect(atHalfWalk.runWeight).toBe(0);
+
+      const atWalk = computeBlendspaceWeights(WALK_SPEED);
+      expect(atWalk.walkWeight).toBe(1);
+      expect(atWalk.runWeight).toBe(0);
+      expect(atWalk.effectiveStride).toBeCloseTo(STRIDE_LENGTH.walk, 6);
+
+      const atMidRun = computeBlendspaceWeights((WALK_SPEED + RUN_SPEED) / 2);
+      expect(atMidRun.walkWeight).toBe(1);
+      expect(atMidRun.runWeight).toBeCloseTo(0.5, 4);
+      expect(atMidRun.effectiveStride).toBeCloseTo((STRIDE_LENGTH.walk + STRIDE_LENGTH.run) / 2, 6);
+
+      const atRun = computeBlendspaceWeights(RUN_SPEED);
+      expect(atRun.walkWeight).toBe(1);
+      expect(atRun.runWeight).toBe(1);
+      expect(atRun.effectiveStride).toBeCloseTo(STRIDE_LENGTH.run, 6);
+    });
+
+    it("measureClipPhaseOffset đo đúng độ lệch pha khi clip walk (1.03s) và run (0.70s) bắt đầu ở hai pha khác nhau", () => {
+      const walkClip = makePeriodicLegClip("walk", 1.03, 0.55, 0.0);
+      const runClip = makePeriodicLegClip("run", 0.7, 0.72, 0.4);
+
+      expect(measureClipPhaseOffset(walkClip)).toBeCloseTo(0, 1);
+      expect(measureClipPhaseOffset(runClip)).toBeCloseTo(0.4, 1);
+    });
+
+    it("chuyển walk → run trên clip Mixamo khác chu kỳ giữ nguyên gaitPhase và không làm chân cắt kéo (đối chứng với blendspace: false)", () => {
+      const walkClip = makePeriodicLegClip("walk", 1.03, 0.55, 0.0);
+      // Clip run lệch pha 0.5 chu kỳ (đối pha 180°) và khác chu kỳ 0.70s so với walk 1.03s
+      const runClip = makePeriodicLegClip("run", 0.7, 0.72, 0.5);
+
+      const measureTransition = (blendspace: boolean) => {
+        const anim = useAvatarAnimation({ blendspace });
+        const { vrm, nodes } = makeVRM();
+        anim.registerClip("walk", walkClip);
+        anim.registerClip("run", runClip);
+
+        const dt = 1 / 60;
+        // Bước tới đúng đỉnh vung chân trái ra trước (gaitPhase ≈ 0.25 -> leftUpperLeg.x âm mạnh)
+        for (let i = 0; i < 15; i++) {
+          anim.updateLocomotionStep?.(WALK_SPEED * dt, WALK_SPEED, false, dt);
+          anim.update(vrm, dt);
+        }
+        const angleBeforeSwitch = nodes.get("leftUpperLeg")!.rotation.x;
+        const phaseBeforeSwitch = anim.getGaitPhase?.() ?? 0;
+
+        // Tăng tốc sang RUN_SPEED: đo sai lệch pha so với sóng bước chuẩn `gaitPhase`
+        let maxPhaseAngleError = 0;
+        for (let i = 1; i <= 24; i++) {
+          const speed = WALK_SPEED + ((RUN_SPEED - WALK_SPEED) * i) / 24;
+          anim.updateLocomotionStep?.(speed * dt, speed, false, dt);
+          anim.update(vrm, dt);
+          const cur = nodes.get("leftUpperLeg")!.rotation.x;
+          const phase = anim.getGaitPhase?.() ?? 0;
+          const { runWeight } = computeBlendspaceWeights(speed);
+          const expectedAmp = 0.55 + (0.72 - 0.55) * runWeight;
+          const expectedAngle = -Math.sin(Math.PI * 2 * phase) * expectedAmp;
+          maxPhaseAngleError = Math.max(maxPhaseAngleError, Math.abs(cur - expectedAngle));
+        }
+        const phaseAfterSwitch = anim.getGaitPhase?.() ?? 0;
+        return {
+          angleBeforeSwitch,
+          maxPhaseAngleError,
+          phaseBeforeSwitch,
+          phaseAfterSwitch,
+        };
+      };
+
+      const u33 = measureTransition(true);
+      const legacy = measureTransition(false);
+
+      // U33: đồng pha trên gaitPhase dùng chung -> bám sát sóng bước suốt quá trình chuyển walk -> run
+      expect(u33.angleBeforeSwitch).toBeLessThan(-0.45);
+      expect(u33.phaseBeforeSwitch).toBeGreaterThan(0.2);
+      expect(u33.phaseAfterSwitch).not.toBe(0);
+      expect(u33.maxPhaseAngleError).toBeLessThan(0.08);
+
+      // Đối chứng âm: tắt blendspace khiến clip run (lệch pha 180° + reset stateTime về 0)
+      // lệch pha nghiêm trọng khỏi chu kỳ bước thực tế (chân cắt kéo, > 5× U33)
+      expect(legacy.maxPhaseAngleError).toBeGreaterThan(0.4);
     });
   });
 });

@@ -58,6 +58,7 @@ const mockAnimApi = {
   setState: vi.fn(),
   getState: vi.fn<() => string>(() => 'idle'),
   setMotionWeight: vi.fn(),
+  updateLocomotionStep: vi.fn(),
   getMotionWeight: vi.fn<() => number>(() => 0),
   getStridePhase: vi.fn<() => number>(() => 0.5),
   setThinking: vi.fn(),
@@ -1061,6 +1062,80 @@ describe('avatarWorker.ts', () => {
     mockAnimApi.getThinkingWeight.mockReturnValue(0);
     stepFrame(16);
     expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('U33: chạy locomotion bước cố định 120 Hz trong worker, tiết lưu SCREEN_POSITION khi di chuyển và 0 msg/s khi đứng yên', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 1920,
+      height: 1080,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockAnimApi.updateLocomotionStep.mockClear();
+
+    // Đặt vị trí ban đầu và ra lệnh đi tới x = 0.25 (mặc định wander = false)
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_TELEPORT', x: 0.1, y: 1.0 });
+    mockPostMessage.mockClear();
+
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_MOVE_TO', x: 0.25, y: 1.0, run: false });
+
+    const stepFrame = (dtSec: number, stepMs: number) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Chạy 60 khung @ 60 Hz (1 giây): worker phải gọi updateLocomotionStep đúng 120 lần (2 bước/khung)
+    // và không bị bóp 30fps khi đang đi dù mockAnimApi.getState trả 'idle'
+    const rendersStart = mockRendererRender.mock.calls.length;
+    for (let i = 0; i < 60; i++) {
+      stepFrame(1 / 60, 16);
+    }
+    expect(mockRendererRender.mock.calls.length).toBe(rendersStart + 60);
+    expect(mockAnimApi.updateLocomotionStep).toHaveBeenCalledTimes(120);
+
+    // SCREEN_POSITION được tiết lưu (<= 28 tin/giây ở 40 ms throttle, không phải 60 hay 180 tin/giây)
+    const movingPosMsgs = mockPostMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m) => m.type === 'SCREEN_POSITION');
+    expect(movingPosMsgs.length).toBeGreaterThan(5);
+    expect(movingPosMsgs.length).toBeLessThanOrEqual(30);
+    const lastMoving = movingPosMsgs.at(-1)!;
+    if (lastMoving.type === 'SCREEN_POSITION') {
+      expect(lastMoving.x).toBeGreaterThan(0.15);
+    }
+
+    // Dừng hẳn bằng LOCOMOTION_STOP, sau đó chạy thêm 30 khung -> phải phát 0 tin SCREEN_POSITION khi đứng yên
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_STOP' });
+    mockPostMessage.mockClear();
+    for (let i = 0; i < 30; i++) {
+      stepFrame(1 / 60, 40);
+    }
+    const idlePosMsgs = mockPostMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m) => m.type === 'SCREEN_POSITION');
+    expect(idlePosMsgs).toHaveLength(0);
+
+    // Kiểm tra LOCOMOTION_JUMP và LOCOMOTION_SET_WANDER xử lý sạch
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_JUMP' });
+    stepFrame(1 / 60, 16);
+    expect(mockAnimApi.updateLocomotionStep).toHaveBeenLastCalledWith(
+      expect.any(Number),
+      expect.any(Number),
+      true,
+      expect.closeTo(1 / 120, 6)
+    );
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_SET_WANDER', enabled: false });
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });

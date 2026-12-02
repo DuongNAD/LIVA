@@ -673,6 +673,7 @@ onActivated(() => {
     startRenderLoop();
     setVisibility(true);
     globalThis.addEventListener('resize', handleResize);
+    startMouseLookAt();
   } else {
     initEngine();
   }

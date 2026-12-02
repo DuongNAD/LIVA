@@ -11,6 +11,10 @@
  *   - Nút nói (bấm để nói, giữ >= 650 ms để tắt/mở mic) qua nút màn hình hoặc phím `Space`;
  *   - `PRESENCE` từ nhận diện mặt cục bộ (`useFaceTracking`) khử rung 500 ms có mặt / 15 000 ms vắng mặt,
  *     chỉ gửi sự kiện `presence` (`source: 'vision'`), không gửi hình ảnh.
+ * - Phần 3 (`D27`):
+ *   - Đèn báo "đang nghe" trên màn hình khi micro mở (`micMode === 'talking'`) hoặc nhận `STATE: listening`;
+ *   - Màn hình tối dần nhiều nấc khi vắng người lâu theo `PRESENCE` và sáng lại ngay khi có người/chạm;
+ *   - Trang thông tin nhỏ (IP, trạng thái ghép đôi, phiên bản) mở bằng cử chỉ vuốt/chạm 3 lần hoặc phím `I`/`F1`.
  */
 import { computed, onMounted, onUnmounted, ref, unref, watch } from 'vue';
 import VRMEngine from '../components/VRMEngine.vue';
@@ -27,7 +31,7 @@ import {
   setVisemeTimeline,
 } from '../utils/phonemeLipSync';
 import { logger } from '../utils/logger';
-import type { BodyLinkEnvelope, PresenceData, PresenceState } from './bodyLinkCodec';
+import type { BodyLinkEnvelope, BrainState, PresenceData, PresenceState } from './bodyLinkCodec';
 import {
   DEFAULT_CUP_BRIDGE_WS_URL,
   MockCupTransport,
@@ -46,7 +50,16 @@ import {
   mapBrainStateToRimState,
 } from './cupAudioBridge';
 import { deriveCupUiState } from './cupConnectionState';
+import CupInfoOverlay from './CupInfoOverlay.vue';
+import {
+  buildCupInfoSnapshot,
+  CUP_APP_VERSION,
+  CupInfoGestureDetector,
+  deriveCupListeningIndicator,
+  resolveInfoShortcutAction,
+} from './cupInfoPanel';
 import { CupPresenceTracker } from './cupPresence';
+import { CupScreenDimmerController, type CupScreenDimSnapshot } from './cupScreenDimmer';
 import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
 
 interface CupAvatarEngineApi {
@@ -71,10 +84,17 @@ const props = defineProps<{
   wsUrl?: string;
   /** Cho phép tiêm composable nhận diện mặt giả trong test (mặc định dùng `useFaceTracking`). */
   faceTracking?: UseFaceTrackingReturn;
+  /** Độ trễ trước khi màn hình tối nhẹ sau khi `PRESENCE` vắng mặt (ms, tuỳ chỉnh trong test). */
+  awayDimStartMs?: number;
+  /** Độ trễ trước khi màn hình tối sâu sau khi `PRESENCE` vắng mặt (ms, tuỳ chỉnh trong test). */
+  awayDeepDimMs?: number;
+  /** Phiên bản hiển thị trong trang thông tin nhỏ. */
+  appVersion?: string;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
+const frameRef = ref<HTMLElement | null>(null);
 const engineRef = ref<CupAvatarEngineApi | null>(null);
 const presenceVideoRef = ref<HTMLVideoElement | null>(null);
 const modelConfig = ref({
@@ -211,6 +231,7 @@ const micButtonHint = computed(() => {
 });
 
 function onTalkPressStart(): void {
+  screenDimmer.wakeByInteraction();
   isPressingTalk.value = true;
   talkController.pressStart();
 }
@@ -232,7 +253,19 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 function handleWindowKeyDown(event: KeyboardEvent): void {
-  if (event.code !== 'Space' || event.repeat || isEditableElement(event.target)) return;
+  if (isEditableElement(event.target)) return;
+  const infoAction = resolveInfoShortcutAction(event, isInfoOpen.value);
+  if (infoAction === 'toggle') {
+    event.preventDefault();
+    toggleInfoPanel();
+    return;
+  }
+  if (infoAction === 'close') {
+    event.preventDefault();
+    closeInfoPanel();
+    return;
+  }
+  if (event.code !== 'Space' || event.repeat) return;
   event.preventDefault();
   onTalkPressStart();
 }
@@ -316,9 +349,115 @@ watch(
 
 let hasQueuedAudio = false;
 
+// ── Phần 3 (D27): Đèn báo "đang nghe", tối màn theo PRESENCE & trang thông tin nhỏ ──
+const brainState = ref<BrainState | null>(null);
+const listeningIndicator = computed(() =>
+  deriveCupListeningIndicator({
+    micMode: micMode.value,
+    brainState: brainState.value,
+    isSleeping: isSleeping.value,
+    connectionState: uiState.value.connectionState,
+  }),
+);
+
+const screenDimmer = new CupScreenDimmerController({
+  dimStartDelayMs: props.awayDimStartMs,
+  deepDimDelayMs: props.awayDeepDimMs,
+  onChange: (next) => {
+    dimSnapshot.value = next;
+  },
+});
+const dimSnapshot = ref<CupScreenDimSnapshot>(screenDimmer.getSnapshot());
+const isPresenceDimmed = computed(() => dimSnapshot.value.isDimmed && !isSleeping.value);
+
+function wakeScreen(): void {
+  screenDimmer.wakeByInteraction();
+}
+
+watch(presenceState, (next) => {
+  screenDimmer.updatePresence(next);
+});
+
+watch(
+  () => listeningIndicator.value.active || brainState.value === 'speaking',
+  (active) => {
+    if (active) {
+      screenDimmer.wakeByInteraction();
+    }
+  },
+);
+
+const isInfoOpen = ref(false);
+const infoGesture = new CupInfoGestureDetector();
+const cupHostDisplay = computed(() => {
+  if (typeof window !== 'undefined' && window.location?.host) {
+    return window.location.host;
+  }
+  return '127.0.0.1:9444';
+});
+const infoSnapshot = computed(() =>
+  buildCupInfoSnapshot({
+    bridgeStatus: bridgeStatus.value,
+    uiState: uiState.value,
+    cupHost: cupHostDisplay.value,
+    appVersion: props.appVersion ?? CUP_APP_VERSION,
+  }),
+);
+
+function openInfoPanel(): void {
+  screenDimmer.wakeByInteraction();
+  isInfoOpen.value = true;
+}
+
+function closeInfoPanel(): void {
+  isInfoOpen.value = false;
+}
+
+function toggleInfoPanel(): void {
+  if (isInfoOpen.value) {
+    closeInfoPanel();
+  } else {
+    openInfoPanel();
+  }
+}
+
+function getFrameRelativePoint(event: PointerEvent): { x: number; y: number } {
+  const rect = frameRef.value?.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    return { x: event.clientX, y: event.clientY };
+  }
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function handleFramePointerDown(event: PointerEvent): void {
+  screenDimmer.wakeByInteraction();
+  infoGesture.beginSwipe(getFrameRelativePoint(event));
+}
+
+function handleFramePointerUp(event: PointerEvent): void {
+  const action = infoGesture.endSwipe(getFrameRelativePoint(event), isInfoOpen.value);
+  if (action === 'open') {
+    openInfoPanel();
+  } else if (action === 'close') {
+    closeInfoPanel();
+  }
+}
+
+function handleFramePointerCancel(): void {
+  infoGesture.cancelSwipe();
+}
+
+function handleStatusBarTap(): void {
+  screenDimmer.wakeByInteraction();
+  if (infoGesture.recordTopTap() === 'toggle') {
+    toggleInfoPanel();
+  }
+}
+
 // ── Ngủ / tự tỉnh khi mất hoặc phục hồi kết nối LIVA (GĐ5) ───────────────────
 watch(isSleeping, (sleeping, wasSleeping) => {
   if (sleeping) {
+    brainState.value = null;
     talkController.forceIdleIfTalking();
     if (hasQueuedAudio) {
       speaker.flush();
@@ -378,6 +517,7 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
     case 'state': {
       const { state } = message.data;
+      brainState.value = state;
       setAvatarRimState(mapBrainStateToRimState(state));
       engineRef.value?.setThinking?.(state === 'thinking');
       if (state === 'interrupted') {
@@ -469,6 +609,8 @@ onUnmounted(() => {
   }
   talkController.dispose();
   presenceTracker.dispose();
+  screenDimmer.dispose();
+  infoGesture.reset();
   if (unref(faceTracking.isTracking)) {
     faceTracking.stopTracking();
   }
@@ -490,16 +632,37 @@ defineExpose({
   isPresenceCameraOn,
   sendMicSamples,
   togglePresenceCamera,
+  brainState,
+  listeningIndicator,
+  dimSnapshot,
+  isPresenceDimmed,
+  isInfoOpen,
+  infoSnapshot,
+  openInfoPanel,
+  closeInfoPanel,
+  toggleInfoPanel,
+  wakeScreen,
 });
 </script>
 
 <template>
   <main class="cup-stage" data-testid="cup-stage">
     <div
+      ref="frameRef"
       class="cup-frame"
-      :class="{ 'cup-frame--sleeping': isSleeping }"
+      :class="{
+        'cup-frame--sleeping': isSleeping,
+        'cup-frame--listening': listeningIndicator.active,
+        'cup-frame--presence-dimming': !isSleeping && dimSnapshot.level === 'dimming',
+        'cup-frame--presence-dimmed': !isSleeping && dimSnapshot.level === 'dimmed',
+      }"
       data-testid="cup-frame"
       :data-sleeping="String(isSleeping)"
+      :data-listening="String(listeningIndicator.active)"
+      :data-dim-level="dimSnapshot.level"
+      @pointerdown="handleFramePointerDown"
+      @pointerup="handleFramePointerUp"
+      @pointercancel="handleFramePointerCancel"
     >
       <div class="cup-avatar-layer">
         <VRMEngine
@@ -511,13 +674,14 @@ defineExpose({
         />
       </div>
 
-      <!-- Thanh trạng thái nối & ghép đôi (D20) -->
+      <!-- Thanh trạng thái nối & ghép đôi (D20; chạm 3 lần để mở trang thông tin D27) -->
       <header
         class="cup-status-bar"
         data-testid="cup-status-bar"
         :data-ui-state="uiState.connectionState"
         :data-paired="String(uiState.paired)"
         :data-sleeping="String(isSleeping)"
+        @click="handleStatusBarTap"
       >
         <span class="cup-pill" :class="`cup-pill--${uiState.connectionState}`" data-testid="cup-connection-pill">
           <span class="cup-dot" />
@@ -529,11 +693,50 @@ defineExpose({
         </span>
       </header>
 
+      <!-- Đèn báo "đang nghe" trên màn hình khi mic mở hoặc LIVA đang lắng nghe (D27) -->
+      <div
+        v-if="listeningIndicator.active"
+        class="cup-listening-banner"
+        :class="{ 'cup-listening-banner--mic': listeningIndicator.micOpen }"
+        data-testid="cup-listening-indicator"
+        :data-listening="String(listeningIndicator.active)"
+        :data-mic-open="String(listeningIndicator.micOpen)"
+        :data-source="listeningIndicator.source"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="cup-listening-led" data-testid="cup-listening-led" aria-hidden="true" />
+        <span class="cup-listening-label">{{ listeningIndicator.label }}</span>
+        <span class="cup-listening-detail">{{ listeningIndicator.detail }}</span>
+      </div>
+
       <!-- Lớp phủ ngủ & màn tối dần khi mất kết nối LIVA (GĐ5) -->
       <div v-if="isSleeping" class="cup-sleep-overlay" data-testid="cup-sleep-overlay" role="status">
         <span class="cup-sleep-zzz" aria-hidden="true">Z z z</span>
         <span class="cup-sleep-text">Lyra đang nghỉ — chờ nối lại với LIVA</span>
       </div>
+
+      <!-- Lớp làm tối dần khi vắng người lâu theo PRESENCE (D27) -->
+      <div
+        v-if="isPresenceDimmed"
+        class="cup-presence-dim-overlay"
+        :class="`cup-presence-dim-overlay--${dimSnapshot.level}`"
+        data-testid="cup-presence-dim-overlay"
+        :data-dim-level="dimSnapshot.level"
+        :data-brightness="String(dimSnapshot.brightness)"
+        role="status"
+      >
+        <span v-if="dimSnapshot.level === 'dimmed'" class="cup-presence-dim-hint">
+          Vắng người · chạm màn hình hoặc tiến lại gần để sáng lại
+        </span>
+      </div>
+
+      <!-- Trang thông tin nhỏ: IP, ghép đôi, phiên bản (mở bằng cử chỉ hoặc phím I / F1, D27) -->
+      <CupInfoOverlay
+        v-if="isInfoOpen"
+        :info="infoSnapshot"
+        @close="closeInfoPanel"
+      />
 
       <!-- Cụm điều khiển đáy: nút nói / giữ tắt mic + nhận diện hiện diện cục bộ -->
       <footer class="cup-controls" data-testid="cup-controls">
@@ -624,6 +827,22 @@ defineExpose({
   filter: brightness(0.35) saturate(0.45);
 }
 
+.cup-frame--presence-dimming .cup-avatar-layer {
+  opacity: 0.56;
+  filter: brightness(0.55);
+  transition: opacity 2.2s ease, filter 2.2s ease;
+}
+
+.cup-frame--presence-dimmed .cup-avatar-layer {
+  opacity: 0.2;
+  filter: brightness(0.24) saturate(0.6);
+  transition: opacity 2.4s ease, filter 2.4s ease;
+}
+
+.cup-frame--listening {
+  box-shadow: inset 0 0 0 2px rgba(52, 211, 153, 0.72), inset 0 0 36px rgba(16, 185, 129, 0.28);
+}
+
 .cup-status-bar {
   position: absolute;
   top: 20px;
@@ -634,7 +853,91 @@ defineExpose({
   justify-content: space-between;
   gap: 8px;
   z-index: 10;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.cup-listening-banner {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(6, 78, 59, 0.84);
+  border: 1px solid rgba(52, 211, 153, 0.78);
+  box-shadow: 0 0 22px rgba(16, 185, 129, 0.45);
+  color: #ecfdf5;
+  z-index: 14;
   pointer-events: none;
+}
+
+.cup-listening-banner--mic {
+  background: rgba(4, 120, 87, 0.9);
+  border-color: rgba(110, 231, 183, 0.92);
+  box-shadow: 0 0 28px rgba(16, 185, 129, 0.65);
+}
+
+.cup-listening-led {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 10px #34d399, 0 0 20px rgba(52, 211, 153, 0.9);
+  animation: cup-led-pulse 1.2s ease-in-out infinite;
+}
+
+.cup-listening-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.cup-listening-detail {
+  font-size: 11px;
+  color: rgba(209, 250, 229, 0.9);
+}
+
+@keyframes cup-led-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+.cup-presence-dim-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 20px 158px;
+  pointer-events: none;
+  z-index: 7;
+  transition: background 2.2s ease;
+}
+
+.cup-presence-dim-overlay--dimming {
+  background: rgba(0, 0, 0, 0.36);
+}
+
+.cup-presence-dim-overlay--dimmed {
+  background: rgba(0, 0, 0, 0.74);
+}
+
+.cup-presence-dim-hint {
+  font-size: 11.5px;
+  color: rgba(203, 213, 225, 0.7);
+  text-align: center;
+  letter-spacing: 0.02em;
 }
 
 .cup-pill {

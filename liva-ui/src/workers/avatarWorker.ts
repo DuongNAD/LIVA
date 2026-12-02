@@ -65,6 +65,7 @@ export type AvatarWorkerInbound =
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_LOCOMOTION'; state: LocomotionState; motionWeight?: number }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
@@ -363,7 +364,6 @@ let isAudioActive = false;
 let bargeInTimer = 0;
 const BARGE_IN_DURATION_S = 0.35;
 const BAND_EXPRESSIONS: ReadonlyArray<string> = ['aa', 'oh', 'ee', 'ih', 'ou'];
-const BAND_SENSITIVITY: ReadonlyArray<number> = [1.2, 0.8, 0.6, 0.5, 0.4];
 const smoothedBandRMS = new Float32Array(5);
 let hasIncomingRms = false;
 let proceduralLipSyncActive = false;
@@ -577,7 +577,33 @@ function updateAudioLipSync(delta: number) {
   const currentAudioTime = epochNowSec + audioClockOffset;
   const phonemeViseme = timelineQueue.currentViseme(currentAudioTime);
 
-  if (phonemeViseme !== null) {
+  if (hasIncomingRms) {
+    isAudioActive = true;
+    const values: number[] = new Array(BAND_EXPRESSIONS.length);
+    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
+      // Bridge đã áp BAND_SENSITIVITY và bộ lọc attack/decay trước khi gửi AUDIO_RMS;
+      // không nhân BAND_SENSITIVITY lần thứ hai.
+      values[band] = Math.max(0, Math.min(smoothedBandRMS[band], 1.0));
+    }
+
+    if (phonemeViseme !== null) {
+      const matchedBand = BAND_EXPRESSIONS.indexOf(phonemeViseme);
+      for (let band = 0; band < values.length; band++) {
+        if (phonemeViseme === 'nil') {
+          // Âm môi/không phát — ép miệng gần khép bất kể năng lượng RMS (khớp use3DModel.ts).
+          values[band] *= 0.12;
+        } else if (band === matchedBand) {
+          values[band] = Math.min(values[band] * 1.35 + 0.25, 1.0);
+        } else {
+          values[band] *= 0.55;
+        }
+      }
+    }
+
+    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
+      em.setValue(BAND_EXPRESSIONS[band], values[band]);
+    }
+  } else if (phonemeViseme !== null) {
     isAudioActive = true;
     for (const expr of BAND_EXPRESSIONS) {
       if (phonemeViseme === 'nil') {
@@ -588,17 +614,21 @@ function updateAudioLipSync(delta: number) {
         em.setValue(expr, 0);
       }
     }
-  } else if (hasIncomingRms) {
-    isAudioActive = true;
-    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
-      const val = Math.min(smoothedBandRMS[band] * BAND_SENSITIVITY[band], 1.0);
-      em.setValue(BAND_EXPRESSIONS[band], val);
-    }
   } else if (proceduralLipSyncActive) {
     isAudioActive = true;
     proceduralLipTime += delta;
-    const mouthOpen = (Math.sin(proceduralLipTime * 12) * 0.5 + 0.5) * 0.6;
-    em.setValue('aa', mouthOpen);
+    const speed = 8;
+    const jaw = Math.max(
+      0,
+      Math.sin(proceduralLipTime * speed) * 0.5 +
+        Math.sin(proceduralLipTime * speed * 1.7 + 0.5) * 0.25 +
+        Math.sin(proceduralLipTime * speed * 0.6 + 1.2) * 0.15
+    );
+    const vowelPhase = (proceduralLipTime * speed * 0.5) % 4;
+    em.setValue('aa', jaw * 0.8);
+    em.setValue('ih', vowelPhase > 1 && vowelPhase < 2 ? jaw * 0.3 : 0);
+    em.setValue('ou', vowelPhase > 2 && vowelPhase < 3 ? jaw * 0.4 : 0);
+    em.setValue('ee', vowelPhase > 3 ? jaw * 0.3 : 0);
   } else if (isAudioActive) {
     isAudioActive = false;
     for (const expr of BAND_EXPRESSIONS) {
@@ -745,6 +775,8 @@ function renderLoop(now: number) {
     !dangleActive &&
     !isAudioActive &&
     !rimState.isTransitioning() &&
+    !hasIncomingRms &&
+    !proceduralLipSyncActive &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
     facingCurrent === facingTarget;
@@ -1344,6 +1376,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'START_LIP_SYNC': {
+      if (proceduralLipSyncActive) break;
       proceduralLipSyncActive = true;
       proceduralLipTime = 0;
       break;
@@ -1351,8 +1384,16 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
 
     case 'STOP_LIP_SYNC': {
       proceduralLipSyncActive = false;
+      proceduralLipTime = 0;
+      if (!hasIncomingRms) {
+        isAudioActive = false;
+      }
       if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue('aa', 0);
+        const em = vrm.expressionManager;
+        em.setValue('aa', 0);
+        em.setValue('ih', 0);
+        em.setValue('ou', 0);
+        em.setValue('ee', 0);
       }
       break;
     }
@@ -1361,6 +1402,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       proceduralLipSyncActive = false;
       timelineQueue.reset();
       hasIncomingRms = false;
+      isAudioActive = false;
       smoothedBandRMS.fill(0);
       bargeInTimer = BARGE_IN_DURATION_S;
       targetYaw = 0;
@@ -1417,22 +1459,35 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     case 'AUDIO_RMS': {
       hasIncomingRms = true;
       for (let i = 0; i < 5 && i < msg.bands.length; i++) {
-        const rms = msg.bands[i];
-        const smooth = rms > smoothedBandRMS[i] ? 0.8 : 0.25;
-        smoothedBandRMS[i] = lerp(smoothedBandRMS[i], rms, smooth);
+        const raw = msg.bands[i];
+        smoothedBandRMS[i] = Number.isFinite(raw) ? Math.max(0, Math.min(raw, 1.0)) : 0;
+      }
+      break;
+    }
+
+    case 'STOP_AUDIO_LIP_SYNC': {
+      hasIncomingRms = false;
+      smoothedBandRMS.fill(0);
+      if (!proceduralLipSyncActive) {
+        isAudioActive = false;
+      }
+      if (vrm?.expressionManager) {
+        for (const expr of BAND_EXPRESSIONS) {
+          vrm.expressionManager.setValue(expr, 0);
+        }
       }
       break;
     }
 
     case 'FLUSH': {
+      // FLUSH chỉ xoá hàng đợi viseme và đưa 5 band khẩu hình về 0 — KHÔNG kích giật mình barge-in.
       timelineQueue.reset();
       hasIncomingRms = false;
       smoothedBandRMS.fill(0);
-      bargeInTimer = BARGE_IN_DURATION_S;
-      targetYaw = 0;
-      targetPitch = 0;
+      if (!proceduralLipSyncActive) {
+        isAudioActive = false;
+      }
       if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue('surprised', 0.45);
         for (const expr of BAND_EXPRESSIONS) {
           vrm.expressionManager.setValue(expr, 0);
         }

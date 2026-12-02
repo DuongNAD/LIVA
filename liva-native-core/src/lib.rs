@@ -7,6 +7,7 @@ pub mod cognitive;
 pub mod commands;
 pub mod consent;
 pub mod crypto;
+pub mod cup;
 pub mod db;
 pub mod db_actor;
 pub mod eval;
@@ -998,6 +999,10 @@ pub async fn handle_command(
     // CUA desktop automation monitoring and control
     if let Some(verb) = command.strip_prefix("cua:") {
         return commands::cua::handle(state, verb, payload).await;
+    }
+    // Body Link v1 ("Lyra trong cốc") — vòng đời, ghép đôi & trạng thái
+    if let Some(verb) = command.strip_prefix("cup:") {
+        return commands::cup::handle(state, verb, payload).await;
     }
     if command == "audio_play_started" || command == "audio_play_finished" {
         return Ok(serde_json::json!({ "status": "ok" }));

@@ -1,8 +1,8 @@
 ---
 title: "Thành phần liva-ui: giao diện Vue 3"
-updated: 2026-12-03
-commit: 82db7cab
-stale-ok: 17a17c90
+updated: 2026-12-02
+commit: e7f76510
+stale-ok: 94d1fc7
 status: living
 covers:
   - liva-ui/package.json

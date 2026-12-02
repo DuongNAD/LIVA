@@ -440,18 +440,25 @@ function updateIdle(delta: number) {
     spine.rotation.x += breathCycle;
   }
 
-  const head = vrm.humanoid?.getNormalizedBoneNode('head');
-  if (head) {
-    const swayX = simplex2D(idleTime * 0.15, 0) * 0.005 + simplex2D(idleTime * 0.4, 1.7) * 0.002;
-    const swayY = simplex2D(0, idleTime * 0.12) * 0.004 + simplex2D(2.3, idleTime * 0.35) * 0.002;
-    head.rotation.x += swayX;
-    head.rotation.y += swayY;
+  if (!faceTrackingActive) {
+    const head = vrm.humanoid?.getNormalizedBoneNode('head');
+    if (head) {
+      const swayX = simplex2D(idleTime * 0.15, 0) * 0.005 + simplex2D(idleTime * 0.4, 1.7) * 0.002;
+      const swayY = simplex2D(0, idleTime * 0.12) * 0.004 + simplex2D(2.3, idleTime * 0.35) * 0.002;
+      head.rotation.x += swayX;
+      head.rotation.y += swayY;
 
-    const thinkingWeight = animation.getThinkingWeight ? animation.getThinkingWeight() : 0;
-    if (thinkingWeight > 0) {
-      head.rotation.z += 0.1 * thinkingWeight;
-      head.rotation.x += 0.04 * thinkingWeight;
-      head.rotation.y += -0.03 * thinkingWeight;
+      const rawThinkingWeight =
+        typeof animation.getThinkingWeight === 'function' ? animation.getThinkingWeight() : 0;
+      const thinkingWeight =
+        Number.isFinite(rawThinkingWeight) && rawThinkingWeight > 0
+          ? Math.min(1, rawThinkingWeight)
+          : 0;
+      if (thinkingWeight > 0) {
+        head.rotation.z += 0.1 * thinkingWeight;
+        head.rotation.x += 0.04 * thinkingWeight;
+        head.rotation.y += -0.03 * thinkingWeight;
+      }
     }
   }
 }
@@ -738,8 +745,10 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
+    !faceTrackingActive &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
+    (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
     facingCurrent === facingTarget;
 
   const throttleInterval = isEcoMode

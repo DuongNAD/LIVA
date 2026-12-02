@@ -204,6 +204,8 @@ describe('use3DModel', () => {
     model.startAudioDrivenLipSync(makeAnalyser() as any);
     model.stopAudioDrivenLipSync();
     model.triggerMotion('wave');
+    model.setExpression('sad');
+    model.setExpression('neutral');
   });
 
   // ── U24: engine ĐỌC analyser, không được sờ vào đồ thị âm thanh ───────────

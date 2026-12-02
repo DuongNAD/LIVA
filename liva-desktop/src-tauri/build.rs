@@ -44,23 +44,31 @@ fn main() {
         }
     }
 
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
-        tauri_build::AppManifest::new().commands(&[
-            "toggle_ghost_mode",
-            "set_eco_mode",
-            "update_interactive_zones",
-            "open_dashboard",
-            "open_setup",
-            "vault_secret_present",
-            "store_vault_secret",
-            "delete_vault_secret",
-            "voice_subscribe",
-            "voice_mic_chunk",
-            "voice_wake_probe",
-            "voice_interrupt",
-            "native_ipc_call",
-            "native_ipc_call_stream",
-        ]),
-    ))
+    // Tắt liên kết tĩnh VC++ runtime theo QD-VCRT (phương án A: đóng kèm 4 DLL động)
+    // và QD-VCRT-STATIC. Từ `tauri-build` 2.7.6 / `tauri-utils` 2.10.4 mặc định
+    // `staticVCRuntime` đổi sang `true`, gây split CRT với các crate C++ (`/MD`) và
+    // sập `0xc0000005` trên bản debug MSVC. Không đặt trong `tauri.conf.json` vì
+    // `@tauri-apps/cli` 2.11.2 trong `package-lock.json` chưa nhận khoá `build.windows`
+    // (`Additional properties are not allowed ('windows' was unexpected)`).
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .windows_attributes(tauri_build::WindowsAttributes::new().static_vc_runtime(false))
+            .app_manifest(tauri_build::AppManifest::new().commands(&[
+                "toggle_ghost_mode",
+                "set_eco_mode",
+                "update_interactive_zones",
+                "open_dashboard",
+                "open_setup",
+                "vault_secret_present",
+                "store_vault_secret",
+                "delete_vault_secret",
+                "voice_subscribe",
+                "voice_mic_chunk",
+                "voice_wake_probe",
+                "voice_interrupt",
+                "native_ipc_call",
+                "native_ipc_call_stream",
+            ])),
+    )
     .expect("failed to build Tauri application manifest")
 }

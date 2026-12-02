@@ -21,6 +21,7 @@ export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>>
 };
 
 const toTuple = (value: THREE.Quaternion): QuaternionTuple => [value.x, value.y, value.z, value.w];
+const NORMALIZED_REST: QuaternionTuple = [0, 0, 0, 1];
 
 export function retargetMixamoClip(
   sourceRoot: THREE.Object3D,
@@ -28,7 +29,6 @@ export function retargetMixamoClip(
   targetVrm: VRM,
 ): RetargetedClip {
   sourceRoot.updateMatrixWorld(true);
-  targetVrm.scene.updateMatrixWorld(true);
 
   const sourceNodes = new Map<ControlledBone, THREE.Object3D>();
   sourceRoot.traverse((node) => {
@@ -36,18 +36,22 @@ export function retargetMixamoClip(
     if (bone && !sourceNodes.has(bone)) sourceNodes.set(bone, node);
   });
 
+  // Target rest = identity. A normalized humanoid bone (three-vrm) has an identity rest rotation, relative
+  // to the VRM root, by definition. Reading the live nodes instead took whatever pose they held when the
+  // clips loaded: the avatar worker is already playing the procedural idle by then, so the clip's arm-down
+  // was added on top of an arm that was already down (upper arm at 141 deg instead of 75), and a turned
+  // `avatarRoot` leaked in as well. Arms went through the torso and the sleeves smeared into flat slabs, on
+  // every model.
   const bindings: RetargetBinding[] = [];
   for (const [bone, sourceNode] of sourceNodes) {
-    const targetNode = targetVrm.humanoid.getNormalizedBoneNode(bone);
-    if (!targetNode) continue;
+    if (!targetVrm.humanoid.getNormalizedBoneNode(bone)) continue;
     const sourceWorld = sourceNode.getWorldQuaternion(new THREE.Quaternion());
-    const targetWorld = targetNode.getWorldQuaternion(new THREE.Quaternion());
     bindings.push({
       bone,
       sourceRestLocal: toTuple(sourceNode.quaternion),
       sourceRestWorld: toTuple(sourceWorld),
-      targetRestLocal: toTuple(targetNode.quaternion),
-      targetRestWorld: toTuple(targetWorld),
+      targetRestLocal: NORMALIZED_REST,
+      targetRestWorld: NORMALIZED_REST,
     });
   }
 

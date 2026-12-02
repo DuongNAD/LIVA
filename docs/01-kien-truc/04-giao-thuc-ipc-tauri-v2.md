@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
 updated: 2026-12-01
-commit: b1c1e707
-stale-ok: 80890e54
+commit: 9ba6679e
+stale-ok: c57b485f
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -112,7 +112,7 @@ Từ N23b (`4b3a10ed`) lõi có điểm vào cho khung xác nhận đã phát t�
 
 ## 6. Ngoài Tauri: stdin/stdout và HTTP
 
-**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi thẳng `handle_command`, không qua `authorize_command`, nên tiến trình nào điều khiển được stdin có toàn quyền. Ví dụ:
+**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`, giới hạn tối đa `16 MiB` một dòng trong `liva-native-core/src/main.rs#run_stdin_loop`, tối đa `32` lệnh xử lý đồng thời); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON hoặc vượt trần độ dài nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi qua `liva-native-core/src/lib.rs#handle_command_as` với `CommandPrincipal::LocalCli` (`LocalCli` hiện có toàn quyền cho tiến trình cha tin cậy). Ví dụ:
 
 ```text
 {"id":"1","command":"ping","payload":{}}
@@ -132,7 +132,7 @@ Từ N23b (`4b3a10ed`) lõi có điểm vào cho khung xác nhận đã phát t�
 - **`voice_interrupt` bỏ qua `epoch_id`.** UI gửi `{ epoch_id }` nhưng hàm Rust không có tham số nào; mọi lời gọi ngắt lượt hiện tại bất kể epoch.
 - **Lệnh `vault_*` không kiểm nhãn cửa sổ trong code Rust.** Lớp chặn duy nhất là capability `dashboard.json`; sửa nhầm file capability là mở kho bí mật cho cửa sổ khác. Các lệnh `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_*` cũng chỉ dựa vào capability.
 - **Widget được phép chạy CUA.** `cua:execute_action` và `cua:set_mode` nằm trong danh sách của widget, nên giao diện nổi có thể đổi chế độ quyền CUA.
-- Binary độc lập không kiểm quyền (mục 6); API HTTP không xác thực.
+- Binary độc lập đi qua `handle_command_as(CommandPrincipal::LocalCli)` (mục 6, `LocalCli` vẫn toàn quyền cho tiến trình cha tin cậy); API HTTP không xác thực.
 
 ## Liên quan
 

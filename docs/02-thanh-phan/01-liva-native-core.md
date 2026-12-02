@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-01
-commit: 84dac6a0
-stale-ok: 1b983dbc
+commit: 9ba6679e
+stale-ok: 33393e35
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -25,7 +25,7 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 
 | Lối vào | Cách gọi lệnh | Kiểm quyền |
 |---|---|---|
-| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`) | Gọi thẳng `handle_command` (`liva-native-core/src/main.rs:210`), không qua `authorize_command` |
+| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`, trần 16 MiB/dòng và 32 lệnh đồng thời ở `liva-native-core/src/main.rs#run_stdin_loop`) | Gọi `liva-native-core/src/lib.rs#handle_command_as` với `CommandPrincipal::LocalCli` (toàn quyền cho tiến trình cha tin cậy) |
 | Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 
@@ -98,7 +98,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 | Khử vọng | `SelfEchoCanceller` (crate `sonora`, AEC3) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
 | Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED`; thiếu file model thì thành phần là `None` | **[OK]** |
 | Cổng từ đánh thức | `WakeGate` (`liva-native-core/src/wake.rs#WakeGate::from_env`) | `LIVA_WAKE_MODE` (mặc định `off`), cụm mặc định `DEFAULT_WAKE_PHRASES` (nhóm `hey lyra`/`lyra` + biến thể C12 + `lyra oi`/`chao lyra`/`hey liva`, so khớp theo ranh giới từ), cửa sổ `LIVA_WAKE_WINDOW_SECS` mặc định 45 s; chế độ dùng model cần file classifier | **[MỘT PHẦN]** |
-| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
+| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms) ghép 64 mẫu ngữ cảnh trượt ở 16 kHz (`[1, 576]`, 32 mẫu ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
 | Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`); thiếu file model thì lượt thoại chỉ dùng VAD. Mô hình chỉ rút ngắn lượt (`p > 0.92`); từ R5-3 (`cf9c5299`) có thêm cờ `LIVA_TURN_EXTEND_ENABLED` (tắt mặc định, chưa đo trên giọng thật) cho `TurnAudioBuffer` giữ lượt tối đa 3000 ms khi lần hỏi gần nhất trả `p < 0.50` (`liva-native-core/src/webrtc/turn_taking.rs#TURN_EXTEND_MAX_MS`). `ActiveTurnGate` đã bị gỡ ở R55 (`11da2489`) | **[OK]** |
 | Prefill từ bản STT tạm (N25) | `liva-native-core/src/webrtc/prefill_ahead.rs` (quyết định thuần, bộ lập lịch huỷ) và `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill` | `LIVA_SPECULATIVE_PREFILL` (tắt mặc định); bản tạm lấy từ mốc `LIVA_VAD_SPECULATIVE_FRAMES`. Chưa đo trên máy thật; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4 | **[MỘT PHẦN]** |
 | Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH`. Từ R31 (`e1aac80a`) khúc mic trực tiếp không còn chạy suy luận Parakeet và bản tạm/bản cuối xoá bộ đệm trước khi nạp cả câu (`liva-native-core/src/stt/mod.rs#SttManager::feed_live_chunk`, `#SttManager::feed_full_utterance`; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4); chưa đo CPU tiết kiệm | **[OK]** |

@@ -72,6 +72,7 @@ const {
   stopAudioDrivenLipSync,
   onBargeIn,
   triggerMotion,
+  setExpression: showExpression,
   updateLookAt,
   updateExpressions,
   setFaceTrackingActive,
@@ -81,7 +82,12 @@ const {
   flush,
   resetVisemes,
   dispose: disposeVRM,
-} = useAvatarWorkerBridge();
+} = useAvatarWorkerBridge({
+  onError: (err: Error) => {
+    logger.error('[VRMEngine]', 'Avatar worker error:', err.message, err);
+    loadError.value = `Avatar worker error: ${err.message}`;
+  },
+});
 
 const { faceData, isTracking, startTracking, stopTracking, captureFrame } = useFaceTracking();
 
@@ -162,35 +168,14 @@ function stopMouseLookAt() {
 //  LLM Emotion Tag → VRM Expression
 //  Backend sends [happy], [sad], etc. in AI stream
 // ═══════════════════════════════════════════════════════
-let currentEmotion: string | null = null;
-let emotionDecayTimer: ReturnType<typeof setTimeout> | null = null;
-
 /**
- * Set avatar expression from LLM emotion tag.
- * Auto-decays back to neutral after 4 seconds.
+ * Set avatar expression from an LLM emotion tag (`happy`, `sad`, `angry`,
+ * `surprised`, `relaxed`; `neutral` fades the current one out). The renderer
+ * ramps it in, holds it ~4 s, then fades it out on its own (EmotionLayer).
+ * Unknown names are ignored.
  */
 function setExpression(emotion: string) {
-  // Clear previous emotion
-  if (currentEmotion) {
-    triggerMotion(); // Use smooth triggerMotion for crossfade
-  }
-
-  const validEmotions = ['happy', 'sad', 'angry', 'surprised', 'neutral', 'relaxed'];
-  if (!validEmotions.includes(emotion)) return;
-
-  currentEmotion = emotion;
-
-  // Neutral = reset all
-  if (emotion === 'neutral') return;
-
-  // Trigger the emotion (triggerMotion handles smooth ramp)
-  triggerMotion();
-
-  // Auto-decay after 4s
-  if (emotionDecayTimer) clearTimeout(emotionDecayTimer);
-  emotionDecayTimer = setTimeout(() => {
-    currentEmotion = null;
-  }, 4000);
+  showExpression(emotion);
 }
 
 // ═══════════════════════════════════════════════════════
@@ -640,11 +625,6 @@ const cleanupEngine = () => {
     trackingRAF = null;
   }
 
-  if (emotionDecayTimer) {
-    clearTimeout(emotionDecayTimer);
-    emotionDecayTimer = null;
-  }
-
   // Deep Dispose: giải phóng VRAM hoàn toàn (Bao gồm renderer.forceContextLoss)
   disposeVRM();
 };
@@ -659,6 +639,7 @@ onActivated(() => {
     startRenderLoop();
     setVisibility(true);
     globalThis.addEventListener('resize', handleResize);
+    startMouseLookAt();
   } else {
     initEngine();
   }

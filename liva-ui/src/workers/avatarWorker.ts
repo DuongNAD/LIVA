@@ -32,6 +32,7 @@ import {
 } from '../utils/avatarMath';
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
+import { EmotionLayer } from '../utils/avatarEmotionLayer';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -59,6 +60,7 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted' }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
@@ -80,7 +82,7 @@ export type AvatarWorkerInbound =
   | { type: 'SET_THINKING'; active: boolean }
   | { type: 'PLAY_GESTURE'; name: 'wave' | 'nod' | 'shake' }
   | { type: 'SET_INSPECTING'; active: boolean }
-  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number }
+  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -346,6 +348,9 @@ let nextMicroExprAt = 5 + Math.random() * 8;
 let activeMicroExpr: string | null = null;
 let microExprIntensity = 0;
 let microExprFading = false;
+// Cảm xúc do LLM (SET_EXPRESSION) hoặc phản ứng ngắn (TRIGGER_MOTION): lên, giữ, tự tắt.
+const emotionLayer = new EmotionLayer();
+const TRIGGER_MOTION_HOLD_S = 0.6;
 
 // Audio & Lip-sync
 let audioClockOffset = 0;
@@ -436,18 +441,25 @@ function updateIdle(delta: number) {
     spine.rotation.x += breathCycle;
   }
 
-  const head = vrm.humanoid?.getNormalizedBoneNode('head');
-  if (head) {
-    const swayX = simplex2D(idleTime * 0.15, 0) * 0.005 + simplex2D(idleTime * 0.4, 1.7) * 0.002;
-    const swayY = simplex2D(0, idleTime * 0.12) * 0.004 + simplex2D(2.3, idleTime * 0.35) * 0.002;
-    head.rotation.x += swayX;
-    head.rotation.y += swayY;
+  if (!faceTrackingActive) {
+    const head = vrm.humanoid?.getNormalizedBoneNode('head');
+    if (head) {
+      const swayX = simplex2D(idleTime * 0.15, 0) * 0.005 + simplex2D(idleTime * 0.4, 1.7) * 0.002;
+      const swayY = simplex2D(0, idleTime * 0.12) * 0.004 + simplex2D(2.3, idleTime * 0.35) * 0.002;
+      head.rotation.x += swayX;
+      head.rotation.y += swayY;
 
-    const thinkingWeight = animation.getThinkingWeight ? animation.getThinkingWeight() : 0;
-    if (thinkingWeight > 0) {
-      head.rotation.z += 0.1 * thinkingWeight;
-      head.rotation.x += 0.04 * thinkingWeight;
-      head.rotation.y += -0.03 * thinkingWeight;
+      const rawThinkingWeight =
+        typeof animation.getThinkingWeight === 'function' ? animation.getThinkingWeight() : 0;
+      const thinkingWeight =
+        Number.isFinite(rawThinkingWeight) && rawThinkingWeight > 0
+          ? Math.min(1, rawThinkingWeight)
+          : 0;
+      if (thinkingWeight > 0) {
+        head.rotation.z += 0.1 * thinkingWeight;
+        head.rotation.x += 0.04 * thinkingWeight;
+        head.rotation.y += -0.03 * thinkingWeight;
+      }
     }
   }
 }
@@ -602,6 +614,15 @@ function updateMicroExpressions(delta: number) {
     return;
   }
   const em = vrm.expressionManager;
+  if (emotionLayer.isActive()) {
+    // Cảm xúc thật đang hiện: bỏ vi biểu cảm đang dở (nếu không nó kẹt ở giá trị cuối).
+    if (activeMicroExpr) {
+      em.setValue(activeMicroExpr, 0);
+      activeMicroExpr = null;
+      microExprTimer = 0;
+    }
+    return;
+  }
   microExprTimer += delta;
 
   if (!activeMicroExpr) {
@@ -637,6 +658,13 @@ function updateMicroExpressions(delta: number) {
       }
     }
   }
+}
+
+function updateEmotions(delta: number) {
+  emotionLayer.update(delta, vrm?.expressionManager ?? null, {
+    paused: faceTrackingActive,
+    speaking: isAudioActive || proceduralLipSyncActive,
+  });
 }
 
 function updateBargeIn(delta: number) {
@@ -718,8 +746,10 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
+    !faceTrackingActive &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
+    (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
     facingCurrent === facingTarget;
 
   const throttleInterval = isEcoMode
@@ -778,6 +808,7 @@ function renderLoop(now: number) {
     updateEyeSaccades(delta);
     updateSpringLookAt(delta);
     updateMicroExpressions(delta);
+    updateEmotions(delta);
     updateBargeIn(delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
@@ -870,6 +901,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
           avatarRoot.remove(vrm.scene);
           vrm = null;
         }
+        emotionLayer.reset();
 
         VRMUtils.removeUnnecessaryVertices(gltf.scene);
         VRMUtils.combineSkeletons(gltf.scene);
@@ -948,6 +980,7 @@ function disposeAll() {
     avatarRoot.remove(vrm.scene);
     vrm = null;
   }
+  emotionLayer.reset();
   if (contactShadowMesh) {
     avatarRoot.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
@@ -1105,6 +1138,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       break;
     }
 
+    case 'SET_FOOT_PLANT': {
+      (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = msg.enabled;
+      break;
+    }
+
     case 'SET_LOCOMOTION': {
       animation.setState(msg.state);
       if (typeof msg.motionWeight === 'number') {
@@ -1197,9 +1235,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'SET_EXPRESSION': {
-      if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue(msg.emotion, msg.intensity ?? 0.5);
-      }
+      emotionLayer.set(
+        msg.emotion,
+        msg.intensity,
+        msg.holdMs === undefined ? undefined : msg.holdMs / 1000
+      );
       break;
     }
 
@@ -1301,13 +1341,9 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'TRIGGER_MOTION': {
-      if (!vrm?.expressionManager) break;
-      const em = vrm.expressionManager;
-      const options = ['happy', 'surprised', 'relaxed'];
-      const weights = [0.45, 0.3, 0.25];
-      const expr = weightedRandom(options, weights);
-      const peakIntensity = 0.4 + Math.random() * 0.4;
-      em.setValue(expr, peakIntensity);
+      // Phản ứng ngắn rồi tự tắt; không đè lên cảm xúc SET_EXPRESSION còn đang giữ.
+      const expr = weightedRandom(['happy', 'surprised', 'relaxed'], [0.45, 0.3, 0.25]);
+      emotionLayer.pulse(expr, 0.4 + Math.random() * 0.4, TRIGGER_MOTION_HOLD_S);
       break;
     }
 

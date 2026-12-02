@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-01
-commit: 60c2fbcb
+updated: 2026-12-03
+commit: 352edfa6
 status: living
 covers:
   - .github/workflows/test.yml
@@ -14,6 +14,8 @@ covers:
   - crates/liva-cua/Cargo.toml
   - package.json
   - scripts/e2e-gateway-ci.mjs
+  - scripts/e2e-live-models.mjs
+  - scripts/e2e-live-models.test.mjs
   - scripts/llm-turn-bench.mjs
 ---
 
@@ -29,13 +31,25 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:143-145`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:146-148`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
 Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
+
+**Kiểm thử nội dung TTS và vision với model thật (G3.7 đuôi — `scripts/e2e-live-models.mjs`, PR `#66` / `5efddc62`)** — script anh em chạy tay (không có trong `test.yml` hay `release.yml`, chưa có job theo lịch vì GitHub-hosted runner không có model weights và GPU):
+- **Phạm vi kiểm:** khởi động binary `liva-native-core` với `LIVA_DB_IN_MEMORY=1`, `LIVA_SERVER_HOST=127.0.0.1`, cổng loopback rảnh (`LIVA_OPENAI_PORT`) và token ngẫu nhiên 64 ký tự hex (`LIVA_OPENAI_TOKEN`, không in log) (`scripts/e2e-live-models.mjs#main`).
+  - *TTS:* đợi `GET /v1/models` sẵn sàng rồi gửi `POST /v1/audio/speech` với câu tiếng Việt một mệnh đề (`scripts/e2e-live-models.mjs#DEFAULT_TTS_TEXT`, định dạng `wav`); phân tích và kiểm WAV bằng `scripts/e2e-live-models.mjs#parseWav` và `scripts/e2e-live-models.mjs#validateTtsWav` (HTTP 200 `audio/wav`, cấu trúc RIFF/WAVE 16-bit mono PCM, `sampleRate` nằm trong `[16000, 22050, 24000, 48000]` ở `scripts/e2e-live-models.mjs#ALLOWED_TTS_SAMPLE_RATES` và khớp backend đang nạp, độ dài `[0,4 s; 20,0 s]`, không im lặng với `rms >= 0,005`, `peak >= 0,05`, `nonZeroRatio >= 15%`).
+  - *Vision:* kiểm sẵn sàng bằng `scripts/e2e-live-models.mjs#detectVisionAvailability` (`llm:health_check` có `model_loaded === true` và `get_preflight_status` có mục `mmproj` với `available === true`); sinh ảnh PNG 256×256 RGB cố định bằng pure Node (nửa trái đỏ `#E01818`, nửa phải vàng `#F5D014`, `scripts/e2e-live-models.mjs#buildRedYellowTestPng`), gọi `vision:ask` qua IPC stdin (`temperature: 0.0`, `top_p: 0.9`, `scripts/e2e-live-models.mjs#DEFAULT_VISION_PROMPT`), rồi thẩm định nội dung trả lời bằng `scripts/e2e-live-models.mjs#evaluateVisionAnswer` (loại câu trả lời giả lập/từ chối và yêu cầu khớp đủ cả hai nhóm màu đỏ/vàng tiếng Anh hoặc tiếng Việt tại `scripts/e2e-live-models.mjs#DEFAULT_VISION_KEYWORDS`).
+  - *Không panic & bỏ qua sạch:* lột mã ANSI bằng `scripts/e2e-live-models.mjs#stripAnsi` và kiểm `stderr` không có `panicked at` hay `Cannot block the current thread`. Thiếu model phần nào thì bỏ qua phần đó và ghi rõ lý do (`skipped`) thay vì báo xanh giả hay làm đỏ máy không có model; thoát `1` nếu có phép kiểm đã chạy bị trượt (hoặc thiếu binary lõi), thoát `0` khi mọi phép đã chạy đều đạt.
+- **Model cần có và vị trí:**
+  - *TTS* (`scripts/e2e-live-models.mjs#detectTtsBackendFromLogs`, dò theo thứ tự ưu tiên runtime): `VieNeu` (48 000 Hz, nhận qua log stderr `VieNeu-TTS premium tier enabled`), rồi `Piper` (sample rate đọc từ log `Loaded Piper voice ...`, ưu tiên giọng `vi*`), rồi `Kokoro` (24 000 Hz, chỉ coi là sẵn sàng khi tồn tại **cả hai** tệp `LIVA_TTS_MODEL_PATH` mặc định `models/kokoro-v1.0.onnx` và `LIVA_TTS_VOICE_PATH` mặc định `models/af_heart.bin`, dò tương đối theo `--cwd` → `..` → `../..` → `LIVA_HOME`).
+  - *Vision:* router model GGUF đã nạp (theo thư mục model trong cấu hình `data/liva-config.json`) cùng tệp `mmproj` sẵn sàng trong `get_preflight_status`.
+  - Dùng `--cwd <thư mục>` để chỉ thư mục làm việc chứa `models/` và `data/` (mặc định là gốc repo).
+- **Cờ `--release` và lệnh npm:** mặc định script dùng binary debug `target/debug/liva-native-core` (`.exe` trên Windows) qua `npm run e2e:live-models`; truyền `--release` (hoặc `npm run e2e:live-models:release`) để chạy trên `target/release/liva-native-core` (`scripts/e2e-live-models.mjs#main`). Ngoài ra hỗ trợ `--bin <exe>`, `--cwd <thư mục>`, `--tts-text <câu>`, `--timeout-ms <ms>` (mặc định `180000`), `--openai-port <cổng>`, `--json`. Bộ unit test cho parser WAV, dò backend, sinh PNG và bộ lọc vision (không cần model hay binary lõi) nằm ở `scripts/e2e-live-models.test.mjs` (`npm run test:e2e-live-models`).
+- **Khác biệt so với `scripts/e2e-gateway-ci.mjs`:** `e2e-gateway-ci.mjs` chạy trong CI (`test.yml` debug, `release.yml` release), chỉ gọi IPC stdin/stdout để kiểm khởi động lõi, `chat:completion` và `llm:embed` (nếu có model embedding), không kiểm nội dung WAV của TTS và không kiểm nhận diện ảnh của `vision:ask`. `e2e-live-models.mjs` bổ sung đúng phần kiểm nội dung TTS (qua bề mặt OpenAI loopback tạm) và vision trên model thật khi chạy tay tại máy có model. Kết quả chạy thực nghiệm trên WIN1 được ghi tại PR `#66` và báo cáo C25 (`test_runs/liva-case_C25_report.md` trên hub).
 
 **Nghiệm thu đầu-cuối tầng L3 (U13)** (chạy tay, **không** nằm trong CI vì cần model) — `scripts/e2e-memory-l3.mjs` (từ `8a8ad5fc`) nói ba sự thật ở ba lượt riêng (mỗi lượt một tiến trình lõi, hoặc chung một tiến trình khi đặt `PHIEN_CHUNG_TIEN_TRINH=1`), đợi vòng hợp nhất nền ghi cạnh L3 vào DB (hạn `HAN_HOP_NHAT_MS`, mặc định 150 000 ms), rồi hỏi một câu ở lượt thứ tư cần nối cả ba. Phép kiểm cứng kiểm lượt đã kể và cạnh trong DB; phép kiểm mềm kiểm nội dung câu trả lời và in rõ ĐẠT / CHƯA ĐẠT cho điều kiện U13. Chạy: `node scripts/e2e-memory-l3.mjs --bin target/debug/liva-native-core` với `LIVA_ENCRYPTION_KEY` là khoá thử 32 ký tự. Giới hạn do chính script ghi: qua stdin cả ba sự thật nằm cùng một scope hội thoại, nên RAG vector cũng có thể tự trả lời được; phép thử chứng minh "nối được ba sự thật qua bộ nhớ", chưa tách riêng phần đóng góp của PPR. Kết quả đã đo: hàng U13 ở §4.1 của [lộ trình](../04-ke-hoach/01-lo-trinh.md).
 
@@ -67,6 +81,8 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:49-50`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
+| Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--json`; chạy `scripts/e2e-live-models.mjs`) | **Không** (chạy tay, cần model thật) |
+| Unit test của script `e2e-live-models.mjs` | `npm run test:e2e-live-models` (chạy `node --test scripts/e2e-live-models.test.mjs`, không cần model/binary) | **Không** |
 | Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
 | Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:40`) | Có |
 
@@ -74,7 +90,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 
 ## 3. Workflow `test.yml` — 4 job
 
-Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:157`).
+Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`; trên `main` đặt `false` để không huỷ lượt đang chạy, còn lượt đang chờ có thể bị lượt mới hơn thay theo ngữ nghĩa `concurrency` của GitHub). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:166`).
 
 ```
 lint-and-docs (ubuntu) ─┐
@@ -84,12 +100,12 @@ rust-check    (ubuntu) ─┘
 
 | Job | Các bước theo thứ tự | Nguồn |
 |---|---|---|
-| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:10-61` |
-| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:63-95` |
-| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:97-153` |
-| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci` → build `liva-ui` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", mới thêm, chưa chạy lần nào trên CI) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:155-216` |
+| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:14-65` |
+| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → `check-ui-dist` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:67-104` |
+| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:106-162` |
+| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci --ignore-scripts` → build `liva-ui` → `check-ui-dist` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", mới thêm, chưa chạy lần nào trên CI) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:164-233` |
 
-Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:56-57`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
+Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:60-61`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
 
 Phạm vi mà CI **không** phủ:
 
@@ -105,7 +121,7 @@ Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng
 3. `node scripts/e2e-gateway-ci.mjs --release` trên binary release.
 4. **Đóng gói runtime VC++ app-local (`QD-VCRT`, phương án A):** `node scripts/stage-vc-runtime.mjs` (`scripts/stage-vc-runtime.mjs#timThuMucRedist`, `scripts/stage-vc-runtime.mjs#danDung`) dò thư mục redist chính thức mới nhất của Visual Studio / VS Build Tools (`VCToolsRedistDir` → `vswhere.exe` → đường dẫn mặc định, bỏ qua `debug_nonredist` và `onecore`) và chép 4 DLL retail x64 (`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) vào `liva-desktop/src-tauri/vc-runtime/`, rồi kiểm lại bằng `--verify-staged`. Trong `liva-desktop/src-tauri/tauri.conf.json`, `"vc-runtime": "./"` đặt 4 DLL cạnh `liva-desktop.exe`; `liva-desktop/src-tauri/build.rs#main` tạo sẵn thư mục rỗng và `.gitignore` loại trừ nó để `cargo check --workspace` trên hệ điều hành khác không lỗi và không commit nhầm DLL của Microsoft.
 5. `npx tauri build` trong `liva-desktop`.
-6. Từ R6-1 (`fac346da`) và C2 (`60c2fbcb`): kiểm tra `target/release/nsis/x64/installer.nsi` đã đóng đúng 4 DLL VC++ vào thư mục gốc `$INSTDIR` (`File /a "/oname=<dll>"`, không phụ thuộc `target/release/$dll` do lỗi `OUT_DIR` 4 tầng của `tauri-build` 2.6.3 trên Cargo 1.100), rồi `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe`, `target/release/liva-desktop.exe` và chính 4 DLL trong `liva-desktop/src-tauri/vc-runtime/` (quét đệ quy cả DLL nằm cạnh chúng) và so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Nhóm `vc-runtime-dong-kem` cho phép đúng 4 DLL retail bộ cài đóng kèm (bản debug `*d.dll` và `webview2loader.dll` vẫn bị chặn); `directml.dll` nằm trong nhóm `windows-he-thong` vì `ort-sys` / ONNX Runtime `ms@1.23.2` chỉ kéo tĩnh ký hiệu `DMLCreateDevice1` (LIVA chạy CPU EP), đã có sẵn trong `System32\DirectML.dll` từ DirectML 1.1.0 trên Windows 10 bản 2004 (Build 19041) trở lên. Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`.
+6. Từ R6-1 (`fac346da`) và C2 (`60c2fbcb`): kiểm tra `target/release/nsis/x64/installer.nsi` đã đóng đúng 4 DLL VC++ vào thư mục gốc `$INSTDIR` (`File /a "/oname=<dll>"`, không phụ thuộc `target/release/$dll` do lỗi `OUT_DIR` 4 tầng của `tauri-build` 2.6.3 trên Cargo 1.100), rồi `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe`, `target/release/liva-desktop.exe` và chính 4 DLL trong `liva-desktop/src-tauri/vc-runtime/` (quét đệ quy cả DLL nằm cạnh chúng) và so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Nhóm `vc-runtime-dong-kem` cho phép đúng 4 DLL retail bộ cài đóng kèm (bản debug `*d.dll` và `webview2loader.dll` vẫn bị chặn); `directml.dll` nằm trong nhóm `windows-he-thong` vì `ort-sys` / ONNX Runtime `ms@1.23.2` chỉ kéo tĩnh ký hiệu `DMLCreateDevice1` (LIVA chạy CPU EP), đã có sẵn trong `System32\DirectML.dll` từ DirectML 1.1.0 trên Windows 10 bản 2004 (Build 19041) trở lên. Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`. Theo `QD-VCRT-STATIC`, `liva-desktop/src-tauri/build.rs#main` đặt `static_vc_runtime(false)` để giữ CRT động đồng nhất (tránh mặc định `true` từ `tauri-build` 2.7.6 / `tauri-utils` 2.10.4), và mọi lần nâng `tauri-build` hay `tauri-utils` phải chạy `scripts/check-dll-deps.mjs` trên cả bản debug lẫn bản release.
 7. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
 Nguồn: `.github/workflows/release.yml:38-145`.
@@ -141,10 +157,12 @@ Các số trong hai bảng trên là số của ngày 28/11/2026, trước các 
 - **[THIẾU]** Không có branch protection trên `main`; CI chỉ báo, không chặn.
 - **[MỘT PHẦN]** Clippy `-D warnings` ngoài Windows: 20 lỗi ở `crates/liva-cua` (đo 28/11/2026 trên macOS) đã được sửa bằng `cfg(windows)` ở `976ee526`, và `b2199abc` xử lý lỗi clippy riêng của Linux; thân các commit N13c, N18, N19, N22a ghi `rust/clippy=ok`. Chưa có lần chạy `rust-check` trên CI sau các commit này, và chưa đo lại trên Windows.
 - **[MỘT PHẦN]** Build Windows phụ thuộc phiên bản Cargo: với Cargo từ 1.100, `ort-sys` (rc.11) panic vì build script tìm sai thư mục `target`; workspace tắt feature `copy-dylibs` của `ort` để tránh (xem chú thích ở `Cargo.toml` gốc, `8780714a`). Hệ quả: build không sao chép `DirectML.dll` cạnh binary; bộ cài NSIS vốn không đóng DLL đó (ứng dụng dùng `System32\DirectML.dll`, theo chú thích trong `Cargo.toml`).
+- **Liên kết `synchronization.lib` trên Windows MSVC (QD-WAITONADDRESS, `rust-lang/rust#165915`):** Từ Rust 1.100, `std` phân giải `WaitOnAddress`/`WakeByAddress*` theo thứ tự thư viện import trên dòng lệnh `link.exe`. Vì `liva-desktop` kéo theo `windows_x86_64_msvc` 0.36.1 (qua `tauri-plugin-stronghold` → `stronghold-runtime` 2.0.1) có `windows.lib` ánh xạ nhầm ba hàm này vào `vertdll.dll`, nếu `windows.lib` thắng thì binary sập `0xc0000005` ngay lần park luồng đầu tiên. `liva-desktop/src-tauri/build.rs#main` phát `cargo:rustc-link-lib=synchronization` (đưa `synchronization.lib` lên đầu dòng lệnh `link.exe`) kèm ba cờ `cargo:rustc-link-arg=/INCLUDE:__imp_WaitOnAddress`, `/INCLUDE:__imp_WakeByAddressSingle`, `/INCLUDE:__imp_WakeByAddressAll` trên x64/arm64 MSVC (để `link.exe` giải quyết ngay ba ký hiệu từ `synchronization.lib` trước khi đọc tới `libstd.rlib` và `windows.lib` 0.36.1; chỉ phát `rustc-link-lib` mà không có `/INCLUDE` vẫn sập trên `rustc 1.100.1`). Không ghim toolchain CI; theo dõi `rust-lang/rust#165915` để gỡ khi upstream đã vá.
 - **[THIẾU]** `npm run test:e2e` dùng gateway WebSocket đã xoá; kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`.
 - **Chạy e2e hay đo `llm turn` với model thật trên máy không phải Windows phải đổi tạm cấu hình.** `data/liva-config.json` đặt `ai.localModelsDir` là `E:\AI_Models` (cũng là `DEFAULT_MODELS_DIR` ở `liva-native-core/src/paths.rs`), và lõi đọc vị trí model chat từ file đó; grep `LIVA_MODELS_DIR` và `MODELS_DIR` trong `*.rs`, `*.mjs` không thấy biến môi trường nào ghi đè. Ngày 30/11/2026 trên macOS phải tạm đổi `ai.localModelsDir` sang thư mục chứa model rồi trả lại sau khi đo (ghi theo lời người điều phối, chưa dựng lại trong đợt này).
 - **macOS ghi file `._<tên>` (metadata AppleDouble) cạnh model trên ổ exFAT.** Quan sát ngày 30/11/2026 với model nằm trên SSD ngoài: vô hại với việc chạy, xoá được bằng `dot_clean`.
 - **Test vòng đời `trust_cache` ghi một dòng vào `data/db.sqlite` thật nếu máy có file đó.** Do phản biện của T5 nêu; đã chấp nhận vì không đổi kết quả test. Chưa kiểm lại bằng chạy.
+- **Ghim `overrides.tar` lên `8.0.5` để vượt cổng `npm audit --audit-level=high` (C20, `QD-LEAD-HANDOFF`).** Nếu `gitnexus` hay `@ladybugdb/core` cài lỗi `dest.on is not a function` (khi phải build addon native từ mã nguồn qua `lib/downloader.js` của `cmake-js`, dòng 86–87), nguyên nhân là `overrides.tar` đang ghim `8.0.5`; gỡ ghim khi `cmake-js` hỗ trợ `tar` 8.
 
 ## Liên quan
 

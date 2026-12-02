@@ -415,49 +415,6 @@ pub fn db_error_hint(err: &str) -> &'static str {
     }
 }
 
-/// Origin được phép nối vào WebSocket gateway.
-pub const DEFAULT_WS_ALLOWED_ORIGINS: [&str; 4] = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "tauri://localhost",
-    "https://tauri.localhost",
-];
-
-/// Kiểm tra header `Origin` của một handshake WebSocket có được phép không.
-///
-/// **Vì sao tự kiểm:** WebSocket KHÔNG chịu Same-Origin Policy và không có CORS
-/// preflight. Bind `127.0.0.1` chỉ chặn được mạng LAN, không chặn được trình
-/// duyệt của chính người dùng: bất kỳ trang web nào họ mở đều có thể chạy
-/// `new WebSocket("ws://127.0.0.1:8002/ws")` rồi gọi `llm:swap_model`, đọc/ghi
-/// cấu hình, nghe kết quả STT. Allow-list này là hàng rào duy nhất.
-///
-/// **Đánh đổi có chủ ý:** không có header `Origin` (`None`) thì CHO QUA, vì
-/// client gốc — vỏ Tauri, `verify_duplex`, script kiểm thử — không gửi
-/// `Origin`. Nghĩa là một chương trình native trên cùng máy vẫn nối được. Chấp
-/// nhận được: chương trình native đã chạy được trên máy thì có nhiều đường tấn
-/// công dễ hơn nhiều. Hàng rào này nhắm vào **trang web**, nơi kẻ tấn công
-/// không đặt được `Origin`.
-///
-/// Mở rộng bằng `LIVA_WS_ALLOWED_ORIGINS` (ngăn cách bằng dấu phẩy).
-pub fn origin_allowed(origin: Option<&str>) -> bool {
-    let Some(raw) = origin else {
-        return true;
-    };
-    let origin = raw.trim();
-    if origin.is_empty() {
-        // `Origin:` rỗng là do trình duyệt gửi khi bị sandbox — coi như web.
-        return false;
-    }
-    if DEFAULT_WS_ALLOWED_ORIGINS.contains(&origin) {
-        return true;
-    }
-    std::env::var("LIVA_WS_ALLOWED_ORIGINS")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .any(|allowed| !allowed.is_empty() && allowed == origin)
-}
-
 /// Load the configured router model into the LLM engine. `force=false` only
 /// fills an empty engine (startup autoload); `force=true` also swaps when the
 /// configured file differs from the loaded one (after update_config).

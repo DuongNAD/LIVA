@@ -38,10 +38,10 @@ export default defineConfig({
       // 50/50 là số ước lệ chưa từng được kiểm: func 50 thực ra KHÔNG đạt
       // (48,6%), nên bật cổng mà giữ nguyên là CI đỏ ngay.
       thresholds: {
-        statements: 60,
-        branches: 43,
-        functions: 46,
-        lines: 62,
+        statements: 83,
+        branches: 67,
+        functions: 76,
+        lines: 85,
         // A31-06: tổng số đẹp từng che ba đường UI rủi ro cao. Giữ chốt
         // per-file để reconnect/command transport/vision không âm thầm tụt lại
         // dưới mức đã nghiệm thu ngày 31/07/2026.

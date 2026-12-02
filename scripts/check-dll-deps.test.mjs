@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { docImportPE, napDanhSach, quetPhuThuoc } from './check-dll-deps.mjs'
+import { docImportPE, docImportPEChiTiet, napDanhSach, quetPhuThuoc } from './check-dll-deps.mjs'
 
 const SCRIPT = path.join(import.meta.dirname, 'check-dll-deps.mjs')
 
@@ -89,6 +89,32 @@ test('không có chữ ký MZ (đủ dài) thì ném lỗi', () => {
 
 test('đọc cả DLL trong bảng delay-import', () => {
   assert.deepEqual(docImportPE(dungPE(['kernel32.dll'], { delay: ['late.dll'] })), ['kernel32.dll', 'late.dll'])
+  assert.deepEqual(docImportPEChiTiet(dungPE(['kernel32.dll'], { delay: ['late.dll'] })), {
+    regular: ['kernel32.dll'],
+    delay: ['late.dll'],
+  })
+})
+
+test('QD-C36: nvcuda.dll import tĩnh → FAIL (mã 1); delay-load → PASS (mã 0)', () => {
+  const d = thuMucTam()
+  const staticExe = path.join(d, 'cuda-static.exe')
+  fs.writeFileSync(staticExe, dungPE(['KERNEL32.dll', 'nvcuda.dll']))
+  const kqStatic = quetPhuThuoc(staticExe, napDanhSach())
+  assert.deepEqual(kqStatic.la, [])
+  assert.deepEqual(kqStatic.chiDelayViPham, ['nvcuda.dll'])
+  const rStatic = chay(staticExe)
+  assert.equal(rStatic.status, 1)
+  assert.match(rStatic.stderr, /nvcuda\.dll/i)
+  assert.match(rStatic.stderr, /delay-load/i)
+
+  const delayExe = path.join(d, 'cuda-delay.exe')
+  fs.writeFileSync(delayExe, dungPE(['KERNEL32.dll'], { delay: ['nvcuda.dll'] }))
+  const kqDelay = quetPhuThuoc(delayExe, napDanhSach())
+  assert.deepEqual(kqDelay.la, [])
+  assert.deepEqual(kqDelay.chiDelayViPham, [])
+  const rDelay = chay(delayExe)
+  assert.equal(rDelay.status, 0, rDelay.stderr)
+  assert.match(rDelay.stdout, /\[ok, delay-load\] nvcuda\.dll/)
 })
 
 test('webview2loader.dll không nằm trong danh sách cho phép', () => {

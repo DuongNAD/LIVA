@@ -718,4 +718,67 @@ describe('avatarWorker.ts', () => {
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
+
+  it('keeps contact shadow horizontal in scene and attenuates size/opacity on jump', async () => {
+    const THREEActual = await vi.importActual<typeof import('three')>('three');
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 640,
+      height: 640,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockDeltaQueue = [0.016];
+    await dispatchWorkerMessage({ type: 'SET_SCREEN_POS', nx: 0.5, ny: 0.88 });
+    await dispatchWorkerMessage({ type: 'SET_FACING', direction: 1, turned: true });
+
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+    stepFrame(50);
+
+    const lastRenderArgs = mockRendererRender.mock.calls.at(-1) as unknown[] | undefined;
+    const scene = lastRenderArgs?.[0] as {
+      children: unknown[];
+    };
+    const shadowMesh = scene.children.find(
+      (child): child is InstanceType<typeof THREEActual.Mesh> =>
+        child instanceof THREEActual.Mesh && child.name === 'contactShadow',
+    );
+    expect(shadowMesh).toBeDefined();
+    expect(shadowMesh!.rotation.x).toBeCloseTo(-Math.PI / 2, 6);
+    expect(shadowMesh!.rotation.y).toBe(0);
+    expect(shadowMesh!.rotation.z).toBe(0);
+    expect(shadowMesh!.scale.x).toBeGreaterThan(shadowMesh!.scale.y);
+    const mat = shadowMesh!.material as unknown as { opacity: number };
+    expect(mat.opacity).toBeGreaterThanOrEqual(0.35);
+
+    const groundY = shadowMesh!.position.y;
+    const standingWidth = shadowMesh!.scale.x;
+    const standingOpacity = mat.opacity;
+
+    mockAnimApi.getState.mockReturnValue('jump');
+    await dispatchWorkerMessage({ type: 'SET_SCREEN_POS', nx: 0.5, ny: 0.72 });
+    stepFrame(50);
+
+    expect(shadowMesh!.position.y).toBeCloseTo(groundY, 5);
+    expect(shadowMesh!.rotation.z).toBe(0);
+    expect(shadowMesh!.scale.x).toBeLessThan(standingWidth);
+    expect(mat.opacity).toBeLessThan(standingOpacity);
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    await dispatchWorkerMessage({ type: 'SET_SCREEN_POS', nx: 0.5, ny: 0.88 });
+    stepFrame(50);
+    expect(shadowMesh!.scale.x).toBeCloseTo(standingWidth, 5);
+    expect(mat.opacity).toBeCloseTo(standingOpacity, 5);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
 });

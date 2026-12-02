@@ -611,6 +611,40 @@ mod tests {
         assert_eq!(cache.get("vi", "word_0"), None);
     }
 
+    /// Env var opting into strict wall-clock perf assertions in debug builds
+    /// (`LIVA_ENFORCE_PERF_ASSERTS=1`). In release builds (`!cfg!(debug_assertions)`),
+    /// wall-clock timing thresholds are always enforced (precedent `d44cfd14`).
+    const PERF_ASSERTS_ENV: &str = "LIVA_ENFORCE_PERF_ASSERTS";
+
+    fn should_enforce_perf_asserts_from(debug_assertions: bool, env_val: Option<&str>) -> bool {
+        if !debug_assertions {
+            return true;
+        }
+        matches!(
+            env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        )
+    }
+
+    fn should_enforce_perf_asserts() -> bool {
+        let env_val = std::env::var(PERF_ASSERTS_ENV).ok();
+        should_enforce_perf_asserts_from(cfg!(debug_assertions), env_val.as_deref())
+    }
+
+    #[test]
+    fn test_espeak_perf_assert_gate_enforces_in_release_or_env_override() {
+        assert!(should_enforce_perf_asserts_from(false, None));
+        assert!(should_enforce_perf_asserts_from(false, Some("0")));
+        assert!(!should_enforce_perf_asserts_from(true, None));
+        assert!(!should_enforce_perf_asserts_from(true, Some("")));
+        assert!(!should_enforce_perf_asserts_from(true, Some("0")));
+        assert!(!should_enforce_perf_asserts_from(true, Some("false")));
+        assert!(should_enforce_perf_asserts_from(true, Some("1")));
+        assert!(should_enforce_perf_asserts_from(true, Some("true")));
+        assert!(should_enforce_perf_asserts_from(true, Some("YES")));
+        assert!(should_enforce_perf_asserts_from(true, Some(" on ")));
+    }
+
     #[test]
     fn test_espeak_ipa_caching_and_sub_millisecond_latency() {
         let phrase = "xin chào việt nam";
@@ -623,17 +657,37 @@ mod tests {
         };
         assert!(!first_res.is_empty());
 
-        // Second call must hit the cache and return in < 0.2ms
+        // Structural cache-hit invariant always runs (debug & release): prove the
+        // entry was populated in `G2P_CACHE` so the second call hits memory.
+        let cached_entry = G2P_CACHE
+            .read()
+            .expect("G2P_CACHE read lock")
+            .get("vi", phrase);
+        assert_eq!(
+            cached_entry.as_deref(),
+            Some(first_res.as_str()),
+            "First espeak_ipa call must populate G2P_CACHE"
+        );
+
+        // Second call hits the cache; wall-clock `< 200µs` contract is enforced in
+        // release builds or when `LIVA_ENFORCE_PERF_ASSERTS=1` (precedent `d44cfd14`).
         let start = Instant::now();
         let cached_res = espeak_ipa("vi", phrase).expect("cached phonemes");
         let elapsed = start.elapsed();
 
         assert_eq!(first_res, cached_res, "Cached IPA must match first result");
-        assert!(
-            elapsed < Duration::from_micros(200),
-            "Cached G2P lookup took {:?}, expected < 0.2ms",
-            elapsed
-        );
+        if should_enforce_perf_asserts() {
+            assert!(
+                elapsed < Duration::from_micros(200),
+                "Cached G2P lookup took {:?}, expected < 0.2ms",
+                elapsed
+            );
+        } else {
+            eprintln!(
+                "skipping debug wall-clock perf assert (cached G2P took {:?}); run --release or set {}=1 to enforce",
+                elapsed, PERF_ASSERTS_ENV
+            );
+        }
     }
 
     #[test]

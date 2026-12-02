@@ -125,9 +125,9 @@ impl WakeGate {
         let trained_detector = if matches!(mode, WakeMode::TrainedModel | WakeMode::Hybrid) {
             Self::load_trained_detector(mode)
         } else {
-            // Mode Off/AsrPrefix: đường probe của widget vẫn có thể cần
-            // classifier, nhưng nạp lười trong `score_clip` — kết nối không bao
-            // giờ probe thì không phải trả tiền tải model.
+            // Mode Off/AsrPrefix: đường probe của widget không dùng classifier
+            // (C30b), chỉ dựa vào STT. `score_clip` vẫn nạp lười nếu caller gọi
+            // trực tiếp (vd. benchmark / stress test classifier).
             None
         };
 
@@ -139,6 +139,20 @@ impl WakeGate {
             trained_detector,
             model_threshold: Self::model_threshold_from_env(),
             detector_load_attempted: false,
+        }
+    }
+
+    /// Khởi tạo `WakeGate` theo mode cố định cho unit test (không đọc env, không chạm đĩa).
+    #[cfg(test)]
+    pub(crate) fn for_mode_for_test(mode: WakeMode, model_threshold: f32) -> Self {
+        Self {
+            mode,
+            phrases: parse_wake_phrases(DEFAULT_WAKE_PHRASES),
+            window: Duration::from_secs(45),
+            awake_until: None,
+            trained_detector: None,
+            model_threshold,
+            detector_load_attempted: true,
         }
     }
 

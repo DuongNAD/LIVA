@@ -71,7 +71,7 @@ Hệ quả cho nghiên cứu này (suy từ bảng): sau N16, N27 và N10d, ph�
 
 ### 2.4 Ưu tiên tiến trình trên Windows
 
-- Hàm `set_process_below_normal` (bản `cfg(windows)` ở `liva-native-core/src/governor.rs:622-635`) hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` khi phát hiện game toàn màn hình. S11 ghi Windows có thể suy ra mức QoS thấp hơn từ việc luồng chạy ở ưu tiên thấp, và mức QoS thấp có thể đưa luồng sang lõi hiệu quả.
+- Hàm `set_process_below_normal` (bản `cfg(windows)` ở `liva-native-core/src/governor.rs:681-694`) hạ tiến trình xuống `BELOW_NORMAL_PRIORITY_CLASS` khi phát hiện game toàn màn hình. S11 ghi Windows có thể suy ra mức QoS thấp hơn từ việc luồng chạy ở ưu tiên thấp, và mức QoS thấp có thể đưa luồng sang lõi hiệu quả.
 - Ngược lại, luồng worker của ggml ở mức ưu tiên mặc định tự gọi `SetThreadInformation(ThreadPowerThrottling)` với `StateMask = 0`, tức xin không bị tiết lưu tốc độ; comment ở đó ghi Windows 11 mới "park" lõi mạnh tay và hay dồn mọi luồng vào 4 lõi đầu (S13, `ggml_thread_apply_priority` trong `ggml-cpu.c`). Theo S11, gắn nhãn luồng bằng `SetThreadInformation` là một nguồn xếp mức QoS High. Đoạn đó nằm sau `#if _WIN32_WINNT >= 0x0602`; chưa kiểm giá trị `_WIN32_WINNT` lúc Lyra biên dịch.
 
 ## 3. Các phương án

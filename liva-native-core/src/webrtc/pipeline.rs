@@ -1300,11 +1300,13 @@ impl WebRTCActor {
                 // `DEFAULT_AEC_ENABLED` in session.rs) the same audio we're
                 // about to play, so it can cancel LIVA's own voice back out
                 // of the mic during barge-in — see webrtc::aec module docs.
-                let mut aec_guard = session_aec
-                    .lock()
-                    .map_err(|_| "WebSocket AEC mutex poisoned".to_string())?;
-                if let Some(ref mut aec) = *aec_guard {
-                    aec.push_render(&audio_samples, sample_rate);
+                {
+                    let mut aec_guard = session_aec
+                        .lock()
+                        .map_err(|_| "WebSocket AEC mutex poisoned".to_string())?;
+                    if let Some(ref mut aec) = *aec_guard {
+                        aec.push_render(&audio_samples, sample_rate);
+                    }
                 }
 
                 if !is_speaking {

@@ -928,3 +928,93 @@ async fn cup_audio_slow_reader_long_sentence_preserves_all_speaker_frames_and_he
     drop(client);
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn cup_audio_tts_backpressure_does_not_block_process_mic_or_barge_in() {
+    use liva_native_core::VoiceCoordinator;
+    use liva_native_core::webrtc::voice_coordinator::{VoiceAsyncMediaSink, VoiceIpcEvent};
+    use tokio::sync::mpsc;
+
+    let app_state = minimal_app_state();
+    let hooks = TestVoiceHooks {
+        vad: Some(build_amplitude_vad_hook()),
+        stt: Some(Arc::new(|_| Ok(Some("đọc câu dài giúp mình".to_string())))),
+        llm: Some(Arc::new(|_| {
+            Ok(vec!["Câu dài làm đầy toàn bộ hàng đợi loa.".to_string()])
+        })),
+        tts: Some(Arc::new(|_| {
+            // 480 000 mẫu @ 24 kHz = 200 gói SPEAKER_OUT (> speaker_tx 128 + media_tx 1).
+            Ok(TestTtsAudio {
+                samples: vec![0.2; 480_000],
+                sample_rate: 24_000,
+                phonemes: None,
+            })
+        })),
+        on_ack_playing: None,
+        tts_chunk_delay: None,
+    };
+
+    // Giữ `_media_rx` sống nhưng KHÔNG rút để ép `tts_handle` rơi vào backpressure thật.
+    let (media_tx, _media_rx) = mpsc::channel::<VoiceIpcEvent>(1);
+    let flush_count = Arc::new(AtomicUsize::new(0));
+    let flush_cb_count = Arc::clone(&flush_count);
+    let sink = VoiceAsyncMediaSink {
+        media_tx: media_tx.clone(),
+        on_flush: Arc::new(move |_seq_id| {
+            flush_cb_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    };
+
+    let coordinator = VoiceCoordinator::with_async_media_sink_and_test_hooks(
+        app_state,
+        "cup-b1-bp".to_string(),
+        VoiceSessionOptions::cup(true),
+        sink,
+        hooks,
+    )
+    .await;
+
+    // Kích một lượt nói để TTS chạy và nạp đầy hoàn toàn media_tx (1) + speaker_tx (128).
+    coordinator
+        .ingest_mic_chunk(1, vec![0.6; 1024])
+        .await
+        .expect("mic start");
+    coordinator
+        .ingest_mic_chunk(2, vec![0.3; 1024])
+        .await
+        .expect("mic speech");
+    coordinator
+        .ingest_mic_chunk(3, vec![0.0; 1024])
+        .await
+        .expect("mic end");
+
+    let wait_bp = Instant::now() + Duration::from_secs(3);
+    while media_tx.capacity() > 0 {
+        assert!(
+            Instant::now() < wait_bp,
+            "timeout waiting media_tx to saturate"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Chờ thêm để speaker_tx (128 chỗ) đầy và tts_handle bước hẳn vào vòng chờ backpressure.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // B1: process_mic lấy `session_aec.lock()` KHÔNG được bị chặn trong lúc TTS đang chờ backpressure.
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        coordinator.ingest_mic_chunk(99, vec![0.0; 512]),
+    )
+    .await
+    .expect("process_mic bị khoá AEC chặn khi TTS đang chờ backpressure (B1)")
+    .expect("ingest_mic_chunk succeeds");
+
+    // Nói chen (barge-in) phải phát `FLUSH` tức thì dù TTS đang kẹt trong backpressure.
+    coordinator
+        .interrupt()
+        .expect("interrupt during backpressure");
+    let wait_flush = Instant::now() + Duration::from_millis(500);
+    while flush_count.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < wait_flush, "timeout waiting on_flush");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

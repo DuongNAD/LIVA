@@ -93,6 +93,11 @@ jobs:
         npm run build -w liva-desktop
         npm run build -w liva-mobile-client
 
+    - name: Verify UI Dist Bundle
+      run: |
+        node --test scripts/check-ui-dist.test.mjs
+        node scripts/check-ui-dist.mjs
+
     - name: Validate Knowledge Vault
       run: |
         npm run typecheck -w obsidian-llm-wiki
@@ -205,6 +210,9 @@ jobs:
 
     - name: Build UI Frontend
       run: npm run build -w liva-ui
+
+    - name: Verify UI Dist Bundle
+      run: node scripts/check-ui-dist.mjs
 
     - name: Run Native Core Tests
       run: cargo test -p liva-native-core -j 2 -- --test-threads 2

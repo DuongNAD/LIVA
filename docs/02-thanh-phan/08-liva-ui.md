@@ -1,8 +1,7 @@
 ---
 title: "Thành phần liva-ui: giao diện Vue 3"
-updated: 2026-11-30
-commit: 158545ea
-stale-ok: a5568cef
+updated: 2026-12-02
+commit: e7f76510
 status: living
 covers:
   - liva-ui/package.json
@@ -36,12 +35,13 @@ covers:
 
 ## 2. Các trang HTML và cấu hình Vite
 
-Vite build hai lối vào, `widget` và `dashboard` (`liva-ui/vite.config.ts:33-36`). Mọi file trong `liva-ui/public/` được chép nguyên vào `dist/` mà không qua Vue.
+Vite build ba lối vào, `widget`, `dashboard` và `cup` (`liva-ui/vite.config.ts:33-37`). Mọi file trong `liva-ui/public/` được chép nguyên vào `dist/` mà không qua Vue.
 
 | Trang | Script khởi động → component gốc | Có trong bản build | Cửa sổ dùng nó |
 |---|---|---|---|
 | `liva-ui/widget.html` | `src/widget-main.ts` → `WidgetApp.vue`; nạp thêm `public/assets/live2d.min.js` (lõi Cubism 2 dạng biến toàn cục, cần cho engine Live2D) | Có | `widget` |
 | `liva-ui/dashboard.html` | `src/dashboard-main.ts` → `DashboardApp.vue`; khai báo `manifest.json` và các thẻ meta cho web app | Có | `dashboard` |
+| `liva-ui/cup.html` | `src/cup/cup-main.ts` → `CupApp.vue`; dùng lại `VRMEngine` qua import, nối `ws://127.0.0.1:9444/ws` bằng subprotocol `liva-cup-v1` và token từ `<meta name="liva-cup-token">` | Có | Trang web hiển thị avatar dọc `1080×2400` trên Cốc (`liva-cup-bridge` phục vụ và chèn token phiên) |
 | `liva-ui/index.html` | `src/main.ts` → `App.vue` | **Không** — không có trong `input` | Không cửa sổ nào; chỉ dev server phục vụ ở `/` |
 | `liva-ui/public/setup.html` | `public/setup.js`, JavaScript thuần, gọi `window.__TAURI__` (có vì `withGlobalTauri: true`, `liva-desktop/src-tauri/tauri.conf.json:13`) | Chép nguyên | `setup` — xem [liva-desktop](./07-liva-desktop-src-tauri.md) |
 | `liva-ui/public/wake-word-test.html` | `public/wake-word-test.js`, JavaScript thuần | Chép nguyên | Không cửa sổ nào; nội dung được kiểm bởi `scripts/wake-enrollment.test.mjs` và `scripts/wake-ux-copy.test.mjs` |
@@ -122,7 +122,8 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 
 ### 4.2 Vẽ avatar trong worker
 
-- `liva-ui/src/composables/useAvatarWorkerBridge.ts#useAvatarWorkerBridge` kiểm `Worker`, `transferControlToOffscreen` và `OffscreenCanvas` (`liva-ui/src/composables/useAvatarWorkerBridge.ts#checkOffscreenCanvasSupport`). Đủ thì chuyển canvas sang `liva-ui/src/workers/avatarWorker.ts` (module worker); thiếu hoặc tạo worker lỗi thì vẽ trên luồng chính bằng `liva-ui/src/composables/use3DModel.ts#use3DModel` (`liva-ui/src/composables/useAvatarWorkerBridge.ts:695-710`).
+- `liva-ui/src/composables/useAvatarWorkerBridge.ts#useAvatarWorkerBridge` kiểm `Worker`, `transferControlToOffscreen` và `OffscreenCanvas` (`liva-ui/src/composables/useAvatarWorkerBridge.ts#checkOffscreenCanvasSupport`). Đủ thì chuyển canvas sang `liva-ui/src/workers/avatarWorker.ts` (module worker); thiếu hoặc tạo worker lỗi thì vẽ trên luồng chính bằng `liva-ui/src/composables/use3DModel.ts#use3DModel` (`liva-ui/src/composables/useAvatarWorkerBridge.ts:706-721`).
+- Để Vite đóng gói `avatarWorker` thành JS thay vì chép file `.ts` thô, `initBridge` trong `liva-ui/src/composables/useAvatarWorkerBridge.ts:643-654` giữ nguyên mẫu gọi nội tuyến `new Worker(new URL('../workers/avatarWorker.ts', import.meta.url), { type: 'module' })` ở nhánh mặc định (tách nhánh `options.workerUrl` ra ngoài). Nếu worker lỗi bất đồng bộ, `handleWorkerError` (`liva-ui/src/composables/useAvatarWorkerBridge.ts:555-571`) từ chối promise nạp model đang chờ và gọi `onError` để `VRMEngine.vue` gán `loadError`. Đầu ra `liva-ui/dist` được kiểm ngay sau bước build bằng `scripts/check-ui-dist.mjs#kiemTraDist`.
 - Worker chỉ có đường nạp VRM (`liva-ui/src/workers/avatarWorker.ts#loadVRMModel`, `GLTFLoader` + `VRMLoaderPlugin`) và không import `FBXLoader`; nạp FBX chỉ có trong `use3DModel.ts`.
 - Theo dõi khuôn mặt bật bằng nút camera trong `liva-ui/src/components/VRMEngine.vue#toggleCamera`, chạy `liva-ui/src/composables/useFaceTracking.ts#useFaceTracking` với worker `liva-ui/src/workers/faceTrackingWorker.ts#initLandmarker` (MediaPipe, model `public/assets/models/face_landmarker.task`). Mặc định tắt.
 

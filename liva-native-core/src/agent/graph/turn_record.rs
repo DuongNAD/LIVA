@@ -158,6 +158,7 @@ pub fn spawn_open_with_path(
 }
 
 /// Đóng lượt qua writer bất đồng bộ, sau khi lần mở đã xong.
+/// Thử lại tối đa 5 lần khi gặp lỗi khoá tạm thời (`locked`/`busy`) từ reader đồng thời.
 pub fn spawn_close(
     db: &Database,
     turn_id: String,
@@ -165,15 +166,33 @@ pub fn spawn_close(
     close: TurnClose,
 ) -> tokio::task::JoinHandle<()> {
     let db = db.clone();
+    let close = std::sync::Arc::new(close);
     tokio::spawn(async move {
         let _ = opened.await;
-        match db
-            .spawn_writer(move |conn| close_turn(conn, &turn_id, &close))
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!("Turn ledger close found no open row"),
-            Err(e) => tracing::warn!("Failed to close turn ledger row: {e}"),
+        const MAX_ATTEMPTS: usize = 5;
+        for attempt in 0..MAX_ATTEMPTS {
+            let tid = turn_id.clone();
+            let close_ref = std::sync::Arc::clone(&close);
+            match db
+                .spawn_writer(move |conn| close_turn(conn, &tid, &close_ref))
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::warn!("Turn ledger close found no open row");
+                    return;
+                }
+                Err(e) => {
+                    let lower = e.to_string().to_ascii_lowercase();
+                    let transient = lower.contains("locked") || lower.contains("busy");
+                    if transient && attempt + 1 < MAX_ATTEMPTS {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    tracing::warn!("Failed to close turn ledger row: {e}");
+                    return;
+                }
+            }
         }
     })
 }
@@ -255,7 +274,12 @@ impl Drop for ChatTurnGuard {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let close = chat_close(TurnOutcome::Aborted, self.drop_err_kind, "", None);
+        let (outcome, err_kind) = if std::thread::panicking() {
+            (TurnOutcome::Error, Some("panic"))
+        } else {
+            (TurnOutcome::Aborted, self.drop_err_kind)
+        };
+        let close = chat_close(outcome, err_kind, "", None);
         spawn_close(&self.db, self.turn_id.clone(), opened, close);
     }
 }
@@ -468,5 +492,43 @@ mod tests {
         assert_eq!(outcome.as_deref(), Some("aborted"));
         assert_eq!(err_kind.as_deref(), Some("session_cancelled"));
         assert_eq!(entry_path, VOICE_ENTRY_PATH);
+    }
+
+    #[tokio::test]
+    async fn voice_guard_drop_during_panic_closes_as_error_panic() {
+        let db = Database::new_in_memory().expect("db");
+        let id = next_turn_id();
+        let db_panic = db.clone();
+        let id_panic = id.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = ChatTurnGuard::open_voice(&db_panic, id_panic);
+            panic!("simulated voice turn panic");
+        }));
+        assert!(res.is_err(), "panic must unwind and drop ChatTurnGuard");
+
+        let mut row: Option<(Option<i64>, Option<String>, Option<String>)> = None;
+        for _ in 0..60 {
+            let id_q = id.clone();
+            row = db
+                .spawn_writer(move |conn| {
+                    conn.query_row(
+                        "SELECT ended_at, outcome, err_kind \
+                         FROM turn_ledger WHERE turn_id = ?1",
+                        [&id_q],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                })
+                .await
+                .ok();
+            if row.as_ref().is_some_and(|r| r.0.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (ended_at, outcome, err_kind) =
+            row.expect("turn_ledger row must close as error/panic on unwind");
+        assert!(ended_at.is_some());
+        assert_eq!(outcome.as_deref(), Some("error"));
+        assert_eq!(err_kind.as_deref(), Some("panic"));
     }
 }

@@ -1021,13 +1021,17 @@ mod tests {
         });
 
         // Wait until `chat_completion` has inserted the open `turn_ledger` row.
+        // Poll through `spawn_writer` (serialized on the single writer actor) so
+        // shared-cache in-memory SQLite does not hit reader/writer table lock races.
         let mut opened = false;
         for _ in 0..80 {
-            let count: i64 = {
-                let conn = state_shared.db.readers.get().unwrap();
-                conn.query_row("SELECT COUNT(*) FROM turn_ledger", [], |r| r.get(0))
-                    .unwrap_or(0)
-            };
+            let count: i64 = state_shared
+                .db
+                .spawn_writer(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM turn_ledger", [], |r| r.get(0))
+                })
+                .await
+                .unwrap_or(0);
             if count > 0 {
                 opened = true;
                 break;
@@ -1046,16 +1050,18 @@ mod tests {
         let mut closed_row: Option<(Option<i64>, Option<String>, Option<String>, Option<String>)> =
             None;
         for _ in 0..80 {
-            closed_row = {
-                let conn = state_shared.db.readers.get().unwrap();
-                conn.query_row(
-                    "SELECT ended_at, outcome, err_kind, partial_reply \
-                     FROM turn_ledger ORDER BY rowid DESC LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .ok()
-            };
+            closed_row = state_shared
+                .db
+                .spawn_writer(|conn| {
+                    conn.query_row(
+                        "SELECT ended_at, outcome, err_kind, partial_reply \
+                         FROM turn_ledger ORDER BY rowid DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                })
+                .await
+                .ok();
             if closed_row.as_ref().is_some_and(|r| r.0.is_some()) {
                 break;
             }

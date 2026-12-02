@@ -1,29 +1,40 @@
 #![forbid(unsafe_code)]
-//! Binary CLI `liva-sim`: máy chủ LIVA giả lập giao tiếp qua Body Link v1 trên loopback dev.
+//! Binary CLI `liva-sim`: máy chủ LIVA giả lập giao tiếp qua Body Link v1 trên TLS 1.3 hoặc loopback dev.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
+use liva_body_link::{
+    DEFAULT_PAIR_TTL_SECS, IdentityRole, SelfSignedIdentity, format_pairing_qr_uri,
+};
 use liva_body_sim::{SimConfig, SimServer};
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "liva-sim",
-    about = "LIVA Body Link v1 simulator (loopback-only dev mode, QD-BODYLINK Q5)"
+    about = "LIVA Body Link v1 simulator (TLS 1.3 + SPAKE2 hoặc loopback-only dev mode)"
 )]
 struct Cli {
-    /// Địa chỉ lắng nghe (chỉ chấp nhận loopback 127.0.0.1 hoặc ::1 khi chưa bật TLS ở B5).
+    /// Địa chỉ lắng nghe (mặc định 127.0.0.1:9443).
     #[arg(long, default_value = "127.0.0.1:9443")]
     bind: SocketAddr,
 
-    /// Bắt buộc bật cờ phát triển để chạy TCP thuần trên loopback (tắt mặc định).
+    /// Bật chế độ TLS 1.3 mTLS + ghép đôi SPAKE2 (khuyến nghị cho B5 & kết nối LAN).
+    #[arg(long, default_value_t = false)]
+    tls: bool,
+
+    /// Tự động mở cửa sổ ghép đôi 120 giây khi khởi động cùng `--tls` và in mã `XXX-XXX`.
+    #[arg(long, default_value_t = false)]
+    pair: bool,
+
+    /// Bắt buộc bật cờ phát triển để chạy TCP thuần trên loopback (tắt mặc định, `QD-BODYLINK` Q5).
     #[arg(long, default_value_t = false)]
     insecure_loopback_dev: bool,
 
-    /// Token xác thực phát triển mà client giả lập phải gửi trong HELLO.
+    /// Token xác thực phát triển dùng cho `--insecure-loopback-dev`.
     #[arg(long, default_value = "dev-sim-token")]
     token: String,
 
@@ -50,6 +61,11 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+    if cli.tls && cli.insecure_loopback_dev {
+        error!("không thể bật đồng thời --tls và --insecure-loopback-dev");
+        std::process::exit(2);
+    }
+
     let mut config = SimConfig {
         allow_insecure_loopback_dev: cli.insecure_loopback_dev,
         expected_auth_token: cli.token,
@@ -64,11 +80,39 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let server = match SimServer::bind_plaintext_loopback(cli.bind, config).await {
-        Ok(s) => s,
-        Err(err) => {
-            error!("{err}");
-            std::process::exit(2);
+    let server = if cli.tls {
+        let identity = match SelfSignedIdentity::generate("liva-sim", IdentityRole::Server) {
+            Ok(id) => id,
+            Err(err) => {
+                error!("{err}");
+                std::process::exit(1);
+            }
+        };
+        let fp = identity.fingerprint();
+        let fp_hex = identity.fingerprint_hex();
+        let srv = match SimServer::bind_tls(cli.bind, identity, config).await {
+            Ok(s) => s,
+            Err(err) => {
+                error!("{err}");
+                std::process::exit(2);
+            }
+        };
+        info!(server_fp = %fp_hex, "chứng chỉ tự ký TLS 1.3 sẵn sàng");
+        if cli.pair {
+            let code = srv.open_pairing_window(Duration::from_secs(DEFAULT_PAIR_TTL_SECS));
+            let addr = srv.local_addr();
+            let qr_uri = format_pairing_qr_uri(&addr.ip().to_string(), addr.port(), &fp, &code)
+                .unwrap_or_default();
+            info!(pairing_code = %code, ttl_secs = DEFAULT_PAIR_TTL_SECS, %qr_uri, "cửa sổ ghép đôi SPAKE2 đang mở (1 lần thử)");
+        }
+        srv
+    } else {
+        match SimServer::bind_plaintext_loopback(cli.bind, config).await {
+            Ok(s) => s,
+            Err(err) => {
+                error!("{err}");
+                std::process::exit(2);
+            }
         }
     };
 

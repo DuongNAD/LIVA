@@ -394,11 +394,16 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
         return;
       } catch (err) {
         logger.warn('[WidgetTransport]', 'Failed to subscribe to voice channel via IPC:', err);
+        // Fail-closed (N4 / QD-N4): trong Tauri không bao giờ rơi xuống WebSocket kể cả khi voice_subscribe lỗi.
+        options.engineStatus.value = 'error';
+        isConnecting = false;
+        return;
       }
     }
 
-    // Web / Test environment with WebSocket mock fallback (e.g. Vitest MockWebSocket)
-    if (typeof WebSocket !== 'undefined') {
+    // Chỉ dành cho môi trường unit test Vitest (MockWebSocket, MODE === 'test');
+    // bị loại khỏi bản build Vite và tuyệt đối không bao giờ chạy trong Tauri (N4 / QD-N4).
+    if (!isTauri && import.meta.env?.MODE === 'test' && typeof WebSocket !== 'undefined') {
       try {
         const wsUrl = `ws://127.0.0.1:0/ws`;
         const socket = new WebSocket(wsUrl);

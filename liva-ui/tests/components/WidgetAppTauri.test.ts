@@ -443,4 +443,49 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     // Lỗi mạng thì bấm lại được: thẻ vẫn còn.
     expect(vm.pendingDraft?.draft_id).toBe('dr_old');
   });
+
+  it('không bao giờ rơi xuống WebSocket trong Tauri kể cả khi voice_subscribe thất bại (N4)', async () => {
+    const wsSpy = vi.fn();
+    class NoWsInTauri {
+      constructor(url: string) {
+        wsSpy(url);
+      }
+    }
+    vi.stubGlobal('WebSocket', NoWsInTauri);
+
+    try {
+      // 1. Trường hợp bình thường: voice_subscribe thành công -> 0 lần mở WebSocket
+      const { w } = await mountTauriWidget();
+      expect(wsSpy).not.toHaveBeenCalled();
+      w.unmount();
+      wrapper = null;
+
+      // 2. Trường hợp voice_subscribe ném lỗi: phải dừng ở engineStatus = 'error', tuyệt đối không mở ws://127.0.0.1:0/ws
+      tauri.invoke.mockImplementationOnce(async (cmd: string) => {
+        if (cmd === 'voice_subscribe') {
+          throw new Error('voice channel unavailable');
+        }
+        return {};
+      });
+
+      const { useWidgetTransport } = await import('../../src/composables/useWidgetTransport');
+      const engineStatus = ref('idle');
+      const transport = useWidgetTransport({
+        platform: new TauriAdapter(),
+        engineStatus,
+        onConnected: vi.fn(),
+        onDisconnected: vi.fn(),
+        onJsonMessage: vi.fn(),
+        onSpeakerBinary: vi.fn(),
+        onFlushBinary: vi.fn(),
+      });
+
+      await transport.connectWebSocket();
+      expect(engineStatus.value).toBe('error');
+      expect(wsSpy).not.toHaveBeenCalled();
+      transport.closeTransport();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

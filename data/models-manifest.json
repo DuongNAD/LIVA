@@ -115,10 +115,10 @@
       "note": "Bật bằng LIVA_TURN_SHADOW_ENABLED=1."
     },
     "wake": {
-      "name": "Wake-word (\"hey LIVA\")",
+      "name": "Wake-word (\"Hey Lyra\" / \"hey LIVA\")",
       "required": false,
-      "broken": "LIVA_WAKE_MODE=trained_model sẽ không chạy. Chế độ asr_prefix vẫn dùng được.",
-      "note": "Với tiếng Việt nên dùng LIVA_WAKE_MODE=asr_prefix — model vi tự train FPPH 19,4, chưa đủ tốt."
+      "broken": "Khi thiếu file classifier cục bộ, LIVA_WAKE_MODE=trained_model/hybrid tự lùi về asr_prefix (STT) kèm dòng WARN nêu tên file thiếu.",
+      "note": "Khuyến nghị LIVA_WAKE_MODE=asr_prefix cho tiếng Việt và môi trường có nhạc nền. Classifier mặc định vẫn là wake_liva_en_v3.onnx (ngưỡng 0,58). Model tuỳ chọn (opt-in qua LIVA_WAKE_MODEL_PATHS, ngưỡng 0,80) wake_lyra_best_medium.onnx train cục bộ với đặc trưng ACAV100M (CC-BY-NC-SA, url: null, không phân phối công khai); CẢNH BÁO: C30 đo được 23,96 FPPH trên nhạc nền musan_music ở 0,80 nên chưa đưa làm mặc định."
     },
     "stt-vi-hq": {
       "name": "STT tiếng Việt chất lượng cao (Parakeet)",
@@ -385,6 +385,15 @@
       "url": "https://github.com/livekit/rust-sdks/raw/06371a336d485cf6b51c75a3fee3d208f8f2eedb/livekit-wakeword/onnx/embedding_model.onnx",
       "bytes": 1326578,
       "sha256": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"
+    },
+    {
+      "group": "wake",
+      "profile": "full",
+      "dest": "models/wake_lyra_best_medium.onnx",
+      "url": null,
+      "bytes": 958691,
+      "sha256": "71a758973c84d6a7c1b032f6677fc10d900075394ace9df0e599440117757f21",
+      "manual": "Tuỳ chọn (opt-in qua LIVA_WAKE_MODEL_PATHS=models/wake_lyra_best_medium.onnx, LIVA_WAKE_THRESHOLD=0.80 — KHÔNG bật làm mặc định). Tự train cục bộ C28 (2026-12-02, openWakeWord medium cho 'Hey Lyra'). Đo streaming (đệm đầu 1.5s): T1 EN 9/9, hybrid EN 14/14, C12 hard-neg 0/20, holdout 0.00 FPPH trên fleurs_vi / musan_noise / speech_commands_v2. CẢNH BÁO NHẠC NỀN (C30): 23.96 FPPH trên musan_music ở ngưỡng 0.80 — dùng asr_prefix khi có nhạc nền hoặc chờ C28c. Nguồn dữ liệu chứa đặc trưng ACAV100M của livekit-wakeword/openWakeWord (CC-BY-NC-SA): CHỈ DÙNG CỤC BỘ phi thương mại, TUYỆT ĐỐI KHÔNG PHÂN PHỐI CÔNG KHAI (url: null, QD-C17)."
     },
     {
       "group": "wake",

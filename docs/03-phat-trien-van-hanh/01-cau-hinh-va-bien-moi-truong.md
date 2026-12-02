@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
 updated: 2026-12-02
-commit: 2c441c3b
+commit: b36fa25b
 status: living
 covers:
   - .env.example
@@ -81,6 +81,9 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_OPENAI_PORT` | (không đặt) → tắt | **[MỘT PHẦN]** Bật bề mặt HTTP tương thích OpenAI; bắt buộc kèm `LIVA_OPENAI_TOKEN`, từ chối `Origin`, kiểm `Host` loopback khi bind loopback, đòi `Content-Type: application/json` và giới hạn thân request (kể cả chunked) ở `4 MiB` | `liva-native-core/src/openai_api.rs#configured_addr` |
 | `LIVA_OPENAI_TOKEN` | (không đặt; bắt buộc khi bật `LIVA_OPENAI_PORT`, tối thiểu `32` ký tự) | Bearer token xác thực `Authorization: Bearer …` (so sánh thời gian hằng) cho bề mặt HTTP OpenAI; thiếu biến hoặc ngắn hơn `MIN_TOKEN_LEN` (`32` ký tự) thì API không khởi động và ghi một dòng `WARN` (không in token) | `liva-native-core/src/openai_api.rs#OPENAI_TOKEN_ENV`, `liva-native-core/src/openai_api.rs#MIN_TOKEN_LEN` |
 | `LIVA_SERVER_HOST` | `127.0.0.1` | Địa chỉ bind của bề mặt trên | `liva-native-core/src/openai_api.rs#configured_addr` |
+| `LIVA_CUP_ENABLE` | `false` (tắt) | Bật máy chủ Body Link v1 (TLS 1.3 + mTLS + ghép đôi SPAKE2); trạng thái tin cậy lưu tại `<data_dir>/cup_trust.enc` (AES-256-GCM, chế độ `0o600` trên Unix) | `liva-native-core/src/cup/mod.rs#CUP_ENABLE_ENV`, `liva-native-core/src/cup/store.rs#CupTrustStore::load_or_init` |
+| `LIVA_CUP_BIND` | `127.0.0.1:9443` | Địa chỉ bind của máy chủ Body Link v1 khi `LIVA_CUP_ENABLE` bật; cố ý mặc định loopback (`127.0.0.1`) để không lộ cổng ra LAN trước khi có quy tắc tường lửa bộ cài (Q8) | `liva-native-core/src/cup/mod.rs#configured_bind_addr`, `liva-native-core/src/cup/mod.rs#CUP_BIND_ENV` |
+| `LIVA_CUP_ADVERTISE_HOST` | suy từ `LIVA_CUP_BIND` | Chỉ đặt vào trường `host` trong URI của mã QR (`liva-pair://v1?host=…`) khi máy chủ bind trên địa chỉ LAN hoặc tunnel; không đi vào dữ liệu mật mã SPAKE2 | `liva-native-core/src/cup/mod.rs#CUP_ADVERTISE_HOST_ENV`, `liva-native-core/src/cup/server.rs#resolve_qr_host` |
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
 | `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info`. Từ R6-5 binary độc lập dùng cùng bộ lọc cho cả stderr lẫn file log cục bộ (xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) mục 6.1); không có biến riêng cho thư mục hay dung lượng log, hai giá trị đó là hằng số trong mã | `liva-native-core/src/lib.rs#tracing_env_filter` |

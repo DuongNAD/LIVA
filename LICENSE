@@ -28,4 +28,4 @@ Exceptions / Third-Party Models and Assets (Ngoại lệ)
    ACAV100M features (CC-BY-NC-SA) such as `wake_liva_en_v3` and C28 wake-word
    models — are explicitly EXCLUDED from the MIT and Apache-2.0 licenses and
    MUST NOT be redistributed publicly (local personal / non-commercial use only;
-   see data/models-manifest.json and QD-C17).
+   see the manual notes of the wake-word entries in data/models-manifest.json).

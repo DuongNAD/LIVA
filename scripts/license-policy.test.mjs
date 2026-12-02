@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-// LIVA is dual-licensed under MIT OR Apache-2.0 (QD-OWNER-2026-12-02).
+// LIVA is dual-licensed under MIT OR Apache-2.0.
 // These tests keep the license files, Cargo manifests, package.json manifests,
 // README.md (including third-party and NC-trained model exceptions), and
 // CONTRIBUTING.md aligned.
@@ -55,6 +55,7 @@ test("the license files provide MIT, Apache-2.0, and a matching dual-license LIC
   assert.match(notice, /wake_liva_en_v3/);
   assert.doesNotMatch(notice, /Personal & Internal Use License/i);
   assert.doesNotMatch(notice, /STRICTLY PROHIBITED[\s\S]*Redistributing/i);
+  assert.doesNotMatch(notice, /\bQD-/);
 });
 
 test("every workspace Cargo manifest declares MIT OR Apache-2.0", async () => {
@@ -82,6 +83,7 @@ test("README states the open license, third-party exceptions, and NC model exclu
   assert.match(readme, /must not be redistributed publicly/i);
   assert.doesNotMatch(readme, /Personal & Internal Use License/i);
   assert.doesNotMatch(readme, /public redistribution[^.\n]*strictly prohibited/i);
+  assert.doesNotMatch(readme, /\bQD-/);
 });
 
 test("CONTRIBUTING accepts forks and pull requests under the open license", async () => {

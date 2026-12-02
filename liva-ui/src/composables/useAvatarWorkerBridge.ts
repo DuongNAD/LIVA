@@ -58,6 +58,7 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: string }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
@@ -347,6 +348,65 @@ export function getRenderPixelRatio(
   return Math.min(baseDpr, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
 }
 
+/** Đọc cờ runtime `globalThis.LIVA_FOOT_PLANT` (mặc định BẬT khi `undefined`). */
+export function readFootPlantFlag(): boolean {
+  return (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT !== false;
+}
+
+const footPlantSubscribers = new Set<(enabled: boolean) => void>();
+let footPlantRawValue: unknown = undefined;
+let footPlantExplicitlySet = false;
+
+const footPlantGetter = (): unknown => footPlantRawValue;
+const footPlantSetter = (next: unknown): void => {
+  footPlantRawValue = next;
+  footPlantExplicitlySet = true;
+  const enabled = next !== false;
+  for (const notify of footPlantSubscribers) {
+    notify(enabled);
+  }
+};
+
+function installFootPlantGlobalHook(): void {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'LIVA_FOOT_PLANT');
+  if (desc?.get === footPlantGetter) return;
+  if (desc && !desc.configurable) return;
+  footPlantExplicitlySet = desc !== undefined;
+  footPlantRawValue = (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT;
+  Object.defineProperty(globalThis, 'LIVA_FOOT_PLANT', {
+    configurable: true,
+    enumerable: true,
+    get: footPlantGetter,
+    set: footPlantSetter,
+  });
+}
+
+function uninstallFootPlantGlobalHook(): void {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'LIVA_FOOT_PLANT');
+  if (desc?.get !== footPlantGetter) return;
+  if (footPlantExplicitlySet) {
+    Object.defineProperty(globalThis, 'LIVA_FOOT_PLANT', {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: footPlantRawValue,
+    });
+  } else {
+    delete (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT;
+  }
+}
+
+function subscribeFootPlantFlag(listener: (enabled: boolean) => void): () => void {
+  installFootPlantGlobalHook();
+  footPlantSubscribers.add(listener);
+  return () => {
+    footPlantSubscribers.delete(listener);
+    if (footPlantSubscribers.size === 0) {
+      uninstallFootPlantGlobalHook();
+    }
+  };
+}
+
 // ═══════════════════════════════════════════════════════
 //  Bridge Options & Return Type
 // ═══════════════════════════════════════════════════════
@@ -389,6 +449,7 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   resetVisemes: () => void;
   lookAt: (yaw: number, pitch: number) => void;
   setVisibility: (visible: boolean) => void;
+  setFootPlantEnabled: (enabled: boolean) => void;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -467,6 +528,40 @@ export function useAvatarWorkerBridge(
   let localFrameUpdate: ((delta: number) => void) | null = null;
   let bridgeRafId: number | null = null;
   let lastBridgeTime = 0;
+
+  // Đồng bộ cờ runtime `globalThis.LIVA_FOOT_PLANT` sang worker
+  let lastSentFootPlant = true;
+  let detachFootPlantFlag: (() => void) | null = null;
+
+  function syncFootPlant(enabled: boolean): void {
+    if (!isWorkerActive.value || enabled === lastSentFootPlant) return;
+    lastSentFootPlant = enabled;
+    postToWorker({ type: 'SET_FOOT_PLANT', enabled });
+  }
+
+  function syncFootPlantFromGlobal(): void {
+    syncFootPlant(readFootPlantFlag());
+  }
+
+  function attachFootPlantSync(): void {
+    detachFootPlantSync();
+    const rawInitial = (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT;
+    const initialEnabled = rawInitial !== false;
+    lastSentFootPlant = initialEnabled;
+    detachFootPlantFlag = subscribeFootPlantFlag(syncFootPlant);
+    // Đẩy ngay khi cờ đã được đặt tường minh trước lúc khởi tạo worker;
+    // khi `undefined`, worker mặc định BẬT sẵn nên không gửi gói thừa.
+    if (rawInitial !== undefined) {
+      postToWorker({ type: 'SET_FOOT_PLANT', enabled: initialEnabled });
+    }
+  }
+
+  function detachFootPlantSync(): void {
+    if (detachFootPlantFlag) {
+      detachFootPlantFlag();
+      detachFootPlantFlag = null;
+    }
+  }
 
   // Real-time Audio RMS Analysis Loop
   let audioAnalyserNode: AnalyserNode | null = null;
@@ -632,6 +727,7 @@ export function useAvatarWorkerBridge(
     bridgeRafId = requestAnimationFrame(bridgeLoop);
     const delta = lastBridgeTime > 0 ? Math.min((now - lastBridgeTime) / 1000, 0.1) : 0.016;
     lastBridgeTime = now;
+    syncFootPlantFromGlobal();
     localFrameUpdate(delta);
   }
 
@@ -703,6 +799,8 @@ export function useAvatarWorkerBridge(
         },
         [offscreen]
       );
+
+      attachFootPlantSync();
 
       return true;
     } catch (err: unknown) {
@@ -1094,7 +1192,13 @@ export function useAvatarWorkerBridge(
     postToWorker({ type: 'VISIBILITY_CHANGE', visible });
   }
 
+  function setFootPlantEnabled(enabled: boolean): void {
+    (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = enabled;
+    syncFootPlant(enabled);
+  }
+
   function dispose(): void {
+    detachFootPlantSync();
     if (bridgeRafId !== null) {
       cancelAnimationFrame(bridgeRafId);
       bridgeRafId = null;
@@ -1211,6 +1315,7 @@ export function useAvatarWorkerBridge(
     flush,
     resetVisemes,
     setVisibility,
+    setFootPlantEnabled,
     dispose,
   };
 }

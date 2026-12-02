@@ -1,8 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-12-01
-commit: f6c4f315
-stale-ok: b47a7c26
+updated: 2026-12-02
+commit: 4057fcbf
 status: living
 covers:
   - Cargo.toml
@@ -69,7 +68,7 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 
 | Cơ chế | Hiện trạng | Trạng thái |
 |---|---|---|
-| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`; binary độc lập gọi thẳng `handle_command`, không qua bước này. Bot Telegram cũng không qua bước này: nó gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ riêng, ranh giới thật là `TELEGRAM_ALLOWED_IDS` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)) | **[OK]** |
+| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`; binary độc lập đi qua `authorize_command` với `CommandPrincipal::LocalCli` (`liva-native-core/src/main.rs#run_stdin_loop`); lệnh nào được phép thì xem danh sách của principal này ở `liva-native-core/src/authorization/mod.rs#authorize_command`. Bot Telegram không qua bước này: nó gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ riêng, ranh giới thật là `TELEGRAM_ALLOWED_IDS` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)) | **[OK]** |
 | Xác nhận hai pha | Chỉ cho gửi tin nhắn: `message:draft` tạo bản nháp, `message:confirm` mới gửi (`liva-native-core/src/commands/messaging.rs#OWNED`). Từ N13e (`f5a00a85`) bản nháp có `turnId` ghi một dòng "hỏi" vào bảng `turn_events`, và gửi, huỷ hoặc hết hạn ghi dòng "quyết định" (`liva-native-core/src/db/turn_events.rs`; chỉ tên công cụ, không lưu nội dung tin) | **[OK]** cho nhắn tin |
 | Chế độ quyền CUA | `standard` (chỉ đọc), `bounded` (mặc định: allowlist tiến trình, chặn cửa sổ được bảo vệ và phím tắt nguy hiểm), `unrestricted`; chọn bằng `LIVA_CUA_PERMISSION_MODE` (`crates/liva-cua/src/types.rs#PermissionMode`). Hành động CUA chạy ngay, không có bước chờ duyệt | **[OK]** |
 | Công tắc ngắt CUA | Luồng riêng hỏi phím Esc mỗi 5 ms và dừng hành động đang chạy (`crates/liva-cua/src/kill_switch.rs#KillSwitchController::start_poller`); tắt bằng `LIVA_CUA_KILL_SWITCH=0` | **[OK]** |

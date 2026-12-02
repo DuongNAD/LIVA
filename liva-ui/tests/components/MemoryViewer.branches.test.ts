@@ -146,11 +146,14 @@ describe("MemoryViewer.vue — D30 branch coverage (tabs, filters, locks, restar
     expect(fills[2].attributes("style")).toContain("rgb(239, 68, 68)");
     expect(wrapper.findAll(".fact-category")[1].text()).toBe("Chung");
 
-    // Gọi delete trên ký ức khoá: nút disabled, không gọi confirm hay sendMsg
+    // Gọi delete trên ký ức khoá: nút bị disabled trên DOM, và kể cả khi gỡ thuộc tính disabled
+    // để kích thẳng handler deleteFact() thì chốt ở MemoryViewer.vue vẫn chặn confirm & sendMsg
     const deleteBtns = wrapper.findAll(".btn-delete");
     expect(deleteBtns[2].attributes("disabled")).toBeDefined();
+    deleteBtns[2].element.removeAttribute("disabled");
     await deleteBtns[2].trigger("click");
     expect(confirmSpy).not.toHaveBeenCalled();
+    expect(sendMsgMock).not.toHaveBeenCalledWith("delete_memory_fact", expect.anything());
 
     // Huỷ xác nhận xoá ký ức mở -> không gửi delete_memory_fact
     confirmSpy.mockReturnValueOnce(false);
@@ -302,12 +305,15 @@ describe("MemoryViewer.vue — D30 branch coverage (tabs, filters, locks, restar
     expect(sendMsgMock).toHaveBeenCalledWith("get_memory_data");
     expect(onMemoryUpdatedMock).toHaveBeenCalledTimes(1);
 
-    // Hết 600 ms thì isRefreshing về false
+    // Hết 600 ms thì isRefreshing chuyển từ true về false trên header
+    const header = wrapper.findComponent({ name: "MemoryViewerHeader" });
+    expect(header.props("isRefreshing")).toBe(true);
     vi.advanceTimersByTime(600);
+    await nextTick();
+    expect(header.props("isRefreshing")).toBe(false);
 
     // Bấm consolidate 2 lần liên tiếp -> chỉ gửi 1 lần khi đang consolidating
     sendMsgMock.mockClear();
-    const header = wrapper.findComponent({ name: "MemoryViewerHeader" });
     header.vm.$emit("consolidate");
     header.vm.$emit("consolidate");
     expect(sendMsgMock).toHaveBeenCalledTimes(1);

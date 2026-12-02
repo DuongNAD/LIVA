@@ -293,10 +293,52 @@ describe("VRMEngine.vue — D30 branch coverage (paths, camera, drag/fling, resi
     expect(bridgeMocks.setDangleState).toHaveBeenLastCalledWith(false, 0);
     expect(bridgeMocks.playGesture).toHaveBeenCalledWith("nod");
 
-    // Double-click -> dock sang góc đối diện
-    await wrapper.findComponent(VRMEngine).vm.dockToCorner("left");
-    await wrapper.findComponent(VRMEngine).vm.dockToCorner("right");
-    await wrapper.findComponent(VRMEngine).vm.dockToCorner("auto");
+    // Double-click trên canvas và dockToCorner('left'|'right'|'auto') -> chạy tới đúng góc đích & gọi triggerMotion
+    const vrmExposed = (
+      wrapper.findComponent(VRMEngine).vm.$ as unknown as {
+        exposed: {
+          dockToCorner: (corner?: "left" | "right" | "auto") => void;
+          locomotionSnapshot: () => { x: number; y: number; state: string };
+        };
+      }
+    ).exposed;
+    const frameLoop = bridgeMocks.setFrameUpdate.mock.calls.at(-1)?.[0] as
+      | ((dt: number) => void)
+      | undefined;
+    expect(typeof frameLoop).toBe("function");
+    const stepLocomotion = () => {
+      for (let i = 0; i < 40; i++) frameLoop?.(0.1);
+    };
+
+    bridgeMocks.triggerMotion.mockClear();
+    vrmExposed.dockToCorner("left");
+    expect(bridgeMocks.triggerMotion).toHaveBeenCalledTimes(1);
+    stepLocomotion();
+    expect(vrmExposed.locomotionSnapshot().x).toBeCloseTo(0.08, 2);
+
+    // Double-click khi đang ở góc trái (x < 0.5) -> né sang góc phải (0.9)
+    await wrapper.get("canvas").trigger("dblclick");
+    expect(bridgeMocks.triggerMotion).toHaveBeenCalledTimes(2);
+    stepLocomotion();
+    expect(vrmExposed.locomotionSnapshot().x).toBeCloseTo(0.9, 2);
+
+    // Double-click khi đang ở góc phải (x >= 0.5) -> né sang góc trái (0.08)
+    await wrapper.get("canvas").trigger("dblclick");
+    expect(bridgeMocks.triggerMotion).toHaveBeenCalledTimes(3);
+    stepLocomotion();
+    expect(vrmExposed.locomotionSnapshot().x).toBeCloseTo(0.08, 2);
+
+    // dockToCorner('auto') ở x < 0.5 giữ góc trái (0.08); sang 'right' (0.9) rồi 'auto' giữ góc phải (0.9)
+    vrmExposed.dockToCorner("auto");
+    stepLocomotion();
+    expect(vrmExposed.locomotionSnapshot().x).toBeCloseTo(0.08, 2);
+    vrmExposed.dockToCorner("right");
+    stepLocomotion();
+    expect(vrmExposed.locomotionSnapshot().x).toBeCloseTo(0.9, 2);
+    vrmExposed.dockToCorner("auto");
+    stepLocomotion();
+    expect(vrmExposed.locomotionSnapshot().x).toBeCloseTo(0.9, 2);
+    expect(bridgeMocks.triggerMotion).toHaveBeenCalledTimes(6);
 
     // KeepAlive deactivate -> stopRenderLoop + setVisibility(false)
     active.value = false;

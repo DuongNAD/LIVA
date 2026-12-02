@@ -1,6 +1,6 @@
 ---
 title: "So sánh kỹ thuật N21: giữ liva-cua hay thay driver cấp thấp bằng Cua Driver (trycua/cua)"
-updated: 2026-12-02
+updated: 2026-12-03
 commit: 4df0cb01
 status: living
 covers:
@@ -54,3 +54,15 @@ covers:
 Theo điều kiện đóng hàng `N21` tại `docs/04-ke-hoach/01-lo-trinh.md`, trước khi quyết định cuối cùng và viết bất kỳ dòng mã adapter nào cho Mốc 3:
 1. Chủ dự án xác nhận chọn **Phương án 1 (khuyến nghị)** hay Phương án 2/3.
 2. Nếu duyệt thử nghiệm thực tế (để đóng trọn `N21`): cho phép tải một bản phát hành ghim phiên bản + SHA-256 của binary `cua-driver` (MIT, **không** cài `cua-perception` AGPL) trên Windows và macOS có giao diện thật, chạy phép thử A/B 3 thao tác (*liệt kê cửa sổ*, *click một nút*, *gõ chữ vào ô nhập* trên Notepad / TextEdit) qua `liva-native-core/src/mcp/client.rs#McpStdioClient::connect`, đo tỉ lệ thành công, có cướp focus hay không, và độ trễ từng thao tác so với `Win32CuaDriver`.
+
+---
+
+## 4. Quyết định (`QD-N21`)
+
+- **Người quyết định:** Chủ dự án (`QD-N21`).
+- **Ngày quyết định:** 03/12/2026.
+- **Kết luận:** Chọn **Phương án 1 — giữ `liva-cua`**, không thay phần driver cấp thấp bằng Cua Driver (`trycua/cua`); đóng hàng `N21` trong `docs/04-ke-hoach/01-lo-trinh.md` và không mở việc chuyển driver.
+- **Lý do:**
+  1. `crates/liva-cua` đã tích hợp đầy đủ lớp an ninh nội bộ (`SecurityGovernor`, `KillSwitchController`, `CuaAuditRecorder`) cùng bộ kiểm thử an ninh riêng (`SEC-CUA-AUTHZ`, `SEC-CUA-DRIVER`, 357 test xanh trên Windows CI).
+  2. Tiện ích đi kèm `cua-perception` mang giấy phép **`AGPL-3.0-only`**, xung đột với giấy phép **`MIT OR Apache-2.0`** của LIVA.
+- **Ràng buộc bắt buộc:** Tuyệt đối **không cài đặt hay đóng gói `cua-perception` (AGPL-3.0-only)**. Mọi đề xuất xét lại việc chuyển driver trong tương lai đều phải có quyết định mới của chủ dự án.

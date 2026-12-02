@@ -1,0 +1,66 @@
+name: Body Link CI (3 OS)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'crates/liva-body-link/**'
+      - 'crates/liva-body-sim/**'
+      - '.github/workflows/body-link.yml'
+  pull_request:
+    # Không khoá branches để các PR xếp chồng (vd. B4 trên B3, B5 trên B4) vẫn chạy đủ CI 3 OS;
+    # bộ lọc paths đảm bảo workflow chỉ kích hoạt khi đổi crate Body Link/sim hoặc chính file này.
+    paths:
+      - 'crates/liva-body-link/**'
+      - 'crates/liva-body-sim/**'
+      - '.github/workflows/body-link.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: body-link-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+jobs:
+  body-link:
+    name: Body Link (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and git db
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-body-link-cargo-${{ hashFiles('Cargo.lock', 'crates/liva-body-link/Cargo.toml', 'crates/liva-body-sim/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-body-link-cargo-
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt -p liva-body-link -p liva-body-sim -- --check
+
+      - name: Lint with Clippy (-D warnings)
+        run: cargo clippy -p liva-body-link -p liva-body-sim --all-targets -j 2 -- -D warnings
+
+      - name: Run unit, fixture, and E2E tests
+        run: cargo test -p liva-body-link -p liva-body-sim -j 2 -- --test-threads 2
+
+      - name: Verify liva-sim CLI help
+        run: cargo run -p liva-body-sim --bin liva-sim -j 2 -- --help

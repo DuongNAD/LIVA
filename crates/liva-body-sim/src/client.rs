@@ -5,24 +5,40 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use liva_body_link::{
-    BodyLinkMessage, Envelope, Hello, HelloAck, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR,
+    BodyLinkMessage, CertFingerprint, ClientPairingSession, Envelope, Hello, HelloAck,
+    PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, PairedCredentials, SelfSignedIdentity,
+    ServerCertPolicy, body_link_server_name, build_client_config, extract_peer_fingerprint,
     validate_plaintext_loopback_addr,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 
 use crate::wire::{read_envelope, write_message};
 
-/// Client Body Link v1 chạy trên TCP loopback (chế độ dev B3 trước B5 TLS).
+/// Client Body Link v1 chạy trên TCP loopback (B3) hoặc TLS 1.3 mTLS ghim vân tay (B5).
 pub struct SimClient {
-    reader: OwnedReadHalf,
-    writer: OwnedWriteHalf,
+    reader: Box<dyn AsyncRead + Unpin + Send>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
     read_buf: BytesMut,
     next_seq: u32,
 }
 
 impl SimClient {
+    fn from_stream<S>(stream: S) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            read_buf: BytesMut::with_capacity(8192),
+            next_seq: 0,
+        }
+    }
+
     /// Mở kết nối TCP thuần tới `liva-sim` trên loopback (`QD-BODYLINK` Q5).
     pub async fn connect_plaintext_loopback(
         addr: SocketAddr,
@@ -42,14 +58,113 @@ impl SimClient {
         stream
             .set_nodelay(true)
             .map_err(|e| format!("không đặt được TCP_NODELAY: {e}"))?;
-        let (reader, writer) = stream.into_split();
+        Ok(Self::from_stream(stream))
+    }
 
-        Ok(Self {
-            reader,
-            writer,
-            read_buf: BytesMut::with_capacity(8192),
-            next_seq: 0,
-        })
+    /// Mở kết nối TLS 1.3 mTLS tới `liva-sim` và bắt buộc khớp vân tay chứng chỉ máy chủ đã ghim.
+    pub async fn connect_tls_pinned(
+        addr: SocketAddr,
+        identity: &SelfSignedIdentity,
+        pinned_server_fp: CertFingerprint,
+    ) -> Result<Self, String> {
+        let cfg = build_client_config(identity, ServerCertPolicy::Pinned(pinned_server_fp))
+            .map_err(|e| e.to_string())?;
+        let connector = TlsConnector::from(cfg);
+
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("không kết nối TCP tới liva-sim tại {addr}: {e}"))?;
+        tcp.set_nodelay(true)
+            .map_err(|e| format!("không đặt được TCP_NODELAY: {e}"))?;
+
+        let tls = connector
+            .connect(body_link_server_name(), tcp)
+            .await
+            .map_err(|e| format!("bắt tay TLS 1.3 thất bại: {e}"))?;
+        Ok(Self::from_stream(tls))
+    }
+
+    /// Thực hiện luồng ghép đôi SPAKE2 2 vòng qua TLS 1.3 (`PAIR_START` -> `PAIR_CHALLENGE` -> `PAIR_CONFIRM` -> `PAIR_RESULT`).
+    pub async fn pair_tls(
+        addr: SocketAddr,
+        identity: &SelfSignedIdentity,
+        pinned_server_fp: Option<CertFingerprint>,
+        device_id: &str,
+        device_name: &str,
+        code: &str,
+    ) -> Result<PairedCredentials, String> {
+        let policy = match pinned_server_fp {
+            Some(fp) => ServerCertPolicy::Pinned(fp),
+            None => ServerCertPolicy::TrustOnFirstUseForPairing,
+        };
+        let cfg = build_client_config(identity, policy).map_err(|e| e.to_string())?;
+        let connector = TlsConnector::from(cfg);
+
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("không kết nối TCP tới liva-sim tại {addr}: {e}"))?;
+        tcp.set_nodelay(true)
+            .map_err(|e| format!("không đặt được TCP_NODELAY: {e}"))?;
+
+        let tls = connector
+            .connect(body_link_server_name(), tcp)
+            .await
+            .map_err(|e| format!("bắt tay TLS 1.3 ghép đôi thất bại: {e}"))?;
+        let fp_liva = extract_peer_fingerprint(tls.get_ref().1.peer_certificates())
+            .map_err(|e| e.to_string())?;
+
+        let mut client = Self::from_stream(tls);
+        let (mut session, pair_start) = ClientPairingSession::start(
+            code,
+            identity.fingerprint(),
+            fp_liva,
+            device_id.to_string(),
+            device_name.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        client.send(&BodyLinkMessage::PairStart(pair_start)).await?;
+
+        let challenge_env = client.recv_timeout(Duration::from_secs(5)).await?;
+        let challenge = match challenge_env.message {
+            BodyLinkMessage::PairChallenge(ch) => ch,
+            BodyLinkMessage::Error(err) => {
+                return Err(format!(
+                    "liva-sim từ chối ghép đôi ({:?}): {}",
+                    err.code, err.message
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "chờ PAIR_CHALLENGE nhưng nhận {:?}",
+                    other.frame_type()
+                ));
+            }
+        };
+
+        let confirm = session
+            .handle_challenge(&challenge)
+            .map_err(|e| e.to_string())?;
+        client.send(&BodyLinkMessage::PairConfirm(confirm)).await?;
+
+        let result_env = client.recv_timeout(Duration::from_secs(5)).await?;
+        let result = match result_env.message {
+            BodyLinkMessage::PairResult(res) => res,
+            BodyLinkMessage::Error(err) => {
+                return Err(format!(
+                    "liva-sim khoá/từ chối ghép đôi ({:?}): {}",
+                    err.code, err.message
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "chờ PAIR_RESULT nhưng nhận {:?}",
+                    other.frame_type()
+                ));
+            }
+        };
+
+        session.verify_result(&result).map_err(|e| e.to_string())
     }
 
     /// Gửi một thông điệp Body Link lên server, trả về `seq_id` đã dùng.

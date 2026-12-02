@@ -335,10 +335,15 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       bridge.initBridge(canvas);
       const worker = MockWorker.instances[0];
 
+      // Khởi tạo null đồng nhất với use3DModel.ts trước khi worker phát BOUNDS_UPDATED đầu tiên (Điểm 13)
+      expect(bridge.interactiveBounds.value).toBeNull();
+      expect(bridge.getScreenBounds()).toBeNull();
+
       const bounds = { x: 50, y: 120, width: 250, height: 500 };
       worker.simulateMessage({ type: 'BOUNDS_UPDATED', bounds });
 
       expect(bridge.interactiveBounds.value).toEqual(bounds);
+      expect(bridge.getScreenBounds()).toEqual(bounds);
       expect(onBoundsUpdated).toHaveBeenCalledWith(bounds);
     });
 

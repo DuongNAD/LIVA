@@ -2,6 +2,7 @@
 title: "Harness LLM và system prompt của trợ lý"
 updated: 2026-12-02
 commit: dbc1ee33
+stale-ok: d402bb0a
 status: living
 covers:
   - liva-native-core/src/webrtc/prefill_ahead.rs

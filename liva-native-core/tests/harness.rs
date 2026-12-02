@@ -33,3 +33,6 @@ pub mod token_count;
 
 #[path = "suites/cup_server.rs"]
 pub mod cup_server;
+
+#[path = "suites/cup_mcp.rs"]
+pub mod cup_mcp;

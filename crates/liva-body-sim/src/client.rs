@@ -196,18 +196,32 @@ impl SimClient {
         device_id: &str,
         auth_token: &str,
     ) -> Result<HelloAck, String> {
+        self.handshake_with_capabilities(
+            device_id,
+            auth_token,
+            vec![
+                "audio_s16le".to_string(),
+                "viseme_v1".to_string(),
+                "presence_v1".to_string(),
+            ],
+        )
+        .await
+    }
+
+    /// Thực hiện bắt tay `HELLO` -> `HELLO_ACK` với danh sách capabilities tuỳ chỉnh.
+    pub async fn handshake_with_capabilities(
+        &mut self,
+        device_id: &str,
+        auth_token: &str,
+        capabilities: Vec<String>,
+    ) -> Result<HelloAck, String> {
         let hello = BodyLinkMessage::Hello(Hello {
             protocol_major: PROTOCOL_VERSION_MAJOR,
             protocol_minor: PROTOCOL_VERSION_MINOR,
             device_id: device_id.to_string(),
             device_name: "LIVA Sim Test Cup".to_string(),
             auth_token: auth_token.to_string(),
-            capabilities: vec![
-                "audio_s16le".to_string(),
-                "viseme_v1".to_string(),
-                "mcp_2024_11_05".to_string(),
-                "presence_v1".to_string(),
-            ],
+            capabilities,
         });
         self.send(&hello).await?;
 
@@ -220,5 +234,18 @@ impl SimClient {
             )),
             other => Err(format!("chờ HELLO_ACK nhưng nhận {:?}", other.frame_type())),
         }
+    }
+
+    /// Tách `SimClient` thành các phần I/O thô để vòng lặp responder chạy song song đọc/ghi.
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Box<dyn AsyncRead + Unpin + Send>,
+        Box<dyn AsyncWrite + Unpin + Send>,
+        BytesMut,
+        u32,
+    ) {
+        (self.reader, self.writer, self.read_buf, self.next_seq)
     }
 }

@@ -34,14 +34,16 @@ use liva_body_link::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{Dispatch, info, warn};
 use zeroize::Zeroizing;
 
 use crate::crypto::EncryptionEngine;
+use crate::cup::mcp::{BodyLinkMcpClient, CUP_MCP_CAPABILITY, CUP_MCP_SERVER_NAME};
 use crate::cup::store::{CupTrustStore, PairedDeviceEntry};
+use crate::mcp::client::{DynamicMcpClient, McpClientRegistry, global_registry, request_timeout};
 
 const MAX_READ_BUFFER_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES + 4096;
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -91,6 +93,8 @@ pub struct CupConfig {
     pub pairing_ttl: Duration,
     pub max_concurrent_connections: usize,
     pub heartbeat_interval_ms: u64,
+    pub mcp_registry: Option<Arc<McpClientRegistry>>,
+    pub mcp_request_timeout: Option<Duration>,
 }
 
 impl CupConfig {
@@ -112,6 +116,8 @@ impl CupConfig {
             pairing_ttl: Duration::from_secs(DEFAULT_PAIR_TTL_SECS),
             max_concurrent_connections: 8,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            mcp_registry: None,
+            mcp_request_timeout: None,
         }
     }
 
@@ -365,10 +371,24 @@ impl Drop for ListenerAliveGuard {
 struct SessionCleanupGuard {
     shared: Arc<ServerShared>,
     session_id: u64,
+    mcp_cleanup: Option<(Arc<McpClientRegistry>, Arc<BodyLinkMcpClient>)>,
+    mcp_init_abort: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
+        if let Some(abort) = self.mcp_init_abort.take() {
+            abort.abort();
+        }
+        if let Some((registry, client)) = self.mcp_cleanup.take() {
+            client.mark_closed();
+            registry.unregister_dynamic(CUP_MCP_SERVER_NAME, self.session_id);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    client.close_now("phiên cốc đã đóng").await;
+                });
+            }
+        }
         let mut active = self
             .shared
             .active_session
@@ -962,6 +982,7 @@ async fn handle_tls_connection(
             let dispatch = tracing::dispatcher::get_default(|d| d.clone());
             let sess_shared = Arc::clone(&shared);
             let seq_id = first_env.seq_id;
+            let hello_caps = hello.capabilities;
             let join = tokio::spawn(WithDispatchFuture::new(dispatch, async move {
                 let Ok(abort_handle) = abort_rx.await else {
                     return Ok(());
@@ -973,6 +994,7 @@ async fn handle_tls_connection(
                     out_seq,
                     peer_addr,
                     verified,
+                    hello_caps,
                     seq_id,
                     sess_shared,
                     abort_handle,
@@ -1239,6 +1261,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut out_seq: u32,
     peer_addr: SocketAddr,
     peer: VerifiedCupPeer,
+    hello_capabilities: Vec<String>,
     hello_seq_id: u32,
     shared: Arc<ServerShared>,
     abort_handle: tokio::task::AbortHandle,
@@ -1308,10 +1331,35 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    // Bảo đảm active_session được giải phóng cả khi return sớm, panic hay bị abort (B2).
-    let _cleanup_guard = SessionCleanupGuard {
+    let cup_supports_mcp = hello_capabilities.iter().any(|c| c == CUP_MCP_CAPABILITY);
+    let mcp_registry = shared
+        .config
+        .mcp_registry
+        .clone()
+        .unwrap_or_else(global_registry);
+    let (mcp_out_tx, mut mcp_out_rx) = mpsc::channel::<BodyLinkMessage>(64);
+    let mcp_client = if cup_supports_mcp {
+        let timeout = shared
+            .config
+            .mcp_request_timeout
+            .unwrap_or_else(request_timeout);
+        Some(Arc::new(BodyLinkMcpClient::new(
+            peer.device_id.clone(),
+            mcp_out_tx,
+            timeout,
+        )))
+    } else {
+        None
+    };
+
+    // Bảo đảm active_session & dynamic MCP được giải phóng cả khi return sớm, panic hay bị abort (B2/B7).
+    let mut _cleanup_guard = SessionCleanupGuard {
         shared: Arc::clone(&shared),
         session_id,
+        mcp_cleanup: mcp_client
+            .as_ref()
+            .map(|c| (Arc::clone(&mcp_registry), Arc::clone(c))),
+        mcp_init_abort: None,
     };
 
     if let Some(prev) = previous_to_kick {
@@ -1322,7 +1370,16 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
         );
     }
 
-    info!(%peer_addr, device_id = %peer.device_id, session_id, "cốc đã kết nối Body Link");
+    info!(%peer_addr, device_id = %peer.device_id, session_id, cup_supports_mcp, "cốc đã kết nối Body Link");
+
+    let mut ack_capabilities = vec![
+        "presence_v1".to_string(),
+        "pairing_v1".to_string(),
+        "heartbeat_v1".to_string(),
+    ];
+    if cup_supports_mcp {
+        ack_capabilities.push(CUP_MCP_CAPABILITY.to_string());
+    }
 
     let write_timeout = shared.config.session_write_timeout;
     let hello_ack = BodyLinkMessage::HelloAck(HelloAck {
@@ -1331,11 +1388,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
         server_id: "liva-native-core".to_string(),
         heartbeat_interval_ms: shared.config.heartbeat_interval_ms,
         max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
-        capabilities: vec![
-            "presence_v1".to_string(),
-            "pairing_v1".to_string(),
-            "heartbeat_v1".to_string(),
-        ],
+        capabilities: ack_capabilities,
     });
     if write_message_with_timeout(&mut writer, &mut out_seq, &hello_ack, write_timeout)
         .await
@@ -1359,6 +1412,36 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
     {
         warn!(device_id = %peer.device_id, session_id, "quá hạn hoặc lỗi ghi STATE ban đầu");
         return Ok(());
+    }
+
+    if let Some(ref client) = mcp_client {
+        let init_client = Arc::clone(client);
+        let init_registry = Arc::clone(&mcp_registry);
+        let init_device = peer.device_id.clone();
+        let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+        let init_task = tokio::spawn(WithDispatchFuture::new(dispatch, async move {
+            match init_client.initialize_and_discover().await {
+                Ok(tools) => {
+                    if !init_client.is_closed() {
+                        let dyn_client: Arc<dyn DynamicMcpClient> = init_client;
+                        init_registry.register_dynamic(
+                            CUP_MCP_SERVER_NAME,
+                            session_id,
+                            dyn_client,
+                            tools,
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        device_id = %init_device,
+                        session_id,
+                        "MCP Body Link handshake/discovery thất bại: {err}"
+                    );
+                }
+            }
+        }));
+        _cleanup_guard.mcp_init_abort = Some(init_task.abort_handle());
     }
 
     let mut shutdown_rx = shared.shutdown_tx.subscribe();
@@ -1396,6 +1479,18 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, writer.shutdown()).await;
+                    break;
+                }
+            }
+            maybe_mcp = mcp_out_rx.recv(), if mcp_client.is_some() => {
+                let Some(mcp_msg) = maybe_mcp else {
+                    break;
+                };
+                if write_message_with_timeout(&mut writer, &mut out_seq, &mcp_msg, write_timeout)
+                    .await
+                    .is_err()
+                {
+                    warn!(device_id = %peer.device_id, session_id, "quá hạn hoặc lỗi ghi MCP_MESSAGE lên Body Link");
                     break;
                 }
             }
@@ -1437,9 +1532,13 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                                     timestamp_ms,
                                 });
                             }
+                            BodyLinkMessage::McpMessage(mcp) => {
+                                if let Some(ref client) = mcp_client {
+                                    client.handle_incoming(mcp).await;
+                                }
+                            }
                             BodyLinkMessage::MicIn(_)
-                            | BodyLinkMessage::AckPlaying(_)
-                            | BodyLinkMessage::McpMessage(_) => {
+                            | BodyLinkMessage::AckPlaying(_) => {
                                 // B6a giữ kết nối ổn định; định tuyến âm thanh là phạm vi B6b.
                             }
                             BodyLinkMessage::Hello(_)
@@ -1469,6 +1568,13 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    if let Some((registry, client)) = _cleanup_guard.mcp_cleanup.take() {
+        if let Some(abort) = _cleanup_guard.mcp_init_abort.take() {
+            abort.abort();
+        }
+        registry.unregister_dynamic(CUP_MCP_SERVER_NAME, session_id);
+        client.close_now("phiên cốc đã đóng").await;
+    }
     drop(_cleanup_guard);
     info!(device_id = %peer.device_id, session_id, "phiên Body Link đã đóng");
     Ok(())
@@ -1601,6 +1707,7 @@ mod tests {
                 0,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                 peer,
+                Vec::new(),
                 1,
                 shared,
                 abort_handle,

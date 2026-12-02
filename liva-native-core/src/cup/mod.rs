@@ -10,6 +10,7 @@
 //! - Hỗ trợ cả handle toàn cục cho `boot.rs` lẫn handle cô lập theo task (`with_scoped_handle`)
 //!   để test song song không giẫm lên nhau.
 
+pub mod mcp;
 pub mod server;
 pub mod store;
 

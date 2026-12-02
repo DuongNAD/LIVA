@@ -306,4 +306,96 @@ describe('VRMEngine.vue', () => {
     await canvas.trigger('dblclick');
     expect(triggerMotionMock).toHaveBeenCalled();
   });
+
+  describe('worker error surfacing', () => {
+    function installWorkerEnv() {
+      const origWorker = (globalThis as any).Worker;
+      const origOffscreen = (globalThis as any).OffscreenCanvas;
+      const origTransfer = HTMLCanvasElement.prototype.transferControlToOffscreen;
+      const workers: Array<{
+        onmessage: ((ev: MessageEvent) => void) | null;
+        onerror: ((ev: ErrorEvent) => void) | null;
+        postMessage: ReturnType<typeof vi.fn>;
+        terminate: ReturnType<typeof vi.fn>;
+      }> = [];
+
+      class StubWorker {
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: ErrorEvent) => void) | null = null;
+        postMessage = vi.fn();
+        terminate = vi.fn();
+        constructor() {
+          workers.push(this);
+        }
+      }
+
+      (globalThis as any).Worker = StubWorker;
+      (globalThis as any).OffscreenCanvas = class StubOffscreenCanvas {};
+      HTMLCanvasElement.prototype.transferControlToOffscreen = vi.fn(() => ({} as any));
+
+      return {
+        workers,
+        restore() {
+          (globalThis as any).Worker = origWorker;
+          (globalThis as any).OffscreenCanvas = origOffscreen;
+          if (origTransfer) {
+            HTMLCanvasElement.prototype.transferControlToOffscreen = origTransfer;
+          } else {
+            delete (HTMLCanvasElement.prototype as any).transferControlToOffscreen;
+          }
+        },
+      };
+    }
+
+    it('renders loadError when worker.onerror fires during initial load (plain Event)', async () => {
+      const env = installWorkerEnv();
+      try {
+        const wrapper = mount(VRMEngine, {
+          props: { modelConfig: { filename: 'avatar.vrm' } },
+        });
+        expect(env.workers.length).toBe(1);
+        const worker = env.workers[0];
+
+        worker.onerror?.(new Event('error') as ErrorEvent);
+        await flushPromises();
+
+        const errorBox = wrapper.find('.vrm-error');
+        expect(errorBox.exists()).toBe(true);
+        expect(errorBox.text().trim().length).toBeGreaterThan(0);
+        wrapper.unmount();
+      } finally {
+        env.restore();
+      }
+    });
+
+    it('surfaces loadError via bridge onError when worker.onerror fires after model load', async () => {
+      const env = installWorkerEnv();
+      try {
+        const wrapper = mount(VRMEngine, {
+          props: { modelConfig: { filename: 'avatar.vrm' } },
+        });
+        expect(env.workers.length).toBe(1);
+        const worker = env.workers[0];
+
+        worker.onmessage?.(new MessageEvent('message', { data: { type: 'MODEL_LOADED', format: 'vrm' } }));
+        worker.onmessage?.(
+          new MessageEvent('message', {
+            data: { type: 'ANIMATIONS_LOADED', loaded: [], failures: {} },
+          })
+        );
+        await flushPromises();
+        expect(wrapper.find('.vrm-error').exists()).toBe(false);
+
+        worker.onerror?.(new ErrorEvent('error', { message: 'Worker crashed' }));
+        await flushPromises();
+
+        const errorBox = wrapper.find('.vrm-error');
+        expect(errorBox.exists()).toBe(true);
+        expect(errorBox.text()).toContain('Avatar worker error: Worker crashed');
+        wrapper.unmount();
+      } finally {
+        env.restore();
+      }
+    });
+  });
 });

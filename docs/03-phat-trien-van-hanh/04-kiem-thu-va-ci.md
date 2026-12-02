@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-02
-commit: 52f6079a
+updated: 2026-12-03
+commit: 352edfa6
 status: living
 covers:
   - .github/workflows/test.yml
@@ -14,6 +14,8 @@ covers:
   - crates/liva-cua/Cargo.toml
   - package.json
   - scripts/e2e-gateway-ci.mjs
+  - scripts/e2e-live-models.mjs
+  - scripts/e2e-live-models.test.mjs
   - scripts/llm-turn-bench.mjs
 ---
 
@@ -36,6 +38,18 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
+
+**Kiểm thử nội dung TTS và vision với model thật (G3.7 đuôi — `scripts/e2e-live-models.mjs`, PR `#66` / `5efddc62`)** — script anh em chạy tay (không có trong `test.yml` hay `release.yml`, chưa có job theo lịch vì GitHub-hosted runner không có model weights và GPU):
+- **Phạm vi kiểm:** khởi động binary `liva-native-core` với `LIVA_DB_IN_MEMORY=1`, `LIVA_SERVER_HOST=127.0.0.1`, cổng loopback rảnh (`LIVA_OPENAI_PORT`) và token ngẫu nhiên 64 ký tự hex (`LIVA_OPENAI_TOKEN`, không in log) (`scripts/e2e-live-models.mjs#main`).
+  - *TTS:* đợi `GET /v1/models` sẵn sàng rồi gửi `POST /v1/audio/speech` với câu tiếng Việt một mệnh đề (`scripts/e2e-live-models.mjs#DEFAULT_TTS_TEXT`, định dạng `wav`); phân tích và kiểm WAV bằng `scripts/e2e-live-models.mjs#parseWav` và `scripts/e2e-live-models.mjs#validateTtsWav` (HTTP 200 `audio/wav`, cấu trúc RIFF/WAVE 16-bit mono PCM, `sampleRate` nằm trong `[16000, 22050, 24000, 48000]` ở `scripts/e2e-live-models.mjs#ALLOWED_TTS_SAMPLE_RATES` và khớp backend đang nạp, độ dài `[0,4 s; 20,0 s]`, không im lặng với `rms >= 0,005`, `peak >= 0,05`, `nonZeroRatio >= 15%`).
+  - *Vision:* kiểm sẵn sàng bằng `scripts/e2e-live-models.mjs#detectVisionAvailability` (`llm:health_check` có `model_loaded === true` và `get_preflight_status` có mục `mmproj` với `available === true`); sinh ảnh PNG 256×256 RGB cố định bằng pure Node (nửa trái đỏ `#E01818`, nửa phải vàng `#F5D014`, `scripts/e2e-live-models.mjs#buildRedYellowTestPng`), gọi `vision:ask` qua IPC stdin (`temperature: 0.0`, `top_p: 0.9`, `scripts/e2e-live-models.mjs#DEFAULT_VISION_PROMPT`), rồi thẩm định nội dung trả lời bằng `scripts/e2e-live-models.mjs#evaluateVisionAnswer` (loại câu trả lời giả lập/từ chối và yêu cầu khớp đủ cả hai nhóm màu đỏ/vàng tiếng Anh hoặc tiếng Việt tại `scripts/e2e-live-models.mjs#DEFAULT_VISION_KEYWORDS`).
+  - *Không panic & bỏ qua sạch:* lột mã ANSI bằng `scripts/e2e-live-models.mjs#stripAnsi` và kiểm `stderr` không có `panicked at` hay `Cannot block the current thread`. Thiếu model phần nào thì bỏ qua phần đó và ghi rõ lý do (`skipped`) thay vì báo xanh giả hay làm đỏ máy không có model; thoát `1` nếu có phép kiểm đã chạy bị trượt (hoặc thiếu binary lõi), thoát `0` khi mọi phép đã chạy đều đạt.
+- **Model cần có và vị trí:**
+  - *TTS* (`scripts/e2e-live-models.mjs#detectTtsBackendFromLogs`, dò theo thứ tự ưu tiên runtime): `VieNeu` (48 000 Hz, nhận qua log stderr `VieNeu-TTS premium tier enabled`), rồi `Piper` (sample rate đọc từ log `Loaded Piper voice ...`, ưu tiên giọng `vi*`), rồi `Kokoro` (24 000 Hz, chỉ coi là sẵn sàng khi tồn tại **cả hai** tệp `LIVA_TTS_MODEL_PATH` mặc định `models/kokoro-v1.0.onnx` và `LIVA_TTS_VOICE_PATH` mặc định `models/af_heart.bin`, dò tương đối theo `--cwd` → `..` → `../..` → `LIVA_HOME`).
+  - *Vision:* router model GGUF đã nạp (theo thư mục model trong cấu hình `data/liva-config.json`) cùng tệp `mmproj` sẵn sàng trong `get_preflight_status`.
+  - Dùng `--cwd <thư mục>` để chỉ thư mục làm việc chứa `models/` và `data/` (mặc định là gốc repo).
+- **Cờ `--release` và lệnh npm:** mặc định script dùng binary debug `target/debug/liva-native-core` (`.exe` trên Windows) qua `npm run e2e:live-models`; truyền `--release` (hoặc `npm run e2e:live-models:release`) để chạy trên `target/release/liva-native-core` (`scripts/e2e-live-models.mjs#main`). Ngoài ra hỗ trợ `--bin <exe>`, `--cwd <thư mục>`, `--tts-text <câu>`, `--timeout-ms <ms>` (mặc định `180000`), `--openai-port <cổng>`, `--json`. Bộ unit test cho parser WAV, dò backend, sinh PNG và bộ lọc vision (không cần model hay binary lõi) nằm ở `scripts/e2e-live-models.test.mjs` (`npm run test:e2e-live-models`).
+- **Khác biệt so với `scripts/e2e-gateway-ci.mjs`:** `e2e-gateway-ci.mjs` chạy trong CI (`test.yml` debug, `release.yml` release), chỉ gọi IPC stdin/stdout để kiểm khởi động lõi, `chat:completion` và `llm:embed` (nếu có model embedding), không kiểm nội dung WAV của TTS và không kiểm nhận diện ảnh của `vision:ask`. `e2e-live-models.mjs` bổ sung đúng phần kiểm nội dung TTS (qua bề mặt OpenAI loopback tạm) và vision trên model thật khi chạy tay tại máy có model. Kết quả chạy thực nghiệm trên WIN1 được ghi tại PR `#66` và báo cáo C25 (`test_runs/liva-case_C25_report.md` trên hub).
 
 **Nghiệm thu đầu-cuối tầng L3 (U13)** (chạy tay, **không** nằm trong CI vì cần model) — `scripts/e2e-memory-l3.mjs` (từ `8a8ad5fc`) nói ba sự thật ở ba lượt riêng (mỗi lượt một tiến trình lõi, hoặc chung một tiến trình khi đặt `PHIEN_CHUNG_TIEN_TRINH=1`), đợi vòng hợp nhất nền ghi cạnh L3 vào DB (hạn `HAN_HOP_NHAT_MS`, mặc định 150 000 ms), rồi hỏi một câu ở lượt thứ tư cần nối cả ba. Phép kiểm cứng kiểm lượt đã kể và cạnh trong DB; phép kiểm mềm kiểm nội dung câu trả lời và in rõ ĐẠT / CHƯA ĐẠT cho điều kiện U13. Chạy: `node scripts/e2e-memory-l3.mjs --bin target/debug/liva-native-core` với `LIVA_ENCRYPTION_KEY` là khoá thử 32 ký tự. Giới hạn do chính script ghi: qua stdin cả ba sự thật nằm cùng một scope hội thoại, nên RAG vector cũng có thể tự trả lời được; phép thử chứng minh "nối được ba sự thật qua bộ nhớ", chưa tách riêng phần đóng góp của PPR. Kết quả đã đo: hàng U13 ở §4.1 của [lộ trình](../04-ke-hoach/01-lo-trinh.md).
 
@@ -67,6 +81,8 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:49-50`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
+| Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--json`; chạy `scripts/e2e-live-models.mjs`) | **Không** (chạy tay, cần model thật) |
+| Unit test của script `e2e-live-models.mjs` | `npm run test:e2e-live-models` (chạy `node --test scripts/e2e-live-models.test.mjs`, không cần model/binary) | **Không** |
 | Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
 | Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:40`) | Có |
 

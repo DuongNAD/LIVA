@@ -387,12 +387,7 @@ export function useAvatarWorkerBridge(
   const fps = ref(60);
   const drawCalls = ref(0);
   const frameTimeMs = ref(16.6);
-  const interactiveBounds = ref<ScreenBoundsRect | null>({
-    x: 0,
-    y: 0,
-    width: 0,
-    height: 0,
-  });
+  const interactiveBounds = ref<ScreenBoundsRect | null>(null);
   const error = ref<string | null>(null);
 
   // Fallback Reference (lazy initialized)

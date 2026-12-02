@@ -2,6 +2,7 @@
 title: "Thành phần liva-ui: giao diện Vue 3"
 updated: 2026-12-02
 commit: e7f76510
+stale-ok: aebae10
 status: living
 covers:
   - liva-ui/package.json
@@ -122,7 +123,8 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 
 ### 4.2 Vẽ avatar trong worker
 
-- `liva-ui/src/composables/useAvatarWorkerBridge.ts#useAvatarWorkerBridge` kiểm `Worker`, `transferControlToOffscreen` và `OffscreenCanvas` (`liva-ui/src/composables/useAvatarWorkerBridge.ts#checkOffscreenCanvasSupport`). Đủ thì chuyển canvas sang `liva-ui/src/workers/avatarWorker.ts` (module worker); thiếu hoặc tạo worker lỗi thì vẽ trên luồng chính bằng `liva-ui/src/composables/use3DModel.ts#use3DModel` (`liva-ui/src/composables/useAvatarWorkerBridge.ts:695-710`).
+- `liva-ui/src/composables/useAvatarWorkerBridge.ts#useAvatarWorkerBridge` kiểm `Worker`, `transferControlToOffscreen` và `OffscreenCanvas` (`liva-ui/src/composables/useAvatarWorkerBridge.ts#checkOffscreenCanvasSupport`). Đủ thì chuyển canvas sang `liva-ui/src/workers/avatarWorker.ts` (module worker); thiếu hoặc tạo worker lỗi thì vẽ trên luồng chính bằng `liva-ui/src/composables/use3DModel.ts#use3DModel` (`liva-ui/src/composables/useAvatarWorkerBridge.ts:706-721`).
+- Để Vite đóng gói `avatarWorker` thành JS thay vì chép file `.ts` thô, `initBridge` trong `liva-ui/src/composables/useAvatarWorkerBridge.ts:643-654` giữ nguyên mẫu gọi nội tuyến `new Worker(new URL('../workers/avatarWorker.ts', import.meta.url), { type: 'module' })` ở nhánh mặc định (tách nhánh `options.workerUrl` ra ngoài). Nếu worker lỗi bất đồng bộ, `handleWorkerError` (`liva-ui/src/composables/useAvatarWorkerBridge.ts:555-571`) từ chối promise nạp model đang chờ và gọi `onError` để `VRMEngine.vue` gán `loadError`. Đầu ra `liva-ui/dist` được kiểm ngay sau bước build bằng `scripts/check-ui-dist.mjs#kiemTraDist`.
 - Worker chỉ có đường nạp VRM (`liva-ui/src/workers/avatarWorker.ts#loadVRMModel`, `GLTFLoader` + `VRMLoaderPlugin`) và không import `FBXLoader`; nạp FBX chỉ có trong `use3DModel.ts`.
 - Theo dõi khuôn mặt bật bằng nút camera trong `liva-ui/src/components/VRMEngine.vue#toggleCamera`, chạy `liva-ui/src/composables/useFaceTracking.ts#useFaceTracking` với worker `liva-ui/src/workers/faceTrackingWorker.ts#initLandmarker` (MediaPipe, model `public/assets/models/face_landmarker.task`). Mặc định tắt.
 
@@ -191,9 +193,9 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 
 ## 7. Quy tắc mã và kiểm thử
 
-**ESLint.** Cấu hình nằm ở `eslint.config.js` gốc repo. Với file TS/Vue: `no-console` là lỗi; `no-restricted-syntax` cấm gọi `fetch` thuần (phải dùng `safeFetch()`) và cấm `fs.*Sync`. File `.vue` được phân tích bằng `vue-eslint-parser` và cấm `any` tường minh; bộ quy tắc style của `eslint-plugin-vue` không bật. Bị loại khỏi lint: `liva-ui/tests/**`, mọi file `*.js` (gồm worklet và `public/*.js`), các file `*.config.*`. CI chạy `npx eslint . --max-warnings 0 --no-warn-ignored` trong `liva-ui/` (`.github/workflows/test.yml:59-61`); pre-commit chạy `eslint --max-warnings 0 --no-warn-ignored` trên các file `*.{ts,vue}` đã stage (`.lintstagedrc.json:2-4`). Chạy lại lúc viết (30/11/2026): exit 0.
+**ESLint.** Cấu hình nằm ở `eslint.config.js` gốc repo. Với file TS/Vue: `no-console` là lỗi; `no-restricted-syntax` cấm gọi `fetch` thuần (phải dùng `safeFetch()`) và cấm `fs.*Sync`. File `.vue` được phân tích bằng `vue-eslint-parser` và cấm `any` tường minh; bộ quy tắc style của `eslint-plugin-vue` không bật. Bị loại khỏi lint: `liva-ui/tests/**`, mọi file `*.js` (gồm worklet và `public/*.js`), các file `*.config.*`. CI chạy `npx eslint . --max-warnings 0 --no-warn-ignored` trong `liva-ui/` (`.github/workflows/test.yml:63-65`); pre-commit chạy `eslint --max-warnings 0 --no-warn-ignored` trên các file `*.{ts,vue}` đã stage (`.lintstagedrc.json:2-4`). Chạy lại lúc viết (30/11/2026): exit 0.
 
-**Kiểm kiểu.** Phải dùng `vue-tsc --noEmit -p tsconfig.app.json` như CI (`.github/workflows/test.yml:79-81`). `liva-ui/tsconfig.json` là cấu hình kiểu solution, `"files": []` chỉ kèm `references` (`liva-ui/tsconfig.json:1-7`), nên `tsc --noEmit` thường kiểm 0 file; `tsc` thường cũng không đọc được SFC `.vue`. `tsconfig.app.json` gom `src/**/*.ts`, `*.tsx`, `*.vue` (`liva-ui/tsconfig.app.json:13`). Script `build` dùng `vue-tsc -b`, chế độ build đi theo `references`. Chạy lại lúc viết: exit 0.
+**Kiểm kiểu.** Phải dùng `vue-tsc --noEmit -p tsconfig.app.json` như CI (`.github/workflows/test.yml:83-85`). `liva-ui/tsconfig.json` là cấu hình kiểu solution, `"files": []` chỉ kèm `references` (`liva-ui/tsconfig.json:1-7`), nên `tsc --noEmit` thường kiểm 0 file; `tsc` thường cũng không đọc được SFC `.vue`. `tsconfig.app.json` gom `src/**/*.ts`, `*.tsx`, `*.vue` (`liva-ui/tsconfig.app.json:13`). Script `build` dùng `vue-tsc -b`, chế độ build đi theo `references`. Chạy lại lúc viết: exit 0.
 
 **Test.** Vitest với `jsdom`, `globals: true`, file setup `liva-ui/tests/setup.ts` thay `WebSocket` toàn cục bằng một lớp giả (`liva-ui/vitest.config.ts:7-14`). Có **58** file test: 57 `*.test.ts` + 1 `*.spec.ts` (đếm bằng `find liva-ui/tests`), gồm `components/` 18, `composables/` 20, `utils/` 13, `workers/` 3, `worklets/` 2, `platform/` 1 và `vite.config.test.ts` ở gốc `tests/`. Chạy `npx vitest run` trong `liva-ui/` ngày 30/11/2026 trên macOS, trên cây làm việc mà sau đó được commit ở `ee055d11`: 58 file, 629 test đạt, 12,70 s. Lệnh:
 

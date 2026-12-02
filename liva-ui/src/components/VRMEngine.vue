@@ -82,7 +82,12 @@ const {
   flush,
   resetVisemes,
   dispose: disposeVRM,
-} = useAvatarWorkerBridge();
+} = useAvatarWorkerBridge({
+  onError: (err: Error) => {
+    logger.error('[VRMEngine]', 'Avatar worker error:', err.message, err);
+    loadError.value = `Avatar worker error: ${err.message}`;
+  },
+});
 
 const { faceData, isTracking, startTracking, stopTracking, captureFrame } = useFaceTracking();
 
@@ -634,6 +639,7 @@ onActivated(() => {
     startRenderLoop();
     setVisibility(true);
     globalThis.addEventListener('resize', handleResize);
+    startMouseLookAt();
   } else {
     initEngine();
   }

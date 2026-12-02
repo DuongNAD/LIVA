@@ -1,7 +1,7 @@
 ---
 title: "Nghiên cứu: danh mục kiểm phát hành bản Beta trên Windows"
-updated: 2026-11-30
-commit: 79907642
+updated: 2026-12-02
+commit: bdf30538
 status: living
 covers:
   - liva-desktop/src-tauri/tauri.conf.json
@@ -10,6 +10,8 @@ covers:
   - liva-desktop/src-tauri/src/lib.rs
   - liva-desktop/src-tauri/src/main.rs
   - scripts/stage-cuda-redist.mjs
+  - scripts/stage-vc-runtime.mjs
+  - scripts/dll-allowlist.json
   - scripts/models.mjs
   - scripts/check-installer-config.mjs
   - .github/workflows/release.yml
@@ -29,7 +31,9 @@ Tài liệu này lập **danh mục kiểm** cho việc phát hành bộ cài Ly
 
 **Điểm quan trọng nhất trước khi đọc tiếp.** Đề bài nêu Nghị định 13/2023/NĐ-CP. Theo các nguồn ở [mục 1](#1-nguồn), nghị định này **đã hết hiệu lực từ 01/01/2026**; khung pháp lý hiện hành là Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 (hiệu lực 01/01/2026) và Nghị định 356/2025/NĐ-CP hướng dẫn luật đó. [Mục 3.10](#310-dữ-liệu-cá-nhân-theo-luật-việt-nam) vì vậy đối chiếu theo Luật 91/2025/QH15.
 
-**Cách đọc nguồn và giới hạn.** Mọi nguồn ngoài được đọc ngày 30/11/2026 qua công cụ đọc web của phiên làm việc (WebFetch, WebSearch). Công cụ này trả **bản tóm lược do model sinh** cho trang dài, không trả nguyên văn; câu trích và con số dưới đây lấy từ bản tóm lược hoặc từ đoạn trang được trả gần nguyên văn (các trang Microsoft Learn), chưa so từng dòng với bản gốc. Mọi con số của nguồn ngoài là **số của họ** (giá, dung lượng, phiên bản driver), không phải số đo trên Lyra. Phần "LIVA" đối chiếu với code ở `79907642` bằng Grep và đọc trực tiếp; **chưa có gì trong tài liệu này được chạy trên Windows**. Phần pháp lý không phải ý kiến pháp lý; văn bản luật đọc qua trang tra cứu thứ cấp có toàn văn, chưa đối chiếu với Công báo (bản PDF Công báo không đọc được bằng công cụ của phiên).
+**Sửa ngày 02/12/2026 (R7-1 của [đối chiếu nguồn thứ hai](./11-doi-chieu-nghien-cuu-nguon-thu-hai.md)).** Bản 30/11/2026 khuyên không chép DLL VC++ cạnh `.exe`. Ngày 01/12/2026 chủ dự án chọn đúng phương án đó (quyết định QD-VCRT của hub điều phối), dựa trên bảng import đo thật trên Windows, và nó đã vào `main`. Mục 2, 3.2, 3.5, 4 và 6 được viết lại theo quyết định đó; các mục khác giữ nội dung cũ.
+
+**Cách đọc nguồn và giới hạn.** Mọi nguồn ngoài được đọc ngày 30/11/2026 qua công cụ đọc web của phiên làm việc (WebFetch, WebSearch). Công cụ này trả **bản tóm lược do model sinh** cho trang dài, không trả nguyên văn; câu trích và con số dưới đây lấy từ bản tóm lược hoặc từ đoạn trang được trả gần nguyên văn (các trang Microsoft Learn), chưa so từng dòng với bản gốc. Mọi con số của nguồn ngoài là **số của họ** (giá, dung lượng, phiên bản driver), không phải số đo trên Lyra. Phần "LIVA" đối chiếu với code ở `79907642` bằng Grep và đọc trực tiếp, rồi đối chiếu lại toàn bộ mục 2 ở `bdf30538` (02/12/2026). Ngoài các lần chạy `release.yml` trên runner Windows của CI (mục 3.2), **chưa có gì trong tài liệu này được chạy trên Windows**. Quyết định `QD-*` lấy từ `DECISIONS.md` của hub điều phối trên Google Drive, không nằm trong repo. Phần pháp lý không phải ý kiến pháp lý; văn bản luật đọc qua trang tra cứu thứ cấp có toàn văn, chưa đối chiếu với Công báo (bản PDF Công báo không đọc được bằng công cụ của phiên).
 
 ## 1. Nguồn
 
@@ -62,14 +66,14 @@ Ngày hiệu lực của Luật 91/2025/QH15 (01/01/2026, ban hành 26/06/2025) 
 
 | Hạng mục | LIVA đang có | Trích | Nhãn |
 |---|---|---|---|
-| Dạng bộ cài | Chỉ NSIS, cài theo người dùng hiện tại (`installMode: currentUser`), tiếng Việt và tiếng Anh | `liva-desktop/src-tauri/tauri.conf.json:54-90` | [OK] |
+| Dạng bộ cài | Chỉ NSIS, cài theo người dùng hiện tại (`installMode: currentUser`), tiếng Việt và tiếng Anh | `liva-desktop/src-tauri/tauri.conf.json:54-92` | [OK] |
 | WebView2 | `webviewInstallMode` = `offlineInstaller`, `silent: true`; bộ kiểm cấu hình bắt buộc đúng giá trị này | `liva-desktop/src-tauri/tauri.conf.json:79-82`, `scripts/check-installer-config.mjs#kiemTra` | [OK] (chưa chạy trên máy sạch) |
-| VC++ runtime | Không có bước cài VC++ Redistributable, không có hook NSIS. Không tìm thấy `crt-static` hay `STATIC_VCRUNTIME` trong repo (Grep ngoài `node_modules`, `target`, `99-luu-tru`) | — | [THIẾU] bằng chứng: chưa biết binary release có cần `vcruntime140.dll`/`msvcp140.dll` hay không |
-| DLL CUDA | `scripts/stage-cuda-redist.mjs#DLL` chép ba DLL (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) từ `scripts/stage-cuda-redist.mjs#timBin` vào `cuda-redist/`, rồi `bundle.resources` đặt chúng cạnh `.exe`. `liva-desktop/src-tauri/build.rs#main` tạo sẵn thư mục rỗng để bản CPU vẫn đóng gói được. Comment trong script ghi tổng 752 MB, riêng `cublasLt64_12.dll` 643 MB (số đo của người viết script, không ghi phiên bản toolkit) | `liva-desktop/src-tauri/tauri.conf.json:73-77` | [MỘT PHẦN]: chỉ khi chạy `npm run installer:windows:cuda` trên máy có CUDA Toolkit |
+| VC++ runtime | Theo QD-VCRT (01/12/2026), bộ cài đóng kèm bốn DLL retail x64 `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` cạnh `.exe`. `scripts/stage-vc-runtime.mjs#DLL` chép chúng từ thư mục redist của Visual Studio vào `liva-desktop/src-tauri/vc-runtime/`, và `bundle.resources` ánh xạ `vc-runtime` → `./`. `scripts/check-installer-config.mjs#kiemTra` bắt buộc có ánh xạ đó. Liên kết tĩnh VC runtime bị tắt tường minh bằng `static_vc_runtime(false)` trong `liva-desktop/src-tauri/build.rs#main` (QD-VCRT-STATIC), vì `tauri-build` 2.7.6 đổi mặc định sang bật. Không có bước cài VC++ Redistributable | `liva-desktop/src-tauri/tauri.conf.json:73-77` | [OK] trên CI (run 46639136875, nhánh `case/vcrt-fix`); chưa chạy trên máy sạch; chưa có run trên `main` sau `f03b9894` |
+| DLL CUDA | `scripts/stage-cuda-redist.mjs#DLL` chép ba DLL (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) từ `scripts/stage-cuda-redist.mjs#timBin` vào `cuda-redist/`, rồi `bundle.resources` đặt chúng cạnh `.exe`. `liva-desktop/src-tauri/build.rs#main` tạo sẵn thư mục rỗng (cả `cuda-redist` lẫn `vc-runtime`) để bản CPU và bản dựng trên Linux/macOS vẫn qua được bước kiểm resource. Comment trong script ghi tổng 752 MB, riêng `cublasLt64_12.dll` 643 MB (số đo của người viết script, không ghi phiên bản toolkit) | `liva-desktop/src-tauri/tauri.conf.json:73-77` | [MỘT PHẦN]: chỉ khi chạy `npm run installer:windows:cuda` trên máy có CUDA Toolkit |
 | Delay-load | Không dùng; [lộ trình §5.3](./01-lo-trinh.md) ghi rõ "Đừng dùng `/DELAYLOAD` cho cuBLAS" (U1c) | — | Quyết định đã có |
 | Kiến trúc GPU | Feature `cuda` chuyển tiếp sang lõi; comment cấm ghim `CUDAARCHS=120a-real` cho bản phát hành | `liva-desktop/src-tauri/Cargo.toml:22-39` | [MỘT PHẦN] |
-| ONNX Runtime | `ort` với feature `download-binaries` (khai `2.0.0-rc.9`, `Cargo.lock` khoá `2.0.0-rc.11`), không có execution provider GPU | `liva-native-core/Cargo.toml:51` | Chưa biết liên kết tĩnh hay động (S19 không đọc được) |
-| Workflow phát hành | `release.yml` chạy khi đẩy tag `v*`, chạy tay hoặc hằng tuần; build lõi `cargo build --release` **không** kèm `--features cuda`, không chạy `stage-cuda-redist`; `npx tauri build`; tính SHA-256 cho bộ cài và binary lõi; tải lên dạng **artifact của Actions**, không tạo GitHub Release | `.github/workflows/release.yml:62-64`, `.github/workflows/release.yml:79-81`, `.github/workflows/release.yml:115-130`, `.github/workflows/release.yml:132-146` | [MỘT PHẦN]: chỉ bản CPU, chưa ký |
+| ONNX Runtime | `ort` với feature `download-binaries` (khai `2.0.0-rc.9`, `Cargo.lock` khoá `2.0.0-rc.11`), không có execution provider GPU. ONNX Runtime nằm trong binary: bảng import của hai `.exe` release không có `onnxruntime.dll`. Binary chỉ import một ký hiệu `DMLCreateDevice1` từ `directml.dll` của System32, có từ Windows 10 bản 2004 (theo ghi chú của thẻ C1 trong `scripts/dll-allowlist.json`) | `liva-native-core/Cargo.toml:51`, `scripts/dll-allowlist.json` | [OK] theo bảng import do CI đọc (mục 3.5) |
+| Workflow phát hành | `release.yml` chạy khi đẩy tag `v*`, chạy tay hoặc hằng tuần. Các bước: build lõi `cargo build --release`, **không** kèm `--features cuda` và không chạy `stage-cuda-redist`; e2e trên binary release; chép bốn DLL VC++ (`scripts/stage-vc-runtime.mjs`, rồi `--verify-staged`); `npx tauri build`; kiểm `installer.nsi` có đủ bốn DLL VC++ và kiểm bảng import của hai `.exe` cùng bốn DLL đó bằng `scripts/check-dll-deps.mjs` so với `scripts/dll-allowlist.json` (R6-1); tính SHA-256 cho bộ cài và binary lõi; tải lên dạng **artifact của Actions**, không tạo GitHub Release | `.github/workflows/release.yml:62-64`, `.github/workflows/release.yml:72-75`, `.github/workflows/release.yml:79-81`, `.github/workflows/release.yml:88-112`, `.github/workflows/release.yml:115-130`, `.github/workflows/release.yml:132-146` | [MỘT PHẦN]: chỉ bản CPU, chưa ký. Lần chạy gần nhất trên `main` là 46544406662 (01/12/2026, đỏ ở bước kiểm DLL, trước bản sửa VC++) |
 | Ký mã | Không có `certificateThumbprint`, `signCommand` hay bước ký nào (Grep cả repo) | — | [THIẾU] |
 | Cập nhật tự động | Không có `tauri-plugin-updater` trong `liva-desktop/src-tauri/Cargo.toml`, không có khoá `plugins.updater` trong `tauri.conf.json` | — | [THIẾU] |
 | Tải model lần đầu | Danh sách model ở `data/models-manifest.json`, dùng chung cho script và ứng dụng. Cả hai bên **fail closed**: entry có `url` mà thiếu `sha256` 64 hex thì dừng (`scripts/models.mjs#docManifest`, `liva-native-core/src/setup/mod.rs#parse_manifest`). Tải có resume, băm toàn bộ file kể cả phần đã tải trước, kiểm hash **trước khi** đổi tên file tạm (`scripts/models.mjs#taiMotFile`, `liva-native-core/src/setup/mod.rs#tai_mot_file`, `liva-native-core/src/setup/mod.rs#fetch_missing`). Lúc nạp, model LLM được kiểm lại theo hash nhúng trong binary (`liva-native-core/src/artifact_trust.rs#verify_model_artifact`, gọi từ `liva-native-core/src/lib.rs#load_configured_router_model`). Thiếu model bắt buộc thì vỏ mở cửa sổ setup (`liva-desktop/src-tauri/src/lib.rs#thieu_model_bat_buoc`, `liva-desktop/src-tauri/src/lib.rs#chon_be_mat_khoi_dong`) | như cột trái | [OK] theo code; chưa chạy trên máy sạch |
@@ -99,14 +103,20 @@ Hàng U2 của lộ trình đã đòi chạy `npm run installer:windows:cuda` tr
 
 ### 3.2 VC++ runtime
 
-| Phương án | Nguồn nói gì | Hợp với LIVA? |
-|---|---|---|
-| Cài VC++ Redistributable trước (`vc_redist.x64.exe /install /passive /norestart`) | S6: Microsoft **khuyên** cách này vì runtime được cập nhật tập trung; S6 cũng ghi nếu không chạy từ dấu nhắc có quyền quản trị thì phải qua UAC. S1 có ví dụ hook NSIS gọi `msiexec` cho VC++ | Xung đột với `installMode: currentUser`: bộ cài vốn không cần quyền quản trị sẽ bật UAC. Thêm dung lượng bộ cài (chưa đo) |
-| Chép DLL runtime cạnh `.exe` (app-local) | S6: "For servicing reasons, we don't recommend that you use this installation location" | Không: lỗi bảo mật của runtime không được Windows Update vá |
-| Liên kết tĩnh VC runtime | S4: `tauri-build` 2.6.3 chỉ gọi `static_vcruntime::build()` khi target MSVC **và** biến `STATIC_VCRUNTIME` bằng `"true"`. S5: hàm đó thêm `/DEFAULTLIB:libvcruntime.lib`, `/DEFAULTLIB:libcmt.lib` và `/DEFAULTLIB:ucrt.lib` (UCRT vẫn qua thư viện nhập, tức động). S5b: CLI tự đặt biến này khi chạy `tauri build` (theo changelog 2022, **chưa kiểm** với CLI 2.x) | Có thể là trạng thái hiện tại mà không ai chủ ý. Nhưng lựa chọn này chỉ phủ phần Rust và phần C dùng `vcruntime`; llama.cpp và ggml là C++, nếu được CMake dịch với `/MD` thì có thể còn tham chiếu `msvcp140.dll`, và nếu bật OpenMP thì `vcomp140.dll` (suy luận, **chưa kiểm**). Trường `note` của nhóm `vision` trong `data/models-manifest.json` ghi bản debug "bung assert CRT-mix", nghĩa là lỗi trộn CRT đã từng xảy ra |
+**Đã quyết: đóng kèm DLL cạnh `.exe` (QD-VCRT, chủ dự án chọn ngày 01/12/2026).** Bản 30/11/2026 của mục này khuyên ngược lại. Quyết định dựa trên bảng import đo thật, không suy từ cấu hình:
 
-- **Việc phải làm trước mọi quyết định:** liệt kê phụ thuộc thật của `.exe` release bằng `dumpbin /DEPENDENTS` (S8 nhắc công cụ này; nó có trong Visual Studio). Danh sách đó quyết định cần VC++ Redistributable hay không. Không suy từ cấu hình được, vì ba hệ build (Cargo, CMake của llama.cpp, gói dựng sẵn của ONNX Runtime) cùng góp phụ thuộc. Đó là R6-1.
-- Máy sạch thật vẫn là phép thử cuối: một máy Windows mới cài thường đã có VC++ Redistributable do phần mềm khác kéo theo, nên "chạy được trên máy tôi" không chứng minh gì (U2 đã ghi điều này về bản lưu trữ).
+- **Bằng chứng.** Run `release.yml` 46544406662 trên `main` (sha `86907b15`, 01/12/2026) đỏ ở bước "Check DLL dependencies (release binaries)". Hai `.exe` release import `MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` và `directml.dll`, đều ngoài `scripts/dll-allowlist.json`. Lý do là llama.cpp và ONNX Runtime là mã C++ biên dịch với CRT động (`/MD`), theo comment đầu `scripts/stage-vc-runtime.mjs`.
+- **Không cần `vcomp140.dll`.** Danh sách cho phép không có DLL này, và run 46639136875 (sha `e599a22e`, nhánh `case/vcrt-fix`) xanh ở cả bước chép DLL VC++ lẫn bước kiểm DLL.
+
+| Phương án | Nguồn nói gì | Với LIVA |
+|---|---|---|
+| Cài VC++ Redistributable trước (`vc_redist.x64.exe /install /passive /norestart`) | S6: Microsoft **khuyên** cách này vì runtime được cập nhật tập trung; S6 cũng ghi nếu không chạy từ dấu nhắc có quyền quản trị thì phải qua UAC. S1 có ví dụ hook NSIS gọi `msiexec` cho VC++ | Không chọn: bộ cài `currentUser` vốn không cần quyền quản trị sẽ phải bật UAC |
+| Chép DLL runtime cạnh `.exe` (app-local) | S6: "For servicing reasons, we don't recommend that you use this installation location" | **Đã chọn** (QD-VCRT). Cái giá đã chấp nhận: lỗi bảo mật của runtime không được Windows Update vá, nên mỗi bản phát hành phải mang bản redist mới nhất có trên máy build. Đổi lại, bộ cài không cần UAC |
+| Liên kết tĩnh VC runtime | S4: `tauri-build` 2.6.3 chỉ gọi `static_vcruntime::build()` khi target MSVC **và** biến `STATIC_VCRUNTIME` bằng `"true"`. S5: hàm đó thêm `/DEFAULTLIB:libvcruntime.lib`, `/DEFAULTLIB:libcmt.lib` và `/DEFAULTLIB:ucrt.lib` (UCRT vẫn qua thư viện nhập, tức động) | Không chọn: chỉ phủ phần Rust và phần C dùng `vcruntime`, còn llama.cpp và ONNX Runtime vẫn đòi `msvcp140.dll`. **Bẫy đã gặp (QD-VCRT-STATIC):** `tauri-build` 2.7.6 / `tauri-utils` 2.10.4 đổi mặc định `static_vc_runtime` sang `true`, làm CRT trộn tĩnh và động, và bản debug sập `0xc0000005`. `liva-desktop/src-tauri/build.rs#main` tắt tường minh (`f03b9894`) |
+
+- **Rủi ro còn lại của phương án đã chọn.** (a) Thư mục cài `%LOCALAPPDATA%` người dùng ghi được, nên bốn DLL này thay được như mọi DLL cạnh `.exe` (mục 3.3). (b) Bản DLL đóng kèm phải mới ít nhất bằng toolset đã dựng mọi phần C++ trong tiến trình. Nguồn thứ hai nêu lỗi `std::mutex` khi mã dựng bằng toolset 14.40 trở lên chạy với `msvcp140.dll` cũ hơn; `scripts/stage-vc-runtime.mjs` chọn bản redist mới nhất trên máy build nhưng không so với toolset đó. Cách kiểm nằm ở R7-3 của [đối chiếu nguồn thứ hai](./11-doi-chieu-nghien-cuu-nguon-thu-hai.md).
+- **Khi nâng `tauri-build` hay `tauri-utils`:** chạy `scripts/check-dll-deps.mjs` trên **cả** bản debug lẫn bản release (QD-VCRT-STATIC).
+- Máy sạch thật vẫn là phép thử cuối: một máy Windows mới cài thường đã có VC++ Redistributable do phần mềm khác kéo theo, nên "chạy được trên máy tôi" không chứng minh gì (U2 đã ghi điều này về bản lưu trữ). Bước kiểm DLL của CI chỉ thấy phụ thuộc lúc nạp, không thấy DLL nạp bằng `LoadLibrary`.
 
 ### 3.3 Đặt DLL và bẫy delay-load
 
@@ -132,8 +142,8 @@ Hàng U2 của lộ trình đã đòi chạy `npm run installer:windows:cuda` tr
 
 ### 3.5 ONNX Runtime
 
-- `ort` dùng feature `download-binaries`. Tài liệu chính chủ về cách liên kết (S19) không đọc được. Kết quả tìm kiếm trích README `ort` bản cũ và một ghi chú bên thứ ba nói hai điều trái nhau: chiến lược tải về "useful for static linking", và "by default ort uses shared libraries". Một kết quả khác nói vài bản Windows có sẵn `onnxruntime.dll` cũ trong System32. **Tất cả chưa kiểm.**
-- Hệ quả: nếu binary release cần `onnxruntime.dll`, thì theo thứ tự tìm ở S7, bản cạnh `.exe` thắng System32. Nhưng nếu LIVA **không** gói DLL đó mà binary lại cần nó, Windows sẽ lấy bản trong System32 (nếu có), có thể sai phiên bản. Kiểm bằng cùng phép `dumpbin /DEPENDENTS` của R6-1.
+- `ort` dùng feature `download-binaries`. Tài liệu chính chủ về cách liên kết (S19) không đọc được, nhưng câu hỏi đã có lời đáp từ bảng import (mục 3.2): hai `.exe` release **không** import `onnxruntime.dll`, tức ONNX Runtime nằm trong binary. Vì vậy rủi ro "Windows lấy nhầm `onnxruntime.dll` cũ trong System32" không áp dụng, chừng nào bước kiểm DLL của `release.yml` còn xanh.
+- Binary import đúng một ký hiệu `DMLCreateDevice1` từ `directml.dll` trong System32 (thẻ C1; LIVA chỉ chạy CPU EP, không gọi DirectML lúc chạy). Theo ghi chú trong `scripts/dll-allowlist.json`, ký hiệu đó có từ DirectML 1.1.0, tức Windows 10 bản 2004 (OS Build 19041) trở lên và mọi Windows 11. Đây là mức Windows tối thiểu thực tế của bộ cài, cần ghi trong hướng dẫn Beta và thử ở checklist máy sạch.
 
 ### 3.6 Ký mã và SmartScreen
 
@@ -150,7 +160,7 @@ Hàng U2 của lộ trình đã đòi chạy `npm run installer:windows:cuda` tr
 - **Smart App Control.** S11: trên Windows 11, Smart App Control có thể thay SmartScreen và **chặn chạy** file không ký trừ khi file có danh tiếng tốt, áp cho mọi file thực thi chứ không chỉ file tải từ mạng. Với bản Beta không ký, người thử có Smart App Control bật có thể không chạy được LIVA bằng bất kỳ cách bấm nào (suy từ S11, **chưa thử**). Checklist máy sạch phải có một máy Windows 11 bật Smart App Control.
 - **Danh tiếng.** S11: không có ngưỡng chính xác, "can take several weeks and hundreds of clean installs"; file không ký phải xây danh tiếng lại từ đầu ở mỗi bản; đổi chứng thư làm ảnh hưởng tín hiệu nhà phát hành; không có cơ chế nộp file để xét danh tiếng SmartScreen cho máy người dùng phổ thông. Nghĩa là Beta nhỏ (vài chục người) gần như chắc chắn gặp cảnh báo dù có ký; ký chỉ đổi "Unknown publisher" thành tên nhà phát hành và cho danh tiếng cơ hội tích luỹ qua các bản.
 - **Cấu hình Tauri (S2).** Các khoá dưới `bundle.windows`: `certificateThumbprint`, `digestAlgorithm`, `timestampUrl`, hoặc `signCommand` cho công cụ tuỳ biến. S11 dặn không sửa file sau khi ký.
-- **Phạm vi ký.** Cần ký bộ cài `-setup.exe` và `.exe` ứng dụng. Ba DLL CUDA đã do NVIDIA ký (chưa kiểm bằng `Get-AuthenticodeSignature`).
+- **Phạm vi ký.** Cần ký bộ cài `-setup.exe` và `.exe` ứng dụng. Ba DLL CUDA đã do NVIDIA ký, bốn DLL VC++ do Microsoft ký (chưa kiểm bằng `Get-AuthenticodeSignature`); bước ký không được ký đè lên chúng.
 - **Quy tắc vận hành (S12):** không để agent AI tạo, xuất hay commit chứng thư phát hành hay thông tin ký; giữ trong kho bí mật của hệ thống build.
 
 ### 3.7 Cập nhật tự động
@@ -203,8 +213,8 @@ LIVA đã làm đúng các điểm mà một danh mục kiểm đòi hỏi, theo
 
 - **Dùng `/DELAYLOAD` cho DLL CUDA** để một bộ cài chạy được trên máy không có GPU. Lộ trình đã cấm (U1c); S8 xác nhận lỗi nạp lúc chạy thành ngoại lệ không xử lý nếu chương trình không tự bắt, và có ràng buộc về import dữ liệu, TLS tĩnh. Nếu cần lùi về CPU, thử `dynamic-backends` (R6-3) chứ không delay-load.
 - **Mua chứng thư EV để tránh SmartScreen.** S11 và S12: từ 2024 EV xây danh tiếng giống OV; trả thêm chỉ vì SmartScreen "no longer justified".
-- **Chép DLL VC++ runtime cạnh `.exe`.** S6 không khuyên vì runtime không được vá tập trung.
-- **Thêm bước cài VC++ Redistributable trước khi có danh sách phụ thuộc thật (R6-1).** Có thể là bước thừa, và nó bật UAC cho một bộ cài `currentUser`.
+- **Bật lại liên kết tĩnh VC runtime** (`crt-static`, hay để `static_vc_runtime` theo mặc định mới của `tauri-build`) khi bộ cài đã đóng kèm DLL VC++ động. CRT trộn tĩnh và động đã làm `liva-desktop` sập `0xc0000005` (QD-VCRT-STATIC, mục 3.2).
+- **Thêm bước cài VC++ Redistributable vào bộ cài.** QD-VCRT đã chọn đóng kèm DLL; bước đó thừa và bật UAC cho một bộ cài `currentUser`.
 - **Bảo người thử Beta tắt Defender hoặc thêm loại trừ cả thư mục cài.** S13: mỗi loại trừ làm giảm bảo vệ; con đường đúng là nộp báo nhầm với vai trò nhà phát triển (S14).
 - **Bật telemetry hay báo lỗi tự động gửi về, kể cả "ẩn danh", trong Beta.** Ngược ranh giới cục bộ của sản phẩm, và Điều 9 Luật 91/2025/QH15 không coi im lặng là đồng ý. Đã có cách rẻ hơn: log cục bộ, người dùng tự gửi (R6-5).
 - **Tự kiểm bản mới định kỳ khi không có đồng ý.** Mỗi lần kiểm là một request ra mạng lộ IP và phiên bản.
@@ -230,12 +240,14 @@ LIVA đã làm đúng các điểm mà một danh mục kiểm đòi hỏi, theo
 | **R6-9** Thông báo quyền riêng tư cho Beta | S16 | Mục 3.10 | (1) Một trang liệt kê mọi đường ra mạng của LIVA (tải model, thời tiết, định vị IP tắt mặc định, Telegram, API cloud cấu hình từ UI, updater nếu có) và trạng thái mặc định của từng đường. (2) Danh sách khớp với Grep URL trong `liva-native-core/src`, `liva-desktop/src-tauri/src`, `liva-ui/src` tại commit phát hành; đường nào không có trong danh sách là lỗi | Grep không thấy URL dựng động; cần đọc thêm. Không thay ý kiến pháp lý |
 | **R6-10** Dọn vết `vec0.dll` và thêm thông báo bên thứ ba | S9 | Mục 2 | (1) Comment trong `scripts/stage-cuda-redist.mjs` không còn lấy `vec0.dll` làm ví dụ phát hành; quyết định giữ hay bỏ `runtimeArtifacts.vec0` và kiểm tương ứng trong `scripts/check-installer-config.mjs`. (2) Bộ cài có file thông báo bên thứ ba cho các thành phần nhị phân được gói (DLL NVIDIA, WebView2 offline installer, ONNX Runtime nếu gói) kèm giấy phép từng thứ | Thấp. Phần (2) cần đọc giấy phép thật của từng thành phần |
 
+**Tình trạng ngày 02/12/2026.** R6-1 thành hàng N36 của lộ trình và **đã đóng** ngày 02/12/2026 ([lộ trình §4.4](./01-lo-trinh.md#44-từ-các-hàng-n-của-đợt-đối-chiếu-30112026)): `scripts/check-dll-deps.mjs` đọc bảng import PE bằng Node thay cho `dumpbin`, chạy trong `release.yml`; run 46544406662 trên `main` có log danh sách DLL, và câu hỏi ở điều kiện (4) đã được trả lời bằng QD-VCRT (mục 3.2, 3.5). Vẫn chưa có run xanh trên `main` sau hai bản sửa VC++; việc đó thuộc U2. R6-10 phần (2) nay gồm cả bốn DLL VC++.
+
 Ngoài bảng: **cập nhật tự động** (mục 3.7) không thành đề xuất cho Beta. Lý do: thêm dependency, thêm một khoá ký phải giữ, thêm request ra mạng, trong khi Beta kín có thể thông báo bản mới qua kênh liên lạc với người thử. Xét lại sau R6-4 và R6-6, với điều kiện kiểm bản mới chỉ chạy khi người dùng bấm.
 
 ## 6. Điều chưa kiểm
 
-1. Không có gì trong tài liệu này được chạy trên Windows. Mọi kết luận về hành vi bộ cài là từ tài liệu nguồn và code.
-2. Liên kết thật của ONNX Runtime (tĩnh hay `onnxruntime.dll`), có cần `msvcp140.dll`/`vcomp140.dll` hay không, và `tauri build` của CLI 2.x có còn đặt `STATIC_VCRUNTIME=true` hay không (S5b chỉ qua kết quả tìm kiếm). Cả ba được R6-1 trả lời.
+1. Ngoài các lần chạy `release.yml` trên runner Windows của CI (mục 3.2), không có gì trong tài liệu này được chạy trên Windows. Mọi kết luận về hành vi bộ cài trên máy người dùng là từ tài liệu nguồn và code.
+2. **Đã trả lời (02/12/2026):** ONNX Runtime nằm trong binary, không có `onnxruntime.dll`; binary cần `msvcp140.dll` và `msvcp140_1.dll` (kéo theo `vcruntime140.dll`, `vcruntime140_1.dll`) nhưng không cần `vcomp140.dll`; từ `tauri-build` 2.7.6 liên kết tĩnh VC runtime bật theo mặc định và LIVA tắt tường minh. **Còn mở:** chưa có run `release.yml` nào trên `main` sau `f03b9894` (QD-VCRT-STATIC) và `bdd2388b` (QD-WAITONADDRESS), nên bộ cài dựng từ `main` hiện tại chưa được kiểm.
 3. Hành vi bản CUDA trên máy không có GPU NVIDIA hoặc driver cũ hơn mức S10 ghi; hành vi feature `dynamic-backends` của `llama-cpp-sys-2`.
 4. Ý nghĩa cờ `silent` của `webviewInstallMode` và việc bộ cài WebView2 offline có đòi UAC khi chạy từ bộ cài `currentUser`.
 5. EULA của bản CUDA Toolkit 12.x mà LIVA dùng (S9 là bản v13.5 trên web); tên DLL có hậu tố `64_12` có thuộc mục Attachment A hay không theo nguyên văn; giấy phép riêng của LIVA có phù hợp điều khoản phân phối của NVIDIA hay không; điều khoản phân phối WebView2.
@@ -252,3 +264,4 @@ Ngoài bảng: **cập nhật tự động** (mục 3.7) không thành đề xu�
 - [Mô hình AI và tài nguyên](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md): manifest, hash, nguồn tải
 - [Kiểm thử và CI](../03-phat-trien-van-hanh/04-kiem-thu-va-ci.md): `release.yml`
 - [Nghiên cứu prefill CPU trên Windows](./05-nghien-cuu-prefill-cpu-windows.md): bối cảnh hiệu năng của bản CPU
+- [Đối chiếu nguồn thứ hai](./11-doi-chieu-nghien-cuu-nguon-thu-hai.md): mâu thuẫn M1 dẫn tới bản sửa ngày 02/12/2026; R7-3 bổ sung checklist máy sạch

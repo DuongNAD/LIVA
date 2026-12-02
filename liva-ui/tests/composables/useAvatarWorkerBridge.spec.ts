@@ -13,6 +13,8 @@ import {
   calculateClockOffset,
   wireAudioClockToBridge,
   WorkerVisemeEvaluator,
+  MAX_RENDER_PIXELS,
+  getRenderPixelRatio,
 } from '../../src/composables/useAvatarWorkerBridge';
 import type { VisemeCue } from '../../src/utils/speakerFrame';
 
@@ -268,6 +270,71 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       expect(worker1.terminate).toHaveBeenCalledTimes(1);
       expect(MockWorker.terminatedWorkers).toContain(worker1);
     });
+
+    it('forwards explicit width/height from initRenderer into INIT payload instead of defaulting to 400x700 (Điểm 4)', () => {
+      const dprSpy = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(1);
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge();
+
+      bridge.initRenderer(canvas, 1280, 720);
+
+      expect(MockWorker.postedMessages.length).toBe(1);
+      expect(MockWorker.postedMessages[0].message).toMatchObject({
+        type: 'INIT',
+        width: 1280,
+        height: 720,
+        dpr: 1,
+      });
+
+      // Fallback về mặc định 400x700 nếu width/height không hợp lệ (<= 0 hoặc NaN)
+      const canvas2 = document.createElement('canvas');
+      const bridge2 = useAvatarWorkerBridge();
+      bridge2.initRenderer(canvas2, 0, Number.NaN);
+      expect(MockWorker.lastMessage).toMatchObject({
+        type: 'INIT',
+        width: 400,
+        height: 700,
+      });
+
+      bridge.dispose();
+      bridge2.dispose();
+      dprSpy.mockRestore();
+    });
+
+    it('caps DPR to MAX_RENDER_PIXELS (1920x1080) on both initRenderer and resize at 4K HiDPI (Điểm 4)', () => {
+      expect(MAX_RENDER_PIXELS).toBe(1920 * 1080);
+      const dprSpy = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(2);
+      const expected4kDpr = Math.min(2, Math.sqrt(MAX_RENDER_PIXELS / (3840 * 2160)));
+      expect(expected4kDpr).toBeCloseTo(0.5, 6);
+      expect(getRenderPixelRatio(3840, 2160)).toBeCloseTo(0.5, 6);
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge();
+
+      bridge.initRenderer(canvas, 3840, 2160);
+      expect(MockWorker.lastMessage).toMatchObject({
+        type: 'INIT',
+        width: 3840,
+        height: 2160,
+      });
+      expect(MockWorker.lastMessage.dpr).toBeCloseTo(0.5, 6);
+
+      // RESIZE ở 4K (cả khi dựa vào window.devicePixelRatio lẫn truyền dpr = 2 tường minh) đều bị kẹp 0.5
+      bridge.resize(3840, 2160);
+      expect(MockWorker.lastMessage.type).toBe('RESIZE');
+      expect(MockWorker.lastMessage.dpr).toBeCloseTo(0.5, 6);
+
+      bridge.resize(3840, 2160, 2);
+      expect(MockWorker.lastMessage.type).toBe('RESIZE');
+      expect(MockWorker.lastMessage.dpr).toBeCloseTo(0.5, 6);
+
+      // Ở kích thước nhỏ 800x600 với dpr = 2 không vượt trần -> giữ nguyên 2
+      bridge.resize(800, 600, 2);
+      expect(MockWorker.lastMessage.dpr).toBe(2);
+
+      bridge.dispose();
+      dprSpy.mockRestore();
+    });
   });
 
   // ═════════════════════════════════════════════════════════════════
@@ -335,10 +402,15 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       bridge.initBridge(canvas);
       const worker = MockWorker.instances[0];
 
+      // Khởi tạo null đồng nhất với use3DModel.ts trước khi worker phát BOUNDS_UPDATED đầu tiên (Điểm 13)
+      expect(bridge.interactiveBounds.value).toBeNull();
+      expect(bridge.getScreenBounds()).toBeNull();
+
       const bounds = { x: 50, y: 120, width: 250, height: 500 };
       worker.simulateMessage({ type: 'BOUNDS_UPDATED', bounds });
 
       expect(bridge.interactiveBounds.value).toEqual(bounds);
+      expect(bridge.getScreenBounds()).toEqual(bounds);
       expect(onBoundsUpdated).toHaveBeenCalledWith(bounds);
     });
 
@@ -610,6 +682,59 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       expect(worker.terminate).toHaveBeenCalledTimes(1);
       expect(bridge.isWorkerActive.value).toBe(false);
       expect(bridge.isLoaded.value).toBe(false);
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════
+  // 8. Worker Entry Resolution & Async onerror Rejection
+  // ═════════════════════════════════════════════════════════════════
+  describe('Worker Entry Resolution & Error Rejection', () => {
+    it('passes explicit workerUrl or inline URL(avatarWorker.ts) with type module', () => {
+      const canvas1 = document.createElement('canvas');
+      const customUrl = new URL('http://localhost/custom-worker.js');
+      const b1 = useAvatarWorkerBridge({ width: 400, height: 700, workerUrl: customUrl });
+      expect(b1.initBridge(canvas1)).toBe(true);
+      expect(MockWorker.instances[0].url).toBe(customUrl);
+      expect(MockWorker.instances[0].options).toEqual({ type: 'module' });
+
+      const canvas2 = document.createElement('canvas');
+      const b2 = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(b2.initBridge(canvas2)).toBe(true);
+      const defaultUrl = MockWorker.instances[1].url;
+      expect(defaultUrl).toBeInstanceOf(URL);
+      expect(String(defaultUrl)).toContain('avatarWorker.ts');
+      expect(MockWorker.instances[1].options).toEqual({ type: 'module' });
+    });
+
+    it('rejects pending loadModel and invokes onError on worker.onerror (ErrorEvent & plain Event)', async () => {
+      const onError = vi.fn();
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+        onError,
+      });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+
+      const loadPromise1 = bridge.loadModel('/models/vrm/Liva.vrm');
+      expect(bridge.isLoading.value).toBe(true);
+      worker.simulateError(new Error('Failed to fetch dynamically imported module'));
+
+      await expect(loadPromise1).rejects.toThrow('Failed to fetch dynamically imported module');
+      expect(bridge.isLoading.value).toBe(false);
+      expect(bridge.error.value).toBe('Failed to fetch dynamically imported module');
+      expect(onError).toHaveBeenCalledTimes(1);
+
+      const loadPromise2 = bridge.loadModel('/models/vrm/Liva.vrm');
+      expect(bridge.isLoading.value).toBe(true);
+      worker.onerror?.(new Event('error') as ErrorEvent);
+
+      await expect(loadPromise2).rejects.toThrow('Worker error');
+      expect(bridge.isLoading.value).toBe(false);
+      expect(bridge.error.value).toBe('Worker error');
+      expect(onError).toHaveBeenCalledTimes(2);
     });
   });
 });

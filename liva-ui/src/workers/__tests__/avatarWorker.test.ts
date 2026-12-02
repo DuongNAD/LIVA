@@ -626,4 +626,96 @@ describe('avatarWorker.ts', () => {
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
+
+  it('không cộng OpenSimplex head sway hay nghiêng đầu thinking khi faceTrackingActive = true (Điểm 12)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0.6);
+
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
+    mockDeltaQueue = [0.25, 0.25, 0.25];
+    for (let i = 0; i < 3; i++) {
+      const cb = rafQueue.shift();
+      if (!cb) break;
+      nowMs += 40;
+      cb(nowMs);
+    }
+
+    const head = latestVrm!.humanoid.getNormalizedBoneNode('head')!;
+    const spine = latestVrm!.humanoid.getNormalizedBoneNode('spine')!;
+    expect(spine.rotation.x).not.toBe(0);
+    expect(head.rotation.x).toBe(0);
+    expect(head.rotation.y).toBe(0);
+    expect(head.rotation.z).toBe(0);
+
+    // Khi tắt face tracking, sway + nghiêng đầu thinking hoạt động trở lại
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
+    mockDeltaQueue = [0.25];
+    const cbAfter = rafQueue.shift();
+    if (cbAfter) {
+      nowMs += 40;
+      cbAfter(nowMs);
+    }
+    expect(head.rotation.z).toBeCloseTo(0.06, 5);
+    expect(head.rotation.x).not.toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('giữ 60fps (isAvatarIdle = false) khi faceTrackingActive = true hoặc thinkingWeight > 0.01 (Điểm 12)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockDeltaQueue = [0.016];
+
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+
+    // Đưa lastFrameTime về mốc sạch sau INIT rồi kiểm idle bị bóp ở 16ms (< 33ms)
+    stepFrame(50);
+    const rendersAtIdleBase = mockRendererRender.mock.calls.length;
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase);
+
+    // Bật face tracking -> không bị bóp ở 16ms
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 1);
+
+    // Tắt face tracking, bật thinkingWeight > 0.01 -> vẫn chạy 60fps ở 16ms
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
+    mockAnimApi.getThinkingWeight.mockReturnValue(0.4);
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
+
+    // Hạ thinkingWeight về 0 -> quay lại bóp 30fps khi idle
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
 });

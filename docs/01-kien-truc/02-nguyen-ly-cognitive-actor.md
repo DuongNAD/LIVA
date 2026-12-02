@@ -2,7 +2,7 @@
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
 commit: cf9c5299
-stale-ok: 84dac6a0
+stale-ok: a9819e78
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -65,7 +65,7 @@ Actor ghi đang chạy là của `liva-native-core`, không phải của `liva-s
 
 ## 4. Ngắt lượt thoại
 
-VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms). Ba mốc đếm theo số khung im lặng liên tiếp, đều đổi được bằng biến môi trường (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`):
+VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms), ghép 64 mẫu ngữ cảnh trượt ở cuối khung trước thành đầu vào ONNX `[1, 576]` (32 mẫu ngữ cảnh ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`). Ba mốc đếm theo số khung im lặng liên tiếp, đều đổi được bằng biến môi trường (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`):
 
 | Mốc | Mặc định | Việc xảy ra |
 |---|---|---|

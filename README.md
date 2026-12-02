@@ -9,7 +9,7 @@
 
   *A local-first desktop assistant for Windows*
 
-  [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
+  [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#licensing--usage-terms)
 
 </div>
 
@@ -314,8 +314,11 @@ Lead Architect & Developer of Lyra
 
 ### Licensing & Usage Terms
 
-- **Workspace Crates**: The core architectural library crates (`crates/liva-core-types`, `crates/liva-storage`, `crates/liva-llm`, `crates/liva-tools`, `crates/liva-cua`) are licensed under either the [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0) or the [MIT License](http://opensource.org/licenses/MIT) at your option.
-- **Application Distribution**: The compiled desktop application binary and user interface are protected under the **Personal & Internal Use License**. You are permitted to download, build, and use Lyra for personal and internal research. Commercial SaaS hosting, public redistribution, and unlicensed resale are strictly prohibited. Refer to [`LICENSE`](LICENSE) for complete legal terms.
+- **Source code and documentation**: All original source code and documentation in this repository are dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option (see summary in [`LICENSE`](LICENSE)). You may use, modify, and redistribute the source code and documentation under either license.
+- **Exceptions / Third-party models and assets (Ngoại lệ)**:
+  - **Third-party models and assets**: Model weights, voices, avatars, runtimes, and datasets (GGUF, ONNX, VRM, Piper, VieNeu-TTS, etc.) are **not** covered by LIVA's MIT or Apache-2.0 licenses and remain under the license terms of their respective publishers. Weights are downloaded separately (see [`models/README.md`](models/README.md)). Third-party assets stored in this repository — such as the Live2D runtime (`liva-ui/public/assets/live2d.min.js`), the `pio` Live2D model (`liva-ui/public/assets/models/pio/`), and MediaPipe face landmarker assets — keep the terms of their publishers.
+  - **Models trained on Non-Commercial (NC) data**: Wake-word models trained using Non-Commercial datasets — specifically ACAV100M features (`CC-BY-NC-SA`), including `wake_liva_en_v3` and C28 wake-word models — are **excluded** from the MIT and Apache-2.0 licenses and **must not be redistributed publicly** (personal, non-commercial local use only; `url: null` — see the `manual` notes of the wake-word entries in `data/models-manifest.json`).
+- **Contributions**: Forks and Pull Requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 

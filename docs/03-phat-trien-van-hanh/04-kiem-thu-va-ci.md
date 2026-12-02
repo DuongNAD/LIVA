@@ -1,6 +1,6 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-01
+updated: 2026-12-02
 commit: f03b9894
 status: living
 covers:
@@ -146,6 +146,7 @@ Các số trong hai bảng trên là số của ngày 28/11/2026, trước các 
 - **Chạy e2e hay đo `llm turn` với model thật trên máy không phải Windows phải đổi tạm cấu hình.** `data/liva-config.json` đặt `ai.localModelsDir` là `E:\AI_Models` (cũng là `DEFAULT_MODELS_DIR` ở `liva-native-core/src/paths.rs`), và lõi đọc vị trí model chat từ file đó; grep `LIVA_MODELS_DIR` và `MODELS_DIR` trong `*.rs`, `*.mjs` không thấy biến môi trường nào ghi đè. Ngày 30/11/2026 trên macOS phải tạm đổi `ai.localModelsDir` sang thư mục chứa model rồi trả lại sau khi đo (ghi theo lời người điều phối, chưa dựng lại trong đợt này).
 - **macOS ghi file `._<tên>` (metadata AppleDouble) cạnh model trên ổ exFAT.** Quan sát ngày 30/11/2026 với model nằm trên SSD ngoài: vô hại với việc chạy, xoá được bằng `dot_clean`.
 - **Test vòng đời `trust_cache` ghi một dòng vào `data/db.sqlite` thật nếu máy có file đó.** Do phản biện của T5 nêu; đã chấp nhận vì không đổi kết quả test. Chưa kiểm lại bằng chạy.
+- **Ghim `overrides.tar` lên `8.0.5` để vượt cổng `npm audit --audit-level=high` (C20, `QD-LEAD-HANDOFF`).** Nếu `gitnexus` hay `@ladybugdb/core` cài lỗi `dest.on is not a function` (khi phải build addon native từ mã nguồn qua `lib/downloader.js` của `cmake-js`, dòng 86–87), nguyên nhân là `overrides.tar` đang ghim `8.0.5`; gỡ ghim khi `cmake-js` hỗ trợ `tar` 8.
 
 ## Liên quan
 

@@ -11,7 +11,9 @@ use crate::webrtc::frame::{
     OP_FLUSH, OP_SPEAKER_OUT, OP_VISME, SpeakerEpochGate, VoiceFrame, speaker_turn_epoch,
 };
 use crate::webrtc::pipeline::{PipelineState, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle};
-use crate::webrtc::session::{TurnAudioAction, TurnAudioBuffer, VoiceSessionAudio};
+use crate::webrtc::session::{
+    TurnAudioAction, TurnAudioBuffer, VoiceSessionAudio, VoiceSessionOptions,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
@@ -76,7 +78,7 @@ pub struct VoiceCoordinator {
 impl VoiceCoordinator {
     /// Create a new VoiceCoordinator bound to the given AppState and conversation_id.
     pub async fn new(state: Arc<AppState>, conversation_id: String) -> Self {
-        Self::with_event_sink_internal(state, conversation_id, None).await
+        Self::with_options(state, conversation_id, VoiceSessionOptions::desktop(), None).await
     }
 
     /// Create a new VoiceCoordinator with an initial event sink callback.
@@ -85,19 +87,91 @@ impl VoiceCoordinator {
         conversation_id: String,
         event_sink: VoiceEventSink,
     ) -> Self {
-        Self::with_event_sink_internal(state, conversation_id, Some(event_sink)).await
+        Self::with_options(
+            state,
+            conversation_id,
+            VoiceSessionOptions::desktop(),
+            Some(event_sink),
+        )
+        .await
+    }
+
+    /// Create a VoiceCoordinator with explicit session options (e.g. Cup `hardware_aec`).
+    pub async fn with_options(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        initial_sink: Option<VoiceEventSink>,
+    ) -> Self {
+        Self::with_event_sink_internal(state, conversation_id, options, initial_sink).await
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub async fn with_options_and_test_hooks(
+        state: Arc<AppState>,
+        conversation_id: String,
+        options: VoiceSessionOptions,
+        initial_sink: Option<VoiceEventSink>,
+        hooks: crate::webrtc::pipeline::TestVoiceHooks,
+    ) -> Self {
+        let (speaker_tx, speaker_rx) = mpsc::channel::<VoiceFrame>(128);
+        let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(16);
+        let (text_tx, text_rx) = mpsc::channel::<String>(128);
+
+        let mut voice_session =
+            VoiceSessionAudio::from_app_state_with_options(state.as_ref(), options).await;
+        if let Some(vad_hook) = hooks.vad.clone() {
+            voice_session = voice_session.with_test_vad(vad_hook);
+        }
+        let (pipeline_handle, actor) = WebRTCActor::new(
+            state.clone(),
+            VoiceOutbound::new(speaker_tx.clone(), control_tx.clone())
+                .with_text_events(text_tx.clone()),
+            conversation_id,
+            voice_session.aec_handle(),
+        );
+        let actor = actor
+            .with_voice_session(voice_session.clone())
+            .with_test_hooks(hooks);
+        let actor_handle = tokio::spawn(actor.run());
+
+        let event_sink = Arc::new(RwLock::new(initial_sink));
+        let forwarder_handle =
+            spawn_event_forwarder(speaker_rx, control_rx, text_rx, Arc::clone(&event_sink));
+
+        let mut turn_buffer = TurnAudioBuffer::new(1536);
+        turn_buffer.set_turn_extension(
+            crate::webrtc::turn_taking::turn_extend_enabled(),
+            crate::webrtc::turn_taking::TURN_EXTEND_MAX_MS,
+        );
+        let turn_audio = Arc::new(Mutex::new(turn_buffer));
+        let wake_gate = Arc::new(Mutex::new(crate::wake::WakeGate::from_env()));
+
+        Self {
+            state,
+            pipeline_handle,
+            voice_session,
+            turn_audio,
+            wake_gate,
+            event_sink,
+            actor_handle,
+            forwarder_handle,
+        }
     }
 
     async fn with_event_sink_internal(
         state: Arc<AppState>,
         conversation_id: String,
+        options: VoiceSessionOptions,
         initial_sink: Option<VoiceEventSink>,
     ) -> Self {
         let (speaker_tx, speaker_rx) = mpsc::channel::<VoiceFrame>(128);
         let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(16);
         let (text_tx, text_rx) = mpsc::channel::<String>(128);
 
-        let voice_session = VoiceSessionAudio::from_app_state(state.as_ref()).await;
+        let voice_session =
+            VoiceSessionAudio::from_app_state_with_options(state.as_ref(), options).await;
         let (pipeline_handle, actor) = WebRTCActor::new(
             state.clone(),
             VoiceOutbound::new(speaker_tx.clone(), control_tx.clone())
@@ -644,6 +718,26 @@ impl VoiceCoordinator {
     /// Query the current pipeline state.
     pub fn state(&self) -> PipelineState {
         self.pipeline_handle.state()
+    }
+
+    /// Subscribe to pipeline state changes.
+    pub fn subscribe_state(&self) -> tokio::sync::watch::Receiver<PipelineState> {
+        self.pipeline_handle.subscribe_state()
+    }
+
+    /// Subscribe to sequential pipeline state transitions without coalescing.
+    pub fn subscribe_state_transitions(&self) -> tokio::sync::broadcast::Receiver<PipelineState> {
+        self.pipeline_handle.subscribe_state_transitions()
+    }
+
+    /// Query the current active turn epoch.
+    pub fn current_turn_epoch(&self) -> u32 {
+        self.pipeline_handle.current_turn_epoch()
+    }
+
+    /// Inspect whether software AEC3 is enabled on this coordinator's session.
+    pub fn has_aec(&self) -> bool {
+        self.voice_session.has_aec()
     }
 
     /// Reset DSP states across session.

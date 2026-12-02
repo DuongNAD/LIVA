@@ -13,6 +13,8 @@ struct NativeCoreState(Arc<AppState>);
 #[derive(Clone)]
 pub struct VoiceCoordinatorState(pub Arc<tokio::sync::Mutex<Option<Arc<VoiceCoordinator>>>>);
 
+static VOICE_ROUTE_WATCHER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+
 /// [Phase 5.1] LIVA Tauri Host — Multi-Window Desktop Shell (Optimized)
 /// =========================================================
 /// Architecture: Tauri (Rust) → WebView (liva-ui Vue.js)
@@ -569,6 +571,23 @@ fn authorize_tauri_principal(
     Ok(principal)
 }
 
+fn route_changed_event(route: &liva_native_core::cup::ActiveVoiceRoute) -> VoiceIpcEvent {
+    let payload = match route {
+        liva_native_core::cup::ActiveVoiceRoute::Desktop => serde_json::json!({
+            "active": "desktop",
+            "device_id": serde_json::Value::Null,
+        }),
+        liva_native_core::cup::ActiveVoiceRoute::Cup { device_id, .. } => serde_json::json!({
+            "active": "cup",
+            "device_id": device_id,
+        }),
+    };
+    VoiceIpcEvent::TextEvent {
+        event: "voice:route_changed".to_string(),
+        payload,
+    }
+}
+
 #[tauri::command]
 async fn voice_subscribe(
     window: tauri::Window,
@@ -593,11 +612,38 @@ async fn voice_subscribe(
             new_coord
         }
     };
+    let forward_channel = channel.clone();
     coordinator.subscribe(Arc::new(move |evt| {
-        if let Err(err) = channel.send(evt) {
+        if let Err(err) = forward_channel.send(evt) {
             tracing::debug!("Voice IPC channel send skipped (receiver closed or dropped): {err}");
         }
     }));
+
+    let mut route_rx = liva_native_core::cup::subscribe_voice_route();
+    let route_coord = coordinator.clone();
+    let watcher_handle = tauri::async_runtime::spawn(async move {
+        let initial = route_rx.borrow_and_update().clone();
+        if matches!(initial, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+            let _ = route_coord.interrupt();
+            if channel.send(route_changed_event(&initial)).is_err() {
+                return;
+            }
+        }
+        while route_rx.changed().await.is_ok() {
+            let current = route_rx.borrow().clone();
+            if matches!(current, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+                let _ = route_coord.interrupt();
+            }
+            if channel.send(route_changed_event(&current)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Ok(mut watcher_guard) = VOICE_ROUTE_WATCHER.lock() {
+        if let Some(prev) = watcher_guard.replace(watcher_handle) {
+            prev.abort();
+        }
+    }
     Ok(())
 }
 
@@ -610,6 +656,9 @@ async fn voice_mic_chunk(
 ) -> Result<(), String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gửi audio chunk".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(());
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -627,6 +676,15 @@ async fn voice_wake_probe(
 ) -> Result<WakeProbeResponse, String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gọi wake probe".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(WakeProbeResponse {
+            matched: false,
+            score: None,
+            transcript: String::new(),
+            tier: "cup_route_active".to_string(),
+            seq_id,
+        });
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -1238,6 +1296,31 @@ mod h2_migration_tests {
                 "label '{label}' không được phép chạm vault"
             );
         }
+    }
+
+    #[test]
+    fn route_changed_event_dinh_dang_dung_cho_desktop_va_cup() {
+        let cup_evt = super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Cup {
+            device_id: "cup-1".to_string(),
+            session_id: 7,
+        });
+        assert_eq!(
+            cup_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "cup", "device_id": "cup-1" }),
+            }
+        );
+
+        let desktop_evt =
+            super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Desktop);
+        assert_eq!(
+            desktop_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "desktop", "device_id": serde_json::Value::Null }),
+            }
+        );
     }
 
     #[test]

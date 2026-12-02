@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-01
-commit: 84dac6a0
-stale-ok: 1b983dbc
+commit: 9ba6679e
+stale-ok: 33393e35
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -25,7 +25,7 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 
 | Lối vào | Cách gọi lệnh | Kiểm quyền |
 |---|---|---|
-| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`) | Gọi thẳng `handle_command` (`liva-native-core/src/main.rs:210`), không qua `authorize_command` |
+| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`, trần 16 MiB/dòng và 32 lệnh đồng thời ở `liva-native-core/src/main.rs#run_stdin_loop`) | Gọi `liva-native-core/src/lib.rs#handle_command_as` với `CommandPrincipal::LocalCli` (toàn quyền cho tiến trình cha tin cậy) |
 | Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 

@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-native-core"
-updated: 2026-12-01
-commit: 65aa7b80
-stale-ok: b36fa25b
+updated: 2026-12-02
+commit: d3ed19e5
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -27,7 +26,7 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 |---|---|---|
 | Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#async_main`) | Gọi `handle_command_as` với `CommandPrincipal::LocalCli` (mọi lệnh trừ nhóm `cup:*`) |
 | Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
-| Máy chủ Body Link v1 (`cup`) | Chỉ mở khi `LIVA_CUP_ENABLE` bật; bind `LIVA_CUP_BIND`, mặc định `127.0.0.1:9443` (`liva-native-core/src/cup/mod.rs#configured_bind_addr`) | TLS 1.3 + mTLS từ `cup_trust.enc`, ghép đôi SPAKE2; điều khiển ghép đôi chỉ cho `TauriDashboard` |
+| Máy chủ Body Link v1 (`cup`) | Chỉ mở khi `LIVA_CUP_ENABLE` bật; bind `LIVA_CUP_BIND`, mặc định `127.0.0.1:9443`, trên Windows hỗ trợ `lan[:port]` chỉ mạng `Private` kèm tường lửa `remoteip=localsubnet` và `WinSleepInhibitor` (`liva-native-core/src/cup/mod.rs#configured_bind_addr`, `liva-native-core/src/cup/win_net.rs#resolve_cup_bind_addr`) | TLS 1.3 + mTLS từ `cup_trust.enc`, ghép đôi SPAKE2; điều khiển ghép đôi chỉ cho `TauriDashboard` |
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 
 Cổng WebSocket cũ đã bị xoá ở `f041c08`; ngoài bề mặt HTTP OpenAI và máy chủ Body Link (`LIVA_CUP_ENABLE`), không còn listener mạng nào khác. **[MỘT PHẦN]** cho cả hai bề mặt này vì đều tắt mặc định.

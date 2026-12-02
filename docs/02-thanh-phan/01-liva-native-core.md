@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-native-core"
-updated: 2026-12-01
-commit: 195fb46c
-stale-ok: 9c7c06c9
+updated: 2026-12-02
+commit: b47a7c26
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -106,7 +105,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 
 ## 7. Bảo vệ và cách ly
 
-- **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Đường stdin không đi qua bước này (mục 1).
+- **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Từ M13c (`9ba6679e`) đường stdin cũng qua bước này với `CommandPrincipal::LocalCli`, nhưng principal đó luôn được phép (`liva-native-core/src/authorization/mod.rs#authorize_command`), nên lệnh qua stdin vẫn có toàn quyền (mục 1).
 - **Trung hoà dấu phân cách prompt** — **[OK]**: `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` đổi ký tự `<` mở đầu của 14 chuỗi cấm (`liva-native-core/src/llm/prompt/persona.rs#FORBIDDEN_SEQUENCES`: dấu lượt ChatML, Gemma và các thẻ đóng dữ liệu) thành `&lt;`, giữ nguyên chữ để vẫn đọc được. Được gọi khi ráp tin nhắn không tin cậy vào prompt trong `liva-native-core/src/llm/prompt/mod.rs`.
 - **Tìm file qua SmartDrive-OS (N29)** — **[MỘT PHẦN]**: `liva-native-core/src/smart_drive.rs#find_file_tool` đưa vào catalog công cụ `find_file`, chỉ gọi `ssd_search` của SmartDrive-OS qua MCP client sẵn có; chỉ có mặt khi cấu hình MCP có server SmartDrive (xem [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Chỉ đọc và tự chạy; `ssd_clean` và `ssd_auto_organize` không được nối. Chưa chạy với SmartDrive-OS thật.
 - **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
@@ -116,7 +115,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 ## 8. Hạn chế đã biết
 
 - Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, gọi `liva-native-core/src/llm/engine.rs#request_cancel`; từ N11 (`92850962`) lệnh này huỷ theo vé của từng lượt (mọi lượt đã cấp vé tới lúc đó, kể cả lượt đang chờ khoá), không còn là cờ toàn cục bị xoá khi vào lượt mới.
-- Binary stdin bỏ qua `authorize_command`: mọi lệnh nhận qua stdin được thực thi với toàn quyền.
+- Binary stdin có toàn quyền: lệnh qua stdin đi qua `authorize_command` với `CommandPrincipal::LocalCli`, principal luôn được phép, nên không danh sách cho phép nào chặn lệnh; chỉ có trần 16 MiB/dòng và 32 lệnh đồng thời (mục 1).
 - Sidecar Job Object và `SessionActor` là code mồ côi (mục 7).
 - Mốc `T_gate ≤ 225 ms` chưa có số đo. Commit `2772cf35` thêm bộ đo bốn mốc mỗi lượt thoại (`liva-native-core/src/webrtc/pipeline.rs#TurnMilestone::fire`), nhưng chưa có kết quả đo được ghi lại.
 

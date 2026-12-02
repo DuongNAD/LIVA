@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-12-02
-commit: b7118ed0
+commit: 4faa0a5c
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -71,7 +71,7 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 | | `open_dashboard` | Hiện hoặc dựng lại dashboard | **[OK]** |
 | | `open_setup` | Mở cửa sổ setup (`liva-desktop/src-tauri/src/lib.rs#open_setup`) | **[THIẾU]** — 0 call-site trong `liva-ui/src`; setup chỉ mở tự động lúc khởi động |
 | Vault | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | Kiểm/lưu/xoá bí mật trong `liva_vault.app` (`liva-desktop/src-tauri/src/lib.rs#store_vault_secret`) | **[OK]** |
-| IPC lõi | `native_ipc_call` | Gọi `handle_command_as` và trả kết quả (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`) | **[OK]** |
+| IPC lõi | `native_ipc_call` | Chặn `voice:ack_playing` (chỉ cửa sổ `widget`, payload `{"turn_epoch": u32, "seq_id": u32}` kiểm bằng `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`) chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing`; các lệnh khác gọi `handle_command_as` (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`) | **[OK]** |
 | | `native_ipc_call_stream` | Chuyển từng thông điệp thành sự kiện `ipc-stream:{req_id}` trên cửa sổ gọi (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`) | **[OK]** |
 | Thoại | `voice_subscribe` | Tạo `VoiceCoordinator` (nếu chưa có) và đẩy sự kiện qua `tauri::ipc::Channel` | **[OK]** |
 | | `voice_mic_chunk` | Đẩy khung âm thanh mic vào coordinator (`liva-desktop/src-tauri/src/lib.rs#voice_mic_chunk`) | **[OK]** |

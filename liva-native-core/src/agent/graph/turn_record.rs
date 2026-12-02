@@ -202,16 +202,18 @@ pub fn chat_close(
 }
 
 /// Giữ một lượt đã mở cho tới khi đóng. `finish` đóng với kết quả thật; nếu
-/// guard bị drop mà chưa `finish` (nhánh `return` sót, future bị huỷ) thì
-/// đóng thành `aborted` để dòng không treo mở.
+/// guard bị drop mà chưa `finish` (nhánh `return` sót, future bị huỷ / `JoinHandle::abort`)
+/// thì đóng thành `aborted` (kèm `drop_err_kind` nếu có) để dòng không treo mở.
 pub struct ChatTurnGuard {
     db: Database,
     turn_id: String,
     opened: Option<tokio::task::JoinHandle<()>>,
+    drop_err_kind: Option<&'static str>,
 }
 
 impl ChatTurnGuard {
-    /// Mở lượt cho `entry_path` (ghi bất đồng bộ).
+    /// Mở lượt cho `entry_path` (ghi bất đồng bộ). Khi bị drop đột ngột sẽ đóng
+    /// `aborted` với `err_kind` trống (đường văn bản).
     pub fn open(db: &Database, entry_path: &'static str) -> Self {
         let turn_id = next_turn_id();
         let opened = Some(spawn_open_with_path(db, turn_id.clone(), entry_path));
@@ -219,6 +221,21 @@ impl ChatTurnGuard {
             db: db.clone(),
             turn_id,
             opened,
+            drop_err_kind: None,
+        }
+    }
+
+    /// Mở lượt cho đường thoại với `turn_id` do `router` cấp (C31c-2).
+    /// Khi tác vụ LLM bị `JoinHandle::abort()` (vd. ngắt lời lúc `k = 0`) trước
+    /// khi nhánh đóng tường minh kịp chạy, `Drop` sẽ đóng dòng sổ với
+    /// `outcome = 'aborted'` và `err_kind = 'session_cancelled'`.
+    pub fn open_voice(db: &Database, turn_id: String) -> Self {
+        let opened = Some(spawn_open(db, turn_id.clone()));
+        Self {
+            db: db.clone(),
+            turn_id,
+            opened,
+            drop_err_kind: Some("session_cancelled"),
         }
     }
 
@@ -238,7 +255,7 @@ impl Drop for ChatTurnGuard {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let close = chat_close(TurnOutcome::Aborted, None, "", None);
+        let close = chat_close(TurnOutcome::Aborted, self.drop_err_kind, "", None);
         spawn_close(&self.db, self.turn_id.clone(), opened, close);
     }
 }
@@ -416,5 +433,40 @@ mod tests {
             (n, outcome.as_str(), entry.as_str()),
             (1, "completed", "voice")
         );
+    }
+
+    #[tokio::test]
+    async fn voice_guard_drop_closes_row_as_aborted_with_session_cancelled() {
+        let db = Database::new_in_memory().expect("db");
+        let id = next_turn_id();
+        {
+            let _guard = ChatTurnGuard::open_voice(&db, id.clone());
+            // Drop without calling finish() — mirrors JoinHandle::abort() on k = 0 barge-in.
+        }
+        let mut row: Option<(Option<i64>, Option<String>, Option<String>, String)> = None;
+        for _ in 0..60 {
+            let id_q = id.clone();
+            row = db
+                .spawn_writer(move |conn| {
+                    conn.query_row(
+                        "SELECT ended_at, outcome, err_kind, entry_path \
+                         FROM turn_ledger WHERE turn_id = ?1",
+                        [&id_q],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                })
+                .await
+                .ok();
+            if row.as_ref().is_some_and(|r| r.0.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (ended_at, outcome, err_kind, entry_path) =
+            row.expect("turn_ledger row must exist and close on drop");
+        assert!(ended_at.is_some(), "ended_at must be populated on drop");
+        assert_eq!(outcome.as_deref(), Some("aborted"));
+        assert_eq!(err_kind.as_deref(), Some("session_cancelled"));
+        assert_eq!(entry_path, VOICE_ENTRY_PATH);
     }
 }

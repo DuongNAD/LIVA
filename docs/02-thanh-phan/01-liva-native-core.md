@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-native-core"
-updated: 2026-12-01
-commit: 195fb46c
-stale-ok: 9c7c06c9
+updated: 2026-12-02
+commit: b47a7c26
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -25,7 +24,7 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 
 | Lối vào | Cách gọi lệnh | Kiểm quyền |
 |---|---|---|
-| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`) | Gọi thẳng `handle_command` (`liva-native-core/src/main.rs:210`), không qua `authorize_command` |
+| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`, trần 16 MiB/dòng và 32 lệnh đồng thời ở `liva-native-core/src/main.rs#run_stdin_loop`) | Gọi `liva-native-core/src/lib.rs#handle_command_as` với `CommandPrincipal::LocalCli` (toàn quyền cho tiến trình cha tin cậy) |
 | Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 
@@ -98,7 +97,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 | Khử vọng | `SelfEchoCanceller` (crate `sonora`, AEC3) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
 | Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED`; thiếu file model thì thành phần là `None` | **[OK]** |
 | Cổng từ đánh thức | `WakeGate` (`liva-native-core/src/wake.rs#WakeGate::from_env`) | `LIVA_WAKE_MODE` (mặc định `off`), cụm mặc định `DEFAULT_WAKE_PHRASES` (nhóm `hey lyra`/`lyra` + biến thể C12 + `lyra oi`/`chao lyra`/`hey liva`, so khớp theo ranh giới từ), cửa sổ `LIVA_WAKE_WINDOW_SECS` mặc định 45 s; chế độ dùng model cần file classifier | **[MỘT PHẦN]** |
-| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
+| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms) ghép 64 mẫu ngữ cảnh trượt ở 16 kHz (`[1, 576]`, 32 mẫu ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
 | Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`); thiếu file model thì lượt thoại chỉ dùng VAD. Mô hình chỉ rút ngắn lượt (`p > 0.92`); từ R5-3 (`cf9c5299`) có thêm cờ `LIVA_TURN_EXTEND_ENABLED` (tắt mặc định, chưa đo trên giọng thật) cho `TurnAudioBuffer` giữ lượt tối đa 3000 ms khi lần hỏi gần nhất trả `p < 0.50` (`liva-native-core/src/webrtc/turn_taking.rs#TURN_EXTEND_MAX_MS`). `ActiveTurnGate` đã bị gỡ ở R55 (`11da2489`) | **[OK]** |
 | Prefill từ bản STT tạm (N25) | `liva-native-core/src/webrtc/prefill_ahead.rs` (quyết định thuần, bộ lập lịch huỷ) và `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill` | `LIVA_SPECULATIVE_PREFILL` (tắt mặc định); bản tạm lấy từ mốc `LIVA_VAD_SPECULATIVE_FRAMES`. Chưa đo trên máy thật; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4 | **[MỘT PHẦN]** |
 | Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH`. Từ R31 (`e1aac80a`) khúc mic trực tiếp không còn chạy suy luận Parakeet và bản tạm/bản cuối xoá bộ đệm trước khi nạp cả câu (`liva-native-core/src/stt/mod.rs#SttManager::feed_live_chunk`, `#SttManager::feed_full_utterance`; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4); chưa đo CPU tiết kiệm | **[OK]** |
@@ -106,7 +105,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 
 ## 7. Bảo vệ và cách ly
 
-- **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Đường stdin không đi qua bước này (mục 1).
+- **Kiểm quyền lệnh** — **[OK]** cho vỏ Tauri: `authorize_command` so lệnh với danh sách cho phép của từng `CommandPrincipal`. Từ M13c (`9ba6679e`) đường stdin cũng qua bước này với `CommandPrincipal::LocalCli`, nhưng principal đó luôn được phép (`liva-native-core/src/authorization/mod.rs#authorize_command`), nên lệnh qua stdin vẫn có toàn quyền (mục 1).
 - **Trung hoà dấu phân cách prompt** — **[OK]**: `liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` đổi ký tự `<` mở đầu của 14 chuỗi cấm (`liva-native-core/src/llm/prompt/persona.rs#FORBIDDEN_SEQUENCES`: dấu lượt ChatML, Gemma và các thẻ đóng dữ liệu) thành `&lt;`, giữ nguyên chữ để vẫn đọc được. Được gọi khi ráp tin nhắn không tin cậy vào prompt trong `liva-native-core/src/llm/prompt/mod.rs`.
 - **Tìm file qua SmartDrive-OS (N29)** — **[MỘT PHẦN]**: `liva-native-core/src/smart_drive.rs#find_file_tool` đưa vào catalog công cụ `find_file`, chỉ gọi `ssd_search` của SmartDrive-OS qua MCP client sẵn có; chỉ có mặt khi cấu hình MCP có server SmartDrive (xem [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Chỉ đọc và tự chạy; `ssd_clean` và `ssd_auto_organize` không được nối. Chưa chạy với SmartDrive-OS thật.
 - **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
@@ -116,7 +115,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 ## 8. Hạn chế đã biết
 
 - Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, gọi `liva-native-core/src/llm/engine.rs#request_cancel`; từ N11 (`92850962`) lệnh này huỷ theo vé của từng lượt (mọi lượt đã cấp vé tới lúc đó, kể cả lượt đang chờ khoá), không còn là cờ toàn cục bị xoá khi vào lượt mới.
-- Binary stdin bỏ qua `authorize_command`: mọi lệnh nhận qua stdin được thực thi với toàn quyền.
+- Binary stdin có toàn quyền: lệnh qua stdin đi qua `authorize_command` với `CommandPrincipal::LocalCli`, principal luôn được phép, nên không danh sách cho phép nào chặn lệnh; chỉ có trần 16 MiB/dòng và 32 lệnh đồng thời (mục 1).
 - Sidecar Job Object và `SessionActor` là code mồ côi (mục 7).
 - Mốc `T_gate ≤ 225 ms` chưa có số đo. Commit `2772cf35` thêm bộ đo bốn mốc mỗi lượt thoại (`liva-native-core/src/webrtc/pipeline.rs#TurnMilestone::fire`), nhưng chưa có kết quả đo được ghi lại.
 

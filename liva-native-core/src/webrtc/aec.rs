@@ -113,7 +113,9 @@ impl SelfEchoCanceller {
         if self.render_queue.len() > Self::MAX_RENDER_QUEUE_SAMPLES {
             let overflow = self.render_queue.len() - Self::MAX_RENDER_QUEUE_SAMPLES;
             self.render_queue.drain(0..overflow);
-            self.tts_queued = self.tts_queued.saturating_sub(overflow);
+            // `tts_queued` counts unmixed TTS samples at the tail of `render_queue`;
+            // draining from the front only trims `tts_queued` if the drain reaches the tail.
+            self.tts_queued = self.tts_queued.min(self.render_queue.len());
         }
     }
 
@@ -176,7 +178,9 @@ impl SelfEchoCanceller {
         if self.render_queue.len() > Self::MAX_RENDER_QUEUE_SAMPLES {
             let overflow = self.render_queue.len() - Self::MAX_RENDER_QUEUE_SAMPLES;
             self.render_queue.drain(0..overflow);
-            self.tts_queued = self.tts_queued.saturating_sub(overflow);
+            // `tts_queued` counts unmixed TTS samples at the tail of `render_queue`;
+            // draining from the front only trims `tts_queued` if the drain reaches the tail.
+            self.tts_queued = self.tts_queued.min(self.render_queue.len());
         }
     }
 
@@ -252,7 +256,10 @@ impl SelfEchoCanceller {
                 for sample in &mut render_frame {
                     *sample = self.render_queue.pop_front().unwrap_or(0.0);
                 }
-                self.tts_queued = self.tts_queued.saturating_sub(FRAME_SIZE);
+                // `tts_queued` tracks unmixed TTS samples at the tail of `render_queue`.
+                // Clamping to `render_queue.len()` avoids double-decrementing `tts_queued`
+                // when front samples were already mixed by `push_loopback_render`.
+                self.tts_queued = self.tts_queued.min(self.render_queue.len());
                 let mut render_out = [0.0f32; FRAME_SIZE];
                 self.apm
                     .process_render_f32(&[&render_frame[..]], &mut [&mut render_out[..]])
@@ -857,5 +864,39 @@ mod tests {
             assert_eq!(total_out_samples, (60 * 512 / FRAME_SIZE) * FRAME_SIZE);
             aec.reset();
         }
+    }
+
+    #[test]
+    fn process_capture_does_not_double_decrement_tts_queued_after_loopback_mix() {
+        let mut aec = SelfEchoCanceller::new();
+        // Queue 3,200 samples (200 ms) of TTS render: render_queue=3200, tts_queued=3200.
+        aec.push_render(&vec![0.25f32; 3_200], 16_000);
+        assert_eq!(aec.render_queue_len(), 3_200);
+        assert_eq!(aec.tts_queued, 3_200);
+
+        // Non-silent OS loopback mixes into front 1,600 samples -> 1,600 unmixed TTS tail left.
+        aec.push_os_loopback_render(&vec![0.10f32; 1_600], 16_000);
+        assert_eq!(aec.render_queue_len(), 3_200);
+        assert_eq!(aec.tts_queued, 1_600);
+
+        // Capture consumes 480 samples (3 x 10ms) from the already-mixed front prefix.
+        // Without the min-clamp fix, `tts_queued` would be double-decremented to 1,120 and the
+        // next 1,600 loopback samples would append 480 extra samples instead of mixing in place.
+        let _ = aec.process_capture(&vec![0.0f32; 480]).unwrap();
+        assert_eq!(aec.render_queue_len(), 2_720);
+        assert_eq!(
+            aec.tts_queued, 1_600,
+            "consuming already-mixed front samples must not double-decrement unmixed tts_queued"
+        );
+
+        // Next 1,600 loopback samples must mix cleanly into the remaining 1,600 unmixed tail
+        // without growing `render_queue`.
+        aec.push_os_loopback_render(&vec![0.10f32; 1_600], 16_000);
+        assert_eq!(
+            aec.render_queue_len(),
+            2_720,
+            "loopback mixing into unmixed TTS tail must not append duplicate samples"
+        );
+        assert_eq!(aec.tts_queued, 0);
     }
 }

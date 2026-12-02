@@ -336,9 +336,6 @@ const AHEAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(40
 /// có xu hướng báo thiếu (an toàn) so với thực tế.
 const LLM_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// Maximum queued 100ms TTS frames waiting for paced AEC far-end injection (~51.2 s).
-const AEC_PACER_QUEUE_FRAMES: usize = 512;
-
 /// Number of initial 100ms frames injected synchronously at turn start/resume
 /// (2 frames = 200 ms = 3,200 samples @ 16 kHz — 10× below the 32,000 burst cap).
 /// Keeping one extra 100ms frame of lead cushion absorbs Windows' 15.625 ms timer
@@ -390,7 +387,10 @@ struct AecRenderPacerTx {
     next_due: Option<Instant>,
     playout_end: Option<Instant>,
     pace_override: Option<Duration>,
-    tx: Option<mpsc::Sender<AecPacerItem>>,
+    /// Turn-scoped unbounded FIFO so long TTS utterances (> 51.2 s) never drop
+    /// far-end AEC reference frames; all queued items are freed immediately on
+    /// turn completion or `cancel_active_operations()` abort.
+    tx: Option<mpsc::UnboundedSender<AecPacerItem>>,
 }
 
 impl AecRenderPacerTx {
@@ -419,7 +419,7 @@ impl AecRenderPacerTx {
                 None,
             );
         }
-        let (tx, rx) = mpsc::channel::<AecPacerItem>(AEC_PACER_QUEUE_FRAMES);
+        let (tx, rx) = mpsc::unbounded_channel::<AecPacerItem>();
         let aec_bg = Arc::clone(&session_aec);
         let active_bg = Arc::clone(&active_session_id);
         let handle = tokio::spawn(async move {
@@ -486,7 +486,7 @@ impl AecRenderPacerTx {
             let due = self.next_due.unwrap_or(now);
             self.next_due = Some(due + dur);
             if tx
-                .try_send(AecPacerItem::Frame {
+                .send(AecPacerItem::Frame {
                     samples: samples.to_vec(),
                     sample_rate,
                     due,
@@ -495,7 +495,7 @@ impl AecRenderPacerTx {
             {
                 warn!(
                     turn_epoch = self.session_id,
-                    "AEC render pacer queue full or closed; dropping far-end frame"
+                    "AEC render pacer closed; dropping far-end frame"
                 );
             }
         }
@@ -515,7 +515,7 @@ impl AecRenderPacerTx {
         } else {
             AEC_PLAYOUT_TAIL
         };
-        tx.blocking_send(AecPacerItem::PlayoutDone {
+        tx.send(AecPacerItem::PlayoutDone {
             until: playout_end + tail,
             event_tx,
         })
@@ -543,7 +543,7 @@ fn push_aec_render_if_current(
 }
 
 async fn run_aec_render_pacer(
-    mut rx: mpsc::Receiver<AecPacerItem>,
+    mut rx: mpsc::UnboundedReceiver<AecPacerItem>,
     session_aec: SessionAec,
     active_session_id: Arc<std::sync::atomic::AtomicU64>,
     session_id: u64,
@@ -591,6 +591,9 @@ async fn run_aec_render_pacer(
 
 /// Emit `OP_SPEAKER_OUT` frames for one synthesized clause and feed each 100ms
 /// frame's PCM into the AEC render pacer in lockstep order.
+// Reason: internal hot-path helper shared between the TTS worker closure and unit tests;
+// passing distinct mutable borrows (`seq_id`, `ms_first_frame`, `aec_pacer`) directly avoids
+// borrow-checker conflicts with sibling closures (`run_tts`) and extra wrapper structs.
 #[allow(clippy::too_many_arguments)]
 fn emit_speaker_clause_frames(
     session_id: u64,
@@ -1769,7 +1772,7 @@ mod aec_render_pacing_tests {
     use super::*;
     use crate::webrtc::aec::SelfEchoCanceller;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
 
     /// C31b: `emit_speaker_clause_frames` must inject frame 0 immediately and pace
     /// frames 1..N-1 in strict FIFO order without bursting the whole clause into AEC.
@@ -1883,6 +1886,117 @@ mod aec_render_pacing_tests {
         }
     }
 
+    fn build_minimal_test_app_state() -> Arc<AppState> {
+        let db = crate::db::DatabasePool::new_in_memory().expect("in-memory database");
+        let stt_manager = crate::stt::SttManager::new("non-existent-model");
+        let mock_capturer = Arc::new(crate::vision::capture::MockScreenCapturer::new(
+            64,
+            64,
+            crate::vision::capture::PixelFormat::Rgba,
+        ));
+        Arc::new(AppState {
+            db,
+            crypto: crate::crypto::EncryptionEngine::new("00000000000000000000000000000000"),
+            stt: tokio::sync::Mutex::new(stt_manager),
+            tts: tokio::sync::Mutex::new(None),
+            tts_player: crate::tts::audio::TtsAudioPlayer::new(None),
+            llm: AppState::mock_llm(),
+            vad: tokio::sync::Mutex::new(None),
+            denoiser: tokio::sync::Mutex::new(None),
+            turn_shadow: tokio::sync::Mutex::new(None),
+            aec: tokio::sync::Mutex::new(None),
+            mcp_server: Arc::new(crate::mcp::server::NativeMcpServer::new("test_vault")),
+            embedder: AppState::empty_embedder(),
+            vision: tokio::sync::Mutex::new(crate::vision::VisionManager::new(
+                mock_capturer,
+                crate::vision::VisionConfig::default(),
+            )),
+            active_recall: Arc::new(crate::active_recall::ActiveRecallManager::new()),
+            cua: AppState::mock_cua(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_utterance_over_51s_drops_zero_aec_render_frames() {
+        const SR: u32 = 16_000;
+        const FRAME_LEN: usize = 1_600; // 100ms @ 16kHz
+        const NUM_FRAMES: usize = 600; // 60.0s > old 512-frame (51.2s) cap
+
+        let (speaker_tx, mut speaker_rx) = mpsc::channel(NUM_FRAMES + 16);
+        let (control_tx, _control_rx) = mpsc::channel(8);
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+        let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
+        let active_epoch = Arc::new(AtomicU64::new(4));
+        let mut seq_id = 0u32;
+        let mut ms_first_frame = TurnMilestone::none();
+
+        // 2 ms pacing keeps all ~598 frames simultaneously buffered in the pacer channel
+        // (> old 512-frame cap) while letting the drain loop consume well below AEC's 32k cap.
+        let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&session_aec),
+            Arc::clone(&active_epoch),
+            4,
+            Some(Duration::from_millis(2)),
+        );
+
+        // Emit 600 frames across 6 clauses (100 frames = 10s each) faster than real time.
+        for clause_idx in 0..6usize {
+            let mut clause = Vec::with_capacity(100 * FRAME_LEN);
+            for local_k in 0..100usize {
+                let global_k = clause_idx * 100 + local_k;
+                let marker = ((global_k as f32) + 1.0) / 1000.0;
+                clause.extend(std::iter::repeat_n(marker, FRAME_LEN));
+            }
+            emit_speaker_clause_frames(
+                4,
+                SR,
+                &clause,
+                &mut seq_id,
+                &outbound,
+                &active_epoch,
+                &mut ms_first_frame,
+                &mut pacer,
+            )
+            .expect("long clause emit must succeed");
+        }
+        drop(pacer);
+
+        assert_eq!(seq_id, NUM_FRAMES as u32);
+        while speaker_rx.try_recv().is_ok() {}
+
+        let mut observed_markers = Vec::with_capacity(NUM_FRAMES);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observed_markers.len() < NUM_FRAMES && Instant::now() < deadline {
+            let drained = {
+                let mut g = session_aec.lock().unwrap();
+                g.as_mut().unwrap().drain_render_for_test()
+            };
+            if drained.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            for chunk in drained.chunks_exact(FRAME_LEN) {
+                observed_markers.push(chunk[0]);
+            }
+        }
+        if let Some(h) = pacer_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+
+        assert_eq!(
+            observed_markers.len(),
+            NUM_FRAMES,
+            "all 600 frames (60.0s > 51.2s) must reach AEC render with zero dropped frames"
+        );
+        for (k, &marker) in observed_markers.iter().enumerate() {
+            let expected = ((k as f32) + 1.0) / 1000.0;
+            assert!(
+                (marker - expected).abs() < 1e-4,
+                "frame {k} mismatch: expected {expected}, got {marker}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_epoch_stops_pacer_and_drops_future_render_frames() {
         const SR: u32 = 24_000; // VieNeu TTS rate
@@ -1890,53 +2004,95 @@ mod aec_render_pacing_tests {
         let clause = vec![0.3f32; FRAME_24K * 10]; // 1.0s
 
         let (speaker_tx, _speaker_rx) = mpsc::channel(32);
-        let (control_tx, _control_rx) = mpsc::channel(8);
+        let (control_tx, mut control_rx) = mpsc::channel(8);
         let outbound = VoiceOutbound::new(speaker_tx, control_tx);
         let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
-        let active_epoch = Arc::new(AtomicU64::new(5));
+        let (_handle, mut actor) = WebRTCActor::new(
+            build_minimal_test_app_state(),
+            outbound.clone(),
+            "c31b-cancel-test".to_string(),
+            Arc::clone(&session_aec),
+        );
+        let turn_epoch = actor.session_id;
         let mut seq_id = 0u32;
         let mut ms_first_frame = TurnMilestone::none();
 
         let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
             Arc::clone(&session_aec),
-            Arc::clone(&active_epoch),
-            5,
+            Arc::clone(&actor.active_session_id),
+            turn_epoch,
             Some(Duration::from_millis(25)),
         );
+        actor.aec_pacer_handle = pacer_handle;
 
         emit_speaker_clause_frames(
-            5,
+            turn_epoch,
             SR,
             &clause,
             &mut seq_id,
             &outbound,
-            &active_epoch,
+            &actor.active_session_id,
             &mut ms_first_frame,
             &mut pacer,
         )
         .expect("clause emit succeeds");
 
-        // Simulate barge-in cancel_active_operations(): advance epoch, abort pacer, clear AEC render.
-        active_epoch.store(6, Ordering::SeqCst);
-        if let Some(h) = pacer_handle {
-            h.abort();
-        }
-        {
-            let mut g = session_aec.lock().unwrap();
-            g.as_mut().unwrap().clear_render();
-        }
+        // Precondition: lead cushion is queued in AEC and pacer handle is active on the actor.
+        assert!(
+            session_aec
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .render_queue_len()
+                > 0,
+            "lead frames must be queued in AEC before cancellation"
+        );
+        assert!(
+            actor.aec_pacer_handle.is_some(),
+            "pacer handle must be tracked on WebRTCActor before cancellation"
+        );
 
-        // Wait > 3 pacing intervals; zero unplayed frames may enter AEC after barge-in.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let len_after_cancel = session_aec
+        // Call the REAL production barge-in cancellation path.
+        // NC: removing `aec.clear_render()` fails the immediate length == 0 assertion;
+        // removing `aec_pacer_handle.take().abort()` fails `aec_pacer_handle.is_none()` and pacer stop.
+        let new_epoch = actor.cancel_active_operations().await;
+        assert_eq!(new_epoch, turn_epoch + 1);
+        assert!(
+            actor.aec_pacer_handle.is_none(),
+            "cancel_active_operations must take and abort aec_pacer_handle"
+        );
+        let flush = control_rx
+            .try_recv()
+            .expect("cancel_active_operations must emit OP_FLUSH");
+        assert_eq!(flush.op_code, OP_FLUSH);
+
+        let len_immediately_after_cancel = session_aec
             .lock()
             .unwrap()
             .as_ref()
             .unwrap()
             .render_queue_len();
         assert_eq!(
-            len_after_cancel, 0,
-            "no future render frames may leak into AEC after epoch cancellation"
+            len_immediately_after_cancel, 0,
+            "cancel_active_operations must clear queued AEC render samples immediately"
+        );
+
+        // Wait > 4 pacing intervals; zero unplayed future frames may leak into AEC.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let len_after_wait = session_aec
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .render_queue_len();
+        assert_eq!(
+            len_after_wait, 0,
+            "no future render frames may leak into AEC after cancel_active_operations"
+        );
+        assert!(
+            pacer.tx.as_ref().is_some_and(|tx| tx.is_closed()),
+            "aborted pacer task must close its receiver channel"
         );
     }
 

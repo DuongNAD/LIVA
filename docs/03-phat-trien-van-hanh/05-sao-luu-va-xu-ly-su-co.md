@@ -1,7 +1,7 @@
 ---
 title: "Sao lưu dữ liệu và xử lý sự cố"
-updated: 2026-12-01
-commit: e674bf75
+updated: 2026-12-02
+commit: 2c441c3b
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs
@@ -104,7 +104,7 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 
 ### 4.5. Không kích hoạt bằng giọng nói, hoặc micro không phản hồi
 
-- **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid`. Cụm từ mặc định là "hey liva" (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`), đổi bằng `LIVA_WAKE_PHRASES`.
+- **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid`. Cụm từ mặc định là `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`, so khớp theo ranh giới từ), đổi bằng `LIVA_WAKE_PHRASES`.
 - **Micro được thu trong WebView**, qua `navigator.mediaDevices.getUserMedia` (`liva-ui/src/composables/useVoicePipeline.ts:671`), không phải trong lõi Rust. Lỗi quyền được phân loại và hiện trên giao diện (`liva-ui/src/composables/useVoicePipeline.ts#classifyMicError`). Trên Windows, mở Settings → Privacy & security → Microphone và kiểm cả quyền cho ứng dụng desktop.
 - **`liva-tools probe stt` không dùng micro.** Nó chạy model Parakeet trên tệp WAV truyền qua `--clip`, hoặc trên 1 giây im lặng nếu không có `--clip`. Thiếu model Parakeet thì nó chỉ in kết quả giả lập rồi thoát thành công (`crates/liva-tools/src/main.rs#run_probe`). Chỉ dùng nó để kiểm model STT với một tệp ghi âm sẵn.
 

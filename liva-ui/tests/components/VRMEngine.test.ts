@@ -13,6 +13,7 @@ const stopLipSyncMock = vi.fn();
 const startAudioDrivenLipSyncMock = vi.fn();
 const stopAudioDrivenLipSyncMock = vi.fn();
 const triggerMotionMock = vi.fn();
+const setExpressionMock = vi.fn();
 const updateLookAtMock = vi.fn();
 const lookAtScreenPointMock = vi.fn();
 const setInspectingMock = vi.fn();
@@ -42,6 +43,7 @@ vi.mock('../../src/composables/use3DModel', () => ({
     stopAudioDrivenLipSync: stopAudioDrivenLipSyncMock,
     onBargeIn: onBargeInMock,
     triggerMotion: triggerMotionMock,
+    setExpression: setExpressionMock,
     updateLookAt: updateLookAtMock,
     lookAtScreenPoint: lookAtScreenPointMock,
     setInspecting: setInspectingMock,
@@ -235,16 +237,20 @@ describe('VRMEngine.vue', () => {
     spyRaf.mockRestore();
   });
 
-  it('should handle expressions and decay them back to neutral', () => {
+  it('setExpression đưa đúng cảm xúc xuống renderer, không phải một chuyển động ngẫu nhiên', () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    triggerMotionMock.mockClear();
 
-    wrapper.vm.setExpression('happy');
-    expect(triggerMotionMock).toHaveBeenCalled();
+    wrapper.vm.setExpression('sad');
+    expect(setExpressionMock).toHaveBeenCalledWith('sad', undefined, undefined);
 
-    // Advance time to trigger expression decay
-    vi.advanceTimersByTime(4000);
+    wrapper.vm.setExpression('neutral');
+    expect(setExpressionMock).toHaveBeenLastCalledWith('neutral', undefined, undefined);
+
+    // Bản cũ bỏ qua tên cảm xúc và gọi triggerMotion (happy/surprised/relaxed ngẫu nhiên).
+    expect(triggerMotionMock).not.toHaveBeenCalled();
   });
 
   it('should capture frame for AI', () => {

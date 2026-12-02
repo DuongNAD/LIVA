@@ -2,7 +2,7 @@
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-11-30
 commit: cf9c5299
-stale-ok: 84dac6a0
+stale-ok: a9819e78
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -65,7 +65,7 @@ Actor ghi đang chạy là của `liva-native-core`, không phải của `liva-s
 
 ## 4. Ngắt lượt thoại
 
-VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms). Ba mốc đếm theo số khung im lặng liên tiếp, đều đổi được bằng biến môi trường (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`):
+VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms), ghép 64 mẫu ngữ cảnh trượt ở cuối khung trước thành đầu vào ONNX `[1, 576]` (32 mẫu ngữ cảnh ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`). Ba mốc đếm theo số khung im lặng liên tiếp, đều đổi được bằng biến môi trường (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`):
 
 | Mốc | Mặc định | Việc xảy ra |
 |---|---|---|
@@ -110,7 +110,7 @@ Trần độ dài kết quả công cụ (N26, `c367280e`): mọi nhánh đẩy 
 
 Gửi tin nhắn đi theo hai pha: nút `message_draft` của đồ thị chỉ gọi `message:draft`; việc gửi chỉ xảy ra khi UI phát `message:confirm`. **[OK]**
 
-Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-28`) có năm mức: R0 (chỉ đọc), R1 (thay đổi hoàn tác được), R2 (quyền cấp sẵn trong phạm vi hẹp), R3 (bắt buộc người dùng duyệt), R4 (cấm hẳn). Bộ phân loại `liva-native-core/src/cognitive/policy.rs#PolicyEngine::classify_tool` chỉ được gọi từ `ScopedToolRegistry` và `ExecutorPolicy`, mà cả hai không có call-site runtime. **[THIẾU]** trên đường chạy.
+Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-29`) có năm mức: R0 (chỉ đọc), R1 (thay đổi hoàn tác được), R2 (quyền cấp sẵn trong phạm vi hẹp), R3 (bắt buộc người dùng duyệt), R4 (cấm hẳn). Bộ phân loại `liva-native-core/src/cognitive/policy.rs#PolicyEngine::classify_tool` chỉ được gọi từ `ScopedToolRegistry` và `ExecutorPolicy`, mà cả hai không có call-site runtime. **[THIẾU]** trên đường chạy.
 
 ## 6. Hạn chế đã biết
 

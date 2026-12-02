@@ -1,8 +1,9 @@
-import { defineComponent, h, nextTick, watch } from 'vue';
+import { defineComponent, h, nextTick, ref, watch } from 'vue';
 import { mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSpeakerPayload } from '../../src/utils/speakerFrame';
 import { currentVisemeFromClock, resetVisemes, setVisemeClock } from '../../src/utils/phonemeLipSync';
+import { defaultFaceData, type FaceTrackingData, type UseFaceTrackingReturn } from '../../src/composables/useFaceTracking';
 import {
   avatarRimState,
   getAvatarRimState,
@@ -11,6 +12,8 @@ import {
 } from '../../src/composables/useAvatarRimState';
 import { MockCupTransport } from '../../src/cup/CupTransport';
 import { encodeSpeakerPayloadFromBodyLink } from '../../src/cup/cupAudioBridge';
+import { PRESENCE_AWAY_DEBOUNCE_MS, PRESENCE_ENTER_DEBOUNCE_MS } from '../../src/cup/cupPresence';
+import { HOLD_TO_MUTE_MS } from '../../src/cup/cupTalkButton';
 import CupApp from '../../src/cup/CupApp.vue';
 
 const mockAnalyser = { fftSize: 256 } as unknown as AnalyserNode;
@@ -42,6 +45,7 @@ const engineMock = {
   stopAudioLipSync: vi.fn(),
   onBargeIn: vi.fn(),
   setThinking: vi.fn(),
+  setExpression: vi.fn(),
   setVisemeTimeline: vi.fn(),
   scheduleChunk: vi.fn(),
   syncClock: vi.fn(),
@@ -309,6 +313,470 @@ describe('CupApp.vue + cupAudioBridge.ts (D9 phần 1)', () => {
       meta.remove();
       vi.unstubAllGlobals();
       window.history.replaceState(null, '', origUrl || '/');
+    }
+  });
+});
+
+function makeMockFaceTracking(): {
+  api: UseFaceTrackingReturn;
+  faceData: ReturnType<typeof ref<FaceTrackingData>>;
+  isTracking: ReturnType<typeof ref<boolean>>;
+  startTracking: ReturnType<typeof vi.fn>;
+  stopTracking: ReturnType<typeof vi.fn>;
+  captureFrame: ReturnType<typeof vi.fn>;
+} {
+  const faceData = ref<FaceTrackingData>(defaultFaceData());
+  const isTracking = ref(false);
+  const isCameraReady = ref(false);
+  const startTracking = vi.fn(async () => {
+    isCameraReady.value = true;
+    isTracking.value = true;
+  });
+  const stopTracking = vi.fn(() => {
+    isTracking.value = false;
+    isCameraReady.value = false;
+  });
+  const captureFrame = vi.fn(() => 'data:image/jpeg;base64,NEVER_SEND');
+  return {
+    api: { faceData, isTracking, isCameraReady, startTracking, stopTracking, captureFrame },
+    faceData,
+    isTracking,
+    startTracking,
+    stopTracking,
+    captureFrame,
+  };
+}
+
+describe('CupApp.vue — D20 phần 2 (trạng thái nối, ngủ/tối dần, nút nói/tắt mic, PRESENCE)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetVisemes();
+    setVisemeClock(null);
+    setAvatarRimState('idle');
+  });
+
+  it('hiển thị đủ 4 trạng thái nối, cho nhân vật ngủ & tối dần khi mất LIVA và tự tỉnh khi nối lại', async () => {
+    const transport = new MockCupTransport();
+    const ft = makeMockFaceTracking();
+    const wrapper = mount(CupApp, {
+      props: { transport, faceTracking: ft.api },
+      global: { stubs: { VRMEngine: VRMEngineStub } },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await nextTick();
+
+    // 1. Đang nối (chưa nhận status từ bridge)
+    const statusBar = wrapper.get('[data-testid="cup-status-bar"]');
+    expect(statusBar.attributes('data-ui-state')).toBe('connecting');
+    expect(wrapper.find('[data-testid="cup-sleep-overlay"]').exists()).toBe(false);
+
+    // 2. Chưa ghép đôi
+    transport.emitControl({ type: 'status', connection: 'unpaired', paired: false });
+    await nextTick();
+    expect(statusBar.attributes('data-ui-state')).toBe('unpaired');
+    expect(statusBar.attributes('data-paired')).toBe('false');
+    expect(wrapper.get('[data-testid="cup-paired-pill"]').text()).toContain('Chưa ghép đôi');
+
+    // 3. Đã ghép đôi & đã nối
+    transport.emitControl({
+      type: 'status',
+      connection: 'connected',
+      paired: true,
+      server_host: '192.168.1.25',
+      server_port: 9443,
+    });
+    await nextTick();
+    expect(statusBar.attributes('data-ui-state')).toBe('connected');
+    expect(statusBar.attributes('data-paired')).toBe('true');
+    expect(wrapper.get('[data-testid="cup-frame"]').classes()).not.toContain('cup-frame--sleeping');
+    expect(wrapper.find('[data-testid="cup-sleep-overlay"]').exists()).toBe(false);
+
+    // 4. Có audio đang phát rồi mất kết nối LIVA (reconnecting) -> ngủ + màn tối dần + biểu cảm relaxed + flush loa
+    transport.emitEnvelope(1, {
+      type: 'speaker_out',
+      data: { turn_epoch: 1, chunk_seq: 0, sample_rate: 24000, samples: [100, -100] },
+    });
+    transport.emitControl({
+      type: 'status',
+      connection: 'reconnecting',
+      paired: true,
+      attempt: 2,
+      backoff_ms: 2000,
+    });
+    await nextTick();
+    expect(statusBar.attributes('data-ui-state')).toBe('reconnecting');
+    expect(statusBar.attributes('data-sleeping')).toBe('true');
+    expect(wrapper.get('[data-testid="cup-frame"]').classes()).toContain('cup-frame--sleeping');
+    expect(wrapper.get('[data-testid="cup-sleep-overlay"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="cup-connection-pill"]').text()).toContain('Lần thử #2');
+    expect(engineMock.setExpression).toHaveBeenCalledWith('relaxed');
+    expect(speakerMock.flush).toHaveBeenCalled();
+
+    // 5. Nối lại thành công -> tự tỉnh (neutral) & bỏ lớp tối
+    transport.emitControl({
+      type: 'status',
+      connection: 'connected',
+      paired: true,
+      server_host: '192.168.1.25',
+      server_port: 9443,
+    });
+    await nextTick();
+    expect(statusBar.attributes('data-sleeping')).toBe('false');
+    expect(wrapper.get('[data-testid="cup-frame"]').classes()).not.toContain('cup-frame--sleeping');
+    expect(wrapper.find('[data-testid="cup-sleep-overlay"]').exists()).toBe(false);
+    expect(engineMock.setExpression).toHaveBeenLastCalledWith('neutral');
+
+    wrapper.unmount();
+  });
+
+  it('nút nói hỗ trợ bấm để nói, giữ để tắt mic (cả màn hình lẫn phím Space) và chặn MIC_IN khi tắt mic hoặc ngủ', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new MockCupTransport();
+      const ft = makeMockFaceTracking();
+      const wrapper = mount(CupApp, {
+        props: { transport, faceTracking: ft.api },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      transport.emitControl({ type: 'status', connection: 'connected', paired: true });
+      await nextTick();
+
+      const btn = wrapper.get('[data-testid="cup-talk-button"]');
+      const vm = wrapper.vm as unknown as { sendMicSamples: (samples: number[], ts?: number) => boolean };
+
+      // Idle: không gửi MIC_IN
+      expect(btn.attributes('data-mic-mode')).toBe('idle');
+      expect(vm.sendMicSamples([100, -100], 1000)).toBe(false);
+      expect(transport.sentFrames).toHaveLength(0);
+
+      // Bấm nhanh nút trên màn -> talking -> gửi được MIC_IN
+      await btn.trigger('pointerdown');
+      vi.advanceTimersByTime(100);
+      await btn.trigger('pointerup');
+      await nextTick();
+      expect(btn.attributes('data-mic-mode')).toBe('talking');
+      expect(vm.sendMicSamples([120, -120], 1020)).toBe(true);
+      expect(transport.sentFrames).toHaveLength(1);
+      expect(transport.sentFrames[0].message.type).toBe('mic_in');
+
+      // Giữ Space >= 650 ms -> muted -> chặn MIC_IN
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
+      vi.advanceTimersByTime(HOLD_TO_MUTE_MS);
+      await nextTick();
+      expect(btn.attributes('data-mic-mode')).toBe('muted');
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
+      await nextTick();
+      expect(btn.attributes('data-mic-mode')).toBe('muted');
+      expect(vm.sendMicSamples([200, -200], 1040)).toBe(false);
+      expect(transport.sentFrames).toHaveLength(1);
+
+      // Bấm nhanh Space khi đang muted -> bật nói lại
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
+      vi.advanceTimersByTime(80);
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
+      await nextTick();
+      expect(btn.attributes('data-mic-mode')).toBe('talking');
+
+      // Mất kết nối LIVA (ngủ) -> tự tắt chế độ nói và chặn MIC_IN
+      transport.emitControl({ type: 'status', connection: 'reconnecting', paired: true, attempt: 1 });
+      await nextTick();
+      expect(btn.attributes('data-mic-mode')).toBe('idle');
+      expect(vm.sendMicSamples([300, -300], 1060)).toBe(false);
+
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gửi sự kiện PRESENCE từ useFaceTracking theo debounce 500 ms / 15 000 ms và tuyệt đối không chụp/gửi ảnh', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new MockCupTransport();
+      const ft = makeMockFaceTracking();
+      const wrapper = mount(CupApp, {
+        props: { transport, faceTracking: ft.api },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      transport.emitControl({ type: 'status', connection: 'connected', paired: true });
+      await nextTick();
+
+      // Bật camera nhận diện mặt cục bộ
+      await wrapper.get('[data-testid="cup-presence-toggle"]').trigger('click');
+      await Promise.resolve();
+      await nextTick();
+      expect(ft.startTracking).toHaveBeenCalledTimes(1);
+
+      // Phát hiện mặt: 499 ms chưa bắn, 500 ms bắn PRESENCE present
+      ft.faceData.value = { ...defaultFaceData(), isDetected: true, confidence: 0.91 };
+      await nextTick();
+      vi.advanceTimersByTime(PRESENCE_ENTER_DEBOUNCE_MS - 1);
+      expect(transport.sentFrames).toHaveLength(0);
+
+      vi.advanceTimersByTime(1);
+      await nextTick();
+      expect(transport.sentFrames).toHaveLength(1);
+      expect(transport.sentFrames[0].message).toMatchObject({
+        type: 'presence',
+        data: { state: 'present', source: 'vision', confidence: 0.91 },
+      });
+      expect(wrapper.get('[data-testid="cup-presence-toggle"]').attributes('data-presence')).toBe('present');
+
+      // Mất mặt < 15 000 ms chưa bắn; đủ 15 000 ms bắn PRESENCE away
+      ft.faceData.value = { ...defaultFaceData(), isDetected: false, confidence: 0 };
+      await nextTick();
+      vi.advanceTimersByTime(PRESENCE_AWAY_DEBOUNCE_MS - 1);
+      expect(transport.sentFrames).toHaveLength(1);
+
+      vi.advanceTimersByTime(1);
+      await nextTick();
+      expect(transport.sentFrames).toHaveLength(2);
+      expect(transport.sentFrames[1].message).toMatchObject({
+        type: 'presence',
+        data: { state: 'away', source: 'vision' },
+      });
+      expect(wrapper.get('[data-testid="cup-presence-toggle"]').attributes('data-presence')).toBe('away');
+
+      // Bảo mật quyền riêng tư: chỉ gửi sự kiện, không bao giờ gọi captureFrame hay đính ảnh
+      expect(ft.captureFrame).not.toHaveBeenCalled();
+      for (const frame of transport.sentFrames) {
+        expect(frame.message.type).toBe('presence');
+        expect(JSON.stringify(frame.message)).not.toContain('image');
+        expect(JSON.stringify(frame.message)).not.toContain('base64');
+      }
+
+      wrapper.unmount();
+      expect(ft.stopTracking).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('CupApp.vue — D21 MCP UI Delegate (QD-D21-CUP-MCP Phương án C)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetVisemes();
+    setVisemeClock(null);
+    setAvatarRimState('idle');
+  });
+
+  it('nhận mcp_ui_request (set_expression, get_ui_status, camera_notice) và trả mcp_ui_response; từ chối set_expression khi đang ngủ', async () => {
+    const transport = new MockCupTransport();
+    const ft = makeMockFaceTracking();
+    const wrapper = mount(CupApp, {
+      props: { transport, faceTracking: ft.api },
+      global: { stubs: { VRMEngine: VRMEngineStub } },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    transport.emitControl({ type: 'status', connection: 'connected', paired: true });
+    await nextTick();
+
+    // 1. set_expression hợp lệ -> gọi VRMEngine.setExpression và phản hồi ok: true
+    transport.emitControl({
+      type: 'mcp_ui_request',
+      req_id: 'req-expr-1',
+      action: 'set_expression',
+      params: { emotion: 'happy', intensity: 0.9, hold_ms: 5000 },
+    });
+    await Promise.resolve();
+    await nextTick();
+    expect(engineMock.setExpression).toHaveBeenLastCalledWith('happy', 0.9, 5000);
+    expect(transport.sentControls).toContainEqual({
+      type: 'mcp_ui_response',
+      req_id: 'req-expr-1',
+      ok: true,
+      result: { emotion: 'happy', intensity: 0.9, hold_ms: 5000, applied: true },
+    });
+
+    // 2. get_ui_status phản ánh biểu cảm hiện tại và cờ camera tắt cứng ở v1
+    transport.emitControl({
+      type: 'mcp_ui_request',
+      req_id: 'req-status-1',
+      action: 'get_ui_status',
+    });
+    await Promise.resolve();
+    expect(transport.sentControls).toContainEqual({
+      type: 'mcp_ui_response',
+      req_id: 'req-status-1',
+      ok: true,
+      result: {
+        sleeping: false,
+        connection_state: 'connected',
+        paired: true,
+        presence_state: 'unknown',
+        active_expression: 'happy',
+        camera_tool_enabled: false,
+        camera_notice_visible: false,
+        shutter_closed: false,
+      },
+    });
+
+    // 3. camera_notice -> hiện biểu ngữ cảnh báo riêng tư [data-testid="cup-camera-notice"] và ẩn lại khi visible=false
+    expect(wrapper.find('[data-testid="cup-camera-notice"]').exists()).toBe(false);
+    transport.emitControl({
+      type: 'mcp_ui_request',
+      req_id: 'req-notice-on',
+      action: 'camera_notice',
+      params: { visible: true, phase: 'capturing', message: 'Đang chụp ảnh theo yêu cầu…' },
+    });
+    await Promise.resolve();
+    await nextTick();
+    const banner = wrapper.get('[data-testid="cup-camera-notice"]');
+    expect(banner.attributes('role')).toBe('alert');
+    expect(banner.attributes('data-phase')).toBe('capturing');
+    expect(banner.text()).toContain('Đang chụp ảnh theo yêu cầu');
+
+    transport.emitControl({
+      type: 'mcp_ui_request',
+      req_id: 'req-notice-off',
+      action: 'camera_notice',
+      params: { visible: false },
+    });
+    await Promise.resolve();
+    await nextTick();
+    expect(wrapper.find('[data-testid="cup-camera-notice"]').exists()).toBe(false);
+
+    // 4. capture_frame ở cấu hình mặc định v1 -> bị từ chối cứng TOOL_DISABLED_IN_V1
+    transport.emitControl({
+      type: 'mcp_ui_request',
+      req_id: 'req-cap-v1',
+      action: 'capture_frame',
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transport.sentControls).toContainEqual(
+      expect.objectContaining({
+        type: 'mcp_ui_response',
+        req_id: 'req-cap-v1',
+        ok: false,
+        error_code: 'TOOL_DISABLED_IN_V1',
+      }),
+    );
+    expect(ft.captureFrame).not.toHaveBeenCalled();
+
+    // 5. Khi mất kết nối LIVA (sleeping) -> từ chối set_expression với CUP_SLEEPING
+    engineMock.setExpression.mockClear();
+    transport.emitControl({
+      type: 'status',
+      connection: 'reconnecting',
+      paired: true,
+      attempt: 1,
+    });
+    await nextTick();
+    engineMock.setExpression.mockClear();
+
+    transport.emitControl({
+      type: 'mcp_ui_request',
+      req_id: 'req-expr-sleep',
+      action: 'set_expression',
+      params: { emotion: 'surprised' },
+    });
+    await Promise.resolve();
+    expect(engineMock.setExpression).not.toHaveBeenCalled();
+    expect(transport.sentControls).toContainEqual(
+      expect.objectContaining({
+        type: 'mcp_ui_response',
+        req_id: 'req-expr-sleep',
+        ok: false,
+        error_code: 'CUP_SLEEPING',
+      }),
+    );
+
+    wrapper.unmount();
+  });
+
+  it('GĐ5 opt-in (cameraToolEnabled=true): bật biểu ngữ riêng tư trước khi chụp, trả ảnh JPEG, ẩn lại sau chụp; PRESENCE không tự kích chụp', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = new MockCupTransport();
+      const ft = makeMockFaceTracking();
+      let noticeWasVisibleAtCapture = false;
+
+      const capturePhotoFrame = vi.fn(async () => {
+        noticeWasVisibleAtCapture = wrapper.find('[data-testid="cup-camera-notice"]').exists();
+        return {
+          mimeType: 'image/jpeg' as const,
+          base64: 'QUJDRA==',
+          width: 640,
+          height: 480,
+          bytes: 4,
+        };
+      });
+
+      const wrapper = mount(CupApp, {
+        props: {
+          transport,
+          faceTracking: ft.api,
+          cameraToolEnabled: true,
+          capturePhotoFrame,
+        },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      transport.emitControl({ type: 'status', connection: 'connected', paired: true });
+      await nextTick();
+
+      // Bật nhận diện mặt PRESENCE: tuyệt đối không tự gọi capturePhotoFrame
+      await wrapper.get('[data-testid="cup-presence-toggle"]').trigger('click');
+      ft.faceData.value = { ...defaultFaceData(), isDetected: true, confidence: 0.95 };
+      await nextTick();
+      vi.advanceTimersByTime(PRESENCE_ENTER_DEBOUNCE_MS);
+      await nextTick();
+      expect(capturePhotoFrame).not.toHaveBeenCalled();
+      expect(ft.captureFrame).not.toHaveBeenCalled();
+
+      // Gửi yêu cầu chụp tường minh từ bridge
+      transport.emitControl({
+        type: 'mcp_ui_request',
+        req_id: 'req-photo-1',
+        action: 'capture_frame',
+        params: { max_width: 640, quality: 75 },
+      });
+      await Promise.resolve();
+      await nextTick();
+
+      // Trong 500 ms cảnh báo đầu: biểu ngữ ĐÃ hiện, camera CHƯA chụp
+      expect(wrapper.find('[data-testid="cup-camera-notice"]').exists()).toBe(true);
+      expect(capturePhotoFrame).not.toHaveBeenCalled();
+
+      // Hết 500 ms cảnh báo -> chụp 1 khung, trả kết quả và ẩn biểu ngữ
+      await vi.advanceTimersByTimeAsync(500);
+      await nextTick();
+      expect(capturePhotoFrame).toHaveBeenCalledTimes(1);
+      expect(noticeWasVisibleAtCapture).toBe(true);
+      expect(wrapper.find('[data-testid="cup-camera-notice"]').exists()).toBe(false);
+      expect(transport.sentControls).toContainEqual(
+        expect.objectContaining({
+          type: 'mcp_ui_response',
+          req_id: 'req-photo-1',
+          ok: true,
+          result: expect.objectContaining({
+            mime_type: 'image/jpeg',
+            data_base64: 'QUJDRA==',
+            width: 640,
+            height: 480,
+            bytes: 4,
+          }),
+        }),
+      );
+
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

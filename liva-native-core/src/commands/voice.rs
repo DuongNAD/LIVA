@@ -20,6 +20,8 @@ pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<
         "set_language" => set_language(state, payload).await,
         "list_vieneu_voices" => list_vieneu_voices(state).await,
         "set_vieneu_voice" => set_vieneu_voice(state, payload).await,
+        "enroll_vieneu_voice" => enroll_vieneu_voice(state, payload).await,
+        "delete_vieneu_voice" => delete_vieneu_voice(state, payload).await,
         "tts_speak" => tts_speak(state, payload).await,
         "tts_stop" => tts_stop(state).await,
         _ => Err(format!("Unknown command: voice:{verb}")),
@@ -90,9 +92,13 @@ async fn list_vieneu_voices(state: Arc<AppState>) -> Result<Value, String> {
     // Chỉ đọc JSON, không nạp ONNX — nên trả lời được cả khi VieNeu
     // đang TẮT. Đó là điều kiện để màn chọn giọng hiện danh sách trước
     // khi người dùng quyết định bật.
-    let voices = tokio::task::spawn_blocking(tts::list_vieneu_voices)
-        .await
-        .map_err(|error| format!("Voice catalogue task failed: {error}"))??;
+    let (voices, clone_models) = tokio::task::spawn_blocking(|| {
+        let voices = tts::list_vieneu_voices()?;
+        let clone_models = tts::vieneu_clone_models_status();
+        Ok::<_, String>((voices, clone_models))
+    })
+    .await
+    .map_err(|error| format!("Voice catalogue task failed: {error}"))??;
     let current = {
         let guard = state.tts.lock().await;
         guard
@@ -103,6 +109,166 @@ async fn list_vieneu_voices(state: Arc<AppState>) -> Result<Value, String> {
         "enabled": current.is_some(),
         "current": current,
         "voices": voices,
+        "clone_models": clone_models,
+    }))
+}
+
+async fn enroll_vieneu_voice(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
+    use base64::Engine;
+
+    // 1. Cổng đồng ý chủ giọng bắt buộc theo QD-U17B (phải kiểm trước mọi I/O/ONNX).
+    if payload.get("consent_confirmed").and_then(Value::as_bool) != Some(true) {
+        return Err(
+            "Từ chối nhân bản giọng: bắt buộc xác nhận đồng ý của chủ giọng (consent_confirmed=true)"
+                .to_string(),
+        );
+    }
+
+    let raw_name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Thiếu trường 'name' (tên giọng tuỳ chỉnh)".to_string())?;
+    let name = tts::vieneu::enroll::validate_voice_name(raw_name)?;
+    let description: String = payload
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    let denoise = payload
+        .get("denoise")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let wav_b64 = payload.get("wav_base64").and_then(Value::as_str);
+    let wav_path = payload.get("wav_path").and_then(Value::as_str);
+
+    enum AudioSource {
+        Bytes(Vec<u8>),
+        Path(std::path::PathBuf),
+    }
+
+    let source = match (wav_b64, wav_path) {
+        (Some(_), Some(_)) => {
+            return Err("Chỉ cung cấp một trong 'wav_base64' hoặc 'wav_path'".to_string());
+        }
+        (None, None) => {
+            return Err("Cần cung cấp 'wav_base64' hoặc 'wav_path'".to_string());
+        }
+        (Some(b64), None) => {
+            let max_b64_len = (tts::vieneu::enroll::MAX_WAV_BYTES / 3 + 1) * 4 + 16;
+            if b64.len() > max_b64_len {
+                return Err(format!(
+                    "wav_base64 quá lớn ({} bytes mã hoá, tối đa 10 MB WAV)",
+                    b64.len()
+                ));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| format!("Giải mã 'wav_base64' thất bại: {e}"))?;
+            if bytes.len() > tts::vieneu::enroll::MAX_WAV_BYTES {
+                return Err(format!(
+                    "WAV vượt quá giới hạn {} bytes",
+                    tts::vieneu::enroll::MAX_WAV_BYTES
+                ));
+            }
+            AudioSource::Bytes(bytes)
+        }
+        (None, Some(path_str)) => {
+            let p = std::path::PathBuf::from(path_str);
+            tts::vieneu::enroll::validate_safe_input_path(&p)?;
+            AudioSource::Path(p)
+        }
+    };
+
+    let (voice_info, voices, clone_models) = tokio::task::spawn_blocking(move || {
+        let wav_bytes = match source {
+            AudioSource::Bytes(b) => b,
+            AudioSource::Path(p) => {
+                let meta = std::fs::metadata(&p)
+                    .map_err(|e| format!("Không truy cập được tệp WAV {}: {e}", p.display()))?;
+                if meta.len() > tts::vieneu::enroll::MAX_WAV_BYTES as u64 {
+                    return Err(format!(
+                        "Tệp WAV quá lớn ({} bytes, tối đa {} bytes)",
+                        meta.len(),
+                        tts::vieneu::enroll::MAX_WAV_BYTES
+                    ));
+                }
+                std::fs::read(&p)
+                    .map_err(|e| format!("Không đọc được tệp WAV {}: {e}", p.display()))?
+            }
+        };
+        let voice_info = tts::enroll_vieneu_voice(&name, &description, &wav_bytes, true, denoise)?;
+        let voices = tts::list_vieneu_voices()?;
+        let clone_models = tts::vieneu_clone_models_status();
+        Ok::<_, String>((voice_info, voices, clone_models))
+    })
+    .await
+    .map_err(|error| format!("Voice enroll task failed: {error}"))??;
+
+    let current = {
+        let guard = state.tts.lock().await;
+        guard
+            .as_ref()
+            .and_then(|manager| manager.vieneu_voice_name())
+    };
+    Ok(json!({
+        "success": true,
+        "voice": voice_info,
+        "voices": voices,
+        "enabled": current.is_some(),
+        "current": current,
+        "clone_models": clone_models,
+    }))
+}
+
+async fn delete_vieneu_voice(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
+    let raw_name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Thiếu trường 'name' của giọng cần xoá".to_string())?;
+    let name = tts::vieneu::enroll::validate_voice_name(raw_name)?;
+
+    let cfg_path = config_file_path();
+    let name_for_task = name.clone();
+    let (voices, clone_models) = tokio::task::spawn_blocking(move || {
+        tts::delete_vieneu_custom_voice(&name_for_task)?;
+        // Nếu liva-config.json đang lưu tên giọng vừa xoá, đưa về null để lần khởi động sau không trỏ nhầm.
+        if let Ok(raw_cfg) = std::fs::read_to_string(&cfg_path)
+            && let Ok(cfg) = serde_json::from_str::<Value>(&raw_cfg)
+            && cfg
+                .get("tts")
+                .and_then(|t| t.get("vieneuVoice"))
+                .and_then(Value::as_str)
+                == Some(name_for_task.as_str())
+        {
+            let _ = update_config_file_at(&cfg_path, &json!({ "tts": { "vieneuVoice": null } }));
+        }
+        let voices = tts::list_vieneu_voices()?;
+        let clone_models = tts::vieneu_clone_models_status();
+        Ok::<_, String>((voices, clone_models))
+    })
+    .await
+    .map_err(|error| format!("Voice delete task failed: {error}"))??;
+
+    let current = {
+        let mut guard = state.tts.lock().await;
+        if let Some(manager) = guard.as_mut() {
+            manager.reset_vieneu_voice_if_active(&name);
+            manager.vieneu_voice_name()
+        } else {
+            None
+        }
+    };
+    Ok(json!({
+        "success": true,
+        "deleted": name,
+        "voices": voices,
+        "enabled": current.is_some(),
+        "current": current,
+        "clone_models": clone_models,
     }))
 }
 

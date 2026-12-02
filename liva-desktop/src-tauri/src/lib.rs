@@ -1203,6 +1203,22 @@ mod h2_migration_tests {
     }
 
     #[test]
+    fn voice_clone_chi_cho_phep_cua_so_dashboard() {
+        for cmd in ["voice:enroll_vieneu_voice", "voice:delete_vieneu_voice"] {
+            assert_eq!(
+                authorize_tauri_principal("dashboard", cmd).unwrap(),
+                CommandPrincipal::TauriDashboard
+            );
+            for blocked in ["widget", "setup", "unknown", ""] {
+                assert!(
+                    authorize_tauri_principal(blocked, cmd).is_err(),
+                    "label '{blocked}' phải bị chặn gọi {cmd}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recovery_key_khong_duoc_ghi_ra_stderr() {
         let source = include_str!("lib.rs");
         let forbidden = [

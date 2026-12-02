@@ -197,9 +197,15 @@ vi.mock('@pixiv/three-vrm', () => ({
   },
 }));
 
-vi.mock('../../composables/useAvatarAnimation', () => ({
-  useAvatarAnimation: () => mockAnimApi,
-}));
+vi.mock('../../composables/useAvatarAnimation', async () => {
+  const actual = await vi.importActual<typeof import('../../composables/useAvatarAnimation')>(
+    '../../composables/useAvatarAnimation'
+  );
+  return {
+    ...actual,
+    useAvatarAnimation: () => mockAnimApi,
+  };
+});
 
 vi.mock('../../composables/mixamoClipLoader', () => ({
   loadMixamoAnimationSet: (...args: unknown[]) => mockLoadMixamoAnimationSet(...args),
@@ -717,5 +723,28 @@ describe('avatarWorker.ts', () => {
     expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('nhận SET_FOOT_PLANT và gán globalThis.LIVA_FOOT_PLANT để footPlantEnabled() đọc đúng (D32)', async () => {
+    const { footPlantEnabled } = await import('../../composables/useAvatarAnimation');
+    const globalFlags = globalThis as unknown as Record<string, unknown>;
+    delete globalFlags.LIVA_FOOT_PLANT;
+
+    try {
+      // Mặc định khi undefined vẫn là BẬT
+      expect(footPlantEnabled()).toBe(true);
+
+      // Đặt false qua thông điệp worker -> globalThis.LIVA_FOOT_PLANT = false & footPlantEnabled() = false
+      await dispatchWorkerMessage({ type: 'SET_FOOT_PLANT', enabled: false });
+      expect(globalFlags.LIVA_FOOT_PLANT).toBe(false);
+      expect(footPlantEnabled()).toBe(false);
+
+      // Bật lại true -> globalThis.LIVA_FOOT_PLANT = true & footPlantEnabled() = true
+      await dispatchWorkerMessage({ type: 'SET_FOOT_PLANT', enabled: true });
+      expect(globalFlags.LIVA_FOOT_PLANT).toBe(true);
+      expect(footPlantEnabled()).toBe(true);
+    } finally {
+      delete globalFlags.LIVA_FOOT_PLANT;
+    }
   });
 });

@@ -662,6 +662,102 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
         holdMs: 2000,
       });
     });
+
+    it('forwards SET_RIM_STATE, SET_ECO_MODE, SET_SACCADES_ENABLED and TRIGGER_SACCADE to worker', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      bridge.setRimState('listen');
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_RIM_STATE', state: 'listen' });
+
+      bridge.setRimState('think');
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_RIM_STATE', state: 'think' });
+
+      bridge.setEcoMode(true);
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_ECO_MODE', eco: true });
+
+      bridge.setEcoMode(true, 'freeze');
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'freeze',
+      });
+
+      bridge.setEcoMode(false, 'normal');
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_ECO_MODE',
+        eco: false,
+        demoteLevel: 'normal',
+      });
+
+      bridge.setSaccadesEnabled(false);
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_SACCADES_ENABLED', enabled: false });
+
+      bridge.triggerSaccade(0.5, -0.3);
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'TRIGGER_SACCADE',
+        targetYaw: 0.5,
+        targetPitch: -0.3,
+      });
+
+      bridge.dispose();
+    });
+
+    it('replays non-default rim/eco/saccade state set before initBridge right after INIT', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+
+      bridge.setRimState('speak');
+      bridge.setEcoMode(true, 'eco');
+      bridge.setSaccadesEnabled(false);
+
+      expect(bridge.initBridge(canvas)).toBe(true);
+
+      const types = MockWorker.postedMessages.map((r) => r.message);
+      expect(types).toContainEqual({ type: 'SET_RIM_STATE', state: 'speak' });
+      expect(types).toContainEqual({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'eco' });
+      expect(types).toContainEqual({ type: 'SET_SACCADES_ENABLED', enabled: false });
+
+      bridge.dispose();
+    });
+
+    it('listens to document visibilitychange while worker is active and detaches on dispose', () => {
+      const canvas = document.createElement('canvas');
+      const removeListenerSpy = vi.spyOn(document, 'removeEventListener');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+
+      const hiddenSpy = vi.spyOn(document, 'hidden', 'get');
+      hiddenSpy.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'VISIBILITY_CHANGE', visible: false });
+
+      hiddenSpy.mockReturnValue(false);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'VISIBILITY_CHANGE', visible: true });
+
+      bridge.dispose();
+      expect(removeListenerSpy).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+      const callsAfterDispose = postSpy.mock.calls.length;
+      hiddenSpy.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(postSpy.mock.calls.length).toBe(callsAfterDispose);
+      hiddenSpy.mockRestore();
+      removeListenerSpy.mockRestore();
+    });
   });
 
   // ═════════════════════════════════════════════════════════════════

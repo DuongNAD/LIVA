@@ -11,6 +11,7 @@ vi.mock("../../src/utils/logger", () => ({
 }));
 
 import { useSpeakerPlayback } from "../../src/composables/useSpeakerPlayback";
+import { logger } from "../../src/utils/logger";
 
 describe("useSpeakerPlayback", () => {
   const decodeAudioData = vi.fn().mockRejectedValue(new Error("not encoded audio"));
@@ -331,6 +332,115 @@ describe("useSpeakerPlayback", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // ── N23c: voice:ack_playing khi chunk phát hết tự nhiên ───────────────────
+
+  it("N23c ca 1: chunk phát hết tự nhiên gọi onChunkEnded đúng một lần với turnEpoch và seqId", async () => {
+    const onChunkEnded = vi.fn();
+    const speaker = useSpeakerPlayback({ graceTimeoutMs: 0, onChunkEnded });
+
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 42 });
+    expect(sources).toHaveLength(1);
+
+    sources[0].onended?.();
+    // Gọi lặp onended không được nhân đôi ack
+    sources[0].onended?.();
+
+    expect(onChunkEnded).toHaveBeenCalledTimes(1);
+    expect(onChunkEnded).toHaveBeenCalledWith({ turnEpoch: 7, seqId: 42 });
+  });
+
+  it("N23c ca 2: chunk bị dừng bởi flush, stop hoặc close không gọi onChunkEnded (kể cả khi source.onended nổ sau stop)", async () => {
+    const onChunkEnded = vi.fn();
+    const speaker = useSpeakerPlayback({ graceTimeoutMs: 0, onChunkEnded });
+
+    // flush()
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 10 });
+    speaker.flush();
+    sources[0].onended?.();
+
+    // stop()
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 11 });
+    speaker.stop();
+    sources[1].onended?.();
+
+    // close()
+    speaker.unblock();
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 12 });
+    speaker.close();
+    sources[2].onended?.();
+
+    expect(onChunkEnded).not.toHaveBeenCalled();
+  });
+
+  it("N23c ca 3: hai chunk liên tiếp phát hết gửi hai ack đúng thứ tự seqId; chunk bị flush về sau không gửi", async () => {
+    const ended: Array<{ turnEpoch: number; seqId: number }> = [];
+    const speaker = useSpeakerPlayback({
+      graceTimeoutMs: 0,
+      onChunkEnded: (ack) => ended.push(ack),
+    });
+
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 10 });
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 11 });
+    expect(sources).toHaveLength(2);
+
+    sources[0].onended?.();
+    expect(ended).toEqual([{ turnEpoch: 7, seqId: 10 }]);
+
+    sources[1].onended?.();
+    expect(ended).toEqual([
+      { turnEpoch: 7, seqId: 10 },
+      { turnEpoch: 7, seqId: 11 },
+    ]);
+
+    // Ca ngắt giữa chừng: chunk đầu xong tự nhiên -> ack, chunk sau bị flush -> không ack
+    ended.length = 0;
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 20 });
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 21 });
+    sources[2].onended?.();
+    speaker.flush();
+    sources[3].onended?.();
+    expect(ended).toEqual([{ turnEpoch: 7, seqId: 20 }]);
+  });
+
+  it("N23c ca 4: vắng seqId hoặc seqId không hợp lệ thì không gọi onChunkEnded và không đoán id", async () => {
+    const onChunkEnded = vi.fn();
+    const speaker = useSpeakerPlayback({ graceTimeoutMs: 0, onChunkEnded });
+
+    await speaker.enqueueSpeakerPayload(pcmChunk());
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: undefined });
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: -1 });
+    expect(sources).toHaveLength(3);
+
+    sources[0].onended?.();
+    sources[1].onended?.();
+    sources[2].onended?.();
+
+    expect(onChunkEnded).not.toHaveBeenCalled();
+  });
+
+  it("N23c ca 5: lỗi trong onChunkEnded chỉ ghi log, không làm hỏng drain hay phát tiếp", async () => {
+    vi.mocked(logger.warn).mockClear();
+    const onQueueDrained = vi.fn();
+    const onPlaybackFinished = vi.fn();
+    const speaker = useSpeakerPlayback({
+      graceTimeoutMs: 0,
+      onQueueDrained,
+      onPlaybackFinished,
+      onChunkEnded: () => {
+        throw new Error("IPC down");
+      },
+    });
+
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 5 });
+    expect(() => sources[0].onended?.()).not.toThrow();
+    expect(logger.warn).toHaveBeenCalled();
+    expect(onQueueDrained).toHaveBeenCalledOnce();
+    expect(onPlaybackFinished).toHaveBeenCalledOnce();
+
+    await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 6 });
+    expect(sources).toHaveLength(2);
   });
 });
 

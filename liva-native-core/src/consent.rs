@@ -34,30 +34,155 @@
 //! trúc text UI, **không** chặn phím). Hai thứ độc lập hoàn toàn.
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, broadcast};
 
-const CONSENT_REL_PATH: &str = "data/consent.json";
+const CONSENT_FILE_NAME: &str = "consent.json";
 
-/// Bộ đếm thế hệ đồng ý đơn điệu tăng mỗi khi bật hoặc thu hồi.
-/// Collector chụp `consent_epoch()` trước khi duyệt UIA và so lại ngay trước khi
-/// ghi SQLite để chặn hoàn toàn điều kiện đua TOCTOU khi người dùng bấm thu hồi
-/// giữa chu kỳ.
-static CONSENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Sự kiện phát ra mỗi khi trạng thái ghi thực tế / tạm dừng / đồng ý thay đổi,
+/// giúp shell Tauri đẩy `consent:changed` tức thời tới widget & dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureStateEvent {
+    pub granted: bool,
+    pub active: bool,
+    #[serde(rename = "pausedReason")]
+    pub paused_reason: Option<String>,
+}
 
-/// Cờ trạng thái chạy thực tế của bộ thu thập U20 (chỉ `true` khi luồng thu thập
-/// đang hoạt động thật và không bị tạm dừng).
-static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Kết quả ghi đĩa khi thu hồi đồng ý: thu hồi luôn có hiệu lực fail-closed trong RAM
+/// ngay cả khi tệp đĩa chỉ-đọc hoặc gặp lỗi I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeDiskResult {
+    pub state: ObservationConsent,
+    pub disk_persisted: bool,
+    pub disk_error: Option<String>,
+}
 
-/// Cờ tạm dừng tự động do chế độ chơi game / máy bận (`Governor`).
-static PAUSED_GAME_MODE: AtomicBool = AtomicBool::new(false);
+/// Trạng thái runtime cho cổng đồng ý & bộ thu thập U20.
+/// Tách thành struct tiêm được (`Arc<ConsentRuntimeState>`) để test chạy song song
+/// hoàn toàn cách ly, không đụng biến toàn cục giữa các test.
+pub struct ConsentRuntimeState {
+    epoch: AtomicU64,
+    capture_active: AtomicBool,
+    paused_game_mode: AtomicBool,
+    /// Chốt thu hồi fail-closed trong RAM: bật `true` NGAY trước mọi I/O đĩa khi
+    /// `revoke*` được gọi và chỉ tắt về `false` sau khi `grant*` ghi đĩa thành công.
+    revoked_in_ram: AtomicBool,
+    state_tx: broadcast::Sender<CaptureStateEvent>,
+    wakeup: Notify,
+}
+
+impl ConsentRuntimeState {
+    pub fn new() -> Self {
+        let (state_tx, _) = broadcast::channel(32);
+        Self {
+            epoch: AtomicU64::new(0),
+            capture_active: AtomicBool::new(false),
+            paused_game_mode: AtomicBool::new(false),
+            revoked_in_ram: AtomicBool::new(false),
+            state_tx,
+            wakeup: Notify::new(),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn is_revoked_in_ram(&self) -> bool {
+        self.revoked_in_ram.load(Ordering::Acquire)
+    }
+
+    pub fn is_paused_game_mode(&self) -> bool {
+        self.paused_game_mode.load(Ordering::Acquire)
+    }
+
+    pub fn capture_active_flag(&self) -> bool {
+        self.capture_active.load(Ordering::Acquire)
+    }
+
+    /// Cập nhật cờ `(active, paused_game_mode)` và chỉ phát sự kiện `CaptureStateEvent`
+    /// khi trạng thái thực sự đổi (tránh spam kênh broadcast ở mỗi tick).
+    pub fn update_capture_flags(&self, granted: bool, active: bool, paused_game_mode: bool) {
+        let prev_active = self.capture_active.swap(active, Ordering::AcqRel);
+        let prev_paused = self
+            .paused_game_mode
+            .swap(paused_game_mode, Ordering::AcqRel);
+        if prev_active != active || prev_paused != paused_game_mode {
+            self.emit_state(granted, active, paused_game_mode);
+        }
+    }
+
+    /// Bật chốt thu hồi fail-closed trong RAM, hạ cờ active/paused và tăng epoch NGAY LẬP TỨC.
+    pub fn mark_revoked_in_ram(&self) {
+        self.revoked_in_ram.store(true, Ordering::Release);
+        self.capture_active.store(false, Ordering::Release);
+        self.paused_game_mode.store(false, Ordering::Release);
+        self.bump_epoch();
+        self.emit_state(false, false, false);
+    }
+
+    /// Chỉ gọi SAU KHI `grant` ghi tệp `consent.json` thành công xuống đĩa.
+    pub fn clear_revoked_and_wake(&self) {
+        self.revoked_in_ram.store(false, Ordering::Release);
+        self.bump_epoch();
+        self.wakeup.notify_one();
+    }
+
+    pub fn emit_state(&self, granted: bool, active: bool, paused_game_mode: bool) {
+        let paused_reason = if granted && paused_game_mode {
+            Some("game_mode".to_string())
+        } else {
+            None
+        };
+        let _ = self.state_tx.send(CaptureStateEvent {
+            granted,
+            active,
+            paused_reason,
+        });
+    }
+
+    pub fn subscribe_capture_state(&self) -> broadcast::Receiver<CaptureStateEvent> {
+        self.state_tx.subscribe()
+    }
+
+    pub fn wakeup_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wakeup.notified()
+    }
+}
+
+impl Default for ConsentRuntimeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static GLOBAL_RUNTIME: OnceLock<Arc<ConsentRuntimeState>> = OnceLock::new();
+
+/// Trạng thái runtime dùng chung cho tiến trình thật.
+pub fn global_runtime() -> Arc<ConsentRuntimeState> {
+    Arc::clone(GLOBAL_RUNTIME.get_or_init(|| Arc::new(ConsentRuntimeState::new())))
+}
+
+/// Đăng ký nhận thông báo mọi chuyển đổi trạng thái ghi thực tế (`active`/`pausedReason`)
+/// để vỏ Tauri phát `consent:changed` ngay khi collector bắt đầu/dừng/tạm dừng ghi.
+pub fn subscribe_capture_state() -> broadcast::Receiver<CaptureStateEvent> {
+    global_runtime().subscribe_capture_state()
+}
 
 /// Trạng thái đồng ý, đúng như ghi trên đĩa.
 ///
 /// `updated_at_unix` giữ thời điểm QUYẾT ĐỊNH gần nhất (dù bật hay tắt) để về
 /// sau audit được và để có thể yêu cầu tái xác nhận sau một khoảng thời gian.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ObservationConsent {
     /// Người dùng đã cho phép quan sát thụ động chưa.
     ///
@@ -84,19 +209,12 @@ impl ObservationConsent {
     }
 }
 
-/// Đường dẫn `data/consent.json`, dò lên tối đa hai cấp.
+/// Đường dẫn `consent.json` dùng duy nhất [`crate::paths::data_dir()`] theo từng người dùng.
 ///
-/// cwd khác nhau tuỳ điểm vào (gốc repo, `liva-native-core`, hay
-/// `liva-desktop/src-tauri`) — cùng lý do và cùng cách với `config_file_path`.
-/// Khi chưa có file ở đâu cả thì trả đường dẫn gốc-repo để `save` tạo mới.
+/// Tuyệt đối không tự dò `..` hay `../..` theo thư mục làm việc hiện hành để tránh bị tệp đặt
+/// sẵn ở thư mục cha tác động.
 pub fn consent_file_path() -> PathBuf {
-    for prefix in ["", "..", "../.."] {
-        let candidate = Path::new(prefix).join(CONSENT_REL_PATH);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    PathBuf::from(CONSENT_REL_PATH)
+    crate::paths::data_dir().join(CONSENT_FILE_NAME)
 }
 
 fn now_unix() -> Option<u64> {
@@ -117,72 +235,208 @@ pub fn load_from(path: &Path) -> ObservationConsent {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-/// Ghi trạng thái ra một file cụ thể, tạo thư mục cha nếu cần.
-pub fn save_to(path: &Path, state: &ObservationConsent) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("không tạo được thư mục {}: {e}", parent.display()))?;
+/// Đọc trạng thái hiệu lực có tính cả chốt thu hồi fail-closed trong RAM.
+pub fn load_effective_from(path: &Path, runtime: &ConsentRuntimeState) -> ObservationConsent {
+    let mut state = load_from(path);
+    if runtime.is_revoked_in_ram() {
+        state.granted = false;
     }
-    let text = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("không tuần tự hoá được trạng thái đồng ý: {e}"))?;
-    std::fs::write(path, text).map_err(|e| format!("không ghi được {}: {e}", path.display()))
+    state
 }
 
-/// Đọc trạng thái đồng ý hiện tại (fail-closed).
+/// Kiểm tra có được phép thu thập ở thời điểm hiện tại hay không (kết hợp chốt RAM + đĩa).
+pub fn is_effectively_allowed_for_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> bool {
+    !runtime.is_revoked_in_ram() && load_from(path).is_capture_allowed()
+}
+
+/// Ghi trạng thái ra một file cụ thể theo kiểu nguyên tử (ghi tệp tạm cùng thư mục → `sync_all` →
+/// đổi tên nguyên tử thay thế tệp đích), tạo thư mục cha nếu cần.
+pub fn save_to(path: &Path, state: &ObservationConsent) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("không tạo được thư mục {}: {e}", parent.display()))?;
+    let text = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("không tuần tự hoá được trạng thái đồng ý: {e}"))?;
+
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("consent.json"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("không tạo được tệp tạm {}: {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "không ghi được tệp tạm {}: {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+
+    if let Err(e) = atomic_replace_file(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("không ghi nguyên tử được {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    // Trên Unix nếu tệp đích là chỉ-đọc do người dùng chủ động khoá quyền ghi tệp (0444),
+    // vẫn kiểm tra metadata readonly để giữ tính nhất quán với kiểm thử tệp chỉ-đọc.
+    if let Ok(meta) = std::fs::metadata(dst)
+        && meta.permissions().readonly()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "tệp đích đang ở chế độ chỉ-đọc",
+        ));
+    }
+    std::fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    if let Ok(meta) = std::fs::metadata(dst)
+        && meta.permissions().readonly()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "tệp đích đang ở chế độ chỉ-đọc",
+        ));
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: cả hai con trỏ đều là chuỗi UTF-16 kết thúc bằng NUL hợp lệ trên stack/heap.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Đọc trạng thái đồng ý hiện tại (fail-closed, tính cả chốt thu hồi trong RAM).
 pub fn load() -> ObservationConsent {
-    load_from(&consent_file_path())
+    load_effective_from(&consent_file_path(), &global_runtime())
 }
 
 /// Đọc thế hệ đồng ý hiện tại để phát hiện thay đổi giữa chu kỳ thu thập.
 pub fn consent_epoch() -> u64 {
-    CONSENT_EPOCH.load(Ordering::Acquire)
+    global_runtime().epoch()
 }
 
 /// Tăng thế hệ đồng ý và trả về giá trị mới.
 pub fn bump_epoch() -> u64 {
-    CONSENT_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+    global_runtime().bump_epoch()
 }
 
 /// Cập nhật trạng thái đang ghi thực tế của luồng collector (chỉ module
 /// `visual_memory::collector` gọi; mặc định luôn `false`).
 pub fn set_capture_active(active: bool) {
-    CAPTURE_ACTIVE.store(active, Ordering::Release);
+    let rt = global_runtime();
+    let paused = rt.is_paused_game_mode();
+    let granted = load_effective_from(&consent_file_path(), &rt).is_capture_allowed();
+    rt.update_capture_flags(granted, active, paused);
 }
 
 /// Cập nhật trạng thái tạm dừng do game mode / máy bận.
 pub fn set_paused_game_mode(paused: bool) {
-    PAUSED_GAME_MODE.store(paused, Ordering::Release);
+    let rt = global_runtime();
+    let active = rt.capture_active_flag();
+    let granted = load_effective_from(&consent_file_path(), &rt).is_capture_allowed();
+    rt.update_capture_flags(granted, active, paused);
 }
 
 /// Có đang tạm dừng thu thập vì game mode / máy bận không.
 pub fn is_paused_game_mode() -> bool {
-    PAUSED_GAME_MODE.load(Ordering::Acquire)
+    global_runtime().is_paused_game_mode()
 }
 
-/// Bật quan sát thụ động tại đường dẫn chỉ định (dùng cho kiểm thử cách ly).
-pub fn grant_at(path: &Path) -> Result<ObservationConsent, String> {
+/// Bật quan sát thụ động tại đường dẫn chỉ định với trạng thái runtime tiêm vào.
+pub fn grant_at_with_runtime(
+    path: &Path,
+    runtime: &ConsentRuntimeState,
+) -> Result<ObservationConsent, String> {
     let state = ObservationConsent {
         granted: true,
         updated_at_unix: now_unix(),
     };
     save_to(path, &state)?;
-    bump_epoch();
+    runtime.clear_revoked_and_wake();
     Ok(state)
 }
 
-/// Thu hồi đồng ý tại đường dẫn chỉ định, hạ cờ `CAPTURE_ACTIVE` ngay lập tức
-/// và tăng `CONSENT_EPOCH` để huỷ mọi bản ghi đang dở (dùng cho kiểm thử cách ly).
-pub fn revoke_at(path: &Path) -> Result<ObservationConsent, String> {
-    CAPTURE_ACTIVE.store(false, Ordering::Release);
-    PAUSED_GAME_MODE.store(false, Ordering::Release);
-    bump_epoch();
+/// Bật quan sát thụ động tại đường dẫn chỉ định (dùng trạng thái runtime toàn cục).
+pub fn grant_at(path: &Path) -> Result<ObservationConsent, String> {
+    grant_at_with_runtime(path, &global_runtime())
+}
+
+/// Thu hồi đồng ý fail-closed tại đường dẫn chỉ định với trạng thái runtime tiêm vào:
+/// đặt chốt thu hồi trong RAM + hạ `active`/`paused` + tăng epoch **TRƯỚC** khi ghi đĩa,
+/// nên dù tệp đĩa chỉ-đọc hay lỗi I/O thì mọi chu kỳ collector kế tiếp vẫn bị chặn tuyệt đối.
+pub fn revoke_at_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> RevokeDiskResult {
+    runtime.mark_revoked_in_ram();
     let state = ObservationConsent {
         granted: false,
         updated_at_unix: now_unix(),
     };
-    save_to(path, &state)?;
-    bump_epoch();
-    Ok(state)
+    let disk_res = save_to(path, &state);
+    runtime.bump_epoch();
+    match disk_res {
+        Ok(()) => RevokeDiskResult {
+            state,
+            disk_persisted: true,
+            disk_error: None,
+        },
+        Err(err) => RevokeDiskResult {
+            state,
+            disk_persisted: false,
+            disk_error: Some(err),
+        },
+    }
+}
+
+/// Thu hồi đồng ý tại đường dẫn chỉ định (trả `Err` nếu ghi đĩa lỗi nhưng đã khoá RAM fail-closed).
+pub fn revoke_at(path: &Path) -> Result<ObservationConsent, String> {
+    let res = revoke_at_with_runtime(path, &global_runtime());
+    if let Some(err) = res.disk_error {
+        return Err(err);
+    }
+    Ok(res.state)
 }
 
 /// Bật quan sát thụ động và ghi bền vững. Trả trạng thái mới.
@@ -192,28 +446,25 @@ pub fn grant() -> Result<ObservationConsent, String> {
     Ok(state)
 }
 
-/// Thu hồi đồng ý và ghi bền vững. Trả trạng thái mới.
-///
-/// Hạ cờ `CAPTURE_ACTIVE` ngay lập tức và tăng `CONSENT_EPOCH` để mọi chu kỳ thu
-/// thập đang chạy huỷ bản ghi dở trước khi chạm SQLite.
-/// Giữ `updated_at_unix` = thời điểm thu hồi (không xoá về `None`): một quyết
-/// định "tắt" cũng là một quyết định cần audit được.
+/// Thu hồi đồng ý và ghi bền vững (fail-closed trong RAM ngay cả khi lỗi đĩa).
 pub fn revoke() -> Result<ObservationConsent, String> {
     let state = revoke_at(&consent_file_path())?;
     tracing::info!("[Consent] quan sát thụ động BỊ TẮT bởi người dùng");
     Ok(state)
 }
 
-/// Collector có đang THẬT SỰ chạy cho file đồng ý chỉ định hay không (fail-closed:
-/// nếu file trên đĩa không cho phép thì luôn trả `false` bất kể trạng thái cờ RAM).
-pub fn is_capture_active_for(path: &Path) -> bool {
-    CAPTURE_ACTIVE.load(Ordering::Acquire) && load_from(path).is_capture_allowed()
+/// Collector có đang THẬT SỰ chạy cho file đồng ý chỉ định và runtime tiêm vào hay không
+/// (fail-closed: nếu đã thu hồi trong RAM hoặc file trên đĩa không cho phép thì luôn trả `false`).
+pub fn is_capture_active_for_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> bool {
+    runtime.capture_active_flag() && is_effectively_allowed_for_with_runtime(path, runtime)
 }
 
-/// Collector có đang THẬT SỰ chạy không (fail-closed theo `data/consent.json`).
-///
-/// Chỉ trả `true` khi luồng collector U20 đang hoạt động thật, không tạm dừng
-/// vì game mode, **và** trạng thái trên đĩa đang `granted == true`.
+/// Collector có đang THẬT SỰ chạy cho file đồng ý chỉ định hay không (fail-closed).
+pub fn is_capture_active_for(path: &Path) -> bool {
+    is_capture_active_for_with_runtime(path, &global_runtime())
+}
+
+/// Collector có đang THẬT SỰ chạy không (fail-closed theo `paths::data_dir()/consent.json`).
 pub fn is_capture_active() -> bool {
     is_capture_active_for(&consent_file_path())
 }
@@ -310,5 +561,13 @@ mod tests {
         // Trung thực: đã cho phép KHÁC với đang ghi. Chưa có collector thì
         // "đang ghi" phải là false, kể cả khi đã bật cổng.
         assert!(!is_capture_active());
+    }
+
+    #[test]
+    fn consent_file_path_dung_duy_nhat_paths_data_dir() {
+        assert_eq!(
+            consent_file_path(),
+            crate::paths::data_dir().join(CONSENT_FILE_NAME)
+        );
     }
 }

@@ -26,8 +26,6 @@ use crate::db::DatabasePool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(windows)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Chu kỳ thăm dò mặc định (2 giây) theo kế hoạch P5 U20.
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
@@ -35,6 +33,8 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 pub const DEFAULT_SAME_WINDOW_REFRESH_SECS: i64 = 15;
 /// Sau mỗi bao nhiêu lượt ghi thành công thì chạy dọn TTL + trần FIFO.
 pub const PRUNE_EVERY_N_INSERTS: u64 = 16;
+/// Chu kỳ thời gian dọn TTL bắt buộc ngay cả khi không có lượt ghi mới (1 giờ).
+pub const PRUNE_INTERVAL_SECS: i64 = 3_600;
 
 /// Cấu hình cho bộ thu thập U20 (có thể tiêm đường dẫn `consent_path` để test cách ly).
 #[derive(Debug, Clone)]
@@ -91,41 +91,91 @@ pub enum TickOutcome {
 /// Trạng thái thuần của vòng thu thập (tách khỏi `tokio::spawn` để kiểm thử tất định).
 pub struct VisualCollector {
     config: CollectorConfig,
+    runtime: Arc<consent::ConsentRuntimeState>,
     last_window_key: Option<(u32, String)>,
     last_window_ts: i64,
     inserts_since_prune: u64,
-    update_global_flags: bool,
+    last_prune_ts: Option<i64>,
 }
 
 impl VisualCollector {
-    /// Tạo collector gắn với cờ toàn cục `consent::set_capture_active` (dùng trong runtime thật).
+    /// Tạo collector gắn với runtime toàn cục `consent::global_runtime()` (dùng trong runtime thật).
     pub fn new(config: CollectorConfig) -> Self {
+        Self::with_runtime(config, consent::global_runtime())
+    }
+
+    /// Tạo collector với `ConsentRuntimeState` tiêm vào (cách ly hoàn toàn cho kiểm thử song song).
+    pub fn with_runtime(
+        config: CollectorConfig,
+        runtime: Arc<consent::ConsentRuntimeState>,
+    ) -> Self {
         Self {
             config,
+            runtime,
             last_window_key: None,
             last_window_ts: i64::MIN / 4,
             inserts_since_prune: 0,
-            update_global_flags: true,
+            last_prune_ts: None,
         }
     }
 
-    /// Tạo collector với lựa chọn có ghi vào cờ toàn cục `consent::CAPTURE_ACTIVE` hay không.
+    /// Tạo collector tách rời khỏi runtime toàn cục khi `update_global_flags == false`.
     pub fn with_global_flags(config: CollectorConfig, update_global_flags: bool) -> Self {
-        Self {
-            update_global_flags,
-            ..Self::new(config)
+        if update_global_flags {
+            Self::new(config)
+        } else {
+            Self::with_runtime(config, Arc::new(consent::ConsentRuntimeState::new()))
         }
     }
 
-    fn set_flags(&self, active: bool, paused_game_mode: bool) {
-        if self.update_global_flags {
-            consent::set_capture_active(active);
-            consent::set_paused_game_mode(paused_game_mode);
+    pub fn runtime(&self) -> &Arc<consent::ConsentRuntimeState> {
+        &self.runtime
+    }
+
+    fn set_flags(&self, granted: bool, active: bool, paused_game_mode: bool) {
+        self.runtime
+            .update_capture_flags(granted, active, paused_game_mode);
+    }
+
+    /// Chạy bảo trì dọn TTL + trần FIFO ngay lập tức (dùng lúc khởi động và theo chu kỳ thời gian
+    /// ngay cả khi không có lượt chèn mới).
+    pub fn prune_maintenance(
+        &mut self,
+        db: &DatabasePool,
+        now_unix: i64,
+    ) -> Result<PruneReport, String> {
+        let ttl_secs = self.config.ttl_secs;
+        let max_rows = self.config.max_rows;
+        let max_bytes = self.config.max_bytes;
+        let report = db
+            .with_writer(move |conn| {
+                store::prune_expired_and_enforce_quota(
+                    conn, now_unix, ttl_secs, max_rows, max_bytes,
+                )
+                .map_err(|e| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e)))
+                })
+            })
+            .map_err(|e| format!("bảo trì dọn visual_observations thất bại: {e}"))?;
+        self.last_prune_ts = Some(now_unix);
+        self.inserts_since_prune = 0;
+        Ok(report)
+    }
+
+    fn maybe_periodic_prune(&mut self, db: &DatabasePool, now_unix: i64) {
+        let due = self
+            .last_prune_ts
+            .is_none_or(|prev| now_unix.saturating_sub(prev) >= PRUNE_INTERVAL_SECS);
+        if due {
+            if let Err(err) = self.prune_maintenance(db, now_unix) {
+                tracing::warn!("[U20] bảo trì TTL định kỳ lỗi: {err}");
+            }
         }
     }
 
-    /// Thực thi đúng một chu kỳ thu thập: kiểm đồng ý → kiểm game mode → đọc UIA →
-    /// lọc 4 lớp → tái kiểm đồng ý + epoch (chống TOCTOU) → mã hoá ghi SQLite → dọn hạn mức.
+    /// Thực thi đúng một chu kỳ thu thập: bảo trì TTL định kỳ → kiểm đồng ý fail-closed (RAM + đĩa)
+    /// → kiểm game mode → đọc UIA → lọc 4 lớp → tái kiểm đồng ý + epoch (chống TOCTOU) →
+    /// mã hoá ghi SQLite → dọn hạn mức.
     pub fn tick_once(
         &mut self,
         provider: &dyn UiSnapshotProvider,
@@ -134,21 +184,27 @@ impl VisualCollector {
         is_game_mode: bool,
         now_unix: i64,
     ) -> Result<TickOutcome, String> {
-        // 1. Cổng đồng ý fail-closed TRƯỚC mọi thao tác UIA.
-        let epoch_before = consent::consent_epoch();
-        if !consent::load_from(&self.config.consent_path).is_capture_allowed() {
-            self.set_flags(false, false);
+        // 0. Dọn TTL định kỳ theo thời gian kể cả khi không có bản ghi mới / đang tắt.
+        self.maybe_periodic_prune(db, now_unix);
+
+        // 1. Cổng đồng ý fail-closed (tính cả chốt thu hồi trong RAM) TRƯỚC mọi thao tác UIA.
+        let epoch_before = self.runtime.epoch();
+        if !consent::is_effectively_allowed_for_with_runtime(
+            &self.config.consent_path,
+            &self.runtime,
+        ) {
+            self.set_flags(false, false, false);
             self.last_window_key = None;
             return Ok(TickOutcome::ConsentDenied);
         }
 
         // 2. Tự tạm dừng khi chơi game / máy bận: 0 lời gọi UIA, active = false trung thực.
         if is_game_mode {
-            self.set_flags(false, true);
+            self.set_flags(true, false, true);
             return Ok(TickOutcome::PausedGameMode);
         }
 
-        self.set_flags(true, false);
+        self.set_flags(true, true, false);
 
         // 3. Đọc cấu trúc chữ cửa sổ hiện hành (provider tự kiểm lớp 1 trước COM/UIA).
         let Some(snapshot) =
@@ -178,6 +234,7 @@ impl VisualCollector {
         // 6. Chặn đua TOCTOU ngay trước khi mở giao dịch ghi SQLite:
         //    nếu người dùng vừa gọi `consent:revoke` trong lúc đọc UIA, huỷ bỏ ngay.
         let consent_path = self.config.consent_path.clone();
+        let runtime_clone = Arc::clone(&self.runtime);
         let ttl_secs = self.config.ttl_secs;
         let max_rows = self.config.max_rows;
         let max_bytes = self.config.max_bytes;
@@ -186,8 +243,11 @@ impl VisualCollector {
 
         let write_result: Result<TickOutcome, String> = db
             .with_writer(move |conn| {
-                if consent::consent_epoch() != epoch_before
-                    || !consent::load_from(&consent_path).is_capture_allowed()
+                if runtime_clone.epoch() != epoch_before
+                    || !consent::is_effectively_allowed_for_with_runtime(
+                        &consent_path,
+                        &runtime_clone,
+                    )
                 {
                     return Ok(TickOutcome::RevokedMidFlight);
                 }
@@ -221,7 +281,7 @@ impl VisualCollector {
 
         match write_result? {
             TickOutcome::RevokedMidFlight => {
-                self.set_flags(false, false);
+                self.set_flags(false, false, false);
                 self.last_window_key = None;
                 Ok(TickOutcome::RevokedMidFlight)
             }
@@ -235,6 +295,7 @@ impl VisualCollector {
                 self.last_window_ts = now_unix;
                 if pruned.is_some() {
                     self.inserts_since_prune = 0;
+                    self.last_prune_ts = Some(now_unix);
                 } else {
                     self.inserts_since_prune += 1;
                 }
@@ -246,52 +307,89 @@ impl VisualCollector {
 }
 
 /// Bảo vệ RAII: bảo đảm khi tác vụ nền dừng hoặc bị abort lúc tắt app,
-/// cờ `CAPTURE_ACTIVE` và `PAUSED_GAME_MODE` luôn trả về `false`.
-struct CaptureActiveResetGuard;
+/// cờ `CAPTURE_ACTIVE` và `PAUSED_GAME_MODE` luôn trả về `false` và phát sự kiện.
+struct CaptureActiveResetGuard(Arc<consent::ConsentRuntimeState>);
 
 impl Drop for CaptureActiveResetGuard {
     fn drop(&mut self) {
-        consent::set_capture_active(false);
-        consent::set_paused_game_mode(false);
+        self.0.update_capture_flags(false, false, false);
     }
 }
 
-#[cfg(windows)]
 fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
 /// Khởi chạy tác vụ nền U20 (chỉ thực sự gọi UIA trên Windows khi `consent.granted == true`).
 ///
-/// Mặc định **im lặng tuyệt đối** (`is_capture_active() == false`, `0` lời gọi COM/UIA, `0` ghi DB)
-/// cho tới khi người dùng bật tường minh qua `consent:grant`.
+/// - Dọn TTL một lần ngay lúc khởi động (kể cả khi đang tắt) để dữ liệu quá hạn từ phiên trước
+///   không nằm lại trên đĩa.
+/// - Đánh thức tức thì khi `consent:grant` được gọi thay vì phải chờ hết chu kỳ 2 giây, đồng thời
+///   phát `CaptureStateEvent` mỗi khi cờ `active`/`pausedReason` thay đổi.
 pub fn spawn_background_collector(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let _reset_guard = CaptureActiveResetGuard;
+        let runtime = consent::global_runtime();
+        let _reset_guard = CaptureActiveResetGuard(Arc::clone(&runtime));
         let config = CollectorConfig::default();
         let poll = config.poll_interval;
-        #[cfg(windows)]
-        let mut collector = VisualCollector::new(config);
-        #[cfg(not(windows))]
-        let collector = VisualCollector::new(config);
+        let mut collector = VisualCollector::with_runtime(config, Arc::clone(&runtime));
+
+        // Bảo trì TTL một lần ngay lúc khởi động (không chặn luồng Tokio).
+        {
+            let db = state.db.clone();
+            let now = current_unix_secs();
+            if let Ok((returned, res)) = tokio::task::spawn_blocking(move || {
+                let r = collector.prune_maintenance(&db, now);
+                (collector, r)
+            })
+            .await
+            {
+                collector = returned;
+                if let Err(err) = res {
+                    tracing::warn!("[U20] dọn TTL lúc khởi động lỗi: {err}");
+                }
+            } else {
+                return;
+            }
+        }
+
         #[cfg(windows)]
         let provider = super::uia_win::WinUiaSnapshotProvider::default();
 
         let mut interval = tokio::time::interval(poll);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await; // Bỏ nhịp đầu ngay lúc khởi động để không tranh tài nguyên boot.
 
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = runtime.wakeup_notified() => {}
+            }
 
             // Trên non-Windows chưa có provider UIA thật: luôn giữ `active = false`.
             #[cfg(not(windows))]
             {
-                let _ = &state;
-                collector.set_flags(false, false);
+                let db = state.db.clone();
+                let now = current_unix_secs();
+                if runtime.capture_active_flag() || runtime.is_paused_game_mode() {
+                    let granted = consent::is_effectively_allowed_for_with_runtime(
+                        &collector.config.consent_path,
+                        &runtime,
+                    );
+                    collector.set_flags(granted, false, false);
+                }
+                if let Ok(returned) = tokio::task::spawn_blocking(move || {
+                    collector.maybe_periodic_prune(&db, now);
+                    collector
+                })
+                .await
+                {
+                    collector = returned;
+                } else {
+                    break;
+                }
             }
 
             #[cfg(windows)]

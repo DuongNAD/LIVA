@@ -23,7 +23,7 @@ Tài liệu này dành cho người dựng môi trường phát triển LIVA: c�
 
 | Công cụ | Yêu cầu | Nguồn trong repo |
 |---|---|---|
-| Rust | Kênh `stable`, tối thiểu 1.88. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ví dụ `liva-native-core/src/paths.rs#data_dir`), cú pháp này ổn định từ Rust 1.88. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:31-34` |
+| Rust | Kênh `stable`, tối thiểu 1.91. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ổn định từ 1.88, ví dụ `liva-native-core/src/paths.rs#data_dir`) và crate `sonora` 0.3 yêu cầu `rustc >= 1.91`. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:31-34` |
 | Node.js | Từ 20 trở lên theo trường `engines.node` của `package.json` gốc; CI dùng 22 | `.github/workflows/test.yml:25-29` |
 | LLVM/Clang | Cần `libclang` để sinh binding khi biên dịch llama.cpp; đặt `LIBCLANG_PATH` trỏ vào thư mục `bin` của LLVM. CI cài bằng `choco install llvm` | `.github/workflows/test.yml:169`, `.github/workflows/test.yml:189-190` |
 | CMake | Llama.cpp được biên dịch từ mã C++ qua crate `cmake` | (khai báo trong `Cargo.lock`, gói `cmake`) |
@@ -87,7 +87,7 @@ npm run build:ui
 cargo run -p liva-native-core --bin liva-native-core -j 2
 ```
 
-Phải ghi `--bin` vì gói `liva-native-core` có sáu binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:126-148`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`). Hai công cụ đo KV cần model thật: `cargo run -p liva-native-core --bin kv_snapshot_probe` (N27a–N27d, chụp KV so với warm-up lại) và `cargo run -p liva-native-core --bin kv_side_call_probe -- --model <file.gguf> [--n-ctx 4096]` (N27g, ba kịch bản A/B/C: lượt chat sau lời gọi phụ có và không có `with_kv_snapshot`; in số token dùng lại, `prompt_tokens` và `prefill_ms`). Đối số đầy đủ của `kv_snapshot_probe` (có `--repeat`, `--no-check`) xem đầu file nguồn của nó.
+Phải ghi `--bin` vì gói `liva-native-core` có bảy binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:126-152`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`). Hai công cụ đo KV cần model thật: `cargo run -p liva-native-core --bin kv_snapshot_probe` (N27a–N27d, chụp KV so với warm-up lại) và `cargo run -p liva-native-core --bin kv_side_call_probe -- --model <file.gguf> [--n-ctx 4096]` (N27g, ba kịch bản A/B/C: lượt chat sau lời gọi phụ có và không có `with_kv_snapshot`; in số token dùng lại, `prompt_tokens` và `prefill_ms`). Đối số đầy đủ của `kv_snapshot_probe` (có `--repeat`, `--no-check`) xem đầu file nguồn của nó.
 
 ## 4. Kiểm tra máy
 

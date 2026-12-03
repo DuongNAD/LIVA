@@ -76,6 +76,7 @@ async fn trace_logs_via_main_init_never_leak_secrets() {
         device_name: "cup-trace".to_string(),
         initial_backoff: Duration::from_millis(40),
         max_backoff: Duration::from_millis(120),
+        ..BridgeConfig::default()
     };
     let bridge = BridgeServer::start(cfg).await.expect("start bridge");
     let addr = bridge.local_addr();

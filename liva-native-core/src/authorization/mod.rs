@@ -97,6 +97,8 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "consent:get",
     "consent:grant",
     "consent:revoke",
+    "consent:stats",
+    "consent:purge",
     "integrations:list",
     "llm:embed",
     "llm:health_check",

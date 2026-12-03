@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-12-03
-commit: 97518b9
+commit: 1f1cdca
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -23,7 +23,7 @@ covers:
 1. Dựng `AppState` bằng đường dùng chung với binary độc lập (`liva-native-core/src/boot.rs#build_app_state`), gọi qua `liva-desktop/src-tauri/src/lib.rs#build_boot`. `build_boot` vào ngữ cảnh runtime của Tauri trước, vì `build_app_state` gọi `tokio::spawn` mà `run` chạy trên luồng chính của một `fn main()` thường. Gọi thẳng thì app panic lúc khởi động ("there is no reactor running"), như từ `f041c08` tới `0159a086`. Test hồi quy: `liva-desktop/src-tauri/tests/boot_ngoai_runtime.rs`.
 2. Đăng ký state (`InteractiveZones`, `EcoModeState`, khoá vault, `VoiceCoordinatorState`) và ba plugin `process`, `opener`, `dialog`. Plugin Stronghold của Tauri đã gỡ; vault dùng trực tiếp thư viện `tauri_plugin_stronghold::stronghold::Stronghold` (`liva-desktop/src-tauri/src/lib.rs#run`).
 3. Chọn bề mặt đầu tiên **trước** khi khởi động dịch vụ nền: thiếu model bắt buộc thì ẩn dashboard và mở cửa sổ `setup`, đủ thì mở dashboard (`liva-desktop/src-tauri/src/lib.rs#thieu_model_bat_buoc`, `liva-desktop/src-tauri/src/lib.rs#chon_be_mat_khoi_dong`).
-4. Chạy `spawn_background_services` trong ngữ cảnh runtime của Tauri (`liva-native-core/src/boot.rs#spawn_background_services`). Nếu đặt `LIVA_OPENAI_PORT`, bề mặt HTTP tương thích OpenAI cũng mở trong vỏ desktop vì danh sách dịch vụ là dùng chung.
+4. Đăng ký chuyển tiếp `liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder` lắng nghe `liva_native_core::consent::subscribe_capture_state()` rồi chạy `spawn_background_services` trong ngữ cảnh runtime của Tauri (`liva-native-core/src/boot.rs#spawn_background_services`). Mọi chuyển đổi trạng thái ghi thực tế (`active`/`pausedReason`) từ collector U20 đều được đẩy tức thời qua sự kiện `consent:changed` tới cả `widget` lẫn `dashboard`. Nếu đặt `LIVA_OPENAI_PORT`, bề mặt HTTP tương thích OpenAI cũng mở trong vỏ desktop vì danh sách dịch vụ là dùng chung.
 5. Khởi động luồng hit-test con trỏ cho widget (mục 4).
 
 ## 2. Cửa sổ
@@ -71,7 +71,7 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 | | `open_dashboard` | Hiện hoặc dựng lại dashboard | **[OK]** |
 | | `open_setup` | Mở cửa sổ setup (`liva-desktop/src-tauri/src/lib.rs#open_setup`) | **[THIẾU]** — 0 call-site trong `liva-ui/src`; setup chỉ mở tự động lúc khởi động |
 | Vault | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | Kiểm/lưu/xoá bí mật trong `liva_vault.app` (`liva-desktop/src-tauri/src/lib.rs#store_vault_secret`) | **[OK]** |
-| IPC lõi | `native_ipc_call` | Chặn `voice:ack_playing` (chỉ cửa sổ `widget`, payload `{"turn_epoch": u32, "seq_id": u32}` kiểm bằng `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`) chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing`; các lệnh khác gọi `handle_command_as` (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`). Với `consent:grant`, `consent:revoke` và `consent:purge` (`liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`), sau khi lõi trả về thành công vỏ phát rộng sự kiện `liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT` (`"consent:changed"`) tới mọi cửa sổ qua `app_handle().emit(...)` để đồng bộ tức thì đèn báo ghi trên `widget` và bảng cài đặt trên `dashboard` | **[OK]** |
+| IPC lõi | `native_ipc_call` | Chặn `voice:ack_playing` (chỉ cửa sổ `widget`, payload `{"turn_epoch": u32, "seq_id": u32}` kiểm bằng `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`) chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing`; với `consent:grant` (`liva-desktop/src-tauri/src/lib.rs#requires_native_grant_confirmation`) buộc đi qua hộp thoại xác nhận gốc của hệ điều hành (`tauri_plugin_dialog`) trước khi gọi lõi; các lệnh khác gọi `handle_command_as` (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`). Với `consent:grant`, `consent:revoke` và `consent:purge` (`liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`) cũng như mọi thay đổi trạng thái ghi từ collector (`liva-desktop/src-tauri/src/lib.rs#capture_state_event_to_json`), vỏ phát rộng sự kiện `liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT` (`"consent:changed"`) tới mọi cửa sổ qua `app_handle().emit(...)` để đồng bộ tức thì đèn báo ghi trên `widget` và bảng cài đặt trên `dashboard` | **[OK]** |
 | | `native_ipc_call_stream` | Chuyển từng thông điệp thành sự kiện `ipc-stream:{req_id}` trên cửa sổ gọi (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`) | **[OK]** |
 | Thoại | `voice_subscribe` | Tạo `VoiceCoordinator` (nếu chưa có) và đẩy sự kiện qua `tauri::ipc::Channel` | **[OK]** |
 | | `voice_mic_chunk` | Đẩy khung âm thanh mic vào coordinator (`liva-desktop/src-tauri/src/lib.rs#voice_mic_chunk`) | **[OK]** |

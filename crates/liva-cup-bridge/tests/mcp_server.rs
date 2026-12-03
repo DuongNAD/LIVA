@@ -538,7 +538,7 @@ async fn t3_cup_set_led_and_anti_ssrf() {
             let resp = if srv_redir.load(Ordering::SeqCst) {
                 "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
             } else {
-                let b = r#"{"success":true}"#;
+                let b = r#"{"on":true,"bri":128,"injected":"UNTRUSTED_PROMPT_TEXT"}"#;
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     b.len(),
@@ -603,6 +603,13 @@ async fn t3_cup_set_led_and_anti_ssrf() {
         .unwrap();
     assert_eq!(ok_led["result"]["isError"], false);
     assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    let led_txt = ok_led["result"]["content"][0]["text"].as_str().unwrap();
+    let led_json: Value = serde_json::from_str(led_txt).unwrap();
+    assert_eq!(led_json["ok"], true);
+    assert_eq!(led_json["wled_on"], true);
+    assert_eq!(led_json["wled_bri"], 128);
+    assert!(led_json.get("wled_response").is_none());
+    assert!(!led_txt.contains("UNTRUSTED_PROMPT_TEXT"));
     let sent: Value = serde_json::from_str(&last_body.lock().await).unwrap();
     assert_eq!(sent["bri"], 120);
 

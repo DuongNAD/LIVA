@@ -258,7 +258,7 @@ impl WledClient {
         Ok(Self {
             endpoint,
             timeout: cfg.timeout,
-            max_brightness: cfg.max_brightness,
+            max_brightness: cfg.max_brightness.min(DEFAULT_WLED_MAX_BRIGHTNESS),
         })
     }
 
@@ -450,17 +450,39 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
             .next()
             .unwrap_or("")
             .trim();
+        if len_hex.is_empty()
+            || len_hex.len() > 16
+            || !len_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!("kích thước chunk không hợp lệ: '{len_hex}'"));
+        }
         let chunk_len = usize::from_str_radix(len_hex, 16)
             .map_err(|_| format!("kích thước chunk không hợp lệ: '{len_hex}'"))?;
+        if chunk_len > MAX_WLED_RESPONSE_BYTES {
+            return Err(format!(
+                "kích thước chunk {chunk_len} vượt trần {MAX_WLED_RESPONSE_BYTES}"
+            ));
+        }
         data = &data[pos + 2..];
         if chunk_len == 0 {
             break;
         }
-        if data.len() < chunk_len + 2 {
+        let Some(need) = chunk_len.checked_add(2) else {
+            return Err("kích thước chunk HTTP từ WLED tràn số học".to_string());
+        };
+        if data.len() < need || &data[chunk_len..need] != b"\r\n" {
             return Err("dữ liệu chunked HTTP từ WLED thiếu byte kết thúc".to_string());
         }
+        let Some(next_total) = out.len().checked_add(chunk_len) else {
+            return Err("tổng kích thước chunked HTTP từ WLED tràn số học".to_string());
+        };
+        if next_total > MAX_WLED_RESPONSE_BYTES {
+            return Err(format!(
+                "tổng body chunked WLED {next_total} vượt trần {MAX_WLED_RESPONSE_BYTES}"
+            ));
+        }
         out.extend_from_slice(&data[..chunk_len]);
-        data = &data[chunk_len + 2..];
+        data = &data[need..];
     }
     Ok(out)
 }
@@ -715,5 +737,51 @@ mod tests {
 
         let err = client.get_info().await.expect_err("302 phải bị chặn");
         assert!(err.contains("redirect") || err.contains("302"));
+    }
+
+    #[test]
+    fn wled_client_clamps_max_brightness_to_cr14_ceiling() {
+        let client = WledClient::new(&WledConfig {
+            base_url: "http://127.0.0.1:80".to_string(),
+            timeout: Duration::from_secs(2),
+            max_brightness: 255,
+        })
+        .expect("valid loopback endpoint");
+        assert_eq!(client.max_brightness(), DEFAULT_WLED_MAX_BRIGHTNESS);
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_oversized_and_overflowing_chunk_lengths() {
+        let valid = decode_chunked_body(b"b\r\n{\"ok\":true}\r\n0\r\n\r\n").expect("valid chunked");
+        assert_eq!(valid, br#"{"ok":true}"#);
+
+        for invalid in [
+            b"ffffffffffffffff\r\n".as_slice(),
+            b"fffffffffffffffe\r\n".as_slice(),
+            b"10001\r\n".as_slice(),
+            b"+5\r\nhello\r\n0\r\n\r\n".as_slice(),
+            b"5\r\nhi\r\n".as_slice(),
+            b"3\r\nabcxx".as_slice(),
+            b"\r\n".as_slice(),
+        ] {
+            assert!(
+                decode_chunked_body(invalid).is_err(),
+                "input chunked không hợp lệ phải trả Err không panic: {:?}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+
+        let half_over = vec![b'a'; 0x8001];
+        let mut cumulative = Vec::new();
+        for _ in 0..2 {
+            cumulative.extend_from_slice(b"8001\r\n");
+            cumulative.extend_from_slice(&half_over);
+            cumulative.extend_from_slice(b"\r\n");
+        }
+        cumulative.extend_from_slice(b"0\r\n\r\n");
+        assert!(
+            decode_chunked_body(&cumulative).is_err(),
+            "tổng kích thước nhiều chunk vượt MAX_WLED_RESPONSE_BYTES phải trả Err"
+        );
     }
 }

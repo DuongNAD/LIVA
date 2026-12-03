@@ -54,7 +54,7 @@ struct Cli {
     #[arg(long)]
     wled_url: Option<String>,
 
-    /// Trần độ sáng tối đa cho WLED (0..=255) để tôn trọng giới hạn dòng ABL 500 mA.
+    /// Trần độ sáng tối đa cho WLED (0..=128) để tôn trọng giới hạn dòng ABL 500 mA.
     #[arg(long, default_value_t = DEFAULT_WLED_MAX_BRIGHTNESS)]
     wled_max_brightness: u8,
 
@@ -73,7 +73,7 @@ async fn main() {
     let wled = cli.wled_url.map(|base_url| WledConfig {
         base_url,
         timeout: Duration::from_millis(cli.wled_timeout_ms.max(250)),
-        max_brightness: cli.wled_max_brightness,
+        max_brightness: cli.wled_max_brightness.min(DEFAULT_WLED_MAX_BRIGHTNESS),
     });
     let cfg = BridgeConfig {
         ws_bind: cli.ws_bind,

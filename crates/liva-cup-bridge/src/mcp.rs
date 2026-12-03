@@ -261,6 +261,11 @@ impl CupMcpServer {
         &self.ui_broker
     }
 
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.in_flight.available_permits()
+    }
+
     /// Xử lý một payload thô từ khung `0x30 MCP_MESSAGE`, spawn tác vụ bất đồng bộ không chặn vòng TLS.
     pub fn handle_raw_frame(
         self: &Arc<Self>,
@@ -584,13 +589,18 @@ impl CupMcpServer {
         };
 
         match wled.post_state(&payload).await {
-            Ok(wled_res) => tool_ok_json(
-                id,
-                &json!({
-                    "applied": payload,
-                    "wled_response": wled_res,
-                }),
-            ),
+            Ok(wled_res) => {
+                let mut filtered = serde_json::Map::new();
+                filtered.insert("ok".to_string(), Value::Bool(true));
+                filtered.insert("applied".to_string(), payload);
+                if let Some(on) = wled_res.get("on").and_then(Value::as_bool) {
+                    filtered.insert("wled_on".to_string(), Value::Bool(on));
+                }
+                if let Some(bri) = wled_res.get("bri").and_then(Value::as_u64) {
+                    filtered.insert("wled_bri".to_string(), Value::from(bri.min(255)));
+                }
+                tool_ok_json(id, &Value::Object(filtered))
+            }
             Err(err) => tool_err_text(id, err),
         }
     }
@@ -623,10 +633,12 @@ impl CupMcpServer {
             .as_ref()
             .and_then(|v| v.get("sleeping").and_then(Value::as_bool))
             .unwrap_or(!ui_connected);
-        let active_expression = ui_snapshot
+        let raw_expression = ui_snapshot
             .as_ref()
             .and_then(|v| v.get("active_expression").and_then(Value::as_str))
-            .unwrap_or("neutral");
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| EXPRESSION_ALLOWLIST.contains(&s.as_str()));
+        let active_expression = raw_expression.as_deref().unwrap_or("neutral");
 
         tool_ok_json(
             id,
@@ -994,4 +1006,60 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn mcp_outer_request_timeout_25s_returns_timeout_and_releases_permit() {
+        let (downstream_tx, _downstream_rx) = broadcast::channel(8);
+        let broker = Arc::new(UiMcpBroker::new(downstream_tx));
+        let _ui_guard = broker.on_client_connected();
+
+        let cfg = McpServerConfig {
+            ui_expression_timeout: Duration::from_secs(60),
+            ..McpServerConfig::default()
+        };
+        let server = Arc::new(CupMcpServer::new(cfg, Arc::clone(&broker)).expect("mcp server"));
+        assert_eq!(server.available_permits(), MAX_CUP_MCP_IN_FLIGHT);
+
+        let (reply_tx, mut reply_rx) = mpsc::channel(4);
+        let mut tasks = JoinSet::new();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": "timeout-25s",
+            "method": "tools/call",
+            "params": {
+                "name": "cup_set_expression",
+                "arguments": { "emotion": "happy" }
+            }
+        });
+        server.handle_raw_frame(
+            Bytes::from(serde_json::to_vec(&req).unwrap()),
+            reply_tx,
+            &mut tasks,
+        );
+        assert_eq!(server.available_permits(), MAX_CUP_MCP_IN_FLIGHT - 1);
+
+        tokio::time::advance(Duration::from_secs(26)).await;
+        let reply = reply_rx.recv().await.expect("timeout response");
+        let BodyLinkMessage::McpMessage(msg) = reply else {
+            panic!("expected McpMessage");
+        };
+        assert_eq!(msg.payload["id"], "timeout-25s");
+        assert_eq!(msg.payload["error"]["code"], CUP_MCP_ERR_TIMEOUT);
+        assert!(
+            msg.payload["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MCP_TOOL_TIMEOUT")
+        );
+
+        while let Some(res) = tasks.join_next().await {
+            res.expect("task clean");
+        }
+        assert_eq!(server.available_permits(), MAX_CUP_MCP_IN_FLIGHT);
+    }
 }

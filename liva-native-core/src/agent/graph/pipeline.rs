@@ -498,14 +498,16 @@ pub fn build_pipeline_graph_with_tracker(
         async move {
             // Sổ lượt: mở ngay khi bắt đầu bằng guard RAII để mọi lối ra — kể cả
             // `JoinHandle::abort()` khi ngắt lời lúc `k = 0` (C31c-2) — đều đóng
-            // sổ với `outcome` và `err_kind` hợp lệ.
+            // sổ với `outcome` và `err_kind` hợp lệ. Guard đọc lý do huỷ ở `tracker`
+            // nên lượt bị ngắt lời bằng giọng mà bị `abort()` vẫn mang `barge_in` (N13j).
             // Lấy (và bỏ) mã lượt do router cấp: mỗi mã chỉ mở một dòng sổ lượt.
             let turn_id = state
                 .context
                 .remove("turn_id")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(super::turn_record::next_turn_id);
-            let turn_guard = super::turn_record::ChatTurnGuard::open_voice(&ss.db, turn_id);
+            let turn_guard = super::turn_record::ChatTurnGuard::open_voice(&ss.db, turn_id)
+                .with_cancel_tracker(tracker.clone());
 
             // Lớp 1 của F2: cắt cửa sổ TRƯỚC khi dựng prompt. compile_prompt
             // nhét toàn bộ messages vào, còn prune_kv_cache chỉ chạy khi sinh
@@ -1046,8 +1048,9 @@ mod tests {
         assert_eq!(state_shared.crypto.try_decrypt(&enc).unwrap(), "một");
     }
 
-    /// C31c-2: khi ngắt lời lúc `k = 0` (`heard_reply().is_none()`), `WebRTCActor`
-    /// gọi `llm_handle.abort()` ngay lập tức. Guard RAII của `chat_completion` vẫn
+    /// C31c-2: khi lượt bị huỷ lúc `k = 0` (`heard_reply().is_none()`), `WebRTCActor`
+    /// gọi `llm_handle.abort()` ngay lập tức. Lý do huỷ không phải ngắt lời (bộ ghi
+    /// không đánh dấu `barge_in`): guard RAII của `chat_completion` vẫn
     /// phải đóng dòng `turn_ledger` thành `outcome = 'aborted'`, `err_kind = 'session_cancelled'`,
     /// `ended_at IS NOT NULL` (không để lại hàng treo `outcome = NULL`).
     ///
@@ -1056,11 +1059,40 @@ mod tests {
     /// và test này FAIL.
     #[tokio::test]
     async fn do_thi_that_bi_abort_khi_k_bang_0_van_dong_turn_ledger() {
+        let (ended_at, outcome, err_kind, partial_reply) = chay_do_thi_abort_k0(false).await;
+
+        assert!(
+            ended_at.is_some(),
+            "aborted k=0 voice turn must not leave ended_at = NULL"
+        );
+        assert_eq!(
+            outcome.as_deref(),
+            Some("aborted"),
+            "aborted k=0 voice turn must record outcome='aborted'"
+        );
+        assert_eq!(
+            err_kind.as_deref(),
+            Some("session_cancelled"),
+            "aborted k=0 voice turn must record err_kind='session_cancelled'"
+        );
+        assert!(
+            partial_reply.is_none(),
+            "k=0 aborted turn must keep partial_reply = NULL"
+        );
+    }
+
+    /// Chạy đồ thị thoại thật, đợi `chat_completion` mở dòng `turn_ledger`, rồi
+    /// `abort()` lúc `k = 0` như `WebRTCActor::cancel_active_operations`. Trả
+    /// `(ended_at, outcome, err_kind, partial_reply)` của dòng sổ sau khi đóng.
+    async fn chay_do_thi_abort_k0(
+        barge_in: bool,
+    ) -> (Option<i64>, Option<String>, Option<String>, Option<String>) {
         let state_shared = state_khong_co_embedder();
         let scope = ConversationMemoryScope::new("test_user", "c31c_k0_conv").unwrap();
         let (tx, _rx) = mpsc::channel(16);
         let active_id = Arc::new(AtomicU64::new(1));
         let tracker = SpokenTracker::new(); // k = 0 (no heard clauses)
+        let tracker_actor = tracker.clone();
 
         let router = state_shared
             .llm
@@ -1076,7 +1108,7 @@ mod tests {
             None,
             1,
             Arc::clone(&active_id),
-            tracker,
+            tracker.clone(),
         );
         let mut init = AgentState::default();
         init.messages.push(json!({
@@ -1109,6 +1141,10 @@ mod tests {
         assert!(opened, "chat_completion must open a turn_ledger row");
 
         // Mirror `webrtc/pipeline.rs:1212-1213` on k = 0 barge-in: advance epoch and abort task.
+        if barge_in {
+            // `cancel_active_operations(BargeIn)` ghi lý do trước khi abort (N13j).
+            tracker_actor.mark_cancel_reason(true);
+        }
         active_id.store(2, std::sync::atomic::Ordering::SeqCst);
         llm_handle.abort();
         let _ = llm_handle.await;
@@ -1135,22 +1171,24 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        closed_row.expect("turn_ledger row must exist")
+    }
 
-        let (ended_at, outcome, err_kind, partial_reply) =
-            closed_row.expect("turn_ledger row must exist");
-        assert!(
-            ended_at.is_some(),
-            "aborted k=0 voice turn must not leave ended_at = NULL"
-        );
-        assert_eq!(
-            outcome.as_deref(),
-            Some("aborted"),
-            "aborted k=0 voice turn must record outcome='aborted'"
-        );
+    /// N13j × C31c-2: ngắt lời bằng giọng lúc `k = 0` thì tác vụ LLM bị `abort()`
+    /// trước lối ra tường minh; guard vẫn phải ghi `err_kind = 'barge_in'` (đọc lý
+    /// do ở `SpokenTracker`), không phải `session_cancelled`.
+    ///
+    /// Negative Control (NC): bỏ `.with_cancel_tracker(...)` ở `chat_completion`
+    /// thì dòng sổ mang `session_cancelled` và test này FAIL.
+    #[tokio::test]
+    async fn do_thi_abort_k0_sau_ngat_loi_ghi_barge_in() {
+        let (ended_at, outcome, err_kind, partial_reply) = chay_do_thi_abort_k0(true).await;
+        assert!(ended_at.is_some(), "aborted k=0 barge-in turn must close");
+        assert_eq!(outcome.as_deref(), Some("aborted"));
         assert_eq!(
             err_kind.as_deref(),
-            Some("session_cancelled"),
-            "aborted k=0 voice turn must record err_kind='session_cancelled'"
+            Some("barge_in"),
+            "aborted k=0 barge-in turn must record err_kind='barge_in'"
         );
         assert!(
             partial_reply.is_none(),

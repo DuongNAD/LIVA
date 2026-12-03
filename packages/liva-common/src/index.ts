@@ -24,8 +24,9 @@ export type {
     AvatarFormat,
 } from './types/config.js';
 
-// WebSocket event contract
+// Native IPC command contract (legacy WS* aliases kept deprecated for compatibility — N4)
 export type {
+    IpcClientCommand,
     WSClientEvent,
     WSServerEvent,
     WSMessage,

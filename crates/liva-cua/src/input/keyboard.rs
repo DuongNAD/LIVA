@@ -171,6 +171,7 @@ impl KeyboardController {
                 }
                 CuaDeliveryMode::Foreground => {
                     force_foreground_attached(win_hwnd)?;
+                    crate::security::ensure_foreground_not_self_owned()?;
                     let mut flags = if down { 0u32 } else { KEYEVENTF_KEYUP };
                     if is_extended {
                         flags |= 0x0001; // KEYEVENTF_EXTENDEDKEY
@@ -277,6 +278,7 @@ impl KeyboardController {
                 }
                 CuaDeliveryMode::Foreground => {
                     force_foreground_attached(win_hwnd)?;
+                    crate::security::ensure_foreground_not_self_owned()?;
                     for &(vk, is_ext) in &parsed {
                         let mut flags = 0u32;
                         if is_ext {

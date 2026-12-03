@@ -75,7 +75,7 @@ Không đọc được: bản PDF của PhoWhisper trên OpenReview (trang chặ
 - **Số đo VieNeu của Lyra** (lưu trữ): [lộ trình sửa lỗi cũ, mục 7.2](../99-luu-tru/bao-cao-lich-su/03-lo-trinh-sua-loi-va-nang-cap.md), đo 22/07/2026 bằng `vieneu_probe` ở build **release** trên máy dev (không ghi cấu hình CPU): RTF 0,309 (13 ký tự), 0,324 (64), 0,347 (134), 0,437 (253). Cùng tài liệu ghi con số "RTF ~1,75" là số đo ở build **debug**. Manifest vẫn ghi "RTF ~1,75 trên CPU" ở trường `note` của khoá nhóm `tts-premium` trong `data/models-manifest.json`, và `liva-ui/src/components/dashboard/VoiceManagementView.vue` hiện "(~1,75×)" cho người dùng: cả hai là số debug đã lỗi thời.
 - **Chia câu cho TTS.** `TtsChunker` cắt mệnh đề tối đa `liva-native-core/src/tts/mod.rs#MAX_WORDS` = 25 từ, mệnh đề đầu tối đa `liva-native-core/src/tts/mod.rs#FIRST_CHUNK_MAX_WORDS` = 9 từ (cả hai là `const` nội bộ của module, không `pub`). Mọi số RTF theo độ dài câu nên đọc trong vùng đó.
 - **Kokoro** là dự phòng tiếng Anh, không có trong manifest (xem [mô hình AI và tài nguyên](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md)). Theo T9, Kokoro-82M không có giọng tiếng Việt.
-- **Nhân bản giọng ngoài lõi:** dịch vụ Python `liva-voice/` dùng GPT-SoVITS, chạy tay, không nối vào lõi ([liva-voice](../02-thanh-phan/09-liva-voice.md)). Tài liệu này không đánh giá lại GPT-SoVITS.
+- **Nhân bản giọng ngoài lõi (đã gỡ ở N5):** dịch vụ Python GPT-SoVITS tách rời trước đây đã bị gỡ khỏi repo (`QD-OWNER-2026-12-02`; tài liệu đóng băng tại [lưu trữ](../99-luu-tru/09-liva-voice.md)). Nhân bản giọng chuyển hẳn sang lõi Rust theo `U17b`. Tài liệu này không đánh giá lại GPT-SoVITS.
 
 ## 3. ASR: so sánh phương án
 
@@ -168,5 +168,4 @@ Mọi điều kiện nghiệm thu chỉ nói về hành vi của Lyra. "Đo" ngh
 - [Đối chiếu harness bên ngoài](./03-doi-chieu-harness-ben-ngoai.md): mẫu tài liệu nghiên cứu cùng loại, đề xuất R1-1…R1-5
 - [Crate liva-native-core](../02-thanh-phan/01-liva-native-core.md): mục 6, đường ống thoại
 - [Mô hình AI và tài nguyên](../03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md): nhóm model, kích thước, profile tải
-- [liva-voice](../02-thanh-phan/09-liva-voice.md): dịch vụ nhân bản giọng Python ngoài lõi
 - [WER tiếng Việt qua đường ống STT (lưu trữ)](../99-luu-tru/bao-cao-lich-su/wer-fleurs-vi.md): số đo `wer_bench` ngày 04/08/2026

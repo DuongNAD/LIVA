@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { FootPlantIK } from "../../src/composables/footPlantIK";
+import {
+  FootPlantIK,
+  computeFootSlidePx,
+  computeStrideMismatchPx,
+} from "../../src/composables/footPlantIK";
 
 describe("FootPlantIK", () => {
   it("eliminates horizontal (x, z) translation to prevent sawtooth wave pelvis stutter while avatar advances", () => {
@@ -124,5 +128,58 @@ describe("FootPlantIK", () => {
       rightFoot: { x: 0.3, y: 0, z: 0 },
       delta: 1 / 60,
     })).toEqual({ x: 0, y: 0, z: 0 });
+  });
+
+  it("chống giật hông (pelvis pop): đổi chân trụ khi bù sâu vẫn giữ |Δhips.y| < 0.004 m/khung ở 60 Hz (U33)", () => {
+    const ik = new FootPlantIK();
+    const dt = 1 / 60;
+
+    // Chân trái chạm đất ở y = 0 rồi chìm xuống -0.10 m để tích luỹ bù dọc lớn
+    let prev = ik.update({
+      state: "run",
+      leftFoot: { x: 0, y: 0, z: 0 },
+      rightFoot: { x: 0.2, y: 0.12, z: 0 },
+      delta: dt,
+    });
+
+    for (let i = 0; i < 40; i++) {
+      prev = ik.update({
+        state: "run",
+        leftFoot: { x: 0.02 * i, y: -0.1, z: 0 },
+        rightFoot: { x: 0.2 + 0.02 * i, y: 0.05, z: 0 },
+        delta: dt,
+      });
+    }
+    // Bù dọc đã dâng rõ rệt (> 0.08 m) trước khoảnh khắc đổi chân trụ
+    expect(prev.y).toBeGreaterThan(0.08);
+
+    // Đổi chân trụ đột ngột: chân trái nhấc lên +0.08 m, chân phải chạm đất ở y = 0
+    let maxStepY = 0;
+    for (let i = 0; i < 60; i++) {
+      const next = ik.update({
+        state: "run",
+        leftFoot: { x: 0.9, y: 0.08, z: 0 },
+        rightFoot: { x: 1.0, y: 0.0, z: 0 },
+        delta: dt,
+      });
+      maxStepY = Math.max(maxStepY, Math.abs(next.y - prev.y));
+      prev = next;
+    }
+
+    // Tiêu chí U33: không bao giờ bật quá 4 mm / khung ở 60 Hz
+    expect(maxStepY).toBeLessThan(0.004);
+    expect(Math.abs(prev.y)).toBeLessThan(0.01);
+  });
+
+  it("computeFootSlidePx và computeStrideMismatchPx quy đổi độ trượt chân chính xác ra pixel (U33)", () => {
+    expect(computeFootSlidePx(0.5, 0.501, 1920)).toBeCloseTo(1.92, 4);
+    expect(computeFootSlidePx(Number.NaN, 0.5, 1920)).toBe(0);
+    expect(computeFootSlidePx(0.1, 0.2, 0)).toBe(0);
+
+    // Pha khớp quãng đường 1:1 -> sai lệch 0 px
+    expect(computeStrideMismatchPx(0.01, 0.01 / 0.08, 0.08, 1920)).toBeCloseTo(0, 6);
+    // Lệch 1 khung chạy 0.24 / 60 = 0.004 màn hình -> 7.68 px tại 1920 px
+    expect(computeStrideMismatchPx(0.004, 0, 0.126, 1920)).toBeCloseTo(7.68, 4);
+    expect(computeStrideMismatchPx(Number.NaN, 0, 0.1, 1920)).toBe(0);
   });
 });

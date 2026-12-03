@@ -12,7 +12,7 @@ last_update: "2026-09-29T11:20:00+07:00"
 
 ## Runtime Boundary
 
-LIVA is built as a 100% Rust Native Multi-Crate Workspace. The Tauri v2 desktop shell connects in-process to the native Rust engine without intermediate loopback WebSockets or external sidecar processes. The legacy Node.js gateway (`liva-gateway`) and Python AI engine (`liva-ai-engine`) have been completely eliminated. The standalone `liva-voice/` folder remains strictly an offline utility for voice cloning training and dataset synthesis.
+LIVA is built as a 100% Rust Native Multi-Crate Workspace. The Tauri v2 desktop shell connects in-process to the native Rust engine without intermediate loopback WebSockets or external sidecar processes. The legacy Node.js gateway (`liva-gateway`), Python AI engine (`liva-ai-engine`), and standalone Python voice service (`N5`, `QD-OWNER-2026-12-02`) have been completely eliminated.
 
 ## Workspace Topology (7 Native Crates)
 

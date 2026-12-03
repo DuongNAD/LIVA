@@ -4,12 +4,14 @@ import type { VRM } from "@pixiv/three-vrm";
 import {
   MixamoRetargeter,
   mixamoBoneToVrm,
+  type HipsPositionBinding,
   type QuaternionTuple,
   type RetargetBinding,
   type RetargetedClip,
   type SourceAnimationClip,
 } from "./mixamoRetarget";
 import type { AvatarClipState, ControlledBone } from "./useAvatarAnimation";
+import { isVrmaPath, loadVrmaClip } from "./vrmaClipLoader";
 
 export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>> = {
   idle: "/animations/mixamo/idle.fbx",
@@ -55,7 +57,34 @@ export function retargetMixamoClip(
     });
   }
 
-  const clip = new MixamoRetargeter(bindings).retargetClip(sourceClip);
+  let hipsPositionBinding: HipsPositionBinding | undefined;
+  const sourceHips = sourceNodes.get("hips");
+  const targetHips = targetVrm.humanoid.getNormalizedBoneNode("hips");
+  if (sourceHips && targetHips) {
+    const humanoidWithRest = targetVrm.humanoid as unknown as {
+      normalizedRestPose?: { hips?: { position?: readonly number[] } };
+    };
+    const restPoseY = humanoidWithRest.normalizedRestPose?.hips?.position?.[1];
+    const targetHipsRestY = typeof restPoseY === "number" && Number.isFinite(restPoseY)
+      ? restPoseY
+      : targetHips.position.y;
+    const sourceHipsRestY = sourceHips.position.y;
+    if (
+      Number.isFinite(sourceHipsRestY) &&
+      sourceHipsRestY > 1e-4 &&
+      Number.isFinite(targetHipsRestY) &&
+      targetHipsRestY > 1e-4
+    ) {
+      const metaVersion = (targetVrm as unknown as { meta?: { metaVersion?: string } }).meta?.metaVersion;
+      hipsPositionBinding = {
+        sourceRestPosition: [sourceHips.position.x, sourceHips.position.y, sourceHips.position.z],
+        scale: targetHipsRestY / sourceHipsRestY,
+        xzSign: metaVersion === "0" ? -1 : 1,
+      };
+    }
+  }
+
+  const clip = new MixamoRetargeter(bindings, hipsPositionBinding).retargetClip(sourceClip);
   if (Object.keys(clip.tracks).length === 0) {
     throw new Error(`Mixamo clip "${sourceClip.name}" has no mapped humanoid quaternion tracks`);
   }
@@ -85,10 +114,15 @@ export function loadMixamoClip(path: string, targetVrm: VRM): Promise<Retargeted
   });
 }
 
+/** Nạp một clip animation theo phần mở rộng (`.vrma` dùng VRMA loader, còn lại dùng Mixamo FBX). */
+export function loadAvatarClip(path: string, targetVrm: VRM): Promise<RetargetedClip> {
+  return isVrmaPath(path) ? loadVrmaClip(path, targetVrm) : loadMixamoClip(path, targetVrm);
+}
+
 export async function loadMixamoAnimationSet(
   targetVrm: VRM,
   paths: Partial<Record<AvatarClipState, string>> = DEFAULT_MIXAMO_CLIP_PATHS,
-  loader: (path: string, vrm: VRM) => Promise<RetargetedClip> = loadMixamoClip,
+  loader: (path: string, vrm: VRM) => Promise<RetargetedClip> = loadAvatarClip,
 ): Promise<{
   clips: Partial<Record<AvatarClipState, RetargetedClip>>;
   failures: Partial<Record<AvatarClipState, string>>;

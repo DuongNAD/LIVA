@@ -516,6 +516,7 @@ async fn test_voice_ipc_sink_handles_dropped_receiver_cleanly_without_panic() {
         VoiceIpcEvent::Flush { seq_id: 101 },
         VoiceIpcEvent::Speaker {
             turn_epoch: 1,
+            seq_id: 102,
             sample_rate: 24000,
             samples: vec![0.0, 0.1, -0.1],
         },

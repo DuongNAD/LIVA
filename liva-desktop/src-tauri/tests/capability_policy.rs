@@ -207,12 +207,14 @@ fn test_tauri_ipc_channel_event_serialization_contract() {
     // 1. Test Speaker event serialization
     let speaker_event = VoiceIpcEvent::Speaker {
         turn_epoch: 1,
+        seq_id: 7,
         sample_rate: 24000,
         samples: vec![0.0, 0.5, -0.5],
     };
     let json = serde_json::to_value(&speaker_event).expect("Speaker serialize");
     assert_eq!(json["type"], "Speaker");
     assert_eq!(json["data"]["turn_epoch"], 1);
+    assert_eq!(json["data"]["seq_id"], 7);
     assert_eq!(json["data"]["sample_rate"], 24000);
 
     // 2. Test Viseme event serialization

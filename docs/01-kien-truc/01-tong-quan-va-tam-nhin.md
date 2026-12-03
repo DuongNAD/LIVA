@@ -2,7 +2,7 @@
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-12-03
 commit: ada0cf7b
-stale-ok: b06f2f6
+stale-ok: 4171058
 status: living
 covers:
   - Cargo.toml

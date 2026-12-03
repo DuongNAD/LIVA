@@ -2,7 +2,7 @@
 title: "Harness LLM và system prompt của trợ lý"
 updated: 2026-12-03
 commit: 79af845c
-stale-ok: f9bb661e
+stale-ok: 5b5cbed1
 status: living
 covers:
   - liva-native-core/src/webrtc/prefill_ahead.rs
@@ -136,13 +136,13 @@ Lát bị cắt **được ghi log từ N10e (`f58957f3`)**: bốn hàm `generat
 1. Vai trò: trợ lý giọng nói cá nhân chạy cục bộ trên PC người dùng, tên hiển thị Lyra, "calm, precise".
 2. **Chính sách ngôn ngữ:** ưu tiên tiếng Việt; trả lời theo ngôn ngữ người dùng đang nói; lẫn lộn hoặc không rõ thì mặc định tiếng Việt.
 3. **Hình thức nói:** câu trả lời được TTS đọc to, nên chỉ câu hội thoại thuần, không markdown, gạch đầu dòng, emoji, khối mã, không đọc URL hay đường dẫn.
-4. **Phong cách Lyra** (chốt 28/11/2026, cảm hứng từ một trợ lý AI điềm tĩnh kiểu Jarvis, nhưng không nhái giọng hay câu thoại của ai): nói câu trả lời trước, thường một đến hai câu ngắn; không rào đón, không chuyện phiếm trừ khi người dùng mở lời, không dấu chấm than, không xin lỗi lặp lại; cảm xúc thấp và đều. Trong tiếng Việt tự xưng **"tôi"** và **không xưng hô** với người dùng (không "anh", "chị", "bạn", "ngài", "sir"). Xác nhận yêu cầu bằng vài chữ ("Đã rõ.", "Tôi đang nghe."). Khi có lỗi hoặc không giúp được thì nói cái gì hỏng và bước tiếp theo trong một câu. Test `persona_giu_phong_cach_gon_tu_xung_toi_khong_xung_ho` khoá các quy tắc này.
+4. **Phong cách Lyra** (chốt 28/11/2026, cảm hứng từ một trợ lý AI điềm tĩnh kiểu Jarvis, nhưng không nhái giọng hay câu thoại của ai): nói câu trả lời trước, thường một đến hai câu ngắn; khi trả lời bằng cách nối nhiều sự thật từ bộ nhớ thì nêu ngắn gọn từng thực thể mắt xích trong chuỗi ngay trong một đến hai câu đó (bổ sung `QD-U13` ngày 03/12/2026, khoá bằng `liva-native-core/src/llm/prompt/persona.rs#persona_noi_chuoi_ky_uc_giu_ngan_gon_tu_xung_toi_va_khong_overfit`); không rào đón, không chuyện phiếm trừ khi người dùng mở lời, không dấu chấm than, không xin lỗi lặp lại; cảm xúc thấp và đều. Trong tiếng Việt tự xưng **"tôi"** và **không xưng hô** với người dùng (không "anh", "chị", "bạn", "ngài", "sir"). Xác nhận yêu cầu bằng vài chữ ("Đã rõ.", "Tôi đang nghe."). Khi có lỗi hoặc không giúp được thì nói cái gì hỏng và bước tiếp theo trong một câu. Test `persona_giu_phong_cach_gon_tu_xung_toi_khong_xung_ho` khoá các quy tắc này.
 5. **Trung thực về công cụ:** không giả vờ tự thực hiện thao tác thiết bị; hệ thống chạy công cụ và đưa kết quả trong thẻ `<tool_result>`; có `<tool_result>` thì báo kết quả ngắn gọn; không biết thì nói thật.
 6. **Thẻ điều khiển avatar:** chỉ ở đầu câu trả lời, trước chữ được nói. Sáu thẻ cảm xúc (`[happy]`, `[sad]`, `[angry]`, `[surprised]`, `[neutral]`, `[relaxed]`) và năm thẻ hành động (`[wave]`, `[nod]`, `[jump]`, `[come_closer]`, `[step_back]`); không dùng thẻ ở mọi câu, không rải giữa câu, và giữ biểu cảm kín đáo (ưu tiên `[nod]`/`[neutral]`). Kèm bốn ví dụ hội thoại theo phong cách mới ("Bằng 4.", "Tôi đang nghe.").
 
 Câu đáp khi nghe thấy wake word trên giao diện (`wg_wake_word_ack` trong `liva-ui/src/composables/useI18n.ts`) đổi theo cùng phong cách: "Tôi đang nghe." / "I am listening.".
 
-**Catalog avatar đã bỏ khỏi persona (N19, `875a706f`).** Trước đó persona nối thêm đoạn "Animation catalog" và nhúng nguyên văn `liva-ui/src/assets/avatar-animations.json` (4037 byte, 15 mục). Nay persona không còn nhắc `[anim:` hay "animation catalog"; test `liva-native-core/src/llm/prompt/persona.rs#persona_khong_nhung_catalog_animation_va_khong_nhac_anim_id` khoá điều đó. Kích thước hiện tại là **2275 byte** (`PERSONA_LIVA.len()`); `liva-native-core/tests/adversarial_debt_challenge_tests.rs#test_persona_size_ceiling` đặt trần bằng 2275 cộng 10% làm tròn lên, để persona không phình lại mà không có lý do ghi trong commit.
+**Catalog avatar đã bỏ khỏi persona (N19, `875a706f`).** Trước đó persona nối thêm đoạn "Animation catalog" và nhúng nguyên văn `liva-ui/src/assets/avatar-animations.json` (4037 byte, 15 mục). Nay persona không còn nhắc `[anim:` hay "animation catalog"; test `liva-native-core/src/llm/prompt/persona.rs#persona_khong_nhung_catalog_animation_va_khong_nhac_anim_id` khoá điều đó. Kích thước sau N19 là 2275 byte và sau `QD-U13` (thêm 1 câu tổng quát nối mắt xích ký ức, +142 byte) là **2417 byte** (`PERSONA_LIVA.len()`); `liva-native-core/tests/adversarial_debt_challenge_tests.rs#test_persona_size_ceiling` đặt trần bằng 2275 cộng 10% làm tròn lên (2503 byte), để persona không phình lại mà không có lý do ghi trong commit.
 
 Phía nhận: `liva-native-core/src/tts/avatar_control.rs#AvatarSpeechFilter::push` nuốt tag trước khi vào TTS (tập tag chấp nhận là 11 tên cố định cộng cú pháp `anim:` + tối đa 6 chữ số); `liva-ui/src/utils/avatarControlTags.ts` phân tích cùng tập tag và chỉ phát hoạt ảnh `anim:ID` khi mục đó `modelSelectable`. Cú pháp `anim:ID` còn lại chỉ ở phía nhận (model không còn được dặn dùng nó). Hai danh sách tên phải khớp tay (ghi chú trong cả hai file; có test đối chiếu ở `avatar_control.rs`).
 

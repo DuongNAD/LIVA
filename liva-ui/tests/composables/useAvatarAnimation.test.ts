@@ -273,6 +273,35 @@ describe("useAvatarAnimation", () => {
     expect(nodes.get("leftUpperLeg")!.rotation.x).toBeCloseTo(angle, 2);
   });
 
+  it("clip điều khiển cả cổ tay; không có clip thì cổ tay đứng yên", () => {
+    // Thiếu cổ tay, bàn tay giữ góc T-pose khi clip gập khuỷu: chạy trông như tay gãy.
+    const angle = 0.9;
+    const half = angle / 2;
+    const clipAnim = useAvatarAnimation();
+    const withClip = makeVRM();
+    clipAnim.registerClip("run", {
+      name: "mixamo-run",
+      duration: 1,
+      tracks: {
+        leftHand: {
+          times: [0, 1],
+          values: [0, 0, Math.sin(half), Math.cos(half), 0, 0, Math.sin(half), Math.cos(half)],
+        },
+      },
+    });
+    clipAnim.setState("run");
+    advance(clipAnim, withClip.vrm, 1);
+    expect(withClip.nodes.get("leftHand")!.rotation.z).toBeCloseTo(angle, 2);
+
+    const procedural = useAvatarAnimation();
+    const without = makeVRM();
+    procedural.setState("run");
+    advance(procedural, without.vrm, 1);
+    const calls = without.getNormalizedBoneNode.mock.calls.map((call: unknown[]) => call[0]);
+    expect(calls).not.toContain("leftHand");
+    expect(calls).not.toContain("rightHand");
+  });
+
   it("dùng clip wave đã retarget thay cho cử chỉ công thức khi có sẵn", () => {
     const anim = useAvatarAnimation();
     const { vrm, nodes } = makeVRM();
@@ -581,8 +610,8 @@ describe("useAvatarAnimation", () => {
     const allowed: ControlledBone[] = [
       "leftUpperLeg", "leftLowerLeg", "leftFoot",
       "rightUpperLeg", "rightLowerLeg", "rightFoot",
-      "leftUpperArm", "leftLowerArm",
-      "rightUpperArm", "rightLowerArm",
+      "leftUpperArm", "leftLowerArm", "leftHand",
+      "rightUpperArm", "rightLowerArm", "rightHand",
       "hips",
     ];
     for (const call of getNormalizedBoneNode.mock.calls) {

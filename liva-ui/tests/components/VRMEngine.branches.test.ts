@@ -3,7 +3,9 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const currentModelFormatRef = ref<"vrm" | "fbx" | null>("vrm");
+const isWorkerActiveRef = ref(false);
 const bridgeMocks = {
+  isWorkerActive: isWorkerActiveRef,
   currentModelFormat: currentModelFormatRef,
   initRenderer: vi.fn(),
   resize: vi.fn(),
@@ -14,19 +16,14 @@ const bridgeMocks = {
   setInspecting: vi.fn(),
   setThinking: vi.fn(),
   setLocomotionState: vi.fn(),
-  // Thành phần bridge thêm sau D30 (D8 rim/eco, U33 locomotion trong worker).
-  // Thiếu chúng thì `VRMEngine.vue` ném "setRimState is not a function" lúc setup.
-  isWorkerActive: ref(false),
+  stepLocomotion: vi.fn(),
   locomotionMoveTo: vi.fn(),
   locomotionTeleport: vi.fn(),
   locomotionJump: vi.fn(),
   locomotionStop: vi.fn(),
   locomotionSetWander: vi.fn(),
-  stepLocomotion: vi.fn(),
-  onLocomotionSnapshot: vi.fn(),
+  onLocomotionSnapshot: vi.fn(() => () => {}),
   getLocomotionSnapshot: vi.fn(() => null),
-  setRimState: vi.fn(),
-  setEcoMode: vi.fn(),
   setDangleState: vi.fn(),
   playGesture: vi.fn(),
   getScreenBounds: vi.fn(() => ({ x: 10, y: 20, width: 100, height: 200 })),
@@ -36,6 +33,8 @@ const bridgeMocks = {
   startRenderLoop: vi.fn(),
   stopRenderLoop: vi.fn(),
   setVisibility: vi.fn(),
+  setRimState: vi.fn(),
+  setEcoMode: vi.fn(),
   startAutoBlink: vi.fn(),
   startLipSync: vi.fn(),
   stopLipSync: vi.fn(),
@@ -319,14 +318,10 @@ describe("VRMEngine.vue — D30 branch coverage (paths, camera, drag/fling, resi
       | ((dt: number) => void)
       | undefined;
     expect(typeof frameLoop).toBe("function");
-    // Từ U33 locomotion đi theo bước cố định, nên quãng đi được trong một khung
-    // không còn tỉ lệ với dt: chạy khung tới khi avatar dừng (state "idle"),
-    // giới hạn 600 khung (60 s giả lập) để test không treo nếu không bao giờ tới.
     const stepLocomotion = () => {
-      for (let i = 0; i < 600; i++) {
-        frameLoop?.(0.1);
-        if (vrmExposed.locomotionSnapshot().state === "idle") break;
-      }
+      // Sau U33 (#78), fixedLocomotionStep kẹp dt <= MAX_FRAME_DELTA (0.05s) mỗi frame,
+      // nên cần 120 bước (~6s mô phỏng) để nhân vật chạy hết quãng 0.08 <-> 0.90.
+      for (let i = 0; i < 120; i++) frameLoop?.(0.05);
     };
 
     bridgeMocks.triggerMotion.mockClear();

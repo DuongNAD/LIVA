@@ -93,9 +93,9 @@ encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
 xcap = { version = "0.9.6", default-features = false, features = ["wgc"] }
 
-# Pure-Rust WebRTC AEC3 (acoustic echo cancellation) — cancels LIVA's own
-# TTS voice bleeding back into the mic during barge-in.
-sonora = "0.1"
+# Pure-Rust WebRTC AEC3 (sonora 0.3+ fixes adaptive_fir_filter resize panic
+# on multi-turn echo-path resets and ports WebRTC M156 underrun headroom fixes).
+sonora = "0.3"
 
 # Đọc tải GPU cho governor (trụ "sống chung với mọi workload nặng"). Nạp
 # nvml.dll ĐỘNG lúc chạy — build không cần CUDA, máy không có NVIDIA thì

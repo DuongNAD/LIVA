@@ -1,7 +1,8 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-03
-commit: bab50dd
+commit: 917cad37
+stale-ok: 4171058
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -96,7 +97,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 
 | Bước | Thành phần | Model / cấu hình | Trạng thái |
 |---|---|---|---|
-| Khử vọng | `SelfEchoCanceller` (crate `sonora`, AEC3) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
+| Khử vọng | `SelfEchoCanceller` (crate `sonora` 0.3, AEC3, `TransparentModeType::Hmm`) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`). Từ C31b (`917cad37`): tham chiếu TTS nạp theo nhịp khung loa 100 ms qua `liva-native-core/src/webrtc/pipeline.rs#emit_speaker_clause_frames` (đệm đầu 2 khung, trì hoãn `TtsCompleted` tới khi phát xong) và loopback OS bỏ qua khoảng im lặng tuyệt đối (`liva-native-core/src/webrtc/aec.rs#SelfEchoCanceller::push_os_loopback_render`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
 | Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED`; thiếu file model thì thành phần là `None` | **[OK]** |
 | Cổng từ đánh thức | `WakeGate` (`liva-native-core/src/wake.rs#WakeGate::from_env`) | `LIVA_WAKE_MODE` (mặc định `off`), cụm mặc định `DEFAULT_WAKE_PHRASES` (nhóm `hey lyra`/`lyra` + biến thể C12 + `lyra oi`/`chao lyra`/`hey liva`, so khớp theo ranh giới từ), cửa sổ `LIVA_WAKE_WINDOW_SECS` mặc định 45 s; chế độ dùng model cần file classifier | **[MỘT PHẦN]** |
 | Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms) ghép 64 mẫu ngữ cảnh trượt ở 16 kHz (`[1, 576]`, 32 mẫu ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |

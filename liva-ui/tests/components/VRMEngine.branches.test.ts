@@ -3,7 +3,9 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const currentModelFormatRef = ref<"vrm" | "fbx" | null>("vrm");
+const isWorkerActiveRef = ref(false);
 const bridgeMocks = {
+  isWorkerActive: isWorkerActiveRef,
   currentModelFormat: currentModelFormatRef,
   initRenderer: vi.fn(),
   resize: vi.fn(),
@@ -14,6 +16,14 @@ const bridgeMocks = {
   setInspecting: vi.fn(),
   setThinking: vi.fn(),
   setLocomotionState: vi.fn(),
+  stepLocomotion: vi.fn(),
+  locomotionMoveTo: vi.fn(),
+  locomotionTeleport: vi.fn(),
+  locomotionJump: vi.fn(),
+  locomotionStop: vi.fn(),
+  locomotionSetWander: vi.fn(),
+  onLocomotionSnapshot: vi.fn(() => () => {}),
+  getLocomotionSnapshot: vi.fn(() => null),
   setDangleState: vi.fn(),
   playGesture: vi.fn(),
   getScreenBounds: vi.fn(() => ({ x: 10, y: 20, width: 100, height: 200 })),
@@ -23,6 +33,8 @@ const bridgeMocks = {
   startRenderLoop: vi.fn(),
   stopRenderLoop: vi.fn(),
   setVisibility: vi.fn(),
+  setRimState: vi.fn(),
+  setEcoMode: vi.fn(),
   startAutoBlink: vi.fn(),
   startLipSync: vi.fn(),
   stopLipSync: vi.fn(),
@@ -307,7 +319,9 @@ describe("VRMEngine.vue — D30 branch coverage (paths, camera, drag/fling, resi
       | undefined;
     expect(typeof frameLoop).toBe("function");
     const stepLocomotion = () => {
-      for (let i = 0; i < 40; i++) frameLoop?.(0.1);
+      // Sau U33 (#78), fixedLocomotionStep kẹp dt <= MAX_FRAME_DELTA (0.05s) mỗi frame,
+      // nên cần 120 bước (~6s mô phỏng) để nhân vật chạy hết quãng 0.08 <-> 0.90.
+      for (let i = 0; i < 120; i++) frameLoop?.(0.05);
     };
 
     bridgeMocks.triggerMotion.mockClear();

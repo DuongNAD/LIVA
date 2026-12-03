@@ -68,6 +68,44 @@ fn test_normalizer_garbage_inputs_zero_panic() {
 // 2. 100KB PAYLOAD STRESS TEST
 // =========================================================================
 
+/// Env var that explicitly opts into strict wall-clock performance assertions
+/// in debug builds (`LIVA_ENFORCE_PERF_ASSERTS=1`). In release builds
+/// (`!cfg!(debug_assertions)`), performance assertions always run.
+///
+/// Precedent: `d44cfd14` / C32 (`#79`) — preserve the exact 200ms release
+/// latency contract instead of loosening debug multipliers while keeping all
+/// functional correctness assertions active on every debug/CI run.
+const PERF_ASSERTS_ENV: &str = "LIVA_ENFORCE_PERF_ASSERTS";
+
+fn should_enforce_perf_asserts_from(debug_assertions: bool, env_val: Option<&str>) -> bool {
+    if !debug_assertions {
+        return true;
+    }
+    matches!(
+        env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn should_enforce_perf_asserts() -> bool {
+    let env_val = std::env::var(PERF_ASSERTS_ENV).ok();
+    should_enforce_perf_asserts_from(cfg!(debug_assertions), env_val.as_deref())
+}
+
+#[test]
+fn test_normalizer_100kb_perf_assert_gate_enforces_in_release_or_env_override() {
+    assert!(should_enforce_perf_asserts_from(false, None));
+    assert!(should_enforce_perf_asserts_from(false, Some("0")));
+    assert!(!should_enforce_perf_asserts_from(true, None));
+    assert!(!should_enforce_perf_asserts_from(true, Some("")));
+    assert!(!should_enforce_perf_asserts_from(true, Some("0")));
+    assert!(!should_enforce_perf_asserts_from(true, Some("false")));
+    assert!(should_enforce_perf_asserts_from(true, Some("1")));
+    assert!(should_enforce_perf_asserts_from(true, Some("true")));
+    assert!(should_enforce_perf_asserts_from(true, Some("YES")));
+    assert!(should_enforce_perf_asserts_from(true, Some(" on ")));
+}
+
 #[test]
 fn test_normalizer_100kb_payload_stress() {
     let chunk = "Xin chào, hôm nay ngày 25/12/2026 lúc 10:30 tại Q.1 TP.HCM, giá 2.500.000 đồng giảm 10%, gọi 0912345678. ";
@@ -85,20 +123,26 @@ fn test_normalizer_100kb_payload_stress() {
         elapsed
     );
 
-    // Assert completed in under 200ms for 100KB.
-    //
-    // Debug builds are unoptimized; the strict 200ms number is the release contract, measured
-    // at ~64ms. The debug factor is 10, not 5: at 5 the debug bound is 1000ms against a
-    // measured 838-906ms, which is 10-19% of headroom, and it duly failed once the other test
-    // binaries ran alongside this one. 10 puts the debug bound at 2000ms, ~2.2x the measured
-    // value, which is what the rest of these suites use.
-    const SLOWDOWN: u32 = if cfg!(debug_assertions) { 10 } else { 1 };
-    assert!(
-        elapsed < Duration::from_millis(200) * SLOWDOWN,
-        "100KB normalization took {:?} (>200ms limit)",
-        elapsed
-    );
+    // Functional correctness always runs (debug & release).
     assert!(!normalized.is_empty());
+    assert!(normalized.contains("hai triệu năm trăm nghìn đồng"));
+    assert!(normalized.contains("mười phần trăm"));
+
+    // Assert completed in under 200ms for 100KB (release contract, measured ~64ms).
+    // Debug builds are unoptimized and contend with parallel CI tests (exceeded even
+    // the prior 10x debug multiplier on Windows CI runners in #66); gate wall-clock
+    // SLA to release builds or `LIVA_ENFORCE_PERF_ASSERTS=1` (precedent `d44cfd14` / C32 `#79`).
+    if should_enforce_perf_asserts() {
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "100KB normalization took {:?} (>200ms limit)",
+            elapsed
+        );
+    } else {
+        println!(
+            "skipping debug wall-clock perf assert (elapsed={elapsed:?}); run --release or set {PERF_ASSERTS_ENV}=1 to enforce"
+        );
+    }
 }
 
 // =========================================================================

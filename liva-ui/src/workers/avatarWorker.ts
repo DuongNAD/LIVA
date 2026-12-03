@@ -61,6 +61,7 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted' }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
@@ -799,9 +800,9 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
-    !rimState.isTransitioning() &&
     !hasIncomingRms &&
     !proceduralLipSyncActive &&
+    !rimState.isTransitioning() &&
     !faceTrackingActive &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
@@ -1193,6 +1194,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     case 'SET_ECO_MODE': {
       isEcoMode = msg.eco;
       if (msg.demoteLevel) demoteLevel = msg.demoteLevel;
+      break;
+    }
+
+    case 'SET_FOOT_PLANT': {
+      (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = msg.enabled;
       break;
     }
 

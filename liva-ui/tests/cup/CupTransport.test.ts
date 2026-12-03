@@ -183,15 +183,27 @@ describe('CupTransport.ts', () => {
         fatal: false,
       })
     );
-    expect(receivedControls).toHaveLength(3);
+    ws.triggerMessage(
+      JSON.stringify({
+        type: 'mcp_ui_request',
+        req_id: 'mcp-req-1',
+        action: 'set_expression',
+        params: { emotion: 'happy' },
+      })
+    );
+    expect(receivedControls).toHaveLength(4);
     expect(receivedControls[0].type).toBe('status');
     expect(receivedControls[1].type).toBe('pairing_result');
     expect(receivedControls[2].type).toBe('error');
+    expect(receivedControls[3].type).toBe('mcp_ui_request');
 
-    // Control JSON sai schema -> phát lỗi
+    // Control JSON sai schema -> phát lỗi (kể cả mcp_ui_request thiếu req_id / action lạ / params mảng)
     const errBeforeUnknown = errors.length;
     ws.triggerMessage(JSON.stringify({ type: 'bridge_status', connected_to_core: true }));
-    expect(errors.length).toBeGreaterThan(errBeforeUnknown);
+    ws.triggerMessage(JSON.stringify({ type: 'mcp_ui_request', req_id: '', action: 'set_expression' }));
+    ws.triggerMessage(JSON.stringify({ type: 'mcp_ui_request', req_id: 'r1', action: 'exec_shell' }));
+    ws.triggerMessage(JSON.stringify({ type: 'mcp_ui_request', req_id: 'r2', action: 'get_ui_status', params: [] }));
+    expect(errors.length).toBe(errBeforeUnknown + 4);
 
     // Lỗi khung binary hỏng
     const errBeforeBadBin = errors.length;
@@ -207,7 +219,7 @@ describe('CupTransport.ts', () => {
       expect(() => transport.sendFrame(8, disallowed)).toThrow();
     }
 
-    // Outbound control đúng schema
+    // Outbound control đúng schema (gồm mcp_ui_response cho QD-D21-CUP-MCP)
     const controlsOut: CupControlOutbound[] = [
       { type: 'get_status' },
       { type: 'pair_begin' },
@@ -215,6 +227,7 @@ describe('CupTransport.ts', () => {
       { type: 'pair_cancel' },
       { type: 'unpair' },
       { type: 'reconnect' },
+      { type: 'mcp_ui_response', req_id: 'mcp-req-1', ok: true, result: { applied: true } },
     ];
     for (const ctrl of controlsOut) {
       transport.sendControl(ctrl);
@@ -222,6 +235,16 @@ describe('CupTransport.ts', () => {
     expect(ws.sent).toHaveLength(ALLOWED_OUTBOUND_FRAMES.length + controlsOut.length);
     expect(() =>
       transport.sendControl({ type: 'auth' } as unknown as CupControlOutbound)
+    ).toThrow();
+    expect(() =>
+      transport.sendControl({ type: 'mcp_ui_response', req_id: '', ok: true })
+    ).toThrow();
+    expect(() =>
+      transport.sendControl({
+        type: 'mcp_ui_response',
+        req_id: 'r1',
+        ok: 'true',
+      } as unknown as CupControlOutbound)
     ).toThrow();
 
     transport.disconnect();

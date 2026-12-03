@@ -311,6 +311,49 @@ describe('VRMEngine.vue', () => {
     expect(triggerMotionMock).toHaveBeenCalled();
   });
 
+  it('khôi phục pointermove gaze listener sau chu kỳ KeepAlive onDeactivated -> onActivated (Điểm 13)', async () => {
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+
+    const active = ref(true);
+    const Host = defineComponent({
+      components: { KeepAlive, VRMEngine },
+      setup() {
+        return { active };
+      },
+      template: `<KeepAlive><VRMEngine v-if="active" :model-config="{ filename: 'avatar.vrm' }" /></KeepAlive>`,
+    });
+
+    const wrapper = mount(Host);
+    await flushPromises();
+
+    const pointerAddsAfterMount = addSpy.mock.calls.filter(([ev]) => ev === 'pointermove');
+    expect(pointerAddsAfterMount.length).toBe(1);
+    const pointerHandler = pointerAddsAfterMount[0][1];
+
+    // 1. Khi bị ẩn qua KeepAlive (onDeactivated), tháo đúng listener pointermove
+    active.value = false;
+    await nextTick();
+    expect(stopRenderLoopMock).toHaveBeenCalled();
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', pointerHandler);
+
+    // 2. Khi quay lại qua KeepAlive (onActivated), startMouseLookAt() gắn lại listener & đồng bộ gaze
+    const startLoopBefore = startRenderLoopMock.mock.calls.length;
+    updateLookAtMock.mockClear();
+    active.value = true;
+    await nextTick();
+
+    const pointerAddsAfterReactivate = addSpy.mock.calls.filter(([ev]) => ev === 'pointermove');
+    expect(pointerAddsAfterReactivate.length).toBe(2);
+    expect(pointerAddsAfterReactivate[1][1]).toBe(pointerHandler);
+    expect(startRenderLoopMock.mock.calls.length).toBe(startLoopBefore + 1);
+    expect(updateLookAtMock).toHaveBeenCalled();
+
+    wrapper.unmount();
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+
   describe('worker error surfacing', () => {
     function installWorkerEnv() {
       const origWorker = (globalThis as any).Worker;
@@ -401,48 +444,5 @@ describe('VRMEngine.vue', () => {
         env.restore();
       }
     });
-  });
-
-  it('khôi phục pointermove gaze listener sau chu kỳ KeepAlive onDeactivated -> onActivated (Điểm 13)', async () => {
-    const addSpy = vi.spyOn(window, 'addEventListener');
-    const removeSpy = vi.spyOn(window, 'removeEventListener');
-
-    const active = ref(true);
-    const Host = defineComponent({
-      components: { KeepAlive, VRMEngine },
-      setup() {
-        return { active };
-      },
-      template: `<KeepAlive><VRMEngine v-if="active" :model-config="{ filename: 'avatar.vrm' }" /></KeepAlive>`,
-    });
-
-    const wrapper = mount(Host);
-    await flushPromises();
-
-    const pointerAddsAfterMount = addSpy.mock.calls.filter(([ev]) => ev === 'pointermove');
-    expect(pointerAddsAfterMount.length).toBe(1);
-    const pointerHandler = pointerAddsAfterMount[0][1];
-
-    // 1. Khi bị ẩn qua KeepAlive (onDeactivated), tháo đúng listener pointermove
-    active.value = false;
-    await nextTick();
-    expect(stopRenderLoopMock).toHaveBeenCalled();
-    expect(removeSpy).toHaveBeenCalledWith('pointermove', pointerHandler);
-
-    // 2. Khi quay lại qua KeepAlive (onActivated), startMouseLookAt() gắn lại listener & đồng bộ gaze
-    const startLoopBefore = startRenderLoopMock.mock.calls.length;
-    updateLookAtMock.mockClear();
-    active.value = true;
-    await nextTick();
-
-    const pointerAddsAfterReactivate = addSpy.mock.calls.filter(([ev]) => ev === 'pointermove');
-    expect(pointerAddsAfterReactivate.length).toBe(2);
-    expect(pointerAddsAfterReactivate[1][1]).toBe(pointerHandler);
-    expect(startRenderLoopMock.mock.calls.length).toBe(startLoopBefore + 1);
-    expect(updateLookAtMock).toHaveBeenCalled();
-
-    wrapper.unmount();
-    addSpy.mockRestore();
-    removeSpy.mockRestore();
   });
 });

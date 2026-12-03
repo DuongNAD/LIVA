@@ -207,9 +207,15 @@ vi.mock('@pixiv/three-vrm', () => ({
   },
 }));
 
-vi.mock('../../composables/useAvatarAnimation', () => ({
-  useAvatarAnimation: () => mockAnimApi,
-}));
+vi.mock('../../composables/useAvatarAnimation', async () => {
+  const actual = await vi.importActual<typeof import('../../composables/useAvatarAnimation')>(
+    '../../composables/useAvatarAnimation'
+  );
+  return {
+    ...actual,
+    useAvatarAnimation: () => mockAnimApi,
+  };
+});
 
 vi.mock('../../composables/mixamoClipLoader', () => ({
   loadMixamoAnimationSet: (...args: unknown[]) => mockLoadMixamoAnimationSet(...args),
@@ -719,106 +725,6 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 
-  it('SET_SACCADES_ENABLED và TRIGGER_SACCADE điều khiển saccade trong worker đúng như use3DModel', async () => {
-    await dispatchWorkerMessage({
-      type: 'INIT',
-      canvas: {} as OffscreenCanvas,
-      width: 400,
-      height: 700,
-      dpr: 1,
-      modelPath: '/models/lyra.vrm',
-    });
-
-    const runStep = (dtSec: number, stepMs = 50) => {
-      mockDeltaQueue = [dtSec];
-      const cb = rafQueue.shift();
-      if (!cb) throw new Error('Thiếu frame RAF');
-      nowMs += stepMs;
-      cb(nowMs);
-    };
-
-    // Kích nhảy saccade có đích rõ ràng (vượt biên ±0.85° để kiểm clamp)
-    await dispatchWorkerMessage({ type: 'TRIGGER_SACCADE', targetYaw: 5, targetPitch: -5 });
-    runStep(0.05, 50);
-    const afterTrigger = latestVrm!.lookAt.applier.applyYawPitch.mock.calls.at(-1) as [
-      number,
-      number,
-    ];
-    expect(afterTrigger[0]).toBeCloseTo(0.85, 4);
-    expect(afterTrigger[1]).toBeCloseTo(-0.85, 4);
-
-    // Kích nhảy ngẫu nhiên (không truyền đích)
-    await dispatchWorkerMessage({ type: 'TRIGGER_SACCADE' });
-    runStep(0.05, 50);
-
-    // Tắt saccades -> offset phải lập tức về 0
-    await dispatchWorkerMessage({ type: 'SET_SACCADES_ENABLED', enabled: false });
-    runStep(0.05, 50);
-    const afterDisable = latestVrm!.lookAt.applier.applyYawPitch.mock.calls.at(-1) as [
-      number,
-      number,
-    ];
-    expect(afterDisable[0]).toBeCloseTo(0, 6);
-    expect(afterDisable[1]).toBeCloseTo(0, 6);
-
-    // Bật lại saccades rồi kiểm tra SET_ECO_MODE preempted dừng render và normal khôi phục
-    await dispatchWorkerMessage({ type: 'SET_SACCADES_ENABLED', enabled: true });
-    const beforePreempt = mockRendererRender.mock.calls.length;
-    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'preempted' });
-    runStep(0.05, 50);
-    expect(mockRendererRender.mock.calls.length).toBe(beforePreempt);
-
-    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
-    runStep(0.05, 50);
-    expect(mockRendererRender.mock.calls.length).toBe(beforePreempt + 1);
-
-    await dispatchWorkerMessage({ type: 'DISPOSE' });
-  });
-
-  it('không cộng OpenSimplex head sway hay nghiêng đầu thinking khi faceTrackingActive = true (Điểm 12)', async () => {
-    await dispatchWorkerMessage({
-      type: 'INIT',
-      canvas: {} as OffscreenCanvas,
-      width: 400,
-      height: 700,
-      dpr: 1,
-      modelPath: '/models/lyra.vrm',
-    });
-
-    mockAnimApi.getState.mockReturnValue('idle');
-    mockAnimApi.getMotionWeight.mockReturnValue(0);
-    mockAnimApi.getThinkingWeight.mockReturnValue(0.6);
-
-    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
-    mockDeltaQueue = [0.25, 0.25, 0.25];
-    for (let i = 0; i < 3; i++) {
-      const cb = rafQueue.shift();
-      if (!cb) break;
-      nowMs += 40;
-      cb(nowMs);
-    }
-
-    const head = latestVrm!.humanoid.getNormalizedBoneNode('head')!;
-    const spine = latestVrm!.humanoid.getNormalizedBoneNode('spine')!;
-    expect(spine.rotation.x).not.toBe(0);
-    expect(head.rotation.x).toBe(0);
-    expect(head.rotation.y).toBe(0);
-    expect(head.rotation.z).toBe(0);
-
-    // Khi tắt face tracking, sway + nghiêng đầu thinking hoạt động trở lại
-    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
-    mockDeltaQueue = [0.25];
-    const cbAfter = rafQueue.shift();
-    if (cbAfter) {
-      nowMs += 40;
-      cbAfter(nowMs);
-    }
-    expect(head.rotation.z).toBeCloseTo(0.06, 5);
-    expect(head.rotation.x).not.toBe(0);
-
-    await dispatchWorkerMessage({ type: 'DISPOSE' });
-  });
-
   it('STOP_AUDIO_LIP_SYNC đưa isAudioActive về false để micro-expression và idle throttle chạy lại (Điểm 8)', async () => {
     await dispatchWorkerMessage({
       type: 'INIT',
@@ -1024,6 +930,106 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 
+  it('SET_SACCADES_ENABLED và TRIGGER_SACCADE điều khiển saccade trong worker đúng như use3DModel', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    const runStep = (dtSec: number, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Kích nhảy saccade có đích rõ ràng (vượt biên ±0.85° để kiểm clamp)
+    await dispatchWorkerMessage({ type: 'TRIGGER_SACCADE', targetYaw: 5, targetPitch: -5 });
+    runStep(0.05, 50);
+    const afterTrigger = latestVrm!.lookAt.applier.applyYawPitch.mock.calls.at(-1) as [
+      number,
+      number,
+    ];
+    expect(afterTrigger[0]).toBeCloseTo(0.85, 4);
+    expect(afterTrigger[1]).toBeCloseTo(-0.85, 4);
+
+    // Kích nhảy ngẫu nhiên (không truyền đích)
+    await dispatchWorkerMessage({ type: 'TRIGGER_SACCADE' });
+    runStep(0.05, 50);
+
+    // Tắt saccades -> offset phải lập tức về 0
+    await dispatchWorkerMessage({ type: 'SET_SACCADES_ENABLED', enabled: false });
+    runStep(0.05, 50);
+    const afterDisable = latestVrm!.lookAt.applier.applyYawPitch.mock.calls.at(-1) as [
+      number,
+      number,
+    ];
+    expect(afterDisable[0]).toBeCloseTo(0, 6);
+    expect(afterDisable[1]).toBeCloseTo(0, 6);
+
+    // Bật lại saccades rồi kiểm tra SET_ECO_MODE preempted dừng render và normal khôi phục
+    await dispatchWorkerMessage({ type: 'SET_SACCADES_ENABLED', enabled: true });
+    const beforePreempt = mockRendererRender.mock.calls.length;
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'preempted' });
+    runStep(0.05, 50);
+    expect(mockRendererRender.mock.calls.length).toBe(beforePreempt);
+
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
+    runStep(0.05, 50);
+    expect(mockRendererRender.mock.calls.length).toBe(beforePreempt + 1);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('không cộng OpenSimplex head sway hay nghiêng đầu thinking khi faceTrackingActive = true (Điểm 12)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0.6);
+
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
+    mockDeltaQueue = [0.25, 0.25, 0.25];
+    for (let i = 0; i < 3; i++) {
+      const cb = rafQueue.shift();
+      if (!cb) break;
+      nowMs += 40;
+      cb(nowMs);
+    }
+
+    const head = latestVrm!.humanoid.getNormalizedBoneNode('head')!;
+    const spine = latestVrm!.humanoid.getNormalizedBoneNode('spine')!;
+    expect(spine.rotation.x).not.toBe(0);
+    expect(head.rotation.x).toBe(0);
+    expect(head.rotation.y).toBe(0);
+    expect(head.rotation.z).toBe(0);
+
+    // Khi tắt face tracking, sway + nghiêng đầu thinking hoạt động trở lại
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: false });
+    mockDeltaQueue = [0.25];
+    const cbAfter = rafQueue.shift();
+    if (cbAfter) {
+      nowMs += 40;
+      cbAfter(nowMs);
+    }
+    expect(head.rotation.z).toBeCloseTo(0.06, 5);
+    expect(head.rotation.x).not.toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
   it('giữ 60fps (isAvatarIdle = false) khi faceTrackingActive = true hoặc thinkingWeight > 0.01 (Điểm 12)', async () => {
     await dispatchWorkerMessage({
       type: 'INIT',
@@ -1070,6 +1076,85 @@ describe('avatarWorker.ts', () => {
     mockAnimApi.getThinkingWeight.mockReturnValue(0);
     stepFrame(16);
     expect(mockRendererRender.mock.calls.length).toBe(rendersAtIdleBase + 2);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('nhận SET_FOOT_PLANT và gán globalThis.LIVA_FOOT_PLANT để footPlantEnabled() đọc đúng (D32)', async () => {
+    const { footPlantEnabled } = await import('../../composables/useAvatarAnimation');
+    const globalFlags = globalThis as unknown as Record<string, unknown>;
+    delete globalFlags.LIVA_FOOT_PLANT;
+
+    try {
+      // Mặc định khi undefined vẫn là BẬT
+      expect(footPlantEnabled()).toBe(true);
+
+      // Đặt false qua thông điệp worker -> globalThis.LIVA_FOOT_PLANT = false & footPlantEnabled() = false
+      await dispatchWorkerMessage({ type: 'SET_FOOT_PLANT', enabled: false });
+      expect(globalFlags.LIVA_FOOT_PLANT).toBe(false);
+      expect(footPlantEnabled()).toBe(false);
+
+      // Bật lại true -> globalThis.LIVA_FOOT_PLANT = true & footPlantEnabled() = true
+      await dispatchWorkerMessage({ type: 'SET_FOOT_PLANT', enabled: true });
+      expect(globalFlags.LIVA_FOOT_PLANT).toBe(true);
+      expect(footPlantEnabled()).toBe(true);
+    } finally {
+      delete globalFlags.LIVA_FOOT_PLANT;
+    }
+  });
+
+  it('nhận SET_ECO_MODE (eco/freeze/preempted/normal) và giảm/dừng/khôi phục nhịp vẽ thật sự trong renderLoop (D33)', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    // Giữ nhân vật đang đi lại (không phải idle) để tách biệt rõ nhịp ECO/freeze với idle 30fps
+    mockAnimApi.getState.mockReturnValue('walk');
+    mockAnimApi.getMotionWeight.mockReturnValue(1);
+    mockDeltaQueue = [0.016];
+
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+
+    // Mặc định normal: vẽ đủ 60fps ở bước 16ms
+    stepFrame(50);
+    const baseRenders = mockRendererRender.mock.calls.length;
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 1);
+
+    // ECO: bỏ qua khung 16ms (<33ms), chỉ vẽ khi tích luỹ >= 33ms (~30fps)
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'eco' });
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 1);
+    stepFrame(20);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 2);
+
+    // FREEZE và PREEMPTED: dừng vẽ hoàn toàn (0fps kể cả sau 100ms)
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'freeze' });
+    stepFrame(100);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 2);
+
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'preempted' });
+    stepFrame(100);
+    expect(mockRendererRender.mock.calls.length).toBe(baseRenders + 2);
+
+    // Khôi phục normal (eco=false): vẽ lại 60fps ngay ở bước 16ms
+    await dispatchWorkerMessage({ type: 'SET_ECO_MODE', eco: false, demoteLevel: 'normal' });
+    stepFrame(50);
+    const afterRestore = mockRendererRender.mock.calls.length;
+    expect(afterRestore).toBe(baseRenders + 3);
+    stepFrame(16);
+    expect(mockRendererRender.mock.calls.length).toBe(afterRestore + 1);
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });

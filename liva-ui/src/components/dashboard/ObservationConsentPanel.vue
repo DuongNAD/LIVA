@@ -107,6 +107,14 @@ const coDuLieuDeXoa = computed(() => (consent.value.rows ?? 0) > 0);
             : `Byte-level purged ${consent.lastPurgedRows} record(s).`
         }}
       </div>
+      <div v-if="consent.diskWarning" class="canh-bao-dia" role="alert" data-testid="u20-disk-warning">
+        ⚠️
+        {{
+          vi
+            ? `Cảnh báo ghi đĩa: ${consent.diskWarning}`
+            : `Disk write warning: ${consent.diskWarning}`
+        }}
+      </div>
     </div>
 
     <div class="hang-nut">
@@ -237,6 +245,15 @@ const coDuLieuDeXoa = computed(() => (consent.value.rows ?? 0) > 0);
 .da-xoa-note {
   font-size: 11.5px;
   color: #4ade80;
+}
+.canh-bao-dia {
+  font-size: 11.5px;
+  color: #fbbf24;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.1);
+  line-height: 1.5;
 }
 .hang-nut {
   display: flex;

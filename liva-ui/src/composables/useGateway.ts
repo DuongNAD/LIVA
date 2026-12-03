@@ -48,6 +48,7 @@ export interface ObservationConsentState {
   active: boolean;
   updatedAt: number | null;
   pausedReason: string | null;
+  diskWarning?: string | null;
   rows: number | null;
   totalBytes: number | null;
   lastPurgedRows: number | null;
@@ -62,6 +63,7 @@ const observationConsent = ref<ObservationConsentState>({
   active: false,
   updatedAt: null,
   pausedReason: null,
+  diskWarning: null,
   rows: null,
   totalBytes: null,
   lastPurgedRows: null,
@@ -73,6 +75,8 @@ const applyConsentPayload = (payload: unknown) => {
     active?: boolean;
     updatedAt?: number | null;
     pausedReason?: string | null;
+    diskPersisted?: boolean;
+    diskWarning?: string | null;
     rows?: number | null;
     totalBytes?: number | null;
     purgedRows?: number | null;
@@ -97,6 +101,12 @@ const applyConsentPayload = (payload: unknown) => {
       : purged !== null
         ? 0
         : prev.totalBytes;
+  const diskWarning =
+    typeof p.diskWarning === 'string' && p.diskWarning.trim().length > 0
+      ? p.diskWarning
+      : p.diskWarning === null || p.diskPersisted === true || p.granted === true
+        ? null
+        : (prev.diskWarning ?? null);
 
   observationConsent.value = {
     granted: typeof p.granted === 'boolean' ? p.granted : prev.granted,
@@ -113,6 +123,7 @@ const applyConsentPayload = (payload: unknown) => {
         : p.pausedReason === null || p.granted === false || p.active === true
           ? null
           : prev.pausedReason,
+    diskWarning,
     rows,
     totalBytes,
     lastPurgedRows: purged !== null ? purged : prev.lastPurgedRows,

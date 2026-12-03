@@ -116,6 +116,27 @@ describe('ObservationConsentPanel.vue (U20 PR 3/3)', () => {
     const w = mount(ObservationConsentPanel);
     expect(w.get('[data-testid="u20-storage-stats"]').text()).toContain('—');
     expect(w.find('[data-testid="u20-purged-notice"]').exists()).toBe(false);
+    expect(w.find('[data-testid="u20-disk-warning"]').exists()).toBe(false);
     expect((w.get('[data-testid="u20-purge-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('hiển thị cảnh báo rõ ràng khi thu hồi không ghi đè được tệp consent trên đĩa (diskWarning)', async () => {
+    consentRef.value = {
+      granted: false,
+      active: false,
+      updatedAt: 1700000200,
+      pausedReason: null,
+      diskWarning: 'tệp consent.json đang ở chế độ chỉ-đọc',
+      rows: 0,
+      totalBytes: 0,
+      lastPurgedRows: 2,
+    };
+    const w = mount(ObservationConsentPanel);
+    const warn = w.get('[data-testid="u20-disk-warning"]');
+    expect(warn.text()).toContain('tệp consent.json đang ở chế độ chỉ-đọc');
+
+    consentRef.value = { ...consentRef.value, diskWarning: null };
+    await nextTick();
+    expect(w.find('[data-testid="u20-disk-warning"]').exists()).toBe(false);
   });
 });

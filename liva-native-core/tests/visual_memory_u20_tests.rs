@@ -221,23 +221,43 @@ fn u20_encrypted_sqlite_has_zero_plaintext_and_no_fts_and_purges_byte_level() {
         let r2 = insert_observation(&conn, &crypto, &obs, 1_700_000_115).unwrap();
         assert_eq!(r2, InsertOutcome::SkippedDuplicate);
 
-        // Kiểm bản mã trực tiếp trong SQLite bắt đầu bằng `v2:`
-        let (title_enc, text_enc): (String, String) = conn
+        // Kiểm bản mã trực tiếp trong SQLite: CẢ process_name, title_enc, text_enc đều bắt đầu bằng `v2:`
+        // và content_hash là keyed-BLAKE3 (khác hoàn toàn unkeyed BLAKE3).
+        let (proc_enc, title_enc, text_enc, stored_hash): (String, String, String, String) = conn
             .query_row(
-                "SELECT title_enc, text_enc FROM visual_observations LIMIT 1",
+                "SELECT process_name, title_enc, text_enc, content_hash FROM visual_observations LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
+        assert!(
+            proc_enc.starts_with("v2:"),
+            "process_name phải được mã hoá v2:"
+        );
         assert!(title_enc.starts_with("v2:"));
         assert!(text_enc.starts_with("v2:"));
+        assert!(!proc_enc.contains("code.exe"));
         assert!(!title_enc.contains(canary_title));
         assert!(!text_enc.contains(canary_body));
+        assert_ne!(
+            stored_hash, obs.content_hash,
+            "content_hash trên đĩa phải dùng keyed BLAKE3, không dùng unkeyed BLAKE3"
+        );
+        let other_crypto = EncryptionEngine::new("u20-different-passphrase-9876543210");
+        assert_ne!(
+            stored_hash,
+            liva_native_core::visual_memory::store::compute_keyed_observation_hash(
+                &other_crypto,
+                &obs
+            ),
+            "keyed BLAKE3 phải thay đổi khi đổi khoá mã hoá"
+        );
 
-        // Tìm kiếm trên RAM giải mã đúng
+        // Tìm kiếm trên RAM giải mã đúng cả process_name, window_title, ui_text
         let found =
             search_recent_in_ram(&conn, &crypto, "CANARY_987654", 1_700_000_000, 10).unwrap();
         assert_eq!(found.len(), 1);
+        assert_eq!(found[0].process_name, "code.exe");
         assert_eq!(found[0].window_title, canary_title);
         assert_eq!(found[0].ui_text, canary_body);
 
@@ -251,7 +271,9 @@ fn u20_encrypted_sqlite_has_zero_plaintext_and_no_fts_and_purges_byte_level() {
             let raw = std::fs::read(&p).unwrap();
             let raw_lossy = String::from_utf8_lossy(&raw);
             assert!(
-                !raw_lossy.contains(canary_title) && !raw_lossy.contains(canary_body),
+                !raw_lossy.contains(canary_title)
+                    && !raw_lossy.contains(canary_body)
+                    && !raw_lossy.contains("code.exe"),
                 "phát hiện chữ rõ rò rỉ trong tệp đĩa {}",
                 p.display()
             );
@@ -376,16 +398,131 @@ fn u20_mock_provider_enforces_layer1_block_and_zero_keyboard_hooks_in_source() {
     }
 }
 
+#[test]
+fn u20_blocks_empty_or_whitespace_process_name_fail_closed() {
+    let policy = PrivacyPolicy::default();
+    for bad_proc in ["", "   ", "\t\n", "\\", "/"] {
+        let snap = RawUiSnapshot {
+            pid: 1234,
+            process_name: bad_proc.to_string(),
+            window_title: "Bình thường".to_string(),
+            nodes: vec![node("nội dung không được lọt qua")],
+        };
+        assert_eq!(
+            policy.evaluate_and_sanitize(&snap, 100),
+            PolicyDecision::Blocked(BlockReason::UnknownProcess),
+            "process_name rỗng/không đọc được ({bad_proc:?}) phải bị chặn fail-closed"
+        );
+    }
+}
+
+#[test]
+fn u20_traversal_budget_caps_unnamed_node_flood_and_wall_clock_time() {
+    use liva_native_core::visual_memory::uia_win::{
+        MAX_UIA_DEPTH, MAX_UIA_NODES, MAX_VISITED_UIA_NODES, TraversalBudget,
+    };
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut budget = TraversalBudget::new(
+        MAX_UIA_DEPTH,
+        MAX_UIA_NODES,
+        MAX_VISITED_UIA_NODES,
+        Duration::from_millis(250),
+        t0,
+    );
+
+    // Giả lập cây tràn ngập 1000 node không tên (0 node được giữ lại):
+    // bộ đếm vẫn phải dừng đúng tại MAX_VISITED_UIA_NODES (256), không duyệt vô hạn.
+    let mut visits = 0usize;
+    for _ in 0..1_000 {
+        if !budget.try_visit(t0) {
+            break;
+        }
+        visits += 1;
+    }
+    assert_eq!(visits, MAX_VISITED_UIA_NODES);
+    assert_eq!(budget.visited(), MAX_VISITED_UIA_NODES);
+    assert_eq!(budget.kept(), 0);
+    assert!(!budget.can_enqueue_child(0, 0, t0));
+
+    // Hết ngân sách thời gian phải dừng tức thì ngay cả khi mới thăm 1 node.
+    let mut time_budget = TraversalBudget::new(
+        MAX_UIA_DEPTH,
+        MAX_UIA_NODES,
+        MAX_VISITED_UIA_NODES,
+        Duration::from_millis(50),
+        t0,
+    );
+    assert!(time_budget.try_visit(t0 + Duration::from_millis(10)));
+    assert!(!time_budget.try_visit(t0 + Duration::from_millis(50)));
+    assert!(!time_budget.can_enqueue_child(0, 0, t0 + Duration::from_millis(50)));
+}
+
+#[test]
+fn u20_fifo_quota_uses_monotonic_id_immune_to_clock_rollback() {
+    let pool = DatabasePool::new_in_memory().expect("in-memory db");
+    let conn = pool.writer.get().unwrap();
+    let crypto = EncryptionEngine::new("u20-clock-rollback-key-0123456789");
+    let policy = PrivacyPolicy::default();
+
+    let now = 2_000_000_000i64;
+    // Bản ghi 1 ghi trước nhưng có đồng hồ bị lệch tương lai (+3600s);
+    // bản ghi 2 và 3 ghi sau ở thời điểm `now - 60`, `now`.
+    let cases = [
+        ("Row #1 (future clock)", now + 3_600),
+        ("Row #2 (rolled back)", now - 60),
+        ("Row #3 (latest)", now),
+    ];
+    for (title, ts) in cases {
+        let snap = RawUiSnapshot {
+            pid: 6000,
+            process_name: "notepad.exe".to_string(),
+            window_title: title.to_string(),
+            nodes: vec![node(title)],
+        };
+        let PolicyDecision::Allowed(obs) = policy.evaluate_and_sanitize(&snap, 100) else {
+            unreachable!();
+        };
+        insert_observation(&conn, &crypto, &obs, ts).unwrap();
+    }
+
+    // Ép trần còn 2 bản ghi: Row #1 (id nhỏ nhất) PHẢI bị xoá trước bất chấp ts_unix lớn hơn.
+    let rep =
+        prune_expired_and_enforce_quota(&conn, now, DEFAULT_TTL_SECS, 2, 50 * 1024 * 1024).unwrap();
+    assert_eq!(rep.quota_deleted, 1);
+    let kept = list_recent_observations(&conn, &crypto, 10).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].window_title, "Row #3 (latest)");
+    assert_eq!(kept[1].window_title, "Row #2 (rolled back)");
+}
+
 #[cfg(windows)]
 #[test]
 fn u20_win_uia_provider_smoke_does_not_panic() {
-    use liva_native_core::visual_memory::uia_win::WinUiaSnapshotProvider;
+    use liva_native_core::visual_memory::uia_win::{
+        UIA_CAPTURE_BUDGET_MS, WinUiaSnapshotProvider, is_process_handle_elevated_or_inaccessible,
+    };
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    // Kiểm tra hàm đọc TokenElevation thật trên tiến trình test hiện hành (không lỗi/panic).
+    // SAFETY: GetCurrentProcess trả pseudo-handle hợp lệ của chính tiến trình hiện tại.
+    let current = unsafe { GetCurrentProcess() };
+    let _elevated = is_process_handle_elevated_or_inaccessible(current);
+
     let policy = PrivacyPolicy::default();
     let provider = WinUiaSnapshotProvider::default();
+    let t0 = Instant::now();
     // Chạy UIA chỉ-đọc thật trên cửa sổ hiện hành của Windows (hoặc None nếu headless/bị chặn)
     let res = provider.capture_foreground(&policy, std::process::id());
+    let elapsed = t0.elapsed();
     assert!(
         res.is_ok(),
         "WinUiaSnapshotProvider không được lỗi: {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(UIA_CAPTURE_BUDGET_MS + 1_500),
+        "capture_foreground vượt quá ngân sách thời gian hợp lý: {elapsed:?}"
     );
 }

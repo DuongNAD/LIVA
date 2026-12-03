@@ -103,6 +103,7 @@ pub struct CaptureStateEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeDiskResult {
     pub state: ObservationConsent,
+    pub state_seq: u64,
     pub disk_persisted: bool,
     pub marker_persisted: bool,
     pub db_backup_persisted: bool,
@@ -196,32 +197,35 @@ impl ConsentRuntimeState {
     }
 
     /// Bật chốt thu hồi fail-closed trong RAM, hạ cờ active/paused và tăng epoch NGAY LẬP TỨC.
-    pub fn mark_revoked_in_ram(&self) {
+    /// Trả về đúng `state_seq` của sự kiện thu hồi vừa phát.
+    pub fn mark_revoked_in_ram(&self) -> u64 {
         self.revoked_in_ram.store(true, Ordering::Release);
         self.capture_active.store(false, Ordering::Release);
         self.paused_game_mode.store(false, Ordering::Release);
         self.bump_epoch();
-        self.emit_state_with_warning(false, false, false, self.disk_warning());
+        self.emit_state_with_warning(false, false, false, self.disk_warning())
     }
 
     /// Chỉ gọi SAU KHI `grant` ghi tệp `consent.json` thành công xuống đĩa.
     /// Phát trạng thái `(granted=true, active, paused)` trên kênh FIFO TRƯỚC khi đánh thức collector
     /// để sự kiện `active: true` kế tiếp từ collector luôn đứng SAU (không thể bị đè ngược).
-    pub fn clear_revoked_and_wake(&self) {
+    /// Trả về đúng `state_seq` của sự kiện grant vừa phát.
+    pub fn clear_revoked_and_wake(&self) -> u64 {
         self.revoked_in_ram.store(false, Ordering::Release);
         self.set_disk_warning(None);
         self.bump_epoch();
-        self.emit_state_with_warning(
+        let seq = self.emit_state_with_warning(
             true,
             self.capture_active_flag(),
             self.is_paused_game_mode(),
             None,
         );
         self.wakeup.notify_one();
+        seq
     }
 
-    pub fn emit_state(&self, granted: bool, active: bool, paused_game_mode: bool) {
-        self.emit_state_with_warning(granted, active, paused_game_mode, self.disk_warning());
+    pub fn emit_state(&self, granted: bool, active: bool, paused_game_mode: bool) -> u64 {
+        self.emit_state_with_warning(granted, active, paused_game_mode, self.disk_warning())
     }
 
     pub fn emit_state_with_warning(
@@ -230,7 +234,7 @@ impl ConsentRuntimeState {
         active: bool,
         paused_game_mode: bool,
         disk_warning: Option<String>,
-    ) {
+    ) -> u64 {
         self.set_disk_warning(disk_warning.clone());
         let state_seq = self.next_state_seq();
         let paused_reason = if granted && paused_game_mode {
@@ -245,6 +249,7 @@ impl ConsentRuntimeState {
             paused_reason,
             disk_warning,
         });
+        state_seq
     }
 
     pub fn subscribe_capture_state(&self) -> broadcast::Receiver<CaptureStateEvent> {
@@ -306,21 +311,27 @@ impl ObservationConsent {
     }
 }
 
+/// Kiểm tra đường dẫn tuyệt đối sạch (không rỗng, tuyệt đối, tuyệt đối không chứa `..`).
+fn is_clean_absolute_path(p: &Path) -> bool {
+    !p.as_os_str().is_empty()
+        && p.is_absolute()
+        && !p.components().any(|c| c == std::path::Component::ParentDir)
+}
+
 /// Suy ra đường dẫn tuyệt đối cho `consent.json` gắn chặt vào cùng gốc thư mục với SQLite DB.
 ///
+/// - Chỉ chấp nhận đường dẫn DB **tuyệt đối sạch** (`is_absolute()` và không chứa `..`):
+///   tuyệt đối KHÔNG gọi `current_dir().join(db_path)` để `crate::data_dir()` (vốn dò `""`/`..`/`../..`)
+///   không bao giờ biến thành đường dẫn trỏ ngược ra thư mục cha hoặc `./data/consent.json` (U20-FU).
 /// - Nếu DB nằm ở `<data_root>/agents/liva_core/<file>.sqlite`, `consent.json` nằm ở `<data_root>/consent.json`.
-/// - Nếu người dùng chỉ định `LIVA_DB_PATH` ở thư mục riêng, `consent.json` đặt ngay cạnh DB (`<db_dir>/consent.json`).
-/// - Đường dẫn tương đối được neo một lần theo `current_dir()` lúc boot; nếu không phân giải được trả `None` (fail-closed).
+/// - Nếu người dùng chỉ định `LIVA_DB_PATH` tuyệt đối sạch ở thư mục riêng, `consent.json` đặt ngay cạnh DB (`<db_dir>/consent.json`).
+/// - Mọi đường dẫn tương đối hoặc chứa `..` đều trả `None` để `pin_consent_file_path_at_boot` rơi sang
+///   thư mục người dùng tuyệt đối hoặc fail-closed (`None`).
 pub fn derive_consent_path_from_db(db_path: &Path) -> Option<PathBuf> {
-    if db_path.as_os_str().is_empty() {
+    if !is_clean_absolute_path(db_path) {
         return None;
     }
-    let abs_db = if db_path.is_absolute() {
-        db_path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(db_path)
-    };
-    let db_dir = abs_db.parent()?;
+    let db_dir = db_path.parent()?;
     let consent_dir = if db_dir.file_name().and_then(|n| n.to_str()) == Some("liva_core")
         && db_dir
             .parent()
@@ -332,7 +343,7 @@ pub fn derive_consent_path_from_db(db_path: &Path) -> Option<PathBuf> {
     } else {
         db_dir
     };
-    if !consent_dir.is_absolute() {
+    if !is_clean_absolute_path(consent_dir) {
         return None;
     }
     Some(consent_dir.join(CONSENT_FILE_NAME))
@@ -341,24 +352,24 @@ pub fn derive_consent_path_from_db(db_path: &Path) -> Option<PathBuf> {
 /// Hàm thuần xác định vị trí tuyệt đối của `consent.json` theo thư mục dữ liệu từng người dùng.
 ///
 /// Tuyệt đối KHÔNG gọi `paths::data_dir()` (vốn dò `""`, `".."`, `"../.."` theo CWD) và **bỏ hẳn
-/// fallback tương đối `data/consent.json`** (U20-FU): nếu mọi biến môi trường đều trống hoặc
-/// không phải đường dẫn tuyệt đối thì trả `None` (fail-closed, không tự đọc từ CWD).
+/// fallback tương đối `data/consent.json`** (U20-FU): nếu mọi biến môi trường đều trống, tương đối
+/// hoặc chứa `..` thì trả `None` (fail-closed, không tự đọc từ CWD).
 pub fn resolve_consent_file_path(
     user_home: Option<&Path>,
     xdg_data_home: Option<&Path>,
     unix_home: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(home) = user_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+    if let Some(home) = user_home.filter(|p| is_clean_absolute_path(p)) {
         return Some(home.join("data").join(CONSENT_FILE_NAME));
     }
-    if let Some(xdg) = xdg_data_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+    if let Some(xdg) = xdg_data_home.filter(|p| is_clean_absolute_path(p)) {
         return Some(
             xdg.join(crate::paths::APP_DATA_DIR_NAME)
                 .join("data")
                 .join(CONSENT_FILE_NAME),
         );
     }
-    if let Some(home) = unix_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+    if let Some(home) = unix_home.filter(|p| is_clean_absolute_path(p)) {
         return Some(
             home.join(".local")
                 .join("share")
@@ -597,19 +608,27 @@ pub fn is_paused_game_mode() -> bool {
     global_runtime().is_paused_game_mode()
 }
 
-/// Bật quan sát thụ động tại đường dẫn chỉ định với trạng thái runtime tiêm vào.
-pub fn grant_at_with_runtime(
+/// Bật quan sát thụ động tại đường dẫn chỉ định và trả kèm đúng `state_seq` của sự kiện grant.
+pub fn grant_at_with_runtime_seq(
     path: &Path,
     runtime: &ConsentRuntimeState,
-) -> Result<ObservationConsent, String> {
+) -> Result<(ObservationConsent, u64), String> {
     let state = ObservationConsent {
         granted: true,
         updated_at_unix: now_unix(),
     };
     save_to(path, &state)?;
     let _ = std::fs::remove_file(pending_revoke_marker_path(path));
-    runtime.clear_revoked_and_wake();
-    Ok(state)
+    let seq = runtime.clear_revoked_and_wake();
+    Ok((state, seq))
+}
+
+/// Bật quan sát thụ động tại đường dẫn chỉ định với trạng thái runtime tiêm vào.
+pub fn grant_at_with_runtime(
+    path: &Path,
+    runtime: &ConsentRuntimeState,
+) -> Result<ObservationConsent, String> {
+    grant_at_with_runtime_seq(path, runtime).map(|(state, _)| state)
 }
 
 /// Bật quan sát thụ động tại đường dẫn chỉ định (dùng trạng thái runtime toàn cục).
@@ -738,7 +757,7 @@ fn reconcile_pending_revoke_inner(
 /// Nếu cả tệp chính lẫn tệp đánh dấu đều lỗi, cảnh báo rõ `UNPERSISTED_REVOKE_WARNING`
 /// (cho phép tầng lệnh lưu tiếp vào bảng dự phòng DB `visual_consent_guard`).
 pub fn revoke_at_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> RevokeDiskResult {
-    runtime.mark_revoked_in_ram();
+    let base_seq = runtime.mark_revoked_in_ram();
     let state = ObservationConsent {
         granted: false,
         updated_at_unix: now_unix(),
@@ -751,6 +770,7 @@ pub fn revoke_at_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> Rev
             runtime.set_disk_warning(None);
             RevokeDiskResult {
                 state,
+                state_seq: base_seq,
                 disk_persisted: true,
                 marker_persisted: false,
                 db_backup_persisted: false,
@@ -760,9 +780,11 @@ pub fn revoke_at_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> Rev
         Err(err) => match persist_pending_revoke_marker(path, &err) {
             Ok(()) => {
                 let warning = pending_disk_warning(path).unwrap_or_else(|| err.clone());
-                runtime.emit_state_with_warning(false, false, false, Some(warning.clone()));
+                let warn_seq =
+                    runtime.emit_state_with_warning(false, false, false, Some(warning.clone()));
                 RevokeDiskResult {
                     state,
+                    state_seq: warn_seq,
                     disk_persisted: false,
                     marker_persisted: true,
                     db_backup_persisted: false,
@@ -773,9 +795,11 @@ pub fn revoke_at_with_runtime(path: &Path, runtime: &ConsentRuntimeState) -> Rev
                 let warning = format!(
                     "{UNPERSISTED_REVOKE_WARNING} (lỗi ghi tệp: {err}; lỗi ghi dấu hiệu: {marker_err})"
                 );
-                runtime.emit_state_with_warning(false, false, false, Some(warning.clone()));
+                let warn_seq =
+                    runtime.emit_state_with_warning(false, false, false, Some(warning.clone()));
                 RevokeDiskResult {
                     state,
+                    state_seq: warn_seq,
                     disk_persisted: false,
                     marker_persisted: false,
                     db_backup_persisted: false,
@@ -795,15 +819,20 @@ pub fn revoke_at(path: &Path) -> Result<ObservationConsent, String> {
     Ok(res.state)
 }
 
-/// Bật quan sát thụ động và ghi bền vững. Trả trạng thái mới.
-pub fn grant() -> Result<ObservationConsent, String> {
+/// Bật quan sát thụ động và ghi bền vững, trả kèm đúng `state_seq` của sự kiện grant vừa phát.
+pub fn grant_with_seq() -> Result<(ObservationConsent, u64), String> {
     let path = consent_file_path().ok_or_else(|| {
         "Không xác định được đường dẫn tuyệt đối cho consent.json (từ chối dùng đường dẫn tương đối)"
             .to_string()
     })?;
-    let state = grant_at(&path)?;
+    let (state, seq) = grant_at_with_runtime_seq(&path, &global_runtime())?;
     tracing::info!("[Consent] quan sát thụ động ĐƯỢC BẬT bởi người dùng");
-    Ok(state)
+    Ok((state, seq))
+}
+
+/// Bật quan sát thụ động và ghi bền vững. Trả trạng thái mới.
+pub fn grant() -> Result<ObservationConsent, String> {
+    grant_with_seq().map(|(state, _)| state)
 }
 
 /// Thu hồi đồng ý và ghi bền vững (fail-closed trong RAM ngay cả khi lỗi đĩa hoặc thiếu đường dẫn).
@@ -987,6 +1016,37 @@ mod tests {
         assert_eq!(
             derive_consent_path_from_db(&db_custom),
             Some(base.join("custom_profile").join(CONSENT_FILE_NAME))
+        );
+        // Từ chối đường dẫn DB tương đối hoặc chứa `..` (chặn hồi quy `paths::data_dir()` dò `../..`).
+        assert_eq!(
+            derive_consent_path_from_db(Path::new(
+                "data/agents/liva_core/structured_memory.sqlite"
+            )),
+            None
+        );
+        assert_eq!(
+            derive_consent_path_from_db(Path::new(
+                "../../data/agents/liva_core/structured_memory.sqlite"
+            )),
+            None
+        );
+        assert_eq!(
+            derive_consent_path_from_db(
+                &base
+                    .join("parent")
+                    .join("sub")
+                    .join("..")
+                    .join("..")
+                    .join("data")
+                    .join("agents")
+                    .join("liva_core")
+                    .join("structured_memory.sqlite")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_consent_file_path(Some(&base.join("a").join("..").join("b")), None, None),
+            None
         );
 
         // Đường dẫn thật (nếu xác định được) phải tuyệt đối và không chứa `..`.

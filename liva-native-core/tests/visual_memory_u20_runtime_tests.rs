@@ -510,6 +510,32 @@ fn u20_runtime_consent_path_ignores_parent_dir_seeded_consent_and_uses_user_home
     // Đổi CWD thật xuống `parent/sub/nested` (nơi `paths::data_dir()` cũ dò `../..` sẽ nhặt parent/data).
     std::env::set_current_dir(&nested_cwd).unwrap();
 
+    // 0. Kiểm đúng đường dẫn thực tế của `boot::build_app_state()` qua `liva_native_core::data_dir()`:
+    //    `data_dir()` trả `../../data` (tương đối có `..`), `derive_consent_path_from_db` PHẢI từ chối (trả None),
+    //    kể cả khi kẻ tấn công nối sẵn `current_dir().join("../../data/...")` vẫn chứa `..`.
+    let boot_like_db = liva_native_core::data_dir()
+        .join("agents")
+        .join("liva_core")
+        .join("structured_memory.sqlite");
+    assert_eq!(
+        consent::derive_consent_path_from_db(&boot_like_db),
+        None,
+        "derive_consent_path_from_db phải từ chối đường dẫn từ data_dir() dò ngược thư mục cha: {boot_like_db:?}"
+    );
+    let abs_with_parent_dir = nested_cwd.join(&boot_like_db);
+    assert_eq!(
+        consent::derive_consent_path_from_db(&abs_with_parent_dir),
+        None,
+        "derive_consent_path_from_db phải từ chối cả đường dẫn tuyệt đối chứa '..': {abs_with_parent_dir:?}"
+    );
+    assert_eq!(
+        consent::derive_consent_path_from_db(Path::new(
+            "data/agents/liva_core/structured_memory.sqlite"
+        )),
+        None,
+        "derive_consent_path_from_db tuyệt đối không rơi về ./data/consent.json"
+    );
+
     // 1. Khi không có gốc tuyệt đối -> trả None (bỏ hoàn toàn fallback tương đối `./data/consent.json`).
     assert_eq!(consent::resolve_consent_file_path(None, None, None), None);
     assert_eq!(
@@ -950,7 +976,79 @@ async fn u20_runtime_dual_write_failure_persists_db_backup_across_restart_and_to
         std::fs::set_permissions(&total_fail_consent, rw).unwrap();
     }
 
+    // --- Phần C: Nếu cả DB purge cũng thất bại khi đĩa + marker + DB backup đều lỗi -> chuỗi Err IPC phải ghép UNPERSISTED_REVOKE_WARNING ---
+    {
+        let broken_db_consent = base.join("broken_db_consent.json");
+        let broken_db_marker = consent::pending_revoke_marker_path(&broken_db_consent);
+        let pool = DatabasePool::new_in_memory().expect("in-memory db");
+        let runtime = Arc::new(ConsentRuntimeState::new());
+        grant_at_with_runtime(&broken_db_consent, &runtime).unwrap();
+        {
+            let conn = pool.writer.get().unwrap();
+            conn.execute_batch("DROP TABLE visual_consent_guard; DROP TABLE visual_observations;")
+                .unwrap();
+        }
+        let mut perms = std::fs::metadata(&broken_db_consent).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&broken_db_consent, perms).unwrap();
+        std::fs::create_dir_all(&broken_db_marker).unwrap();
+
+        let state = build_test_app_state(pool, crypto.clone());
+        let err = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
+            &state,
+            Some(broken_db_consent.clone()),
+            Arc::clone(&runtime),
+        )
+        .await
+        .expect_err("khi cả visual_observations cũng hỏng phải trả Err có cảnh báo mất thu hồi");
+        assert!(
+            err.contains(consent::UNPERSISTED_REVOKE_WARNING),
+            "lỗi IPC khi cả 3 lớp lưu lẫn purge đều thất bại phải ghép UNPERSISTED_REVOKE_WARNING: {err}"
+        );
+
+        let mut rw = std::fs::metadata(&broken_db_consent).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&broken_db_consent, rw).unwrap();
+    }
+
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn u20_runtime_ipc_get_snapshot_captures_state_seq_before_reading_disk() {
+    let pool = DatabasePool::new_in_memory().expect("db");
+    let crypto = EncryptionEngine::new("u20-runtime-seq-order-key-32chr!");
+    let state = build_test_app_state(pool, crypto);
+    let consent_path = temp_consent_path("seq_before_read");
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    let mut rx = runtime.subscribe_capture_state();
+    let seq_before = runtime.state_seq();
+
+    // Mô phỏng một lệnh `grant` xảy ra đồng thời NGAY SAU khi `consent:get` đã chụp `state_seq`:
+    // phản hồi `get` chỉ được mang `seq_before` (không bao giờ gắn `seq_after` lên dữ liệu cũ),
+    // để sự kiện thật `ev_grant.state_seq > seq_before` trên kênh `consent:changed` luôn thắng.
+    let snap = liva_native_core::commands::consent::read_consent_snapshot_at_with_runtime(
+        &state,
+        Some(consent_path.as_path()),
+        &runtime,
+        || {
+            grant_at_with_runtime(&consent_path, &runtime).unwrap();
+        },
+    );
+    let ev_grant = rx.try_recv().expect("grant phải phát CaptureStateEvent");
+    assert_eq!(
+        snap["stateSeq"].as_u64(),
+        Some(seq_before),
+        "snapshot đọc trước grant phải mang đúng seq_before={seq_before}, không được lấy seq tương lai"
+    );
+    assert!(
+        ev_grant.state_seq > seq_before,
+        "sự kiện grant ({}) phải mang stateSeq lớn hơn snapshot ({seq_before})",
+        ev_grant.state_seq
+    );
+
+    let _ = std::fs::remove_file(&consent_path);
 }
 
 #[tokio::test]

@@ -817,12 +817,49 @@ fn emit_post_ipc_consent_update(app: &tauri::AppHandle, command: &str, res: &ser
     }
 }
 
+/// Chụp ảnh trạng thái consent dùng cho nhánh hồi phục `RecvError::Lagged`.
+///
+/// **Bất biến chống race `stateSeq`:** luôn chụp `state_seq = runtime.state_seq()` (Acquire)
+/// **TRƯỚC** khi đọc tệp đĩa và các cờ `active`/`paused`/`disk_warning` — và tuyệt đối không
+/// tự nâng `state_seq` vượt quá `runtime.state_seq()`. Nhờ đó, nếu một chuyển đổi `active: false -> true`
+/// (`state_seq = N+1`) diễn ra xen giữa, ảnh chụp vẫn chỉ mang `N` và sự kiện thật `N+1` trên kênh
+/// broadcast sẽ đi qua kế tiếp mà không bao giờ bị gạt nhầm.
+pub fn build_lagged_recovery_snapshot_with_hook<F>(
+    runtime: &liva_native_core::consent::ConsentRuntimeState,
+    consent_path: Option<&std::path::Path>,
+    after_seq_hook: F,
+) -> liva_native_core::consent::CaptureStateEvent
+where
+    F: FnOnce(),
+{
+    let snapshot_seq = runtime.state_seq();
+    after_seq_hook();
+    let state = consent_path
+        .map(|p| liva_native_core::consent::load_effective_from(p, runtime))
+        .unwrap_or_default();
+    let active = consent_path
+        .is_some_and(|p| liva_native_core::consent::is_capture_active_for_with_runtime(p, runtime));
+    liva_native_core::consent::CaptureStateEvent {
+        state_seq: snapshot_seq,
+        granted: state.granted,
+        active,
+        paused_reason: if state.granted && runtime.is_paused_game_mode() {
+            Some("game_mode".to_string())
+        } else {
+            None
+        },
+        disk_warning: runtime
+            .disk_warning()
+            .or_else(|| consent_path.and_then(liva_native_core::consent::pending_disk_warning)),
+    }
+}
+
 /// Chuyển tiếp có thể kiểm thử mọi [`liva_native_core::consent::CaptureStateEvent`] từ một
 /// `ConsentRuntimeState` ra hàm phát `emit_fn` theo đúng thứ tự FIFO (kèm khôi phục khi `Lagged`).
 ///
 /// Khi kênh broadcast tràn (`RecvError::Lagged`), forwarder đăng ký lại ở đuôi kênh TRƯỚC khi
-/// chụp trạng thái hiện tại để không phát lại các sự kiện cũ trong hàng đợi và không bỏ sót
-/// chuyển đổi mới, đồng thời chỉ phát các sự kiện có `state_seq` đơn điệu tăng.
+/// chụp `state_seq` và trạng thái hiện tại để không phát lại các sự kiện cũ trong hàng đợi và
+/// không bao giờ làm rớt chuyển đổi thật mới hơn đến xen giữa.
 pub fn spawn_consent_state_forwarder_with<F>(
     runtime: Arc<liva_native_core::consent::ConsentRuntimeState>,
     consent_path: Option<std::path::PathBuf>,
@@ -848,31 +885,15 @@ where
                         "Kênh {CONSENT_CHANGED_EVENT} trễ {skipped} sự kiện — phát lại ảnh chụp trạng thái hiện tại"
                     );
                     rx = runtime.subscribe_capture_state();
-                    let state = consent_path
-                        .as_deref()
-                        .map(|p| liva_native_core::consent::load_effective_from(p, &runtime))
-                        .unwrap_or_default();
-                    let active = consent_path.as_deref().is_some_and(|p| {
-                        liva_native_core::consent::is_capture_active_for_with_runtime(p, &runtime)
-                    });
-                    let snapshot_seq = runtime.state_seq().max(last_emitted_seq.saturating_add(1));
-                    let ev = liva_native_core::consent::CaptureStateEvent {
-                        state_seq: snapshot_seq,
-                        granted: state.granted,
-                        active,
-                        paused_reason: if state.granted && runtime.is_paused_game_mode() {
-                            Some("game_mode".to_string())
-                        } else {
-                            None
-                        },
-                        disk_warning: runtime.disk_warning().or_else(|| {
-                            consent_path
-                                .as_deref()
-                                .and_then(liva_native_core::consent::pending_disk_warning)
-                        }),
-                    };
-                    last_emitted_seq = ev.state_seq;
-                    emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
+                    let ev = build_lagged_recovery_snapshot_with_hook(
+                        &runtime,
+                        consent_path.as_deref(),
+                        || {},
+                    );
+                    if ev.state_seq > last_emitted_seq {
+                        last_emitted_seq = ev.state_seq;
+                        emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1760,5 +1781,46 @@ mod h2_migration_tests {
         let _ = std::fs::remove_file(liva_native_core::consent::pending_revoke_marker_path(
             &tmp_consent,
         ));
+    }
+
+    #[test]
+    fn lagged_recovery_snapshot_khong_gan_seq_tuong_lai_va_khong_vut_su_kien_active_true() {
+        let rt = std::sync::Arc::new(liva_native_core::consent::ConsentRuntimeState::new());
+        let tmp_consent = std::env::temp_dir().join(format!(
+            "liva_desktop_lagged_race_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        liva_native_core::consent::grant_at_with_runtime(&tmp_consent, &rt).unwrap();
+        let mut rx = rt.subscribe_capture_state();
+        let seq_before = rt.state_seq();
+
+        // Mô phỏng đúng Probe 2: collector chuyển `active: false -> true` (seq_after = seq_before + 1)
+        // xen giữa lúc nhánh `Lagged` chụp ảnh trạng thái.
+        // Vì `build_lagged_recovery_snapshot_with_hook` đọc `state_seq` TRƯỚC khi đọc state,
+        // snapshot vẫn chỉ mang `seq_before`, nên sự kiện thật `ev_real (active=true, seq_after)`
+        // trên kênh broadcast có `ev_real.state_seq > snapshot.state_seq` và KHÔNG BAO GIỜ bị gạt bỏ.
+        let snapshot = super::build_lagged_recovery_snapshot_with_hook(
+            &rt,
+            Some(tmp_consent.as_path()),
+            || {
+                rt.update_capture_flags(true, true, false);
+            },
+        );
+        let ev_real = rx
+            .try_recv()
+            .expect("chuyển đổi active=true xen giữa phải nằm trên kênh broadcast");
+        assert!(ev_real.active);
+        assert_eq!(snapshot.state_seq, seq_before);
+        assert!(
+            ev_real.state_seq > snapshot.state_seq,
+            "sự kiện thật (seq={}) phải lớn hơn snapshot (seq={}) để forwarder không vứt bỏ",
+            ev_real.state_seq,
+            snapshot.state_seq
+        );
+
+        let _ = std::fs::remove_file(&tmp_consent);
     }
 }

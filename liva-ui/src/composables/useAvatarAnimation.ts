@@ -592,36 +592,71 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     );
   }
 
-  function sampleClipAtPhase(clipState: "walk" | "run"): Pose {
+  interface SampledPose {
+    pose: Pose;
+    hipsOffset: Vector3Tuple;
+  }
+
+  function sampleClipHipsAtTime(
+    clip: RetargetedClip | undefined,
+    time: number,
+    loop: boolean,
+    dropY = false,
+  ): Vector3Tuple {
+    if (!clip || clip.duration <= 0) return ZERO_VEC;
+    const sampled = sampleHipsPosition(clip, time, loop);
+    if (!sampled) return ZERO_VEC;
+    // U32 / D16: bỏ trục Y của clip `jump` để tránh nhảy đúp với parabol `JUMP_HEIGHT` của `useAvatarLocomotion`.
+    return dropY ? [sampled[0], 0, sampled[2]] : sampled;
+  }
+
+  function blendSampledPose(from: SampledPose, to: SampledPose, weight: number): SampledPose {
+    return {
+      pose: blendPose(from.pose, to.pose, weight),
+      hipsOffset: lerpVec3(from.hipsOffset, to.hipsOffset, weight),
+    };
+  }
+
+  function sampleClipAtPhase(clipState: "walk" | "run"): SampledPose {
     const intensity = clipState === "run" ? 1 : 0.72;
     const procedural = poseStride(stridePhase, intensity);
     const clip = clips.get(clipState);
-    if (!clip || clip.duration <= 0) return procedural;
+    if (!clip || clip.duration <= 0) {
+      return { pose: procedural, hipsOffset: ZERO_VEC };
+    }
     const offset = clipState === "walk" ? walkPhaseOffset : runPhaseOffset;
     const syncedTime = ((gaitPhase + offset) % 1) * clip.duration;
-    return { ...procedural, ...sampleRetargetedClip(clip, syncedTime, true) };
+    return {
+      pose: { ...procedural, ...sampleRetargetedClip(clip, syncedTime, true) },
+      hipsOffset: sampleClipHipsAtTime(clip, syncedTime, true),
+    };
   }
 
-  function sampleIdlePose(time: number): Pose {
+  function sampleIdlePose(time: number): SampledPose {
     const procedural = poseIdle(clock);
     const clip = clips.get("idle");
-    if (!clip) return procedural;
-    return { ...procedural, ...sampleRetargetedClip(clip, time, true) };
+    if (!clip) {
+      return { pose: procedural, hipsOffset: ZERO_VEC };
+    }
+    return {
+      pose: { ...procedural, ...sampleRetargetedClip(clip, time, true) },
+      hipsOffset: sampleClipHipsAtTime(clip, time, true),
+    };
   }
 
-  function evaluateGroundBlendspace(weights: BlendspaceWeights, idleTime: number): Pose {
+  function evaluateGroundBlendspace(weights: BlendspaceWeights, idleTime: number): SampledPose {
     if (weights.runWeight > 0) {
-      const runPose = sampleClipAtPhase("run");
-      if (weights.runWeight >= 1) return runPose;
-      const walkPose = sampleClipAtPhase("walk");
-      return blendPose(walkPose, runPose, weights.runWeight);
+      const runSample = sampleClipAtPhase("run");
+      if (weights.runWeight >= 1) return runSample;
+      const walkSample = sampleClipAtPhase("walk");
+      return blendSampledPose(walkSample, runSample, weights.runWeight);
     }
 
-    const idlePose = sampleIdlePose(idleTime);
-    if (weights.walkWeight <= 0) return idlePose;
-    const walkPose = sampleClipAtPhase("walk");
-    if (weights.walkWeight >= 1) return walkPose;
-    return blendPose(idlePose, walkPose, weights.walkWeight);
+    const idleSample = sampleIdlePose(idleTime);
+    if (weights.walkWeight <= 0) return idleSample;
+    const walkSample = sampleClipAtPhase("walk");
+    if (weights.walkWeight >= 1) return walkSample;
+    return blendSampledPose(idleSample, walkSample, weights.walkWeight);
   }
 
   function update(vrm: VRM | null, delta: number) {
@@ -676,64 +711,60 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     }
     if (thinking || thinkingWeight > 0) thinkingTime += safeDelta;
 
-    const legacyPoseForState = (poseState: LocomotionState, time: number): Pose => {
+    const legacySampleForState = (poseState: LocomotionState, time: number): SampledPose => {
       const procedural = basePose(poseState, clock, stridePhase, motionWeight);
       const clip = clips.get(poseState);
-      if (!clip) return procedural;
-      return { ...procedural, ...sampleRetargetedClip(clip, time, poseState !== "jump") };
-    };
-    const hipsOffsetForState = (poseState: LocomotionState, time: number): Vector3Tuple => {
-      const clip = clips.get(poseState);
-      if (!clip) return ZERO_VEC;
-      const sampled = sampleHipsPosition(clip, time, poseState !== "jump");
-      if (!sampled) return ZERO_VEC;
-      // U32 / D16: bỏ trục Y của clip `jump` để tránh nhảy đúp với parabol `JUMP_HEIGHT` của `useAvatarLocomotion`.
-      if (poseState === "jump") return [sampled[0], 0, sampled[2]];
-      return sampled;
+      if (!clip) return { pose: procedural, hipsOffset: ZERO_VEC };
+      const loop = poseState !== "jump";
+      return {
+        pose: { ...procedural, ...sampleRetargetedClip(clip, time, loop) },
+        hipsOffset: sampleClipHipsAtTime(clip, time, loop, poseState === "jump"),
+      };
     };
 
-    let pose: Pose;
+    let sampled: SampledPose;
     if (!useBlendspace) {
-      const target = legacyPoseForState(state, stateTime);
-      pose = crossfade >= 1
+      const target = legacySampleForState(state, stateTime);
+      sampled = crossfade >= 1
         ? target
-        : blendPose(legacyPoseForState(previousState, previousStateTime), target, crossfade);
+        : blendSampledPose(legacySampleForState(previousState, previousStateTime), target, crossfade);
     } else if (drivenByFixedStep && isGroundState(state)) {
-      const groundPose = evaluateGroundBlendspace(lastBlendWeights, clock);
+      const groundSample = evaluateGroundBlendspace(lastBlendWeights, clock);
       if (crossfade < 1 && !isGroundState(previousState)) {
-        pose = blendPose(legacyPoseForState(previousState, previousStateTime), groundPose, crossfade);
+        sampled = blendSampledPose(
+          legacySampleForState(previousState, previousStateTime),
+          groundSample,
+          crossfade,
+        );
       } else {
-        pose = groundPose;
+        sampled = groundSample;
       }
     } else {
-      const phaseSyncedPose = (poseState: LocomotionState, time: number): Pose => {
+      const phaseSyncedSample = (poseState: LocomotionState, time: number): SampledPose => {
         if (poseState === "walk" || poseState === "run") {
           const speedForState = LOCOMOTION_SPEED[poseState] * motionWeight;
           const weights = computeBlendspaceWeights(speedForState);
           if (poseState === "walk") {
-            const walkPose = sampleClipAtPhase("walk");
+            const walkSample = sampleClipAtPhase("walk");
             return weights.walkWeight >= 1
-              ? walkPose
-              : blendPose(sampleIdlePose(time), walkPose, weights.walkWeight);
+              ? walkSample
+              : blendSampledPose(sampleIdlePose(time), walkSample, weights.walkWeight);
           }
           return evaluateGroundBlendspace(weights, time);
         }
         if (poseState === "idle") {
           return sampleIdlePose(time);
         }
-        return legacyPoseForState(poseState, time);
+        return legacySampleForState(poseState, time);
       };
 
-      const target = phaseSyncedPose(state, stateTime);
-      pose = crossfade >= 1
+      const target = phaseSyncedSample(state, stateTime);
+      sampled = crossfade >= 1
         ? target
-        : blendPose(phaseSyncedPose(previousState, previousStateTime), target, crossfade);
+        : blendSampledPose(phaseSyncedSample(previousState, previousStateTime), target, crossfade);
     }
 
-    const targetHipsOffset = hipsOffsetForState(state, stateTime);
-    let hipsOffset: Vector3Tuple = crossfade >= 1
-      ? targetHipsOffset
-      : lerpVec3(hipsOffsetForState(previousState, previousStateTime), targetHipsOffset, crossfade);
+    let { pose, hipsOffset } = sampled;
 
     const thinkingClip = clips.get("thinking");
     if (thinkingClip && thinkingWeight > 0) {

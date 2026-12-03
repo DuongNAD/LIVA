@@ -20,6 +20,9 @@ describe("MixamoRetargeter", () => {
     expect(mixamoBoneToVrm("mixamorig:Hips")).toBe("hips");
     expect(mixamoBoneToVrm("mixamorigLeftUpLeg")).toBe("leftUpperLeg");
     expect(mixamoBoneToVrm("mixamorig:RightForeArm")).toBe("rightLowerArm");
+    expect(mixamoBoneToVrm("mixamorig:LeftHand")).toBe("leftHand");
+    expect(mixamoBoneToVrm("mixamorig:RightHand")).toBe("rightHand");
+    expect(mixamoBoneToVrm("mixamorig:LeftHandIndex1")).toBeNull();
     expect(mixamoBoneToVrm("mixamorig:Spine")).toBeNull();
     expect(mixamoBoneToVrm("mixamorig:Head")).toBeNull();
   });

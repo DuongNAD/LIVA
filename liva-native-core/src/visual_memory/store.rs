@@ -1,14 +1,34 @@
 //! Tầng lưu trữ mã hoá cho bảng `visual_observations` (Migration 16, U20).
 //!
-//! - Mã hoá toàn bộ `title_enc` và `text_enc` bằng [`EncryptionEngine`] (`v2:` AES-256-GCM).
+//! - Mã hoá toàn bộ `process_name`, `title_enc` và `text_enc` bằng [`EncryptionEngine`]
+//!   (`v2:` AES-256-GCM) để file đĩa không rò rỉ dòng thời gian sử dụng ứng dụng.
 //! - **Không tạo bảng `FTS5` plaintext trên đĩa**: tìm kiếm giải mã trên RAM trong cửa sổ
 //!   thời gian gần đây để đảm bảo file `.sqlite` và `.sqlite-wal` không bao giờ chứa chữ rõ.
-//! - Hỗ trợ khử trùng lặp theo `content_hash` (BLAKE3), dọn theo TTL + trần dung lượng FIFO,
-//!   và xoá sạch byte-level (`PRAGMA secure_delete = ON` + `PRAGMA wal_checkpoint(TRUNCATE)`).
+//! - Khử trùng lặp bằng **keyed BLAKE3** (dẫn xuất từ khoá mã hoá của người dùng — không cho phép
+//!   kẻ đọc đĩa không có khoá đối chiếu nội dung đoán trước), dọn theo TTL + trần dung lượng FIFO
+//!   theo `id` đơn điệu (kháng lùi đồng hồ hệ thống), và xoá sạch byte-level
+//!   (`PRAGMA secure_delete = ON` + `PRAGMA wal_checkpoint(TRUNCATE)`).
 
 use super::{ObservationStats, PruneReport, PurgeReport, SanitizedObservation, StoredObservation};
 use crate::crypto::{EncryptionEngine, FactRead};
 use rusqlite::{Connection, OptionalExtension, params};
+
+const KEYED_HASH_DOMAIN: &str = "liva-u20-obs-hash-v1";
+
+/// Tính mã băm khử trùng lặp keyed-BLAKE3 gắn với khoá mã hoá của người dùng.
+pub fn compute_keyed_observation_hash(
+    crypto: &EncryptionEngine,
+    obs: &SanitizedObservation,
+) -> String {
+    crypto.keyed_blake3_hex(
+        KEYED_HASH_DOMAIN,
+        &[
+            obs.process_name.as_bytes(),
+            obs.window_title.as_bytes(),
+            obs.ui_text.as_bytes(),
+        ],
+    )
+}
 
 /// Kết quả khi ghi một quan sát đã lọc xuống SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,14 +37,15 @@ pub enum InsertOutcome {
     SkippedDuplicate,
 }
 
-/// Ghi một quan sát đã qua bộ lọc quyền riêng tư (mã hoá toàn bộ tiêu đề & văn bản).
-/// Tự bỏ qua nếu trùng `content_hash` với bản ghi gần nhất để tránh phình DB khi đứng yên một cửa sổ.
+/// Ghi một quan sát đã qua bộ lọc quyền riêng tư (mã hoá toàn bộ tên tiến trình, tiêu đề & văn bản).
+/// Tự bỏ qua nếu trùng `content_hash` keyed-BLAKE3 với bản ghi gần nhất.
 pub fn insert_observation(
     conn: &Connection,
     crypto: &EncryptionEngine,
     obs: &SanitizedObservation,
     ts_unix: i64,
 ) -> Result<InsertOutcome, String> {
+    let keyed_hash = compute_keyed_observation_hash(crypto, obs);
     let latest_hash: Option<String> = conn
         .query_row(
             "SELECT content_hash FROM visual_observations ORDER BY id DESC LIMIT 1",
@@ -34,14 +55,14 @@ pub fn insert_observation(
         .optional()
         .map_err(|e| format!("kiểm tra trùng lặp visual_observations thất bại: {e}"))?;
 
-    if latest_hash.as_deref() == Some(obs.content_hash.as_str()) {
+    if latest_hash.as_deref() == Some(keyed_hash.as_str()) {
         return Ok(InsertOutcome::SkippedDuplicate);
     }
 
+    let process_enc = crypto.encrypt(&obs.process_name)?;
     let title_enc = crypto.encrypt(&obs.window_title)?;
     let text_enc = crypto.encrypt(&obs.ui_text)?;
-    let byte_len =
-        (title_enc.len() + text_enc.len() + obs.process_name.len() + obs.content_hash.len()) as i64;
+    let byte_len = (process_enc.len() + title_enc.len() + text_enc.len() + keyed_hash.len()) as i64;
 
     conn.execute(
         "INSERT INTO visual_observations \
@@ -49,10 +70,10 @@ pub fn insert_observation(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             ts_unix,
-            obs.process_name,
+            process_enc,
             title_enc,
             text_enc,
-            obs.content_hash,
+            keyed_hash,
             byte_len,
         ],
     )
@@ -64,7 +85,7 @@ pub fn insert_observation(
     })
 }
 
-/// Đọc và giải mã trên RAM các bản ghi gần nhất (mới nhất trước).
+/// Đọc và giải mã trên RAM các bản ghi gần nhất (mới nhất trước theo `id` đơn điệu).
 pub fn list_recent_observations(
     conn: &Connection,
     crypto: &EncryptionEngine,
@@ -73,7 +94,7 @@ pub fn list_recent_observations(
     let mut stmt = conn
         .prepare(
             "SELECT id, ts_unix, process_name, title_enc, text_enc, content_hash, byte_len \
-             FROM visual_observations ORDER BY ts_unix DESC, id DESC LIMIT ?1",
+             FROM visual_observations ORDER BY id DESC LIMIT ?1",
         )
         .map_err(|e| format!("chuẩn bị truy vấn visual_observations thất bại: {e}"))?;
 
@@ -93,8 +114,14 @@ pub fn list_recent_observations(
 
     let mut out = Vec::new();
     for item in rows {
-        let (id, ts_unix, process_name, title_enc, text_enc, content_hash, byte_len) =
+        let (id, ts_unix, process_enc, title_enc, text_enc, content_hash, byte_len) =
             item.map_err(|e| format!("giải mã hàng visual_observations thất bại: {e}"))?;
+        let process_name = match crypto.read_fact(&process_enc) {
+            FactRead::Ok(s) => s,
+            FactRead::Locked { reason } => {
+                return Err(format!("process_name bị khoá ({reason})"));
+            }
+        };
         let window_title = match crypto.read_fact(&title_enc) {
             FactRead::Ok(s) => s,
             FactRead::Locked { reason } => {
@@ -138,7 +165,7 @@ pub fn search_recent_in_ram(
             "SELECT id, ts_unix, process_name, title_enc, text_enc, content_hash, byte_len \
              FROM visual_observations \
              WHERE ts_unix >= ?1 \
-             ORDER BY ts_unix DESC, id DESC",
+             ORDER BY id DESC",
         )
         .map_err(|e| format!("chuẩn bị tìm kiếm visual_observations thất bại: {e}"))?;
 
@@ -158,8 +185,11 @@ pub fn search_recent_in_ram(
 
     let mut matches = Vec::new();
     for item in rows {
-        let (id, ts_unix, process_name, title_enc, text_enc, content_hash, byte_len) =
+        let (id, ts_unix, process_enc, title_enc, text_enc, content_hash, byte_len) =
             item.map_err(|e| format!("đọc hàng tìm kiếm thất bại: {e}"))?;
+        let FactRead::Ok(process_name) = crypto.read_fact(&process_enc) else {
+            continue;
+        };
         let FactRead::Ok(window_title) = crypto.read_fact(&title_enc) else {
             continue;
         };
@@ -224,13 +254,13 @@ pub fn prune_expired_and_enforce_quota(
     let mut quota_deleted = 0i64;
     let cur = stats(conn)?;
 
-    // 1. Cắt số dòng vượt `max_rows` (FIFO: xoá các bản ghi cũ nhất trước).
+    // 1. Cắt số dòng vượt `max_rows` (FIFO theo `id` đơn điệu — không bị lệch khi lùi đồng hồ).
     if max_rows >= 0 && cur.rows > max_rows {
         let excess = cur.rows - max_rows;
         let n = conn
             .execute(
                 "DELETE FROM visual_observations WHERE id IN \
-                 (SELECT id FROM visual_observations ORDER BY ts_unix ASC, id ASC LIMIT ?1)",
+                 (SELECT id FROM visual_observations ORDER BY id ASC LIMIT ?1)",
                 params![excess],
             )
             .map_err(|e| format!("cắt trần số dòng visual_observations thất bại: {e}"))?
@@ -238,7 +268,7 @@ pub fn prune_expired_and_enforce_quota(
         quota_deleted += n;
     }
 
-    // 2. Cắt dung lượng vượt `max_bytes` (FIFO: xoá từng đợt các bản ghi cũ nhất).
+    // 2. Cắt dung lượng vượt `max_bytes` (FIFO theo `id` đơn điệu: xoá từng đợt bản ghi cũ nhất).
     if max_bytes >= 0 {
         loop {
             let st = stats(conn)?;
@@ -247,9 +277,7 @@ pub fn prune_expired_and_enforce_quota(
             }
             let excess_bytes = st.total_bytes - max_bytes;
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, byte_len FROM visual_observations ORDER BY ts_unix ASC, id ASC",
-                )
+                .prepare("SELECT id, byte_len FROM visual_observations ORDER BY id ASC")
                 .map_err(|e| format!("truy vấn FIFO dung lượng thất bại: {e}"))?;
             let mut to_delete: Vec<i64> = Vec::new();
             let mut freed = 0i64;

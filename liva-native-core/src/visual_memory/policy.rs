@@ -1,8 +1,9 @@
 //! Hàng rào quyền riêng tư 4 lớp cho U20 (`visual_memory`).
 //!
-//! - Lớp 1: chặn toàn bộ cửa sổ nhạy cảm (trình quản lý mật khẩu, tiến trình nâng quyền,
-//!   tiến trình chính LIVA, tiêu đề duyệt web ẩn danh / ngân hàng / ví / đăng nhập)
-//!   **trước** khi duyệt cây UIA.
+//! - Lớp 1: chặn toàn bộ cửa sổ nhạy cảm (trình quản lý mật khẩu, tiến trình nâng quyền
+//!   hoặc không đọc được tên/token [fail-closed], tiến trình chính LIVA, tiêu đề khớp từ khoá
+//!   duyệt web ẩn danh / ngân hàng / ví / đăng nhập — lưu ý nhận diện cửa sổ ẩn danh dựa theo
+//!   heuristic tiêu đề cửa sổ) **trước** khi duyệt cây UIA.
 //! - Lớp 2: bỏ qua mọi node `is_password == true`, `is_offscreen == true`, hoặc control
 //!   chỉnh sửa có `name` / `automation_id` chứa từ khoá mật khẩu/OTP/thẻ.
 //! - Lớp 3: tẩy bí mật & PII (API key, JWT, PEM, CCCD, SĐT VN, STK ngân hàng, thẻ tín dụng)
@@ -83,6 +84,8 @@ pub const SENSITIVE_NODE_KEYWORDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockReason {
     SelfProcess,
+    /// Không đọc được tên tiến trình hoặc tên rỗng (fail-closed để không lọt qua blocklist).
+    UnknownProcess,
     SensitiveProcess(String),
     SensitiveWindowTitle(String),
 }
@@ -185,6 +188,9 @@ impl PrivacyPolicy {
             return Err(BlockReason::SelfProcess);
         }
         let proc_base = normalize_process_basename(process_name);
+        if proc_base.is_empty() {
+            return Err(BlockReason::UnknownProcess);
+        }
         if DEFAULT_BLOCKED_PROCESSES.iter().any(|&b| b == proc_base)
             || self
                 .excluded_apps

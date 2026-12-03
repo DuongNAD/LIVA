@@ -144,6 +144,10 @@ name = "token_count"
 path = "src/bin/token_count.rs"
 
 [[bin]]
+name = "smart_turn_eval"
+path = "src/bin/smart_turn_eval.rs"
+
+[[bin]]
 name = "voice_turn_replay"
 path = "src/bin/voice_turn_replay.rs"
 

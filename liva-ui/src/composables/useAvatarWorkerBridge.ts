@@ -26,6 +26,7 @@ import type { FaceExpressions } from './useFaceTracking';
 import { logger } from '../utils/logger';
 import { lerp } from '../utils/avatarMath';
 import type { VisemeCue } from '../utils/speakerFrame';
+import type { AvatarRimState } from './useAvatarRimState';
 
 // ═══════════════════════════════════════════════════════
 //  Worker Message Protocol Contracts (M2 Spec)
@@ -43,6 +44,8 @@ export interface ScreenBoundsRect {
   height: number;
 }
 
+export type AvatarDemoteLevel = 'normal' | 'eco' | 'freeze' | 'preempted';
+
 export type AvatarWorkerInbound =
   | {
       type: 'INIT';
@@ -57,11 +60,13 @@ export type AvatarWorkerInbound =
   | { type: 'LOAD_ANIMATIONS'; paths?: Partial<Record<AvatarClipState, string>> }
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
-  | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: string }
+  | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: AvatarDemoteLevel }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
   | { type: 'SET_SCREEN_POSITION'; nx: number; ny: number }
@@ -80,6 +85,9 @@ export type AvatarWorkerInbound =
       windowOffset?: { x: number; y: number };
     }
   | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
+  | { type: 'SET_RIM_STATE'; state: AvatarRimState }
+  | { type: 'SET_SACCADES_ENABLED'; enabled: boolean }
+  | { type: 'TRIGGER_SACCADE'; targetYaw?: number; targetPitch?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -327,6 +335,113 @@ export function checkOffscreenCanvasSupport(): boolean {
   );
 }
 
+/** Trần tổng số pixel vẽ giống `use3DModel.ts` (1920×1080) để không quá tải GPU trên màn 4K/HiDPI. */
+export const MAX_RENDER_PIXELS = 1920 * 1080;
+
+/** Tính DPR bị kẹp theo trần `MAX_RENDER_PIXELS` cho cả `INIT` lẫn `RESIZE`. */
+export function getRenderPixelRatio(
+  width: number,
+  height: number,
+  requestedDpr?: number
+): number {
+  const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
+  const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
+  const baseDpr =
+    requestedDpr !== undefined && Number.isFinite(requestedDpr) && requestedDpr > 0
+      ? requestedDpr
+      : typeof window !== 'undefined'
+        ? Math.min(Math.max(window.devicePixelRatio || 1, 1), 2)
+        : 1;
+  return Math.min(baseDpr, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+}
+
+interface GlobalFlagChannel {
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createGlobalFlagChannel(propName: string): GlobalFlagChannel {
+  const subscribers = new Set<() => void>();
+  let rawValue: unknown = undefined;
+  let explicitlySet = false;
+
+  const getter = (): unknown => rawValue;
+  const setter = (next: unknown): void => {
+    rawValue = next;
+    explicitlySet = true;
+    for (const notify of subscribers) {
+      notify();
+    }
+  };
+
+  const install = (): void => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, propName);
+    if (desc?.get === getter) return;
+    if (desc && !desc.configurable) return;
+    explicitlySet = desc !== undefined;
+    rawValue = (globalThis as unknown as Record<string, unknown>)[propName];
+    Object.defineProperty(globalThis, propName, {
+      configurable: true,
+      enumerable: true,
+      get: getter,
+      set: setter,
+    });
+  };
+
+  const uninstall = (): void => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, propName);
+    if (desc?.get !== getter) return;
+    if (explicitlySet) {
+      Object.defineProperty(globalThis, propName, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: rawValue,
+      });
+    } else {
+      delete (globalThis as unknown as Record<string, unknown>)[propName];
+    }
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      install();
+      subscribers.add(listener);
+      return () => {
+        subscribers.delete(listener);
+        if (subscribers.size === 0) {
+          uninstall();
+        }
+      };
+    },
+  };
+}
+
+const VALID_DEMOTE_LEVELS = new Set<AvatarDemoteLevel>(['normal', 'eco', 'freeze', 'preempted']);
+
+const footPlantGlobalChannel = createGlobalFlagChannel('LIVA_FOOT_PLANT');
+const ecoModeGlobalChannel = createGlobalFlagChannel('LIVA_ECO_MODE');
+const demoteLevelGlobalChannel = createGlobalFlagChannel('LIVA_AVATAR_DEMOTE_LEVEL');
+
+/** Đọc cờ runtime `globalThis.LIVA_FOOT_PLANT` (mặc định BẬT khi `undefined`). */
+export function readFootPlantFlag(): boolean {
+  return (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT !== false;
+}
+
+/**
+ * Đọc trạng thái ECO và mức hạ cấp VRAM từ đúng hai cờ toàn cục mà `WidgetApp.vue`
+ * cập nhật (`LIVA_ECO_MODE` và `LIVA_AVATAR_DEMOTE_LEVEL`).
+ */
+export function readEcoModeState(): { eco: boolean; demoteLevel: AvatarDemoteLevel } {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const rawLevel = g.LIVA_AVATAR_DEMOTE_LEVEL;
+  const demoteLevel: AvatarDemoteLevel =
+    typeof rawLevel === 'string' && VALID_DEMOTE_LEVELS.has(rawLevel as AvatarDemoteLevel)
+      ? (rawLevel as AvatarDemoteLevel)
+      : 'normal';
+  const eco = g.LIVA_ECO_MODE === true || demoteLevel !== 'normal';
+  return { eco, demoteLevel };
+}
+
 // ═══════════════════════════════════════════════════════
 //  Bridge Options & Return Type
 // ═══════════════════════════════════════════════════════
@@ -360,7 +475,7 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   error: Ref<string | null>;
 
   // Lifecycle & High-Resolution Clock Sync APIs
-  initBridge: (canvasEl?: HTMLCanvasElement | null) => boolean;
+  initBridge: (canvasEl?: HTMLCanvasElement | null, width?: number, height?: number) => boolean;
   syncClock: (clockOffset: number) => void;
   scheduleChunk: (startTimeSec: number, durationSec: number) => void;
   setVisemeTimeline: (turnEpoch: number, cues: VisemeCue[]) => void;
@@ -369,6 +484,9 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   resetVisemes: () => void;
   lookAt: (yaw: number, pitch: number) => void;
   setVisibility: (visible: boolean) => void;
+  setRimState: (state: AvatarRimState) => void;
+  setFootPlantEnabled: (enabled: boolean) => void;
+  setEcoMode: (eco: boolean, demoteLevel?: AvatarDemoteLevel) => void;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -386,12 +504,7 @@ export function useAvatarWorkerBridge(
   const fps = ref(60);
   const drawCalls = ref(0);
   const frameTimeMs = ref(16.6);
-  const interactiveBounds = ref<ScreenBoundsRect | null>({
-    x: 0,
-    y: 0,
-    width: 0,
-    height: 0,
-  });
+  const interactiveBounds = ref<ScreenBoundsRect | null>(null);
   const error = ref<string | null>(null);
 
   // Fallback Reference (lazy initialized)
@@ -453,15 +566,132 @@ export function useAvatarWorkerBridge(
   let bridgeRafId: number | null = null;
   let lastBridgeTime = 0;
 
+  // Đồng bộ cờ runtime `globalThis.LIVA_FOOT_PLANT` sang worker
+  let lastSentFootPlant = true;
+  let detachFootPlantFlag: (() => void) | null = null;
+
+  function syncFootPlant(enabled: boolean): void {
+    if (!isWorkerActive.value || enabled === lastSentFootPlant) return;
+    lastSentFootPlant = enabled;
+    postToWorker({ type: 'SET_FOOT_PLANT', enabled });
+  }
+
+  function syncFootPlantFromGlobal(): void {
+    syncFootPlant(readFootPlantFlag());
+  }
+
+  function attachFootPlantSync(): void {
+    detachFootPlantSync();
+    const rawInitial = (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT;
+    const initialEnabled = rawInitial !== false;
+    lastSentFootPlant = initialEnabled;
+    detachFootPlantFlag = footPlantGlobalChannel.subscribe(syncFootPlantFromGlobal);
+    // Đẩy ngay khi cờ đã được đặt tường minh trước lúc khởi tạo worker;
+    // khi `undefined`, worker mặc định BẬT sẵn nên không gửi gói thừa.
+    if (rawInitial !== undefined) {
+      postToWorker({ type: 'SET_FOOT_PLANT', enabled: initialEnabled });
+    }
+  }
+
+  function detachFootPlantSync(): void {
+    if (detachFootPlantFlag) {
+      detachFootPlantFlag();
+      detachFootPlantFlag = null;
+    }
+  }
+
+  // Đồng bộ cờ runtime `globalThis.LIVA_ECO_MODE` + `globalThis.LIVA_AVATAR_DEMOTE_LEVEL` sang worker
+  let lastSentEco = false;
+  let lastSentDemoteLevel: AvatarDemoteLevel = 'normal';
+  let lastObservedGlobalEco = false;
+  let lastObservedGlobalDemoteLevel: AvatarDemoteLevel = 'normal';
+  let detachEcoModeFlag: (() => void) | null = null;
+  let detachDemoteLevelFlag: (() => void) | null = null;
+
+  function syncEcoMode(eco: boolean, demoteLevel: AvatarDemoteLevel): void {
+    if (!isWorkerActive.value || (eco === lastSentEco && demoteLevel === lastSentDemoteLevel)) {
+      return;
+    }
+    lastSentEco = eco;
+    lastSentDemoteLevel = demoteLevel;
+    postToWorker({ type: 'SET_ECO_MODE', eco, demoteLevel });
+  }
+
+  function syncEcoModeFromGlobal(): void {
+    const next = readEcoModeState();
+    if (next.eco === lastObservedGlobalEco && next.demoteLevel === lastObservedGlobalDemoteLevel) {
+      return;
+    }
+    lastObservedGlobalEco = next.eco;
+    lastObservedGlobalDemoteLevel = next.demoteLevel;
+    syncEcoMode(next.eco, next.demoteLevel);
+  }
+
+  function attachEcoModeSync(): void {
+    detachEcoModeSync();
+    const g = globalThis as unknown as Record<string, unknown>;
+    const hasExplicitInitial =
+      g.LIVA_ECO_MODE !== undefined || g.LIVA_AVATAR_DEMOTE_LEVEL !== undefined;
+    const initial = readEcoModeState();
+    lastSentEco = initial.eco;
+    lastSentDemoteLevel = initial.demoteLevel;
+    lastObservedGlobalEco = initial.eco;
+    lastObservedGlobalDemoteLevel = initial.demoteLevel;
+    detachEcoModeFlag = ecoModeGlobalChannel.subscribe(syncEcoModeFromGlobal);
+    detachDemoteLevelFlag = demoteLevelGlobalChannel.subscribe(syncEcoModeFromGlobal);
+    // Đẩy ngay nếu governor đã hạ cấp hoặc bật ECO trước lúc khởi tạo worker;
+    // khi cả hai còn `undefined`, worker mặc định `eco: false, demoteLevel: 'normal'`.
+    if (hasExplicitInitial) {
+      postToWorker({
+        type: 'SET_ECO_MODE',
+        eco: initial.eco,
+        demoteLevel: initial.demoteLevel,
+      });
+    }
+  }
+
+  function detachEcoModeSync(): void {
+    if (detachEcoModeFlag) {
+      detachEcoModeFlag();
+      detachEcoModeFlag = null;
+    }
+    if (detachDemoteLevelFlag) {
+      detachDemoteLevelFlag();
+      detachDemoteLevelFlag = null;
+    }
+  }
+
   // Real-time Audio RMS Analysis Loop
   let audioAnalyserNode: AnalyserNode | null = null;
   let audioFreqData: Uint8Array | null = null;
   let audioRafId: number | null = null;
   const smoothedBandRMS = new Float32Array(5);
 
-  // Saccades State Mirror
+  // Saccades, Rim & Eco State Mirror
   let saccadesActive = true;
   const currentSaccade = { yaw: 0, pitch: 0 };
+  let currentRimState: AvatarRimState = 'idle';
+  let currentEcoMode = false;
+  let currentDemoteLevel: AvatarDemoteLevel | undefined;
+  let visibilityListenerAttached = false;
+
+  function handleDocumentVisibilityChange() {
+    if (isWorkerActive.value && typeof document !== 'undefined') {
+      setVisibility(!document.hidden);
+    }
+  }
+
+  function attachVisibilityListener() {
+    if (visibilityListenerAttached || typeof document === 'undefined') return;
+    document.addEventListener('visibilitychange', handleDocumentVisibilityChange);
+    visibilityListenerAttached = true;
+  }
+
+  function detachVisibilityListener() {
+    if (!visibilityListenerAttached || typeof document === 'undefined') return;
+    document.removeEventListener('visibilitychange', handleDocumentVisibilityChange);
+    visibilityListenerAttached = false;
+  }
 
   function postToWorker(msg: AvatarWorkerInbound, transfer: Transferable[] = []): boolean {
     if (!workerRef.value || !isWorkerActive.value) return false;
@@ -552,14 +782,22 @@ export function useAvatarWorkerBridge(
     }
   }
 
-  function handleWorkerError(errEvent: ErrorEvent) {
+  function handleWorkerError(errEvent: ErrorEvent | Event) {
+    const maybeErrorEvent = errEvent as Partial<ErrorEvent>;
     const err =
-      errEvent.error instanceof Error
-        ? errEvent.error
-        : new Error(errEvent.message || 'Worker error');
+      maybeErrorEvent.error instanceof Error
+        ? maybeErrorEvent.error
+        : new Error(maybeErrorEvent.message || 'Worker error');
     error.value = err.message;
+    isLoading.value = false;
     if (options.onError) {
       options.onError(err);
+    }
+    if (loadModelReject) {
+      loadModelReject(err);
+      loadModelResolve = null;
+      loadModelReject = null;
+      loadModelProgressCb = null;
     }
   }
 
@@ -609,6 +847,8 @@ export function useAvatarWorkerBridge(
     bridgeRafId = requestAnimationFrame(bridgeLoop);
     const delta = lastBridgeTime > 0 ? Math.min((now - lastBridgeTime) / 1000, 0.1) : 0.016;
     lastBridgeTime = now;
+    syncFootPlantFromGlobal();
+    syncEcoModeFromGlobal();
     localFrameUpdate(delta);
   }
 
@@ -616,7 +856,11 @@ export function useAvatarWorkerBridge(
   //  Bridge Lifecycle & Canvas Handover
   // ─────────────────────────────────────────────────────────────
 
-  function initBridge(targetCanvas?: HTMLCanvasElement | null): boolean {
+  function initBridge(
+    targetCanvas?: HTMLCanvasElement | null,
+    width?: number,
+    height?: number
+  ): boolean {
     if (!isSupported.value) {
       return false;
     }
@@ -635,9 +879,12 @@ export function useAvatarWorkerBridge(
       let worker: Worker;
       if (options.workerFactory) {
         worker = options.workerFactory();
+      } else if (options.workerUrl) {
+        worker = new Worker(options.workerUrl, {
+          type: 'module',
+        });
       } else {
-        const defaultUrl = new URL('../workers/avatarWorker.ts', import.meta.url);
-        worker = new Worker(options.workerUrl ?? defaultUrl, {
+        worker = new Worker(new URL('../workers/avatarWorker.ts', import.meta.url), {
           type: 'module',
         });
       }
@@ -653,14 +900,12 @@ export function useAvatarWorkerBridge(
       workerRef.value = worker;
       isWorkerActive.value = true;
 
-      const w = options.width ? unref(options.width) : 400;
-      const h = options.height ? unref(options.height) : 700;
-      const dpr =
-        options.dpr !== undefined
-          ? unref(options.dpr)
-          : typeof window !== 'undefined'
-            ? Math.min(window.devicePixelRatio || 1, 2)
-            : 1;
+      const validW = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : undefined;
+      const validH = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : undefined;
+      const w = validW ?? (options.width ? unref(options.width) : 400);
+      const h = validH ?? (options.height ? unref(options.height) : 700);
+      const requestedDpr = options.dpr !== undefined ? unref(options.dpr) : undefined;
+      const dpr = getRenderPixelRatio(w, h, requestedDpr);
       const modelPath = options.modelPath ? unref(options.modelPath) : undefined;
 
       postToWorker(
@@ -675,6 +920,35 @@ export function useAvatarWorkerBridge(
         },
         [offscreen]
       );
+
+      attachVisibilityListener();
+      attachFootPlantSync();
+      attachEcoModeSync();
+
+      if (currentRimState !== 'idle') {
+        postToWorker({ type: 'SET_RIM_STATE', state: currentRimState });
+      }
+      if (
+        (currentEcoMode || currentDemoteLevel !== undefined) &&
+        (currentEcoMode !== lastSentEco ||
+          (currentDemoteLevel !== undefined && currentDemoteLevel !== lastSentDemoteLevel))
+      ) {
+        lastSentEco = currentEcoMode;
+        if (currentDemoteLevel !== undefined) {
+          lastSentDemoteLevel = currentDemoteLevel;
+        }
+        postToWorker(
+          currentDemoteLevel !== undefined
+            ? { type: 'SET_ECO_MODE', eco: currentEcoMode, demoteLevel: currentDemoteLevel }
+            : { type: 'SET_ECO_MODE', eco: currentEcoMode }
+        );
+      }
+      if (!saccadesActive) {
+        postToWorker({ type: 'SET_SACCADES_ENABLED', enabled: false });
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        postToWorker({ type: 'VISIBILITY_CHANGE', visible: false });
+      }
 
       return true;
     } catch (err: unknown) {
@@ -703,7 +977,7 @@ export function useAvatarWorkerBridge(
       return;
     }
 
-    const success = initBridge(canvasEl);
+    const success = initBridge(canvasEl, width, height);
     if (!success) {
       getFallbackModel().initRenderer(canvasEl, width, height);
     }
@@ -714,8 +988,7 @@ export function useAvatarWorkerBridge(
       getFallbackModel().resize(width, height);
       return;
     }
-    const finalDpr =
-      dpr ?? (typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1);
+    const finalDpr = getRenderPixelRatio(width, height, dpr);
     postToWorker({ type: 'RESIZE', width, height, dpr: finalDpr });
   }
 
@@ -896,6 +1169,8 @@ export function useAvatarWorkerBridge(
       getFallbackModel().startAudioDrivenLipSync(analyser);
       return;
     }
+    // Idempotent: gọi lại trên cùng analyser đang chạy không được reset smoothedBandRMS hay mở thêm vòng RAF.
+    if (audioRafId !== null && audioAnalyserNode === analyser) return;
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.4;
     audioAnalyserNode = analyser;
@@ -918,13 +1193,12 @@ export function useAvatarWorkerBridge(
     audioAnalyserNode = null;
     audioFreqData = null;
     smoothedBandRMS.fill(0);
-    postToWorker({ type: 'AUDIO_RMS', bands: new Float32Array(5) });
+    postToWorker({ type: 'STOP_AUDIO_LIP_SYNC' });
   }
 
   function onBargeIn() {
     stopAudioDrivenLipSync();
     stopLipSync();
-    flush();
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.onBargeIn();
     } else {
@@ -989,12 +1263,16 @@ export function useAvatarWorkerBridge(
     saccadesActive = enabled;
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.setSaccadesEnabled(enabled);
+    } else {
+      postToWorker({ type: 'SET_SACCADES_ENABLED', enabled });
     }
   }
 
   function triggerSaccade(targetYaw?: number, targetPitch?: number) {
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.triggerSaccade(targetYaw, targetPitch);
+    } else {
+      postToWorker({ type: 'TRIGGER_SACCADE', targetYaw, targetPitch });
     }
   }
 
@@ -1067,7 +1345,40 @@ export function useAvatarWorkerBridge(
     postToWorker({ type: 'VISIBILITY_CHANGE', visible });
   }
 
+  function setRimState(state: AvatarRimState): void {
+    currentRimState = state;
+    if (isWorkerActive.value) {
+      postToWorker({ type: 'SET_RIM_STATE', state });
+    }
+  }
+
+  function setFootPlantEnabled(enabled: boolean): void {
+    (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = enabled;
+    syncFootPlant(enabled);
+  }
+
+  function setEcoMode(eco: boolean, demoteLevel?: AvatarDemoteLevel): void {
+    currentEcoMode = eco;
+    if (demoteLevel !== undefined) {
+      currentDemoteLevel = demoteLevel;
+    }
+    if (isWorkerActive.value) {
+      lastSentEco = eco;
+      if (demoteLevel !== undefined) {
+        lastSentDemoteLevel = demoteLevel;
+      }
+      postToWorker(
+        demoteLevel !== undefined
+          ? { type: 'SET_ECO_MODE', eco, demoteLevel }
+          : { type: 'SET_ECO_MODE', eco }
+      );
+    }
+  }
+
   function dispose(): void {
+    detachVisibilityListener();
+    detachFootPlantSync();
+    detachEcoModeSync();
     if (bridgeRafId !== null) {
       cancelAnimationFrame(bridgeRafId);
       bridgeRafId = null;
@@ -1184,6 +1495,9 @@ export function useAvatarWorkerBridge(
     flush,
     resetVisemes,
     setVisibility,
+    setRimState,
+    setFootPlantEnabled,
+    setEcoMode,
     dispose,
   };
 }

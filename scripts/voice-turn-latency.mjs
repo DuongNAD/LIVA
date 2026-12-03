@@ -27,6 +27,7 @@
 // giá trị ĐẦU tiên thắng và số bản sao bị đếm riêng.
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export const REQUIRED_MILESTONES = [
@@ -242,6 +243,11 @@ async function main(argv) {
   console.log(renderReport(summary, collected).join('\n'))
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function isDirectCliInvocation(metaUrl, argv1) {
+  if (!argv1) return false
+  return metaUrl === pathToFileURL(path.resolve(argv1)).href
+}
+
+if (isDirectCliInvocation(import.meta.url, process.argv[1])) {
   await main(process.argv.slice(2))
 }

@@ -13,7 +13,11 @@
  * - Face Tracking: webcam → MediaPipe → VRM lookAt + expressions
  */
 import { ref, onMounted, onUnmounted, watch, onActivated, onDeactivated } from 'vue';
-import { useAvatarWorkerBridge } from '../composables/useAvatarWorkerBridge';
+import {
+  useAvatarWorkerBridge,
+  type AvatarDemoteLevel,
+} from '../composables/useAvatarWorkerBridge';
+import { avatarRimState } from '../composables/useAvatarRimState';
 import { useAvatarLocomotion } from '../composables/useAvatarLocomotion';
 import { useFaceTracking } from '../composables/useFaceTracking';
 import { logger } from '../utils/logger';
@@ -65,6 +69,8 @@ const {
   startRenderLoop,
   stopRenderLoop,
   setVisibility,
+  setRimState,
+  setEcoMode,
   startAutoBlink,
   startLipSync,
   stopLipSync,
@@ -82,7 +88,12 @@ const {
   flush,
   resetVisemes,
   dispose: disposeVRM,
-} = useAvatarWorkerBridge();
+} = useAvatarWorkerBridge({
+  onError: (err: Error) => {
+    logger.error('[VRMEngine]', 'Avatar worker error:', err.message, err);
+    loadError.value = `Avatar worker error: ${err.message}`;
+  },
+});
 
 const { faceData, isTracking, startTracking, stopTracking, captureFrame } = useFaceTracking();
 
@@ -409,6 +420,33 @@ watch(
 );
 
 watch(
+  avatarRimState,
+  (state) => {
+    setRimState(state);
+  },
+  { immediate: true }
+);
+
+function syncInitialEcoMode() {
+  if (typeof window === 'undefined') return;
+  const win = window as typeof window & {
+    LIVA_ECO_MODE?: boolean;
+    LIVA_AVATAR_DEMOTE_LEVEL?: string;
+  };
+  const rawLevel = win.LIVA_AVATAR_DEMOTE_LEVEL;
+  const demoteLevel: AvatarDemoteLevel | undefined =
+    rawLevel === 'normal' ||
+    rawLevel === 'eco' ||
+    rawLevel === 'freeze' ||
+    rawLevel === 'preempted'
+      ? rawLevel
+      : undefined;
+  if (win.LIVA_ECO_MODE || demoteLevel !== undefined) {
+    setEcoMode(Boolean(win.LIVA_ECO_MODE), demoteLevel);
+  }
+}
+
+watch(
   () => props.avatarScale,
   (scale) => {
     if (typeof scale === 'number') setScale(scale);
@@ -449,6 +487,7 @@ const initEngine = async () => {
     const { width: canvasWidth, height: canvasHeight } = currentCanvasSize();
 
     initRenderer(canvas.value, canvasWidth, canvasHeight);
+    syncInitialEcoMode();
     globalThis.addEventListener('resize', handleResize);
     observeContainer();
     logger.info('[VRMEngine]', 'Renderer initialized', { canvasWidth, canvasHeight });
@@ -634,6 +673,7 @@ onActivated(() => {
     startRenderLoop();
     setVisibility(true);
     globalThis.addEventListener('resize', handleResize);
+    startMouseLookAt();
   } else {
     initEngine();
   }
@@ -689,6 +729,7 @@ defineExpose({
   syncClock,
   flush,
   resetVisemes,
+  setEcoMode,
 });
 </script>
 

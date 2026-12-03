@@ -12,7 +12,7 @@ scope: "all-agents"
 
 ## Current architecture
 
-LIVA's application core is the Rust `liva-native-core`, called directly by Tauri. The former Node.js gateway and Python AI engine are retired and must not be restored. All active runtime voice/audio DSP is compiled natively into `liva-native-core`, while `liva-voice` is an offline utility for voice model training. The UI is Vue 3 with TypeScript.
+LIVA's application core is the Rust `liva-native-core`, called directly by Tauri. The former Node.js gateway, Python AI engine, and standalone Python voice service are retired and must not be restored. All active runtime voice/audio DSP and voice cloning (U17b) run natively inside `liva-native-core`. The UI is Vue 3 with TypeScript.
 
 ## Required priorities
 
@@ -38,9 +38,9 @@ Apply this order to design and review: security and data integrity, performance,
 - Repository scripts must use asynchronous filesystem APIs and cross-platform Node paths.
 - Scripts must have deterministic non-zero exit codes for invalid state and machine-readable output when used by CI.
 
-### Python offline voice training utility
+### Python maintenance & training scripts
 
-- Python changes are limited to the offline `liva-voice` training utility; they must not recreate legacy backend or runtime service responsibilities.
+- Python scripts (e.g., wake-word training utilities under `tools/wakeword/` and `scripts/`) must remain offline maintenance/training tools and must not recreate legacy backend or runtime service responsibilities.
 - Keep dataset processing and training workflows isolated, and clean up model, audio, and temporary-file resources deterministically.
 
 ### Windows and PowerShell

@@ -79,13 +79,13 @@ The root `Cargo.toml` declares seven members. All build output goes to the root 
 | `crates/liva-tools` | 2021 | Diagnostic CLI `liva-tools` with the subcommands `probe`, `bench`, `doctor` and `eval`. |
 | `crates/liva-cua` | 2021 | Desktop automation: Win32 input injection, DPI-aware coordinates, UIPI and policy checks, a polling thread for the Escape kill switch, and an audit table in SQLite. |
 
-Audio and speech code lives in `liva-native-core`; there is no `crates/liva-voice` crate. The separate Python service in [`liva-voice/`](liva-voice/README.md) is not part of the Cargo workspace.
+Audio and speech code lives in `liva-native-core`; there is no separate voice crate or Python voice service.
 
 ### How the parts talk to each other
 
 - **Desktop app:** the UI calls Tauri commands; the shell calls the core in-process through `handle_command_as`. Streamed replies come back as window events named `ipc-stream:<req_id>`; voice events use a `tauri::ipc::Channel`.
 - **Standalone binary:** `liva-native-core` reads one JSON request per line on stdin (`{"id", "command", "payload"}`) and writes one JSON response per line on stdout (`{"id", "status", "data", "error"}`). It exits when stdin closes (`liva-native-core/src/main.rs`).
-- **No WebSocket gateway:** the gateway on port 8002 was removed in commit `f041c08` (2026-09-21). The only listeners left are the opt-in OpenAI-compatible API (`LIVA_OPENAI_PORT`) and the separate `liva-voice` service.
+- **No WebSocket gateway:** the gateway on port 8002 was removed in commit `f041c08` (2026-09-21). The only listener left is the opt-in OpenAI-compatible API (`LIVA_OPENAI_PORT`).
 
 ### A chat turn in the desktop app
 
@@ -124,7 +124,6 @@ The program reaches the network in these cases:
 - **Model downloads:** `npm run setup:models` and the in-app setup window download the files listed in `data/models-manifest.json`.
 - **Weather tool:** `get_weather` calls `open-meteo.com` when it is invoked (`liva-native-core/src/integrations/weather.rs#get_weather`).
 - **Opt-in integrations:** Telegram (`TELEGRAM_BOT_TOKEN`), IP-based location through `ipwho.is` (`LIVA_GEOLOCATION_ENABLED`) and external MCP servers (`LIVA_TOOL_CALLING_SERVERS`). The dashboard also has fields for cloud API endpoints; at this commit they are only saved to `data/liva-config.json`, and neither the core nor the UI sends requests to them.
-- **The separate `liva-voice` service:** it listens on `0.0.0.0:8765` by default and its TTS endpoint uses `edge-tts`, which calls Microsoft's online service. See [liva-voice/README.md](liva-voice/README.md).
 
 ---
 
@@ -265,7 +264,7 @@ Both scripts run `npm run check:installer` and build `liva-ui` first. The instal
 |---|---|
 | Documentation index | [`docs/README.md`](docs/README.md) |
 | Architecture | [`docs/01-kien-truc/`](docs/01-kien-truc/) |
-| Components (crates, `liva-ui`, `liva-voice`) | [`docs/02-thanh-phan/`](docs/02-thanh-phan/) |
+| Components (crates, `liva-ui`) | [`docs/02-thanh-phan/`](docs/02-thanh-phan/) |
 | Configuration and environment variables | [`docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md`](docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) |
 | Models and resources | [`docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md`](docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) |
 | Development and debugging | [`docs/03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md`](docs/03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md) |
@@ -281,7 +280,6 @@ Both scripts run `npm run check:installer` and build `liva-ui` first. The instal
 
 ## Related components
 
-- [`liva-voice/`](liva-voice/README.md) — a separate Python voice-cloning service (FastAPI, port 8765). It is started by hand and is not called by the core.
 - [`tools/wakeword/`](tools/wakeword/README.md) — wake-word training configuration and research probes.
 - [`models/`](models/README.md) — where model files go and where each one comes from.
 

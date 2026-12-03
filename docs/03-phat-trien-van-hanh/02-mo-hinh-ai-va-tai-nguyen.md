@@ -64,12 +64,12 @@ Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:189`, Piper
 - `--profile full`: **mọi** mục trong manifest, kể cả hai file Qwen3-VL đánh dấu `none`, tổng 11,60 GB. Ba file `wake_liva_en*.onnx` không có URL (model tự huấn luyện) nên không tải tự động được.
 - Tuỳ chọn khác: `--only <nhóm,...>`, `--llm-dir <đường dẫn>` (khi `ai.localModelsDir` trỏ vào ổ không tồn tại), `--dry-run`, `--force` (`scripts/models.mjs:15-22`).
 - Nguồn tải là URL gốc trên HuggingFace và GitHub, phần lớn ghim theo commit; không có kho riêng của dự án.
-- Mỗi file tải về được băm SHA-256 trong lúc ghi và bị từ chối nếu lệch; mục có URL mà thiếu hash hợp lệ thì script dừng (fail closed) (`scripts/models.mjs:95-99`, `scripts/models.mjs:300-370`).
+- Mỗi file tải về được băm SHA-256 trong lúc ghi và bị từ chối nếu lệch; mục có URL mà thiếu hash hợp lệ thì script dừng (fail closed) (`scripts/models.mjs#docManifest`, `scripts/models.mjs#taiMotFile`).
 - Tải có resume và thử lại; chỉ tải file thiếu hoặc sai kích thước.
 
 ### 2.2. Từ bộ cài: cửa sổ setup
 
-Bản cài không có Node và `scripts/`. Vỏ desktop mở cửa sổ `setup` khi thiếu model bắt buộc của profile `minimal`; cửa sổ gọi `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/commands/setup.rs:40-80`), dùng cùng manifest và cùng quy tắc profile (`liva-native-core/src/setup/mod.rs#for_profile`, `liva-native-core/src/setup/mod.rs#status`). Binary độc lập có cờ `--setup-models` cho cùng việc (`liva-native-core/src/main.rs#main`).
+Bản cài không có Node và `scripts/`. Vỏ desktop mở cửa sổ `setup` khi thiếu model bắt buộc của profile `minimal`; cửa sổ gọi `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/commands/setup.rs#handle`), dùng cùng manifest và cùng quy tắc profile (`liva-native-core/src/setup/mod.rs#for_profile`, `liva-native-core/src/setup/mod.rs#status`). Binary độc lập có cờ `--setup-models` cho cùng việc (`liva-native-core/src/main.rs#main`).
 
 ## 3. Kiểm tra model: `npm run doctor`
 

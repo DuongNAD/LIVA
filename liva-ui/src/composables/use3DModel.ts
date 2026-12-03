@@ -161,6 +161,7 @@ export interface Use3DModelReturn {
   setScale: (scale: number) => void;
   setFacing: (direction: 1 | -1, turned: boolean) => void;
   setLocomotionState: (state: LocomotionState, motionWeight?: number) => void;
+  stepLocomotion?: (stepDistance: number, speed: number, airborne: boolean, fixedDelta: number) => void;
   setDangleState: (active: boolean, velocityX?: number) => void;
   playGesture: (name: 'wave' | 'nod' | 'shake') => void;
   setInspecting: (active: boolean) => void;
@@ -1806,6 +1807,15 @@ export function use3DModel(): Use3DModelReturn {
     animation.setState(state);
   }
 
+  function stepLocomotion(
+    stepDistance: number,
+    speed: number,
+    airborne: boolean,
+    fixedDelta: number,
+  ) {
+    animation.updateLocomotionStep?.(stepDistance, speed, airborne, fixedDelta);
+  }
+
   function setDangleState(active: boolean, velocityX = 0) {
     dangleActive = active;
     dangleVelocityX = velocityX;
@@ -1855,6 +1865,7 @@ export function use3DModel(): Use3DModelReturn {
     setScale,
     setFacing,
     setLocomotionState,
+    stepLocomotion,
     setDangleState,
     playGesture: animation.playGesture,
     setInspecting: animation.setInspecting,

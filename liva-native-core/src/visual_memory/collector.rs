@@ -337,11 +337,17 @@ pub fn spawn_background_collector(state: Arc<AppState>) -> tokio::task::JoinHand
         let poll = config.poll_interval;
         let mut collector = VisualCollector::with_runtime(config, Arc::clone(&runtime));
 
-        // Bảo trì TTL một lần ngay lúc khởi động (không chặn luồng Tokio).
+        // Bảo trì khởi động: đồng bộ lại thu hồi tồn đọng (nếu tệp consent từng chỉ-đọc)
+        // và dọn TTL một lần ngay lúc khởi động (không chặn luồng Tokio).
         {
             let db = state.db.clone();
             let now = current_unix_secs();
+            let runtime_boot = Arc::clone(&runtime);
             if let Ok((returned, res)) = tokio::task::spawn_blocking(move || {
+                let _ = consent::reconcile_pending_revoke_at(
+                    &collector.config.consent_path,
+                    &runtime_boot,
+                );
                 let r = collector.prune_maintenance(&db, now);
                 (collector, r)
             })

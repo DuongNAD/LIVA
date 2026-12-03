@@ -162,6 +162,13 @@ fn u20_runtime_pauses_cleanly_in_game_mode_with_zero_uia_calls() {
     );
     assert_eq!(stats(&pool.writer.get().unwrap()).unwrap().rows, 0);
 
+    let ev_grant = rx
+        .try_recv()
+        .expect("grant phải phát sự kiện mở đầu trên kênh FIFO");
+    assert!(ev_grant.granted);
+    assert!(!ev_grant.active);
+    assert_eq!(ev_grant.paused_reason, None);
+
     let ev = rx
         .try_recv()
         .expect("phải phát sự kiện chuyển sang game_mode");
@@ -208,13 +215,20 @@ fn u20_runtime_grant_capture_throttle_dedup_and_active_flag_truthfulness() {
         sample_snapshot(5002, "Cargo.toml - VS Code", "[package] name = \"liva\""),
     ]);
 
-    // Lượt 1 (t=1000): ghi thành công, cờ active == true và phát sự kiện CaptureStateEvent.
+    // Lượt 1 (t=1000): ghi thành công, cờ active == true và phát sự kiện CaptureStateEvent theo đúng thứ tự FIFO.
     let r1 = collector
         .tick_once(&provider, &pool, &crypto, false, 1_700_001_000)
         .unwrap();
     assert!(matches!(r1, TickOutcome::Inserted { .. }));
     assert!(is_capture_active_for_with_runtime(&consent_path, &runtime));
-    let ev_on = rx.try_recv().expect("phải phát sự kiện active=true");
+    let ev_grant = rx
+        .try_recv()
+        .expect("grant phải phát trạng thái trước khi collector đánh thức");
+    assert!(ev_grant.granted);
+    assert!(!ev_grant.active);
+    let ev_on = rx
+        .try_recv()
+        .expect("collector phải phát sự kiện active=true SAU sự kiện grant");
     assert!(ev_on.granted);
     assert!(ev_on.active);
     assert_eq!(ev_on.paused_reason, None);
@@ -382,34 +396,117 @@ async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
     assert_eq!(next_out, TickOutcome::ConsentDenied);
     assert_eq!(provider.call_count(), 0);
     assert_eq!(stats(&state.db.writer.get().unwrap()).unwrap().rows, 0);
+    assert!(
+        consent::has_pending_revoke(&consent_path),
+        "thu hồi chưa ghi được xuống tệp chính phải tạo tệp đánh dấu tồn đọng qua khởi động lại"
+    );
 
-    // Gỡ cờ chỉ-đọc và dọn tệp tạm.
+    // Mô phỏng KHỞI ĐỘNG LẠI tiến trình (ConsentRuntimeState hoàn toàn mới, RAM trống):
+    // vẫn phải fail-closed, trả cảnh báo đĩa và chặn hoàn toàn collector khi tệp vẫn chỉ-đọc.
+    let restarted_runtime = Arc::new(ConsentRuntimeState::new());
+    let mut restarted_rx = restarted_runtime.subscribe_capture_state();
+    assert!(
+        !consent::load_from(&consent_path).is_capture_allowed(),
+        "sau khởi động lại, load_from phải tiếp tục fail-closed nhờ tệp đánh dấu thu hồi tồn đọng"
+    );
+    let still_warn = consent::reconcile_pending_revoke_at(&consent_path, &restarted_runtime);
+    assert!(
+        still_warn.is_some(),
+        "reconcile khi tệp vẫn chỉ-đọc phải giữ cảnh báo đĩa"
+    );
+    let mut restarted_collector = VisualCollector::with_runtime(
+        CollectorConfig {
+            consent_path: consent_path.clone(),
+            self_pid: 999_999,
+            ..Default::default()
+        },
+        Arc::clone(&restarted_runtime),
+    );
+    let restarted_out = restarted_collector
+        .tick_once(&provider, &state.db, &crypto, false, 1_700_002_700)
+        .unwrap();
+    assert_eq!(restarted_out, TickOutcome::ConsentDenied);
+    assert_eq!(provider.call_count(), 0);
+
+    // Gỡ cờ chỉ-đọc -> gọi reconcile lúc khởi động lần kế tiếp phải ghi đè consent.json = false và dọn marker.
     let mut rw_perms = std::fs::metadata(&consent_path).unwrap().permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     rw_perms.set_readonly(false);
-    let _ = std::fs::set_permissions(&consent_path, rw_perms);
+    std::fs::set_permissions(&consent_path, rw_perms).unwrap();
+
+    let resolved_warn = consent::reconcile_pending_revoke_at(&consent_path, &restarted_runtime);
+    assert_eq!(
+        resolved_warn, None,
+        "khi tệp đã ghi được trở lại, reconcile phải thành công và xoá cảnh báo"
+    );
+    assert!(!consent::has_pending_revoke(&consent_path));
+    assert_eq!(consent::pending_disk_warning(&consent_path), None);
+    assert!(!consent::load_from(&consent_path).is_capture_allowed());
+    // Xác minh kênh sự kiện của phiên khởi động lại đã nhận cảnh báo rồi nhận trạng thái sạch.
+    let mut saw_warning = false;
+    let mut last_warning = Some(String::new());
+    while let Ok(ev) = restarted_rx.try_recv() {
+        if ev.disk_warning.is_some() {
+            saw_warning = true;
+        }
+        last_warning = ev.disk_warning;
+    }
+    assert!(
+        saw_warning,
+        "phiên khởi động lại phải phát diskWarning khi tệp vẫn chỉ-đọc"
+    );
+    assert_eq!(
+        last_warning, None,
+        "sau khi reconcile xong phải xoá diskWarning"
+    );
+
     let _ = std::fs::remove_file(&consent_path);
+    let _ = std::fs::remove_file(consent::pending_revoke_marker_path(&consent_path));
 }
 
 #[test]
-fn u20_runtime_consent_path_uses_only_paths_data_dir() {
-    let path = consent::consent_file_path();
-    assert_eq!(
-        path.file_name().and_then(|n| n.to_str()),
-        Some("consent.json")
+fn u20_runtime_consent_path_ignores_parent_dir_seeded_consent_and_uses_user_home() {
+    // Kiểm thử hành vi thực tế trên cây thư mục tạm:
+    // đặt sẵn `parent/data/liva-config.json` + `parent/data/consent.json` (granted=true),
+    // và đặt thư mục người dùng riêng biệt `user_home` (trống).
+    let base = std::env::temp_dir().join(format!("liva_u20_path_iso_{}", uuid::Uuid::new_v4()));
+    let parent_data = base.join("parent").join("data");
+    let nested_cwd = base.join("parent").join("sub").join("nested");
+    let user_home = base.join("isolated_user_home");
+    std::fs::create_dir_all(&parent_data).unwrap();
+    std::fs::create_dir_all(&nested_cwd).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::write(parent_data.join("liva-config.json"), "{}").unwrap();
+    std::fs::write(
+        parent_data.join("consent.json"),
+        r#"{"granted":true,"updated_at_unix":1700000000}"#,
+    )
+    .unwrap();
+
+    // Đường dẫn consent giải theo `user_home` phải trỏ đúng vào `isolated_user_home/data/consent.json`,
+    // tuyệt đối không nhặt tệp đặt sẵn ở thư mục cha -> đọc ra fail-closed (granted=false).
+    let resolved = consent::resolve_consent_file_path(Some(&user_home), None, None);
+    assert_eq!(resolved, user_home.join("data").join("consent.json"));
+    assert_ne!(resolved, parent_data.join("consent.json"));
+    assert!(
+        !consent::load_from(&resolved).is_capture_allowed(),
+        "tệp consent đặt sẵn ở thư mục cha tuyệt đối không được mở cổng cho người dùng khác"
     );
 
-    // Khoá chống hồi quy: `consent_file_path` tuyệt đối không được dò thư mục cha `..` hay `../..`.
-    let src = include_str!("../src/consent.rs");
-    let fn_start = src
-        .find("pub fn consent_file_path()")
-        .expect("phải có consent_file_path");
-    let fn_len = src[fn_start..]
-        .find('}')
-        .expect("consent_file_path phải có thân hàm hợp lệ");
-    let fn_body = &src[fn_start..=fn_start + fn_len];
-    assert!(fn_body.contains("paths::data_dir()"));
-    assert!(!fn_body.contains(".."));
+    // Đường dẫn mặc định trên máy thật không bao giờ chứa `..`.
+    let real_path = consent::consent_file_path();
+    assert_eq!(
+        real_path.file_name().and_then(|n| n.to_str()),
+        Some("consent.json")
+    );
+    assert!(
+        !real_path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir),
+        "consent_file_path tuyệt đối không được dò thư mục cha '..': {real_path:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

@@ -29,6 +29,7 @@ fn to_json(state: &crate::consent::ObservationConsent) -> Value {
         "updatedAt": state.updated_at_unix,
         "active": crate::consent::is_capture_active(),
         "pausedReason": paused_reason(state),
+        "diskWarning": crate::consent::pending_disk_warning(&crate::consent::consent_file_path()),
     })
 }
 
@@ -135,6 +136,7 @@ pub async fn handle(state: Arc<AppState>, verb: &str, _payload: Value) -> Result
                 "updatedAt": consent_state.updated_at_unix,
                 "active": crate::consent::is_capture_active(),
                 "pausedReason": paused_reason(&consent_state),
+                "diskWarning": crate::consent::pending_disk_warning(&crate::consent::consent_file_path()),
                 "rows": st.rows,
                 "totalBytes": st.total_bytes,
                 "oldestTsUnix": st.oldest_ts_unix,

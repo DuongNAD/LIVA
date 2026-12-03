@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from "vitest";
 import * as THREE from "three";
 import {
   useAvatarAnimation,
+  computeBlendspaceWeights,
+  measureClipPhaseOffset,
   type ControlledBone,
   WALK_SPEED,
   RUN_SPEED,
@@ -876,6 +878,408 @@ describe("useAvatarAnimation", () => {
       expect(leftUpperLeg).toBeLessThan(-0.2); // Đùi co về trước
       expect(leftLowerLeg).toBeGreaterThan(0.5); // Gối gập tự nhiên
       expect(leftLowerArm).toBeLessThan(-0.2); // Tay quắp trước ngực
+    });
+  });
+
+  describe("U33 — Blendspace 1D và đồng pha clip Mixamo walk/run", () => {
+    /** Tạo clip tuần hoàn sin cho đùi trái với độ dịch pha tuỳ ý `phaseShiftCycles ∈ [0, 1)`. */
+    function makePeriodicLegClip(name: string, duration: number, amplitude: number, phaseShiftCycles: number) {
+      const steps = 32;
+      const times: number[] = [];
+      const values: number[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        times.push(u * duration);
+        // Quy ước poseStride: leftUpperLeg.x = -sin(2π·(u - shift)) * amp -> cực tiểu tại u = (0.25 + shift) % 1
+        const angle = -Math.sin(Math.PI * 2 * (u - phaseShiftCycles)) * amplitude;
+        const half = angle / 2;
+        values.push(Math.sin(half), 0, 0, Math.cos(half));
+      }
+      return {
+        name,
+        duration,
+        tracks: {
+          leftUpperLeg: { times, values },
+        },
+      };
+    }
+
+    it("computeBlendspaceWeights trộn liên tục idle ↔ walk ↔ run theo vận tốc thực", () => {
+      const atZero = computeBlendspaceWeights(0);
+      expect(atZero.walkWeight).toBe(0);
+      expect(atZero.runWeight).toBe(0);
+
+      const atHalfWalk = computeBlendspaceWeights(WALK_SPEED * 0.5);
+      expect(atHalfWalk.walkWeight).toBeCloseTo(0.5, 4);
+      expect(atHalfWalk.runWeight).toBe(0);
+
+      const atWalk = computeBlendspaceWeights(WALK_SPEED);
+      expect(atWalk.walkWeight).toBe(1);
+      expect(atWalk.runWeight).toBe(0);
+      expect(atWalk.effectiveStride).toBeCloseTo(STRIDE_LENGTH.walk, 6);
+
+      const atMidRun = computeBlendspaceWeights((WALK_SPEED + RUN_SPEED) / 2);
+      expect(atMidRun.walkWeight).toBe(1);
+      expect(atMidRun.runWeight).toBeCloseTo(0.5, 4);
+      expect(atMidRun.effectiveStride).toBeCloseTo((STRIDE_LENGTH.walk + STRIDE_LENGTH.run) / 2, 6);
+
+      const atRun = computeBlendspaceWeights(RUN_SPEED);
+      expect(atRun.walkWeight).toBe(1);
+      expect(atRun.runWeight).toBe(1);
+      expect(atRun.effectiveStride).toBeCloseTo(STRIDE_LENGTH.run, 6);
+    });
+
+    it("measureClipPhaseOffset đo đúng độ lệch pha khi clip walk (1.03s) và run (0.70s) bắt đầu ở hai pha khác nhau", () => {
+      const walkClip = makePeriodicLegClip("walk", 1.03, 0.55, 0.0);
+      const runClip = makePeriodicLegClip("run", 0.7, 0.72, 0.4);
+
+      expect(measureClipPhaseOffset(walkClip)).toBeCloseTo(0, 1);
+      expect(measureClipPhaseOffset(runClip)).toBeCloseTo(0.4, 1);
+    });
+
+    it("chuyển walk → run trên clip Mixamo khác chu kỳ giữ nguyên gaitPhase và không làm chân cắt kéo (đối chứng với blendspace: false)", () => {
+      const walkClip = makePeriodicLegClip("walk", 1.03, 0.55, 0.0);
+      // Clip run lệch pha 0.5 chu kỳ (đối pha 180°) và khác chu kỳ 0.70s so với walk 1.03s
+      const runClip = makePeriodicLegClip("run", 0.7, 0.72, 0.5);
+
+      const measureTransition = (blendspace: boolean) => {
+        const anim = useAvatarAnimation({ blendspace });
+        const { vrm, nodes } = makeVRM();
+        anim.registerClip("walk", walkClip);
+        anim.registerClip("run", runClip);
+
+        const dt = 1 / 60;
+        // Bước tới đúng đỉnh vung chân trái ra trước (gaitPhase ≈ 0.25 -> leftUpperLeg.x âm mạnh)
+        for (let i = 0; i < 15; i++) {
+          anim.updateLocomotionStep?.(WALK_SPEED * dt, WALK_SPEED, false, dt);
+          anim.update(vrm, dt);
+        }
+        const angleBeforeSwitch = nodes.get("leftUpperLeg")!.rotation.x;
+        const phaseBeforeSwitch = anim.getGaitPhase?.() ?? 0;
+
+        // Tăng tốc sang RUN_SPEED: đo sai lệch pha so với sóng bước chuẩn `gaitPhase`
+        let maxPhaseAngleError = 0;
+        for (let i = 1; i <= 24; i++) {
+          const speed = WALK_SPEED + ((RUN_SPEED - WALK_SPEED) * i) / 24;
+          anim.updateLocomotionStep?.(speed * dt, speed, false, dt);
+          anim.update(vrm, dt);
+          const cur = nodes.get("leftUpperLeg")!.rotation.x;
+          const phase = anim.getGaitPhase?.() ?? 0;
+          const { runWeight } = computeBlendspaceWeights(speed);
+          const expectedAmp = 0.55 + (0.72 - 0.55) * runWeight;
+          const expectedAngle = -Math.sin(Math.PI * 2 * phase) * expectedAmp;
+          maxPhaseAngleError = Math.max(maxPhaseAngleError, Math.abs(cur - expectedAngle));
+        }
+        const phaseAfterSwitch = anim.getGaitPhase?.() ?? 0;
+        return {
+          angleBeforeSwitch,
+          maxPhaseAngleError,
+          phaseBeforeSwitch,
+          phaseAfterSwitch,
+        };
+      };
+
+      const u33 = measureTransition(true);
+      const legacy = measureTransition(false);
+
+      // U33: đồng pha trên gaitPhase dùng chung -> bám sát sóng bước suốt quá trình chuyển walk -> run
+      expect(u33.angleBeforeSwitch).toBeLessThan(-0.45);
+      expect(u33.phaseBeforeSwitch).toBeGreaterThan(0.2);
+      expect(u33.phaseAfterSwitch).not.toBe(0);
+      expect(u33.maxPhaseAngleError).toBeLessThan(0.08);
+
+      // Đối chứng âm: tắt blendspace khiến clip run (lệch pha 180° + reset stateTime về 0)
+      // lệch pha nghiêm trọng khỏi chu kỳ bước thực tế (chân cắt kéo, > 5× U33)
+      expect(legacy.maxPhaseAngleError).toBeGreaterThan(0.4);
+    });
+  });
+
+  describe("U32 / D16 — retarget thân trên (spine/chest/upperChest/shoulder) và hipsPosition", () => {
+    it("clip điều khiển chuỗi spine/chest/upperChest/shoulder và bật isUpperBodyDrivenByClip; không có clip thì giữ yên", () => {
+      const angle = 0.42;
+      const half = angle / 2;
+      const anim = useAvatarAnimation();
+      const { vrm, nodes } = makeVRM();
+
+      // Khi chưa có clip (chế độ thủ tục): không đụng thân trên và cờ = false
+      anim.setState("walk");
+      advance(anim, vrm, 0.5);
+      expect(anim.isUpperBodyDrivenByClip()).toBe(false);
+      expect(nodes.has("spine")).toBe(false);
+      expect(nodes.has("leftShoulder")).toBe(false);
+
+      // Đăng ký clip có spine/chest/upperChest/leftShoulder/rightShoulder
+      anim.registerClip("walk", {
+        name: "mixamo-walk",
+        duration: 1,
+        tracks: {
+          spine: { times: [0, 1], values: [Math.sin(half), 0, 0, Math.cos(half), Math.sin(half), 0, 0, Math.cos(half)] },
+          chest: { times: [0, 1], values: [0, Math.sin(half), 0, Math.cos(half), 0, Math.sin(half), 0, Math.cos(half)] },
+          upperChest: { times: [0, 1], values: [0, 0, Math.sin(half), Math.cos(half), 0, 0, Math.sin(half), Math.cos(half)] },
+          leftShoulder: { times: [0, 1], values: [0, 0, Math.sin(half), Math.cos(half), 0, 0, Math.sin(half), Math.cos(half)] },
+          rightShoulder: { times: [0, 1], values: [0, 0, -Math.sin(half), Math.cos(half), 0, 0, -Math.sin(half), Math.cos(half)] },
+        },
+      });
+      advance(anim, vrm, 0.5);
+
+      expect(anim.isUpperBodyDrivenByClip()).toBe(true);
+      expect(nodes.get("spine")!.rotation.x).toBeCloseTo(angle, 2);
+      expect(nodes.get("chest")!.rotation.y).toBeCloseTo(angle, 2);
+      expect(nodes.get("upperChest")!.rotation.z).toBeCloseTo(angle, 2);
+      expect(nodes.get("leftShoulder")!.rotation.z).toBeCloseTo(angle, 2);
+      expect(nodes.get("rightShoulder")!.rotation.z).toBeCloseTo(-angle, 2);
+
+      // Chuyển sang dangle (không có clip) và hết crossfade -> cờ trả về false
+      anim.setState("dangle");
+      advance(anim, vrm, 0.5);
+      expect(anim.isUpperBodyDrivenByClip()).toBe(false);
+
+      // Reset trả cờ về false
+      anim.setState("walk");
+      advance(anim, vrm, 0.5);
+      expect(anim.isUpperBodyDrivenByClip()).toBe(true);
+      anim.reset();
+      expect(anim.isUpperBodyDrivenByClip()).toBe(false);
+    });
+
+    it("áp hipsPosition của clip lên rest position và bảo toàn khi applyFootPlant chạy ở walk/idle", () => {
+      const scene = new THREE.Group();
+      const hips = new THREE.Object3D();
+      hips.position.set(0, 1.0, 0);
+      const leftFoot = new THREE.Object3D();
+      const rightFoot = new THREE.Object3D();
+      leftFoot.position.set(-0.1, -1.0, 0);
+      rightFoot.position.set(0.1, -0.92, 0);
+      scene.add(hips);
+      hips.add(leftFoot, rightFoot);
+      const nodes = { hips, leftFoot, rightFoot };
+      const vrm = {
+        scene,
+        humanoid: {
+          normalizedRestPose: { hips: { position: [0, 1.0, 0] } },
+          getNormalizedBoneNode: (bone: keyof typeof nodes) => nodes[bone] ?? null,
+        },
+      } as never;
+
+      const anim = useAvatarAnimation();
+      anim.registerClip("idle", {
+        name: "idle-hips",
+        duration: 1,
+        tracks: { hips: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+        hipsPosition: { times: [0, 1], values: [0.04, -0.02, 0.01, 0.04, -0.02, 0.01] },
+      });
+      anim.registerClip("walk", {
+        name: "walk-hips",
+        duration: 1,
+        tracks: { leftFoot: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+        hipsPosition: { times: [0, 1], values: [0.03, -0.05, 0.02, 0.03, -0.05, 0.02] },
+      });
+
+      // Idle: hipsPosition không bị applyFootPlant xoá về rest (0, 1.0, 0)
+      anim.update(vrm, 1 / 60);
+      expect(hips.position.x).toBeCloseTo(0.04, 4);
+      expect(hips.position.y).toBeCloseTo(0.98, 4);
+      expect(hips.position.z).toBeCloseTo(0.01, 4);
+
+      // Walk với FootPlantIK bật: baseHipsPos = rest + walk offset vẫn được giữ nguyên trên X/Z
+      anim.setState("walk");
+      advance(anim, vrm, 0.5);
+      expect(hips.position.x).toBeCloseTo(0.03, 4);
+      expect(hips.position.z).toBeCloseTo(0.02, 4);
+      expect(hips.position.y).toBeLessThan(0.99);
+    });
+
+    it("bỏ trục Y của hipsPosition khi state === 'jump' để tránh nhảy đúp với parabol locomotion", () => {
+      const scene = new THREE.Group();
+      const hips = new THREE.Object3D();
+      hips.position.set(0, 1.0, 0);
+      scene.add(hips);
+      const vrm = {
+        scene,
+        humanoid: {
+          normalizedRestPose: { hips: { position: [0, 1.0, 0] } },
+          getNormalizedBoneNode: (bone: string) => (bone === "hips" ? hips : null),
+        },
+      } as never;
+
+      const anim = useAvatarAnimation();
+      anim.registerClip("jump", {
+        name: "jump-hips",
+        duration: 1,
+        tracks: { hips: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+        hipsPosition: { times: [0, 1], values: [0.02, 0.55, -0.03, 0.02, 0.55, -0.03] },
+      });
+
+      anim.setState("jump");
+      advance(anim, vrm, 0.5); // qua hết crossfade
+
+      expect(hips.position.x).toBeCloseTo(0.02, 4);
+      expect(hips.position.y).toBeCloseTo(1.0, 5); // trục Y bị bỏ hoàn toàn
+      expect(hips.position.z).toBeCloseTo(-0.03, 4);
+    });
+  });
+
+  describe("U33b / D39 — đồng bộ hipsPosition theo gaitPhase và trọng số blendspace", () => {
+    /** Tạo clip tuần hoàn cho cả đùi trái lẫn hipsPosition.y với cùng độ dịch pha `phaseShiftCycles`. */
+    function makePeriodicLegAndHipsClip(
+      name: string,
+      duration: number,
+      legAmp: number,
+      hipsAmp: number,
+      phaseShiftCycles: number,
+    ) {
+      const steps = 32;
+      const times: number[] = [];
+      const rotValues: number[] = [];
+      const hipsValues: number[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        times.push(u * duration);
+        const wave = Math.sin(Math.PI * 2 * (u - phaseShiftCycles));
+        const angle = -wave * legAmp;
+        const half = angle / 2;
+        rotValues.push(Math.sin(half), 0, 0, Math.cos(half));
+        hipsValues.push(0, -wave * hipsAmp, 0);
+      }
+      return {
+        name,
+        duration,
+        tracks: {
+          leftUpperLeg: { times, values: rotValues },
+        },
+        hipsPosition: { times, values: hipsValues },
+      };
+    }
+
+    it("đồng bộ hipsPosition theo gaitPhase suốt quá trình tăng tốc walk → run trên 2 clip lệch chu kỳ và lệch pha 180°, không nhảy bậc khi đổi state", () => {
+      const globalFlags = globalThis as unknown as Record<string, unknown>;
+      const prevFlag = globalFlags.LIVA_FOOT_PLANT;
+      globalFlags.LIVA_FOOT_PLANT = false;
+
+      try {
+        const walkClip = makePeriodicLegAndHipsClip("walk", 1.03, 0.55, 0.04, 0.0);
+        const runClip = makePeriodicLegAndHipsClip("run", 0.7, 0.72, 0.08, 0.5);
+
+        const runRamp = (blendspace: boolean) => {
+          const anim = useAvatarAnimation({ blendspace });
+          const { vrm, nodes } = makeVRM();
+          const hips = new THREE.Object3D();
+          hips.position.set(0, 1.0, 0);
+          nodes.set("hips", hips);
+          anim.registerClip("walk", walkClip);
+          anim.registerClip("run", runClip);
+
+          const dt = 1 / 60;
+          // Đi bộ 20 khung để stateTime != syncedTime rõ rệt trước khi tăng tốc sang chạy
+          for (let i = 0; i < 20; i++) {
+            anim.updateLocomotionStep?.(WALK_SPEED * dt, WALK_SPEED, false, dt);
+            anim.update(vrm, dt);
+          }
+
+          let prevY = hips.position.y;
+          let maxHipsError = 0;
+          let maxFrameJumpY = 0;
+          for (let i = 1; i <= 24; i++) {
+            const speed = WALK_SPEED + ((RUN_SPEED - WALK_SPEED) * i) / 24;
+            anim.updateLocomotionStep?.(speed * dt, speed, false, dt);
+            anim.update(vrm, dt);
+
+            const phase = anim.getGaitPhase?.() ?? 0;
+            const { runWeight } = computeBlendspaceWeights(speed);
+            const expectedAmp = 0.04 + (0.08 - 0.04) * runWeight;
+            const expectedY = 1.0 - Math.sin(Math.PI * 2 * phase) * expectedAmp;
+
+            maxHipsError = Math.max(maxHipsError, Math.abs(hips.position.y - expectedY));
+            maxFrameJumpY = Math.max(maxFrameJumpY, Math.abs(hips.position.y - prevY));
+            prevY = hips.position.y;
+          }
+          return { maxHipsError, maxFrameJumpY };
+        };
+
+        const synced = runRamp(true);
+        const legacy = runRamp(false);
+
+        // U33b: hipsPosition bám sát sóng pha bước chung + nội suy mượt theo runWeight, không nhảy bậc tại runWeight = 0.5
+        expect(synced.maxHipsError).toBeLessThan(0.005);
+        expect(synced.maxFrameJumpY).toBeLessThan(0.02);
+
+        // Đối chứng với chế độ cũ không blendspace (lấy mẫu theo stateTime): lệch pha mạnh (> 10× U33b)
+        expect(legacy.maxHipsError).toBeGreaterThan(0.05);
+      } finally {
+        if (prevFlag === undefined) delete globalFlags.LIVA_FOOT_PLANT;
+        else globalFlags.LIVA_FOOT_PLANT = prevFlag;
+      }
+    });
+
+    it("nội suy tuyến tính hipsPosition theo đúng trọng số blendspace ở idle ↔ walk ↔ run và giữ rơi trục Y khi crossfade từ jump", () => {
+      const globalFlags = globalThis as unknown as Record<string, unknown>;
+      const prevFlag = globalFlags.LIVA_FOOT_PLANT;
+      globalFlags.LIVA_FOOT_PLANT = false;
+
+      try {
+        const scene = new THREE.Group();
+        const hips = new THREE.Object3D();
+        hips.position.set(0, 1.0, 0);
+        scene.add(hips);
+        const vrm = {
+          scene,
+          humanoid: {
+            normalizedRestPose: { hips: { position: [0, 1.0, 0] } },
+            getNormalizedBoneNode: (bone: string) => (bone === "hips" ? hips : null),
+          },
+        } as never;
+
+        const makeConstHipsClip = (name: string, offset: [number, number, number]) => ({
+          name,
+          duration: 1,
+          tracks: { hips: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+          hipsPosition: { times: [0, 1], values: [...offset, ...offset] },
+        });
+
+        const anim = useAvatarAnimation({ blendspace: true });
+        anim.registerClip("idle", makeConstHipsClip("idle", [0.02, -0.01, 0.0]));
+        anim.registerClip("walk", makeConstHipsClip("walk", [0.06, -0.05, 0.04]));
+        anim.registerClip("run", makeConstHipsClip("run", [0.1, -0.09, 0.08]));
+        anim.registerClip("jump", makeConstHipsClip("jump", [0.0, 0.6, 0.0]));
+
+        const dt = 1 / 60;
+
+        // 1. Đứng yên (walkWeight = 0) -> đúng offset idle
+        anim.updateLocomotionStep?.(0, 0, false, dt);
+        anim.update(vrm, dt);
+        expect(hips.position.x).toBeCloseTo(0.02, 4);
+        expect(hips.position.y).toBeCloseTo(0.99, 4);
+        expect(hips.position.z).toBeCloseTo(0.0, 4);
+
+        // 2. Giữa idle và walk (walkWeight = 0.5) -> trung bình cộng idle và walk
+        const halfWalk = WALK_SPEED * 0.5;
+        anim.updateLocomotionStep?.(halfWalk * dt, halfWalk, false, dt);
+        anim.update(vrm, dt);
+        expect(hips.position.x).toBeCloseTo(0.04, 4);
+        expect(hips.position.y).toBeCloseTo(0.97, 4);
+        expect(hips.position.z).toBeCloseTo(0.02, 4);
+
+        // 3. Giữa walk và run (runWeight = 0.5) -> trung bình cộng walk và run (không nhảy bậc)
+        const midRun = (WALK_SPEED + RUN_SPEED) * 0.5;
+        anim.updateLocomotionStep?.(midRun * dt, midRun, false, dt);
+        anim.update(vrm, dt);
+        expect(hips.position.x).toBeCloseTo(0.08, 4);
+        expect(hips.position.y).toBeCloseTo(0.93, 4);
+        expect(hips.position.z).toBeCloseTo(0.06, 4);
+
+        // 4. Nhảy (airborne) -> bỏ trục Y của jump clip; hạ cánh sang walk -> crossfade mượt sang walk
+        anim.updateLocomotionStep?.(0, 0, true, dt);
+        advance(anim, vrm, 0.3);
+        expect(hips.position.y).toBeCloseTo(1.0, 5);
+
+        anim.updateLocomotionStep?.(WALK_SPEED * dt, WALK_SPEED, false, dt);
+        anim.update(vrm, 0.01); // đầu crossfade jump -> walk: trung gian giữa 1.0 và 0.95
+        expect(hips.position.y).toBeLessThan(1.0);
+        expect(hips.position.y).toBeGreaterThan(0.95);
+      } finally {
+        if (prevFlag === undefined) delete globalFlags.LIVA_FOOT_PLANT;
+        else globalFlags.LIVA_FOOT_PLANT = prevFlag;
+      }
     });
   });
 });

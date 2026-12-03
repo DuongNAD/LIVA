@@ -38,6 +38,7 @@ mod system_status;
 pub mod telegram;
 pub mod tts;
 pub mod vision;
+pub mod visual_memory;
 pub mod wake;
 pub mod wake_model;
 pub mod webrtc;

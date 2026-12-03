@@ -7,7 +7,7 @@
  *   node scripts/docs-check.mjs --map      # kiểm tra + sinh lại docs/_meta/ban-do-code-tai-lieu.md
  *   node scripts/docs-check.mjs --quiet    # chỉ in lỗi
  *
- * Kiểm 7 thứ:
+ * Kiểm 8 thứ:
  *   1. Front-matter YAML hợp lệ, đủ trường bắt buộc
  *   2. LỖI THỜI — file mã nguồn trong `covers` đã đổi kể từ commit ghi trong front-matter
  *   3. Liên kết markdown tương đối trỏ tới file có thật — **và** neo `#anchor`
@@ -16,11 +16,13 @@
  *   5. Khoá `owns` không bị hai tài liệu cùng nhận
  *   6. Dòng "📌 Nguồn đầy đủ:" trỏ tới tài liệu thật sự sở hữu sự thật đó
  *   7. Khối ```mermaid đóng fence cân bằng
+ *   8. Dấu xung đột git (`<<<<<<<`, `=======`, `>>>>>>>`) còn sót trong file được git theo dõi
  *   + cảnh báo: file mã nguồn quan trọng chưa tài liệu nào `covers`
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { scanTrackedFilesForConflictMarkers } from './lib/conflict-markers.mjs'
 
 const REPO = path.resolve(path.join(import.meta.dirname, '..'))
 const DOCS = path.join(REPO, 'docs')
@@ -432,6 +434,12 @@ for (const [p, d] of docs) {
   mermaidCount += (d.text.match(/^```mermaid/gm) || []).length
 }
 
+// ------------------------------- 8. dấu xung đột git còn sót trong repo
+const conflictScan = scanTrackedFilesForConflictMarkers(REPO)
+for (const hit of conflictScan.findings) {
+  err(hit.file, `dòng ${hit.line}: còn dấu xung đột git \`${hit.marker}\` (${hit.snippet})`)
+}
+
 // ---------------------------------- cảnh báo: mã nguồn chưa được tài liệu hoá
 const covered = new Set()
 for (const [, d] of docs)
@@ -510,6 +518,7 @@ say(`Sơ đồ mermaid  : ${mermaidCount}`)
 say(`Khoá sở hữu    : ${ownerOf.size}`)
 say(`Con trỏ 📌      : ${pointers}`)
 say(`Neo #anchor    : ${anchorsChecked}`)
+say(`Dấu xung đột   : ${conflictScan.findings.length} (quét ${conflictScan.scannedFiles} file, bỏ qua ${conflictScan.skippedBinary} nhị phân)`)
 say(`Mã nguồn chưa tài liệu hoá : ${uncovered.length}`)
 
 if (STRICT_STALE.length) say(`Lỗi thời = LỖI ở  : ${STRICT_STALE.join(', ')}`)

@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-12-02
-commit: fb9675fe
-stale-ok: 783ab98
+updated: 2026-12-03
+commit: a1c0aa5e
+stale-ok: c1a36f1f
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -13,6 +13,7 @@ covers:
   - liva-native-core/src/webrtc/voice_coordinator.rs
   - liva-ui/src/composables/useGateway.ts
   - liva-ui/src/composables/useWidgetTransport.ts
+  - liva-ui/src/composables/useSpeakerPlayback.ts
 ---
 
 # Giao thức IPC Tauri v2 và giao thức stdin/stdout
@@ -53,7 +54,7 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
 | Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
-| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`) và, từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`)… |
+| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý (`consent:get`, `consent:grant`, `consent:revoke` kèm xoá sạch bảng `visual_observations` ở mức byte, cùng `consent:stats` và `consent:purge` từ U20 PR 2), toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`) và, từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`)… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
 | Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
 | CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |
@@ -108,7 +109,7 @@ await invoke('voice_subscribe', { channel });
 
 `voice_interrupt` gọi `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::interrupt`; độ trễ ngắt chưa đo. Ngắt do giọng nói (VAD) lúc trợ lý đang nói chỉ có hiệu lực sau ngưỡng thời lượng tiếng nói, mặc định 300 ms, đổi bằng `LIVA_VAD_BARGE_IN_MIN_MS` (N24, `ca15e598`; `0` tắt ngưỡng).
 
-Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ client (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ack_playing` và `VoiceCoordinator::on_client_frame`). Từ N23c phía desktop (`4faa0a5c`), vỏ desktop chặn lệnh `command = "voice:ack_playing"` với payload `{"turn_epoch": u32, "seq_id": u32}` ngay trong `liva-desktop/src-tauri/src/lib.rs#native_ipc_call` (không thêm lệnh Tauri mới), kiểm tra nhãn cửa sổ `widget` và payload qua hàm thuần `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`, rồi chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing` mà không đi qua `handle_command_as`. **[MỘT PHẦN]**: phía `liva-ui/src` chưa gửi `voice:ack_playing` khi chunk loa kết thúc tự nhiên (việc điểm 2 của N23c), nên đầu-cuối trên UI vẫn chờ nối tiếp.
+Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ client (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ack_playing` → `liva-native-core/src/webrtc/pipeline.rs#WebRTCPipelineHandle::on_ack_playing` và nhánh khung nhị phân `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::on_client_frame`). Từ N23c phía desktop (`4faa0a5c`, PR #44), vỏ desktop chặn lệnh `command = "voice:ack_playing"` (`liva-desktop/src-tauri/src/lib.rs#VOICE_ACK_PLAYING_COMMAND`) với payload `{"turn_epoch": u32, "seq_id": u32}` ngay trong `liva-desktop/src-tauri/src/lib.rs#native_ipc_call` (không thêm lệnh Tauri mới), kiểm tra nhãn cửa sổ `widget` và payload qua hàm thuần `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`, rồi chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing` mà không đi qua `handle_command_as`. Từ N23c phía UI (`0fd80d5d`, PR #45), `liva-ui/src/composables/useWidgetTransport.ts#useWidgetTransport` truyền `seq_id` của sự kiện `Speaker` sang `liva-ui/src/composables/useSpeakerPlayback.ts#useSpeakerPlayback`; khi chunk loa kết thúc tự nhiên (không phải stop/flush và có `seq_id` hợp lệ), callback `onChunkEnded` trong `liva-ui/src/WidgetApp.vue#speaker` gửi `native_ipc_call` `voice:ack_playing` (lỗi IPC chỉ ghi log). **[OK]** cho nối dây IPC desktop + widget (nhánh khung nhị phân `OP_ACK_PLAYING` qua `VoiceCoordinator::on_client_frame` chưa có client production và đầu-cuối trên giọng thật chưa đo).
 
 ## 6. Ngoài Tauri: stdin/stdout và HTTP
 

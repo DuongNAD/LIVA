@@ -1,5 +1,11 @@
 import { ref } from "vue";
 import { logger } from "../utils/logger";
+import {
+  createConsentStateSync,
+  createInitialObservationConsentState,
+  type ConsentIpcToken,
+  type ObservationConsentState,
+} from "./consentStateSync";
 import type {
   LivaConfig,
   AIConfig,
@@ -43,91 +49,23 @@ const vieneuEnabled = ref(false);
 /** Câu lõi trả về mô tả nó đã làm gì thật (đổi ngay / đã nạp / chỉ ghi cấu hình). */
 const vieneuNotice = ref('');
 
-export interface ObservationConsentState {
-  granted: boolean;
-  active: boolean;
-  updatedAt: number | null;
-  pausedReason: string | null;
-  diskWarning?: string | null;
-  rows: number | null;
-  totalBytes: number | null;
-  lastPurgedRows: number | null;
-}
+export type { ObservationConsentState };
 
 /**
  * Cổng đồng ý quan sát thụ động (U20). `granted` và `active` mặc định `false`
  * để khớp fail-closed của lõi: cho tới khi có đáp ứng thật, giao diện coi như CHƯA bật.
  */
-const observationConsent = ref<ObservationConsentState>({
-  granted: false,
-  active: false,
-  updatedAt: null,
-  pausedReason: null,
-  diskWarning: null,
-  rows: null,
-  totalBytes: null,
-  lastPurgedRows: null,
-});
-const applyConsentPayload = (payload: unknown) => {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-  const p = payload as {
-    granted?: boolean;
-    active?: boolean;
-    updatedAt?: number | null;
-    pausedReason?: string | null;
-    diskPersisted?: boolean;
-    diskWarning?: string | null;
-    rows?: number | null;
-    totalBytes?: number | null;
-    purgedRows?: number | null;
-    deletedRows?: number | null;
-  };
-  const prev = observationConsent.value;
-  const purged =
-    typeof p.deletedRows === 'number'
-      ? p.deletedRows
-      : typeof p.purgedRows === 'number'
-        ? p.purgedRows
-        : null;
-  const rows =
-    typeof p.rows === 'number'
-      ? p.rows
-      : purged !== null
-        ? 0
-        : prev.rows;
-  const totalBytes =
-    typeof p.totalBytes === 'number'
-      ? p.totalBytes
-      : purged !== null
-        ? 0
-        : prev.totalBytes;
-  const diskWarning =
-    typeof p.diskWarning === 'string' && p.diskWarning.trim().length > 0
-      ? p.diskWarning
-      : p.diskWarning === null || p.diskPersisted === true || p.granted === true
-        ? null
-        : (prev.diskWarning ?? null);
+const consentSync = createConsentStateSync();
+const observationConsent = ref<ObservationConsentState>(createInitialObservationConsentState());
 
-  observationConsent.value = {
-    granted: typeof p.granted === 'boolean' ? p.granted : prev.granted,
-    active: typeof p.active === 'boolean' ? p.active : (p.granted === false ? false : prev.active),
-    updatedAt:
-      typeof p.updatedAt === 'number'
-        ? p.updatedAt
-        : p.updatedAt === null
-          ? null
-          : prev.updatedAt,
-    pausedReason:
-      typeof p.pausedReason === 'string'
-        ? p.pausedReason
-        : p.pausedReason === null || p.granted === false || p.active === true
-          ? null
-          : prev.pausedReason,
-    diskWarning,
-    rows,
-    totalBytes,
-    lastPurgedRows: purged !== null ? purged : prev.lastPurgedRows,
-  };
+const applyConsentEvent = (payload: unknown) => {
+  const { state } = consentSync.applyEvent(payload);
+  observationConsent.value = state;
+};
+
+const applyConsentIpcResponse = (token: ConsentIpcToken, payload: unknown) => {
+  const { state } = consentSync.applyIpcResponse(token, payload);
+  observationConsent.value = state;
 };
 
 const systemStatus = ref<Partial<SystemStatus>>({});
@@ -355,7 +293,12 @@ const isProfileLoading = ref<boolean>(true);
 let isTearingDown = false;
 
 // Gửi message
-const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
+const mapTauriResponse = (
+  event: string,
+  res: unknown,
+  payload: unknown,
+  consentToken?: ConsentIpcToken,
+) => {
   switch (event) {
     case 'get_config':
       applyConfigPayload(res);
@@ -394,7 +337,7 @@ const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
     case 'consent:revoke':
     case 'consent:stats':
     case 'consent:purge':
-      applyConsentPayload(res);
+      applyConsentIpcResponse(consentToken ?? consentSync.beginIpcRequest(event), res);
       break;
     case 'get_system_status':
       systemStatus.value = (res as Partial<SystemStatus>) || {};
@@ -501,28 +444,39 @@ const gatewayPrincipal: GatewayPrincipal = isTauri
   ? gatewayPrincipalForPath(typeof window === 'undefined' ? '' : window.location.pathname)
   : 'remote';
 
-const requestBootstrapData = () => {
+const CONSENT_BOOTSTRAP_COMMANDS = new Set<string>(['consent:get', 'consent:stats']);
+
+const requestNonConsentBootstrapData = () => {
   for (const command of bootstrapCommandsForPrincipal(gatewayPrincipal)) {
-    sendMsg(command);
+    if (!CONSENT_BOOTSTRAP_COMMANDS.has(command)) {
+      sendMsg(command);
+    }
+  }
+};
+
+const requestConsentBootstrapData = () => {
+  for (const command of bootstrapCommandsForPrincipal(gatewayPrincipal)) {
+    if (CONSENT_BOOTSTRAP_COMMANDS.has(command)) {
+      sendMsg(command);
+    }
   }
 };
 
 // Track active stream unlisten callbacks to prevent memory leaks and support cleanup on destroy
 const activeStreamUnlistens = new Map<string, () => void>();
 let consentChangedUnlisten: (() => void) | null = null;
-let consentChangedListening = false;
+let consentChangedPromise: Promise<void> | null = null;
 
-const ensureConsentChangedListener = () => {
-  if (!isTauri || consentChangedUnlisten || consentChangedListening) return;
-  consentChangedListening = true;
-  import('@tauri-apps/api/event')
+const ensureConsentChangedListener = (): Promise<void> => {
+  if (!isTauri || consentChangedUnlisten) return Promise.resolve();
+  if (consentChangedPromise) return consentChangedPromise;
+  consentChangedPromise = import('@tauri-apps/api/event')
     .then(({ listen }) =>
       listen('consent:changed', (tauriEvent: { payload: unknown }) => {
-        applyConsentPayload(tauriEvent.payload);
+        applyConsentEvent(tauriEvent.payload);
       }),
     )
     .then((unlisten) => {
-      consentChangedListening = false;
       if (isTearingDown) {
         unlisten();
         return;
@@ -530,9 +484,12 @@ const ensureConsentChangedListener = () => {
       consentChangedUnlisten = unlisten;
     })
     .catch((err) => {
-      consentChangedListening = false;
       logger.warn('[useGateway] Failed to subscribe to consent:changed:', err);
+    })
+    .finally(() => {
+      consentChangedPromise = null;
     });
+  return consentChangedPromise;
 };
 
 // Safety timeout (5 minutes) for Tauri IPC streams. Complex LLM task planning
@@ -655,11 +612,15 @@ const sendMsg = (event: IpcClientCommand | string, payload: unknown = {}): boole
     handleTauriStream(event, payload as Record<string, unknown>, req_id);
     return true;
   }
+  const consentToken =
+    typeof event === 'string' && event.startsWith('consent:')
+      ? consentSync.beginIpcRequest(event)
+      : undefined;
   loadTauriCore().then(({ invoke }) => {
     invoke("native_ipc_call", { command: event, payload })
       .then((res) => {
         logger.info(`[useGateway] Tauri IPC success: ${event}`, res);
-        mapTauriResponse(event, res, payload);
+        mapTauriResponse(event, res, payload, consentToken);
       })
       .catch((err) => {
         logger.error(`[useGateway] Tauri IPC error: ${event}`, err);
@@ -676,8 +637,14 @@ const connect = () => {
   if (isTauri) {
     isConnected.value = true;
     isProfileLoading.value = false;
-    ensureConsentChangedListener();
-    requestBootstrapData();
+    requestNonConsentBootstrapData();
+    // U20-FU: đăng ký xong listener `consent:changed` TRƯỚC khi gửi `consent:get` / `consent:stats`
+    // để không bỏ lỡ sự kiện chuyển trạng thái collector trong lúc bootstrap.
+    void ensureConsentChangedListener().finally(() => {
+      if (!isTearingDown) {
+        requestConsentBootstrapData();
+      }
+    });
     return;
   }
 
@@ -722,7 +689,8 @@ export function useGateway() {
       }
       consentChangedUnlisten = null;
     }
-    consentChangedListening = false;
+    consentChangedPromise = null;
+    consentSync.resetOrdering();
     _taskPlanReplyCallbacks.clear();
     _skillCheckResultCallbacks.clear();
     _allSkillsCheckCompleteCallbacks.clear();

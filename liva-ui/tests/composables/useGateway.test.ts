@@ -493,4 +493,83 @@ describe('useGateway — Tauri IPC transport & mapTauriResponse (N4)', () => {
     gw.destroy();
     expect(unlistenConsent).toHaveBeenCalledTimes(1);
   });
+
+  it('U20-FU (D40): đăng ký xong listen(consent:changed) TRƯỚC khi gửi consent:get lúc bootstrap và chặn phản hồi IPC cũ đè sự kiện mới', async () => {
+    vi.resetModules();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    let resolveListen: ((unlisten: () => void) => void) | null = null;
+    let consentCb: ((event: { payload: unknown }) => void) | null = null;
+    const unlistenConsent = vi.fn();
+    tauriListenSpy.mockImplementation((eventName: string, cb: (event: { payload: unknown }) => void) => {
+      if (eventName === 'consent:changed') {
+        consentCb = cb;
+        return new Promise<() => void>((resolve) => {
+          resolveListen = resolve;
+        });
+      }
+      return Promise.resolve(vi.fn());
+    });
+
+    let resolveGrant: ((val: unknown) => void) | null = null;
+    let resolveStats: ((val: unknown) => void) | null = null;
+    const invokedCommands: string[] = [];
+    tauriInvokeSpy.mockImplementation((_cmd: string, args?: { command?: string }) => {
+      const command = args?.command ?? '';
+      invokedCommands.push(command);
+      if (command === 'consent:grant') {
+        return new Promise((resolve) => {
+          resolveGrant = resolve;
+        });
+      }
+      if (command === 'consent:stats') {
+        return new Promise((resolve) => {
+          resolveStats = resolve;
+        });
+      }
+      return Promise.resolve({ granted: false, active: false });
+    });
+
+    const { useGateway: useTauriGateway } = await import('../../src/composables/useGateway');
+    const gw = useTauriGateway();
+    gw.init();
+
+    // Khi listen('consent:changed') chưa resolve: lệnh nền khác vẫn chạy nhưng consent:get CHƯA được gửi
+    await vi.waitFor(() => expect(invokedCommands).toContain('get_config'));
+    expect(invokedCommands).not.toContain('consent:get');
+    expect(resolveListen).not.toBeNull();
+
+    // Giải phóng listen('consent:changed') -> sau đó consent:get mới được gửi
+    resolveListen!(unlistenConsent);
+    await vi.waitFor(() => expect(invokedCommands).toContain('consent:get'));
+
+    // Kịch bản thứ tự ngược #1 (không cần stateSeq từ lõi): gửi consent:grant & consent:stats trước,
+    // nhưng sự kiện active:true tới TRƯỚC khi IPC trả về.
+    gw.sendMsg('consent:grant');
+    gw.sendMsg('consent:stats');
+    await vi.waitFor(() => expect(resolveGrant).not.toBeNull());
+    await vi.waitFor(() => expect(resolveStats).not.toBeNull());
+
+    consentCb!({ payload: { granted: true, active: true, pausedReason: null } });
+    expect(gw.observationConsent.value.granted).toBe(true);
+    expect(gw.observationConsent.value.active).toBe(true);
+
+    // Phản hồi IPC grant (active: false) và stats (active: false, rows: 7) tới SAU:
+    // đèn active PHẢI giữ true, đồng thời rows vẫn được gộp.
+    resolveGrant!({ granted: true, active: false, pausedReason: null });
+    resolveStats!({ granted: true, active: false, rows: 7, totalBytes: 2048 });
+    await vi.waitFor(() => expect(gw.observationConsent.value.rows).toBe(7));
+    expect(gw.observationConsent.value.granted).toBe(true);
+    expect(gw.observationConsent.value.active).toBe(true);
+    expect(gw.observationConsent.value.totalBytes).toBe(2048);
+
+    // Kịch bản thứ tự ngược #2 (có stateSeq từ lõi): sự kiện stateSeq cũ hơn tới sau sự kiện mới -> bị bỏ qua
+    consentCb!({ payload: { granted: true, active: true, pausedReason: null, stateSeq: 5 } });
+    consentCb!({ payload: { granted: true, active: false, pausedReason: 'game_mode', stateSeq: 4 } });
+    expect(gw.observationConsent.value.active).toBe(true);
+    expect(gw.observationConsent.value.pausedReason).toBeNull();
+
+    gw.destroy();
+    expect(unlistenConsent).toHaveBeenCalledTimes(1);
+  });
 });

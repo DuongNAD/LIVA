@@ -26,6 +26,7 @@ import type { FaceExpressions } from './useFaceTracking';
 import { logger } from '../utils/logger';
 import { lerp } from '../utils/avatarMath';
 import type { VisemeCue } from '../utils/speakerFrame';
+import type { AvatarRimState } from './useAvatarRimState';
 
 // ═══════════════════════════════════════════════════════
 //  Worker Message Protocol Contracts (M2 Spec)
@@ -65,6 +66,7 @@ export type AvatarWorkerInbound =
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
   | { type: 'SET_SCREEN_POSITION'; nx: number; ny: number }
@@ -83,6 +85,9 @@ export type AvatarWorkerInbound =
       windowOffset?: { x: number; y: number };
     }
   | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
+  | { type: 'SET_RIM_STATE'; state: AvatarRimState }
+  | { type: 'SET_SACCADES_ENABLED'; enabled: boolean }
+  | { type: 'TRIGGER_SACCADE'; targetYaw?: number; targetPitch?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -479,6 +484,7 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   resetVisemes: () => void;
   lookAt: (yaw: number, pitch: number) => void;
   setVisibility: (visible: boolean) => void;
+  setRimState: (state: AvatarRimState) => void;
   setFootPlantEnabled: (enabled: boolean) => void;
   setEcoMode: (eco: boolean, demoteLevel?: AvatarDemoteLevel) => void;
 }
@@ -597,6 +603,8 @@ export function useAvatarWorkerBridge(
   // Đồng bộ cờ runtime `globalThis.LIVA_ECO_MODE` + `globalThis.LIVA_AVATAR_DEMOTE_LEVEL` sang worker
   let lastSentEco = false;
   let lastSentDemoteLevel: AvatarDemoteLevel = 'normal';
+  let lastObservedGlobalEco = false;
+  let lastObservedGlobalDemoteLevel: AvatarDemoteLevel = 'normal';
   let detachEcoModeFlag: (() => void) | null = null;
   let detachDemoteLevelFlag: (() => void) | null = null;
 
@@ -611,6 +619,11 @@ export function useAvatarWorkerBridge(
 
   function syncEcoModeFromGlobal(): void {
     const next = readEcoModeState();
+    if (next.eco === lastObservedGlobalEco && next.demoteLevel === lastObservedGlobalDemoteLevel) {
+      return;
+    }
+    lastObservedGlobalEco = next.eco;
+    lastObservedGlobalDemoteLevel = next.demoteLevel;
     syncEcoMode(next.eco, next.demoteLevel);
   }
 
@@ -622,6 +635,8 @@ export function useAvatarWorkerBridge(
     const initial = readEcoModeState();
     lastSentEco = initial.eco;
     lastSentDemoteLevel = initial.demoteLevel;
+    lastObservedGlobalEco = initial.eco;
+    lastObservedGlobalDemoteLevel = initial.demoteLevel;
     detachEcoModeFlag = ecoModeGlobalChannel.subscribe(syncEcoModeFromGlobal);
     detachDemoteLevelFlag = demoteLevelGlobalChannel.subscribe(syncEcoModeFromGlobal);
     // Đẩy ngay nếu governor đã hạ cấp hoặc bật ECO trước lúc khởi tạo worker;
@@ -652,9 +667,31 @@ export function useAvatarWorkerBridge(
   let audioRafId: number | null = null;
   const smoothedBandRMS = new Float32Array(5);
 
-  // Saccades State Mirror
+  // Saccades, Rim & Eco State Mirror
   let saccadesActive = true;
   const currentSaccade = { yaw: 0, pitch: 0 };
+  let currentRimState: AvatarRimState = 'idle';
+  let currentEcoMode = false;
+  let currentDemoteLevel: AvatarDemoteLevel | undefined;
+  let visibilityListenerAttached = false;
+
+  function handleDocumentVisibilityChange() {
+    if (isWorkerActive.value && typeof document !== 'undefined') {
+      setVisibility(!document.hidden);
+    }
+  }
+
+  function attachVisibilityListener() {
+    if (visibilityListenerAttached || typeof document === 'undefined') return;
+    document.addEventListener('visibilitychange', handleDocumentVisibilityChange);
+    visibilityListenerAttached = true;
+  }
+
+  function detachVisibilityListener() {
+    if (!visibilityListenerAttached || typeof document === 'undefined') return;
+    document.removeEventListener('visibilitychange', handleDocumentVisibilityChange);
+    visibilityListenerAttached = false;
+  }
 
   function postToWorker(msg: AvatarWorkerInbound, transfer: Transferable[] = []): boolean {
     if (!workerRef.value || !isWorkerActive.value) return false;
@@ -884,8 +921,34 @@ export function useAvatarWorkerBridge(
         [offscreen]
       );
 
+      attachVisibilityListener();
       attachFootPlantSync();
       attachEcoModeSync();
+
+      if (currentRimState !== 'idle') {
+        postToWorker({ type: 'SET_RIM_STATE', state: currentRimState });
+      }
+      if (
+        (currentEcoMode || currentDemoteLevel !== undefined) &&
+        (currentEcoMode !== lastSentEco ||
+          (currentDemoteLevel !== undefined && currentDemoteLevel !== lastSentDemoteLevel))
+      ) {
+        lastSentEco = currentEcoMode;
+        if (currentDemoteLevel !== undefined) {
+          lastSentDemoteLevel = currentDemoteLevel;
+        }
+        postToWorker(
+          currentDemoteLevel !== undefined
+            ? { type: 'SET_ECO_MODE', eco: currentEcoMode, demoteLevel: currentDemoteLevel }
+            : { type: 'SET_ECO_MODE', eco: currentEcoMode }
+        );
+      }
+      if (!saccadesActive) {
+        postToWorker({ type: 'SET_SACCADES_ENABLED', enabled: false });
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        postToWorker({ type: 'VISIBILITY_CHANGE', visible: false });
+      }
 
       return true;
     } catch (err: unknown) {
@@ -1106,6 +1169,8 @@ export function useAvatarWorkerBridge(
       getFallbackModel().startAudioDrivenLipSync(analyser);
       return;
     }
+    // Idempotent: gọi lại trên cùng analyser đang chạy không được reset smoothedBandRMS hay mở thêm vòng RAF.
+    if (audioRafId !== null && audioAnalyserNode === analyser) return;
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.4;
     audioAnalyserNode = analyser;
@@ -1128,13 +1193,12 @@ export function useAvatarWorkerBridge(
     audioAnalyserNode = null;
     audioFreqData = null;
     smoothedBandRMS.fill(0);
-    postToWorker({ type: 'AUDIO_RMS', bands: new Float32Array(5) });
+    postToWorker({ type: 'STOP_AUDIO_LIP_SYNC' });
   }
 
   function onBargeIn() {
     stopAudioDrivenLipSync();
     stopLipSync();
-    flush();
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.onBargeIn();
     } else {
@@ -1199,12 +1263,16 @@ export function useAvatarWorkerBridge(
     saccadesActive = enabled;
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.setSaccadesEnabled(enabled);
+    } else {
+      postToWorker({ type: 'SET_SACCADES_ENABLED', enabled });
     }
   }
 
   function triggerSaccade(targetYaw?: number, targetPitch?: number) {
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.triggerSaccade(targetYaw, targetPitch);
+    } else {
+      postToWorker({ type: 'TRIGGER_SACCADE', targetYaw, targetPitch });
     }
   }
 
@@ -1277,21 +1345,38 @@ export function useAvatarWorkerBridge(
     postToWorker({ type: 'VISIBILITY_CHANGE', visible });
   }
 
+  function setRimState(state: AvatarRimState): void {
+    currentRimState = state;
+    if (isWorkerActive.value) {
+      postToWorker({ type: 'SET_RIM_STATE', state });
+    }
+  }
+
   function setFootPlantEnabled(enabled: boolean): void {
     (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = enabled;
     syncFootPlant(enabled);
   }
 
   function setEcoMode(eco: boolean, demoteLevel?: AvatarDemoteLevel): void {
-    const g = globalThis as unknown as Record<string, unknown>;
-    g.LIVA_ECO_MODE = eco;
+    currentEcoMode = eco;
     if (demoteLevel !== undefined) {
-      g.LIVA_AVATAR_DEMOTE_LEVEL = demoteLevel;
+      currentDemoteLevel = demoteLevel;
     }
-    syncEcoModeFromGlobal();
+    if (isWorkerActive.value) {
+      lastSentEco = eco;
+      if (demoteLevel !== undefined) {
+        lastSentDemoteLevel = demoteLevel;
+      }
+      postToWorker(
+        demoteLevel !== undefined
+          ? { type: 'SET_ECO_MODE', eco, demoteLevel }
+          : { type: 'SET_ECO_MODE', eco }
+      );
+    }
   }
 
   function dispose(): void {
+    detachVisibilityListener();
     detachFootPlantSync();
     detachEcoModeSync();
     if (bridgeRafId !== null) {
@@ -1410,6 +1495,7 @@ export function useAvatarWorkerBridge(
     flush,
     resetVisemes,
     setVisibility,
+    setRimState,
     setFootPlantEnabled,
     setEcoMode,
     dispose,

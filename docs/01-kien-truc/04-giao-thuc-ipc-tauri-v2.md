@@ -1,8 +1,7 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-12-02
-commit: fb9675fe
-stale-ok: 1866698e
+updated: 2026-12-03
+commit: a1c0aa5e
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -13,6 +12,7 @@ covers:
   - liva-native-core/src/webrtc/voice_coordinator.rs
   - liva-ui/src/composables/useGateway.ts
   - liva-ui/src/composables/useWidgetTransport.ts
+  - liva-ui/src/composables/useSpeakerPlayback.ts
 ---
 
 # Giao thức IPC Tauri v2 và giao thức stdin/stdout
@@ -108,7 +108,7 @@ await invoke('voice_subscribe', { channel });
 
 `voice_interrupt` gọi `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::interrupt`; độ trễ ngắt chưa đo. Ngắt do giọng nói (VAD) lúc trợ lý đang nói chỉ có hiệu lực sau ngưỡng thời lượng tiếng nói, mặc định 300 ms, đổi bằng `LIVA_VAD_BARGE_IN_MIN_MS` (N24, `ca15e598`; `0` tắt ngưỡng).
 
-Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ client (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ack_playing` và `VoiceCoordinator::on_client_frame`). Từ N23c phía desktop (`4faa0a5c`), vỏ desktop chặn lệnh `command = "voice:ack_playing"` với payload `{"turn_epoch": u32, "seq_id": u32}` ngay trong `liva-desktop/src-tauri/src/lib.rs#native_ipc_call` (không thêm lệnh Tauri mới), kiểm tra nhãn cửa sổ `widget` và payload qua hàm thuần `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`, rồi chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing` mà không đi qua `handle_command_as`. **[MỘT PHẦN]**: phía `liva-ui/src` chưa gửi `voice:ack_playing` khi chunk loa kết thúc tự nhiên (việc điểm 2 của N23c), nên đầu-cuối trên UI vẫn chờ nối tiếp.
+Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ client (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ack_playing` → `liva-native-core/src/webrtc/pipeline.rs#WebRTCPipelineHandle::on_ack_playing` và nhánh khung nhị phân `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::on_client_frame`). Từ N23c phía desktop (`4faa0a5c`, PR #44), vỏ desktop chặn lệnh `command = "voice:ack_playing"` (`liva-desktop/src-tauri/src/lib.rs#VOICE_ACK_PLAYING_COMMAND`) với payload `{"turn_epoch": u32, "seq_id": u32}` ngay trong `liva-desktop/src-tauri/src/lib.rs#native_ipc_call` (không thêm lệnh Tauri mới), kiểm tra nhãn cửa sổ `widget` và payload qua hàm thuần `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`, rồi chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing` mà không đi qua `handle_command_as`. Từ N23c phía UI (`0fd80d5d`, PR #45), `liva-ui/src/composables/useWidgetTransport.ts#useWidgetTransport` truyền `seq_id` của sự kiện `Speaker` sang `liva-ui/src/composables/useSpeakerPlayback.ts#useSpeakerPlayback`; khi chunk loa kết thúc tự nhiên (không phải stop/flush và có `seq_id` hợp lệ), callback `onChunkEnded` trong `liva-ui/src/WidgetApp.vue#speaker` gửi `native_ipc_call` `voice:ack_playing` (lỗi IPC chỉ ghi log). **[OK]** cho nối dây IPC desktop + widget (nhánh khung nhị phân `OP_ACK_PLAYING` qua `VoiceCoordinator::on_client_frame` chưa có client production và đầu-cuối trên giọng thật chưa đo).
 
 ## 6. Ngoài Tauri: stdin/stdout và HTTP
 

@@ -12,13 +12,25 @@ use liva_native_core::crypto::EncryptionEngine;
 use liva_native_core::db::DatabasePool;
 use liva_native_core::visual_memory::collector::{CollectorConfig, TickOutcome, VisualCollector};
 use liva_native_core::visual_memory::policy::PrivacyPolicy;
-use liva_native_core::visual_memory::store::{insert_observation, list_recent_observations, stats};
+use liva_native_core::visual_memory::store::{
+    insert_observation, list_recent_observations, read_db_pending_revoke, stats,
+};
 use liva_native_core::visual_memory::{
     DEFAULT_TTL_SECS, MockUiSnapshotProvider, RawUiSnapshot, UiElementNode, UiSnapshotProvider,
 };
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+static CWD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct CwdGuard(PathBuf);
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
 
 fn sample_snapshot(pid: u32, title: &str, body: &str) -> RawUiSnapshot {
     RawUiSnapshot {
@@ -84,7 +96,7 @@ fn u20_runtime_fail_closed_when_consent_missing_or_corrupt() {
     let runtime = Arc::new(ConsentRuntimeState::new());
 
     let cfg = CollectorConfig {
-        consent_path: consent_path.clone(),
+        consent_path: Some(consent_path.clone()),
         self_pid: 999_999,
         ..Default::default()
     };
@@ -140,7 +152,7 @@ fn u20_runtime_pauses_cleanly_in_game_mode_with_zero_uia_calls() {
     grant_at_with_runtime(&consent_path, &runtime).unwrap();
 
     let cfg = CollectorConfig {
-        consent_path: consent_path.clone(),
+        consent_path: Some(consent_path.clone()),
         self_pid: 999_999,
         ..Default::default()
     };
@@ -189,7 +201,7 @@ fn u20_runtime_grant_capture_throttle_dedup_and_active_flag_truthfulness() {
     grant_at_with_runtime(&consent_path, &runtime).unwrap();
 
     let cfg = CollectorConfig {
-        consent_path: consent_path.clone(),
+        consent_path: Some(consent_path.clone()),
         same_window_refresh_secs: 15,
         self_pid: 999_999,
         ..Default::default()
@@ -303,7 +315,7 @@ fn u20_runtime_toctou_revoke_mid_flight_aborts_db_write() {
     grant_at_with_runtime(&consent_path, &runtime).unwrap();
 
     let cfg = CollectorConfig {
-        consent_path: consent_path.clone(),
+        consent_path: Some(consent_path.clone()),
         self_pid: 999_999,
         ..Default::default()
     };
@@ -361,7 +373,7 @@ async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
     let state = build_test_app_state(pool, crypto.clone());
     let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
         &state,
-        consent_path.clone(),
+        Some(consent_path.clone()),
         Arc::clone(&runtime),
     )
     .await
@@ -371,6 +383,9 @@ async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
     assert_eq!(rev["active"].as_bool(), Some(false));
     assert_eq!(rev["purgedRows"].as_i64(), Some(1));
     assert_eq!(rev["diskPersisted"].as_bool(), Some(false));
+    assert_eq!(rev["markerPersisted"].as_bool(), Some(true));
+    assert_eq!(rev["dbBackupPersisted"].as_bool(), Some(true));
+    assert!(rev["stateSeq"].as_u64().is_some_and(|s| s >= 1));
     assert!(rev["diskWarning"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(
         stats(&state.db.writer.get().unwrap()).unwrap().rows,
@@ -380,7 +395,7 @@ async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
 
     // Tick kế tiếp của collector phải bị chặn tuyệt đối (0 lời gọi UIA, 0 ghi DB) dù tệp đĩa vẫn ghi true.
     let cfg = CollectorConfig {
-        consent_path: consent_path.clone(),
+        consent_path: Some(consent_path.clone()),
         self_pid: 999_999,
         ..Default::default()
     };
@@ -416,7 +431,7 @@ async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
     );
     let mut restarted_collector = VisualCollector::with_runtime(
         CollectorConfig {
-            consent_path: consent_path.clone(),
+            consent_path: Some(consent_path.clone()),
             self_pid: 999_999,
             ..Default::default()
         },
@@ -466,13 +481,22 @@ async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
 
 #[test]
 fn u20_runtime_consent_path_ignores_parent_dir_seeded_consent_and_uses_user_home() {
-    // Kiểm thử hành vi thực tế trên cây thư mục tạm:
+    // Kiểm thử hành vi thực tế có ĐỔI CWD THẬT sang thư mục con lồng nhau:
     // đặt sẵn `parent/data/liva-config.json` + `parent/data/consent.json` (granted=true),
-    // và đặt thư mục người dùng riêng biệt `user_home` (trống).
+    // đồng thời đặt thư mục người dùng riêng biệt `user_home` (trống) và DB riêng `user_db`.
+    let _cwd_lock = CWD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let original_cwd = std::env::current_dir().expect("cwd");
+    let _cwd_guard = CwdGuard(original_cwd);
+
     let base = std::env::temp_dir().join(format!("liva_u20_path_iso_{}", uuid::Uuid::new_v4()));
     let parent_data = base.join("parent").join("data");
     let nested_cwd = base.join("parent").join("sub").join("nested");
     let user_home = base.join("isolated_user_home");
+    let user_db = user_home
+        .join("data")
+        .join("agents")
+        .join("liva_core")
+        .join("structured_memory.sqlite");
     std::fs::create_dir_all(&parent_data).unwrap();
     std::fs::create_dir_all(&nested_cwd).unwrap();
     std::fs::create_dir_all(&user_home).unwrap();
@@ -483,29 +507,88 @@ fn u20_runtime_consent_path_ignores_parent_dir_seeded_consent_and_uses_user_home
     )
     .unwrap();
 
-    // Đường dẫn consent giải theo `user_home` phải trỏ đúng vào `isolated_user_home/data/consent.json`,
-    // tuyệt đối không nhặt tệp đặt sẵn ở thư mục cha -> đọc ra fail-closed (granted=false).
-    let resolved = consent::resolve_consent_file_path(Some(&user_home), None, None);
+    // Đổi CWD thật xuống `parent/sub/nested` (nơi `paths::data_dir()` cũ dò `../..` sẽ nhặt parent/data).
+    std::env::set_current_dir(&nested_cwd).unwrap();
+
+    // 1. Khi không có gốc tuyệt đối -> trả None (bỏ hoàn toàn fallback tương đối `./data/consent.json`).
+    assert_eq!(consent::resolve_consent_file_path(None, None, None), None);
+    assert_eq!(
+        consent::resolve_consent_file_path(Some(Path::new("relative_dir")), None, None),
+        None
+    );
+
+    // 2. Collector không có đường dẫn tuyệt đối phải fail-closed với 0 lời gọi UIA.
+    let pool = DatabasePool::new_in_memory().expect("db");
+    let crypto = EncryptionEngine::new("u20-runtime-cwd-fail-closed-key!");
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    let provider = MockUiSnapshotProvider::new(vec![sample_snapshot(
+        6301,
+        "cwd-test.md",
+        "Không bao giờ được thu từ consent đặt ở thư mục cha",
+    )]);
+    let mut none_collector = VisualCollector::with_runtime(
+        CollectorConfig {
+            consent_path: None,
+            self_pid: 999_999,
+            ..Default::default()
+        },
+        Arc::clone(&runtime),
+    );
+    assert_eq!(
+        none_collector
+            .tick_once(&provider, &pool, &crypto, false, 1_700_004_000)
+            .unwrap(),
+        TickOutcome::ConsentDenied
+    );
+    assert_eq!(provider.call_count(), 0);
+
+    // 3. Đường dẫn giải từ `user_home` và từ DB chuẩn của người dùng đều trỏ đúng vào
+    //    `isolated_user_home/data/consent.json`, tuyệt đối không nhặt tệp đặt sẵn ở thư mục cha.
+    let resolved = consent::resolve_consent_file_path(Some(&user_home), None, None)
+        .expect("user_home tuyệt đối phải cho ra đường dẫn hợp lệ");
+    let derived = consent::derive_consent_path_from_db(&user_db)
+        .expect("đường dẫn DB tuyệt đối phải suy ra consent.json cùng gốc");
     assert_eq!(resolved, user_home.join("data").join("consent.json"));
+    assert_eq!(derived, resolved);
     assert_ne!(resolved, parent_data.join("consent.json"));
     assert!(
         !consent::load_from(&resolved).is_capture_allowed(),
         "tệp consent đặt sẵn ở thư mục cha tuyệt đối không được mở cổng cho người dùng khác"
     );
 
-    // Đường dẫn mặc định trên máy thật không bao giờ chứa `..`.
-    let real_path = consent::consent_file_path();
+    let mut pinned_collector = VisualCollector::with_runtime(
+        CollectorConfig {
+            consent_path: Some(derived),
+            self_pid: 999_999,
+            ..Default::default()
+        },
+        Arc::clone(&runtime),
+    );
     assert_eq!(
-        real_path.file_name().and_then(|n| n.to_str()),
-        Some("consent.json")
+        pinned_collector
+            .tick_once(&provider, &pool, &crypto, false, 1_700_004_010)
+            .unwrap(),
+        TickOutcome::ConsentDenied
     );
-    assert!(
-        !real_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir),
-        "consent_file_path tuyệt đối không được dò thư mục cha '..': {real_path:?}"
-    );
+    assert_eq!(provider.call_count(), 0);
 
+    // Đường dẫn mặc định trên máy thật (nếu có) phải tuyệt đối và không bao giờ chứa `..`.
+    if let Some(real_path) = consent::consent_file_path() {
+        assert!(real_path.is_absolute());
+        assert_eq!(
+            real_path.file_name().and_then(|n| n.to_str()),
+            Some("consent.json")
+        );
+        assert!(
+            !real_path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "consent_file_path tuyệt đối không được dò thư mục cha '..': {real_path:?}"
+        );
+    }
+
+    // Khôi phục CWD trước khi xoá thư mục tạm (Windows không cho xoá thư mục đang là CWD).
+    drop(_cwd_guard);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -533,7 +616,7 @@ fn u20_runtime_startup_and_idle_ttl_prune_without_new_inserts() {
     assert_eq!(stats(&pool.writer.get().unwrap()).unwrap().rows, 1);
 
     let cfg = CollectorConfig {
-        consent_path: consent_path.clone(),
+        consent_path: Some(consent_path.clone()),
         self_pid: 999_999,
         ..Default::default()
     };
@@ -659,7 +742,7 @@ async fn u20_runtime_ipc_stats_and_purge_roundtrip() {
     grant_at_with_runtime(&tmp_consent, &runtime).unwrap();
     let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
         &state,
-        tmp_consent.clone(),
+        Some(tmp_consent.clone()),
         Arc::clone(&runtime),
     )
     .await
@@ -668,7 +751,264 @@ async fn u20_runtime_ipc_stats_and_purge_roundtrip() {
     assert_eq!(rev["active"].as_bool(), Some(false));
     assert_eq!(rev["purgedRows"].as_i64(), Some(1));
     assert_eq!(rev["diskPersisted"].as_bool(), Some(true));
+    assert!(rev["stateSeq"].as_u64().is_some_and(|s| s >= 1));
     assert!(!consent::load_from(&tmp_consent).is_capture_allowed());
     assert_eq!(stats(&state.db.writer.get().unwrap()).unwrap().rows, 0);
     let _ = std::fs::remove_file(&tmp_consent);
+}
+
+#[tokio::test]
+async fn u20_runtime_dual_write_failure_persists_db_backup_across_restart_and_total_failure_warns()
+{
+    let base = std::env::temp_dir().join(format!("liva_u20_dual_fail_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let db_file = base.join("structured_memory.sqlite");
+    let consent_path = base.join("consent.json");
+    let marker_path = consent::pending_revoke_marker_path(&consent_path);
+    let crypto = EncryptionEngine::new("u20-runtime-dual-fail-key-32chr!");
+
+    // --- Phần A: Cả tệp `consent.json` lẫn tệp đánh dấu đều lỗi ghi, nhưng DB dự phòng thành công ---
+    {
+        let pool = DatabasePool::new(db_file.to_str().unwrap()).expect("file db");
+        let runtime = Arc::new(ConsentRuntimeState::new());
+        grant_at_with_runtime(&consent_path, &runtime).unwrap();
+
+        let policy = PrivacyPolicy::default();
+        let snap = sample_snapshot(7101, "dual-fail.md", "Bản ghi phải bị purge dù đĩa chỉ-đọc");
+        let liva_native_core::visual_memory::policy::PolicyDecision::Allowed(obs) =
+            policy.evaluate_and_sanitize(&snap, 999_999)
+        else {
+            unreachable!();
+        };
+        {
+            let conn = pool.writer.get().unwrap();
+            insert_observation(&conn, &crypto, &obs, 1_700_005_000).unwrap();
+        }
+
+        // Khoá `consent.json` thành chỉ-đọc VÀ tạo một thư mục tại vị trí tệp đánh dấu
+        // để ép CẢ hai bước ghi đĩa (tệp chính + marker) thất bại trên mọi hệ điều hành.
+        let mut perms = std::fs::metadata(&consent_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&consent_path, perms).unwrap();
+        std::fs::create_dir_all(&marker_path).unwrap();
+
+        let state = build_test_app_state(pool, crypto.clone());
+        let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
+            &state,
+            Some(consent_path.clone()),
+            Arc::clone(&runtime),
+        )
+        .await
+        .expect("revoke vẫn phải hoàn tất purge và ghi chốt DB dự phòng");
+
+        assert_eq!(rev["granted"].as_bool(), Some(false));
+        assert_eq!(rev["active"].as_bool(), Some(false));
+        assert_eq!(rev["purgedRows"].as_i64(), Some(1));
+        assert_eq!(rev["diskPersisted"].as_bool(), Some(false));
+        assert_eq!(rev["markerPersisted"].as_bool(), Some(false));
+        assert_eq!(rev["dbBackupPersisted"].as_bool(), Some(true));
+        assert!(
+            !consent::has_pending_revoke(&consent_path),
+            "không có tệp đánh dấu thật trên đĩa — chứng minh chỉ dựa vào bảng dự phòng DB"
+        );
+        assert!(
+            read_db_pending_revoke(&state.db.writer.get().unwrap())
+                .unwrap()
+                .is_some(),
+            "bảng visual_consent_guard phải lưu chốt thu hồi tồn đọng"
+        );
+    }
+
+    // Mô phỏng KHỞI ĐỘNG LẠI tiến trình hoàn toàn (mở lại file SQLite + ConsentRuntimeState mới):
+    // dù `consent.json` vẫn ghi `granted:true` và KHÔNG có tệp marker, hệ thống vẫn fail-closed nhờ DB.
+    {
+        let restarted_pool = DatabasePool::new(db_file.to_str().unwrap()).expect("reopen file db");
+        let restarted_rt = Arc::new(ConsentRuntimeState::new());
+        let still_warn = consent::reconcile_pending_revoke_with_db(
+            Some(&consent_path),
+            &restarted_rt,
+            &restarted_pool,
+        );
+        assert!(
+            still_warn.is_some(),
+            "khi consent.json vẫn chỉ-đọc, reconcile_with_db phải giữ cảnh báo"
+        );
+        assert!(
+            restarted_rt.is_revoked_in_ram(),
+            "reconcile_with_db phải dựng lại chốt thu hồi trong RAM từ bảng DB"
+        );
+
+        let provider = MockUiSnapshotProvider::new(vec![sample_snapshot(
+            7102,
+            "after-restart.md",
+            "Tuyệt đối không được thu thập lại sau restart",
+        )]);
+        let mut collector = VisualCollector::with_runtime(
+            CollectorConfig {
+                consent_path: Some(consent_path.clone()),
+                self_pid: 999_999,
+                ..Default::default()
+            },
+            Arc::clone(&restarted_rt),
+        );
+        let out = collector
+            .tick_once(&provider, &restarted_pool, &crypto, false, 1_700_005_100)
+            .unwrap();
+        assert_eq!(out, TickOutcome::ConsentDenied);
+        assert_eq!(provider.call_count(), 0);
+
+        // Gỡ chỉ-đọc & xoá thư mục cản marker -> reconcile phải ghi consent.json = false và dọn chốt DB.
+        let mut rw = std::fs::metadata(&consent_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&consent_path, rw).unwrap();
+        let _ = std::fs::remove_dir_all(&marker_path);
+
+        let cleared = consent::reconcile_pending_revoke_with_db(
+            Some(&consent_path),
+            &restarted_rt,
+            &restarted_pool,
+        );
+        assert_eq!(cleared, None);
+        assert!(!consent::load_from(&consent_path).is_capture_allowed());
+        assert_eq!(
+            read_db_pending_revoke(&restarted_pool.writer.get().unwrap()).unwrap(),
+            None
+        );
+    }
+
+    // --- Phần B: Cả 3 lớp lưu (tệp chính + marker + DB dự phòng) đều lỗi -> báo rõ UNPERSISTED_REVOKE_WARNING ---
+    {
+        let total_fail_consent = base.join("total_fail_consent.json");
+        let total_fail_marker = consent::pending_revoke_marker_path(&total_fail_consent);
+        let pool = DatabasePool::new_in_memory().expect("in-memory db");
+        let runtime = Arc::new(ConsentRuntimeState::new());
+        let mut rx = runtime.subscribe_capture_state();
+        grant_at_with_runtime(&total_fail_consent, &runtime).unwrap();
+
+        let policy = PrivacyPolicy::default();
+        let snap = sample_snapshot(7103, "total-fail.md", "Vẫn phải purge sạch DB");
+        let liva_native_core::visual_memory::policy::PolicyDecision::Allowed(obs) =
+            policy.evaluate_and_sanitize(&snap, 999_999)
+        else {
+            unreachable!();
+        };
+        {
+            let conn = pool.writer.get().unwrap();
+            insert_observation(&conn, &crypto, &obs, 1_700_005_200).unwrap();
+            // Mô phỏng bảng chốt dự phòng DB không ghi được trong khi bảng dữ liệu vẫn purge được.
+            conn.execute_batch("DROP TABLE visual_consent_guard;")
+                .unwrap();
+        }
+
+        let mut perms = std::fs::metadata(&total_fail_consent)
+            .unwrap()
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&total_fail_consent, perms).unwrap();
+        std::fs::create_dir_all(&total_fail_marker).unwrap();
+
+        let state = build_test_app_state(pool, crypto.clone());
+        let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
+            &state,
+            Some(total_fail_consent.clone()),
+            Arc::clone(&runtime),
+        )
+        .await
+        .expect("revoke vẫn phải trả kết quả và purge sạch DB ngay cả khi cả 3 lớp lưu đều lỗi");
+
+        assert_eq!(rev["granted"].as_bool(), Some(false));
+        assert_eq!(rev["active"].as_bool(), Some(false));
+        assert_eq!(rev["purgedRows"].as_i64(), Some(1));
+        assert_eq!(rev["diskPersisted"].as_bool(), Some(false));
+        assert_eq!(rev["markerPersisted"].as_bool(), Some(false));
+        assert_eq!(rev["dbBackupPersisted"].as_bool(), Some(false));
+        let warn = rev["diskWarning"]
+            .as_str()
+            .expect("phải trả cảnh báo tường minh khi cả 3 lớp lưu thất bại");
+        assert!(
+            warn.contains(consent::UNPERSISTED_REVOKE_WARNING),
+            "cảnh báo phải chứa thông điệp chuẩn UNPERSISTED_REVOKE_WARNING, nhận được: {warn}"
+        );
+
+        let mut last_ev_warn = None;
+        while let Ok(ev) = rx.try_recv() {
+            last_ev_warn = ev.disk_warning;
+        }
+        assert!(
+            last_ev_warn
+                .as_deref()
+                .is_some_and(|w| w.contains(consent::UNPERSISTED_REVOKE_WARNING)),
+            "CaptureStateEvent phát ra cũng phải mang cảnh báo mất thu hồi sau khởi động lại: {last_ev_warn:?}"
+        );
+
+        let mut rw = std::fs::metadata(&total_fail_consent)
+            .unwrap()
+            .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&total_fail_consent, rw).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn u20_runtime_state_seq_is_strictly_monotonic_across_events_and_ipc() {
+    let pool = DatabasePool::new_in_memory().expect("db");
+    let crypto = EncryptionEngine::new("u20-runtime-state-seq-key-32chr!");
+    let state = build_test_app_state(pool, crypto);
+
+    // 1. Kênh CaptureStateEvent trên runtime cách ly tăng nghiêm ngặt stateSeq qua mọi chuyển đổi.
+    let consent_path = temp_consent_path("state_seq");
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    let mut rx = runtime.subscribe_capture_state();
+    let seq0 = runtime.state_seq();
+    assert!(seq0 >= 1);
+
+    grant_at_with_runtime(&consent_path, &runtime).unwrap();
+    runtime.update_capture_flags(true, true, false);
+    runtime.update_capture_flags(true, false, true);
+    let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
+        &state,
+        Some(consent_path.clone()),
+        Arc::clone(&runtime),
+    )
+    .await
+    .unwrap();
+
+    let mut seqs = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seqs.push(ev.state_seq);
+    }
+    assert_eq!(
+        seqs.len(),
+        4,
+        "phải có đúng 4 sự kiện chuyển đổi trạng thái"
+    );
+    assert!(
+        seqs[0] > seq0 && seqs.windows(2).all(|w| w[0] < w[1]),
+        "stateSeq trên CaptureStateEvent phải tăng nghiêm ngặt: seq0={seq0}, seqs={seqs:?}"
+    );
+    assert_eq!(rev["stateSeq"].as_u64(), Some(*seqs.last().unwrap()));
+
+    // 2. Các lệnh IPC consent:get, consent:stats, consent:purge đều trả `stateSeq >= 1`.
+    for cmd in ["consent:get", "consent:stats", "consent:purge"] {
+        let res = liva_native_core::handle_command_as(
+            CommandPrincipal::TauriDashboard,
+            Arc::clone(&state),
+            cmd,
+            serde_json::json!({}),
+            None,
+            None,
+        )
+        .await
+        .expect(cmd);
+        assert!(
+            res["stateSeq"].as_u64().is_some_and(|s| s >= 1),
+            "lệnh {cmd} phải trả về stateSeq >= 1: {res}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&consent_path);
 }

@@ -233,6 +233,34 @@ pub fn build_app_state() -> Result<Boot, BootError> {
         db::DatabasePool::new(&db_path).map_err(BootError::db)?
     };
 
+    // Ghim đường dẫn tuyệt đối của `consent.json` MỘT LẦN duy nhất lúc boot (cùng gốc với DB)
+    // và nạp ngay chốt thu hồi tồn đọng từ bảng dự phòng SQLite `visual_consent_guard` hoặc
+    // tệp đánh dấu vào RAM TRƯỚC khi spawn dịch vụ nền (U20-FU: không phụ thuộc CWD, fail-closed qua restart).
+    let pinned_consent =
+        crate::consent::pin_consent_file_path_at_boot(std::path::Path::new(&db_path), in_memory);
+    let db_pending_revoke = db
+        .writer
+        .get()
+        .ok()
+        .and_then(|conn| crate::visual_memory::store::read_db_pending_revoke(&conn).ok())
+        .flatten();
+    if let Some(reason) = db_pending_revoke {
+        let rt = crate::consent::global_runtime();
+        rt.mark_revoked_in_ram();
+        rt.emit_state_with_warning(false, false, false, Some(reason));
+    } else if let Some(ref cp) = pinned_consent
+        && crate::consent::has_pending_revoke(cp)
+    {
+        let rt = crate::consent::global_runtime();
+        rt.mark_revoked_in_ram();
+        rt.emit_state_with_warning(
+            false,
+            false,
+            false,
+            crate::consent::pending_disk_warning(cp),
+        );
+    }
+
     // Đóng các lượt mở dở từ lần chạy trước (tiến trình chết giữa lượt). Chỉ làm
     // ở đây, KHÔNG trong Database::new: công cụ khác mở cùng file DB lúc app
     // chạy sẽ đóng nhầm lượt đang chạy thật. Lỗi không được làm hỏng khởi động.
@@ -728,8 +756,8 @@ pub fn spawn_background_services(
     }
 
     // 9b. Bộ thu thập bộ nhớ thị giác chỉ-chữ U20 (fail-closed mặc định tắt).
-    //     Khi chưa có `data/consent.json` với `granted: true`, tác vụ ngủ im và
-    //     thực hiện 0 lời gọi UIA, 0 ghi DB, `consent::is_capture_active() == false`.
+    //     Khi chưa có tệp `consent.json` tại đường dẫn tuyệt đối đã ghim lúc boot với `granted: true`,
+    //     tác vụ ngủ im và thực hiện 0 lời gọi UIA, 0 ghi DB, `consent::is_capture_active() == false`.
     tasks.push(crate::visual_memory::collector::spawn_background_collector(
         state.clone(),
     ));

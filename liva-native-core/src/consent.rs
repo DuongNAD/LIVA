@@ -35,9 +35,23 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CONSENT_REL_PATH: &str = "data/consent.json";
+
+/// Bộ đếm thế hệ đồng ý đơn điệu tăng mỗi khi bật hoặc thu hồi.
+/// Collector chụp `consent_epoch()` trước khi duyệt UIA và so lại ngay trước khi
+/// ghi SQLite để chặn hoàn toàn điều kiện đua TOCTOU khi người dùng bấm thu hồi
+/// giữa chu kỳ.
+static CONSENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Cờ trạng thái chạy thực tế của bộ thu thập U20 (chỉ `true` khi luồng thu thập
+/// đang hoạt động thật và không bị tạm dừng).
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Cờ tạm dừng tự động do chế độ chơi game / máy bận (`Governor`).
+static PAUSED_GAME_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Trạng thái đồng ý, đúng như ghi trên đĩa.
 ///
@@ -119,40 +133,89 @@ pub fn load() -> ObservationConsent {
     load_from(&consent_file_path())
 }
 
-/// Bật quan sát thụ động và ghi bền vững. Trả trạng thái mới.
-pub fn grant() -> Result<ObservationConsent, String> {
+/// Đọc thế hệ đồng ý hiện tại để phát hiện thay đổi giữa chu kỳ thu thập.
+pub fn consent_epoch() -> u64 {
+    CONSENT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Tăng thế hệ đồng ý và trả về giá trị mới.
+pub fn bump_epoch() -> u64 {
+    CONSENT_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Cập nhật trạng thái đang ghi thực tế của luồng collector (chỉ module
+/// `visual_memory::collector` gọi; mặc định luôn `false`).
+pub fn set_capture_active(active: bool) {
+    CAPTURE_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Cập nhật trạng thái tạm dừng do game mode / máy bận.
+pub fn set_paused_game_mode(paused: bool) {
+    PAUSED_GAME_MODE.store(paused, Ordering::Release);
+}
+
+/// Có đang tạm dừng thu thập vì game mode / máy bận không.
+pub fn is_paused_game_mode() -> bool {
+    PAUSED_GAME_MODE.load(Ordering::Acquire)
+}
+
+/// Bật quan sát thụ động tại đường dẫn chỉ định (dùng cho kiểm thử cách ly).
+pub fn grant_at(path: &Path) -> Result<ObservationConsent, String> {
     let state = ObservationConsent {
         granted: true,
         updated_at_unix: now_unix(),
     };
-    save_to(&consent_file_path(), &state)?;
+    save_to(path, &state)?;
+    bump_epoch();
+    Ok(state)
+}
+
+/// Thu hồi đồng ý tại đường dẫn chỉ định, hạ cờ `CAPTURE_ACTIVE` ngay lập tức
+/// và tăng `CONSENT_EPOCH` để huỷ mọi bản ghi đang dở (dùng cho kiểm thử cách ly).
+pub fn revoke_at(path: &Path) -> Result<ObservationConsent, String> {
+    CAPTURE_ACTIVE.store(false, Ordering::Release);
+    PAUSED_GAME_MODE.store(false, Ordering::Release);
+    bump_epoch();
+    let state = ObservationConsent {
+        granted: false,
+        updated_at_unix: now_unix(),
+    };
+    save_to(path, &state)?;
+    bump_epoch();
+    Ok(state)
+}
+
+/// Bật quan sát thụ động và ghi bền vững. Trả trạng thái mới.
+pub fn grant() -> Result<ObservationConsent, String> {
+    let state = grant_at(&consent_file_path())?;
     tracing::info!("[Consent] quan sát thụ động ĐƯỢC BẬT bởi người dùng");
     Ok(state)
 }
 
 /// Thu hồi đồng ý và ghi bền vững. Trả trạng thái mới.
 ///
+/// Hạ cờ `CAPTURE_ACTIVE` ngay lập tức và tăng `CONSENT_EPOCH` để mọi chu kỳ thu
+/// thập đang chạy huỷ bản ghi dở trước khi chạm SQLite.
 /// Giữ `updated_at_unix` = thời điểm thu hồi (không xoá về `None`): một quyết
 /// định "tắt" cũng là một quyết định cần audit được.
 pub fn revoke() -> Result<ObservationConsent, String> {
-    let state = ObservationConsent {
-        granted: false,
-        updated_at_unix: now_unix(),
-    };
-    save_to(&consent_file_path(), &state)?;
+    let state = revoke_at(&consent_file_path())?;
     tracing::info!("[Consent] quan sát thụ động BỊ TẮT bởi người dùng");
     Ok(state)
 }
 
-/// Collector có đang THẬT SỰ chạy không.
+/// Collector có đang THẬT SỰ chạy cho file đồng ý chỉ định hay không (fail-closed:
+/// nếu file trên đĩa không cho phép thì luôn trả `false` bất kể trạng thái cờ RAM).
+pub fn is_capture_active_for(path: &Path) -> bool {
+    CAPTURE_ACTIVE.load(Ordering::Acquire) && load_from(path).is_capture_allowed()
+}
+
+/// Collector có đang THẬT SỰ chạy không (fail-closed theo `data/consent.json`).
 ///
-/// **Luôn `false`** ở thời điểm này: chưa có một dòng code thu thập nào trong
-/// repo (đúng thứ tự bắt buộc của U20). Hàm tồn tại để giao diện phân biệt được
-/// hai khái niệm khác nhau — "đã cho phép" (`is_capture_allowed`) và "đang ghi"
-/// — ngay từ bây giờ, để khi collector ra đời, chỉ báo "đang ghi" đã có chỗ nối
-/// và không ai phải nhớ thêm nó vào sau.
+/// Chỉ trả `true` khi luồng collector U20 đang hoạt động thật, không tạm dừng
+/// vì game mode, **và** trạng thái trên đĩa đang `granted == true`.
 pub fn is_capture_active() -> bool {
-    false
+    is_capture_active_for(&consent_file_path())
 }
 
 #[cfg(test)]

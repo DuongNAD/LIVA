@@ -39,7 +39,7 @@ export default defineConfig({
       // (48,6%), nên bật cổng mà giữ nguyên là CI đỏ ngay.
       thresholds: {
         statements: 85,
-        branches: 71,
+        branches: 78,
         functions: 82,
         lines: 87,
         // A31-06: tổng số đẹp từng che ba đường UI rủi ro cao. Giữ chốt

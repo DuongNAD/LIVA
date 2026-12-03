@@ -13,6 +13,7 @@
 //!    tầng lưu trữ mã hoá; vòng nền thu thập chỉ bật ở PR 2 khi người dùng cấp phép rõ ràng
 //!    qua `crate::consent`.
 
+pub mod collector;
 pub mod policy;
 pub mod store;
 pub mod uia_win;

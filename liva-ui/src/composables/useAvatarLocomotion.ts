@@ -24,6 +24,8 @@ export interface LocomotionSnapshot {
   speed: number;
   /** Cường độ chuyển động chuẩn hoá [0,1], dùng để đồng bộ nhịp xương. */
   motion: number;
+  /** Quãng đường mặt phẳng vừa đi được trong bước `update` gần nhất (U33). */
+  stepDistance: number;
 }
 
 export interface MoveOptions {
@@ -98,6 +100,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
 
   let wander = false;
   let wanderPause = 0;
+  let lastStepDistance = 0;
 
   function currentY(): number {
     if (jumpTime === null) return groundY;
@@ -121,6 +124,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
       airborne: jumpTime !== null,
       speed: currentSpeed,
       motion: targetX === null && targetY === null ? 0 : clamp(currentSpeed / speed, 0, 1),
+      stepDistance: lastStepDistance,
     };
   }
 
@@ -140,6 +144,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
     running = false;
     currentSpeed = 0;
     jumpTime = null;
+    lastStepDistance = 0;
   }
 
   function jump() {
@@ -152,6 +157,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
     targetY = null;
     running = false;
     currentSpeed = 0;
+    lastStepDistance = 0;
   }
 
   function pickWanderTarget() {
@@ -162,12 +168,15 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
   }
 
   function update(delta: number): LocomotionSnapshot {
+    lastStepDistance = 0;
     if (delta > 0 && jumpTime !== null) {
       jumpTime += delta;
       if (jumpTime >= JUMP_SECONDS) jumpTime = null;
     }
 
     if (delta > 0 && (targetX !== null || targetY !== null)) {
+      const prevX = x;
+      const prevGroundY = groundY;
       const goalX = targetX ?? x;
       const goalY = targetY ?? groundY;
       const dx = goalX - x;
@@ -178,6 +187,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
         x = goalX;
         groundY = goalY;
         stop();
+        lastStepDistance = Math.hypot(x - prevX, groundY - prevGroundY);
       } else {
         const acceleration = running ? RUN_ACCELERATION : WALK_ACCELERATION;
         const deceleration = running ? RUN_DECELERATION : WALK_DECELERATION;
@@ -191,6 +201,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
         const step = Math.min(currentSpeed * delta, distance);
         x += (dx / distance) * step;
         groundY += (dy / distance) * step;
+        lastStepDistance = Math.hypot(x - prevX, groundY - prevGroundY);
       }
     }
 
@@ -216,6 +227,7 @@ export function useAvatarLocomotion(options: LocomotionOptions = {}): AvatarLoco
     jumpTime = null;
     wander = false;
     wanderPause = 0;
+    lastStepDistance = 0;
   }
 
   return {

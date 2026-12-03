@@ -23,6 +23,7 @@ const setThinkingMock = vi.fn();
 const setFacingMock = vi.fn();
 const setScreenPositionMock = vi.fn();
 const setLocomotionStateMock = vi.fn();
+const stepLocomotionMock = vi.fn();
 const setDangleStateMock = vi.fn();
 const updateExpressionsMock = vi.fn();
 const setFaceTrackingActiveMock = vi.fn();
@@ -55,6 +56,7 @@ vi.mock('../../src/composables/use3DModel', () => ({
     setFacing: setFacingMock,
     setScreenPosition: setScreenPositionMock,
     setLocomotionState: setLocomotionStateMock,
+    stepLocomotion: stepLocomotionMock,
     setDangleState: setDangleStateMock,
     updateExpressions: updateExpressionsMock,
     setFaceTrackingActive: setFaceTrackingActiveMock,
@@ -121,10 +123,17 @@ describe('VRMEngine.vue', () => {
     const update = setFrameUpdateMock.mock.calls[0][0] as (delta: number) => void;
     expect(update).toBeTypeOf('function');
 
+    setScreenPositionMock.mockClear();
+    stepLocomotionMock.mockClear();
+    setLocomotionStateMock.mockClear();
+
     update(1 / 60);
 
     expect(setScreenPositionMock).toHaveBeenCalledTimes(1);
-    expect(setLocomotionStateMock).toHaveBeenCalledTimes(1);
+    // U33b: fallback locomotionLoop đẩy bước cố định 120 Hz qua stepLocomotion (2 bước cho 1/60s)
+    // và KHÔNG gọi setLocomotionState để tránh kéo drivenByFixedStep về false.
+    expect(stepLocomotionMock).toHaveBeenCalledTimes(2);
+    expect(setLocomotionStateMock).not.toHaveBeenCalled();
   });
 
   it('should resolve absolute/url modelConfig path', async () => {

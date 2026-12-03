@@ -1210,7 +1210,11 @@ onMounted(() => {
       )
       .then((unlisten) => {
         if (widgetUnmounted) {
-          unlisten();
+          Promise.resolve()
+            .then(() => unlisten())
+            .catch((err) => {
+              logger.warn('[Widget] Failed to unlisten consent:changed:', err);
+            });
           return;
         }
         consentChangedUnlisten = unlisten;
@@ -1224,12 +1228,13 @@ onMounted(() => {
 onUnmounted(() => {
   widgetUnmounted = true;
   if (consentChangedUnlisten) {
-    try {
-      consentChangedUnlisten();
-    } catch (err) {
-      logger.warn('[Widget] Failed to unlisten consent:changed:', err);
-    }
+    const unlisten = consentChangedUnlisten;
     consentChangedUnlisten = null;
+    Promise.resolve()
+      .then(() => unlisten())
+      .catch((err) => {
+        logger.warn('[Widget] Failed to unlisten consent:changed:', err);
+      });
   }
   globalThis.removeEventListener('keydown', handleKeydown);
   closeTransport();

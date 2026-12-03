@@ -41,8 +41,8 @@ const dangTamDungGame = computed(
   () => consent.value.granted && !consent.value.active && consent.value.pausedReason === "game_mode",
 );
 
-const formatBytes = (bytes: number | null): string => {
-  if (bytes === null || !Number.isFinite(bytes)) return "—";
+const formatBytes = (bytes: number | null | undefined): string => {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "—";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -89,7 +89,7 @@ const coDuLieuDeXoa = computed(() => (consent.value.rows ?? 0) > 0);
       <div class="thong-ke-hang">
         <span>
           {{ vi ? "Bản ghi đã mã hoá:" : "Encrypted records:" }}
-          <strong>{{ consent.rows !== null ? consent.rows.toLocaleString() : "—" }}</strong>
+          <strong>{{ typeof consent.rows === "number" ? consent.rows.toLocaleString() : "—" }}</strong>
           / {{ MAX_ROWS_QUOTA.toLocaleString() }}
         </span>
         <span>
@@ -100,7 +100,7 @@ const coDuLieuDeXoa = computed(() => (consent.value.rows ?? 0) > 0);
       <div class="thanh-han-muc" aria-hidden="true">
         <div class="thanh-han-muc-fill" :style="{ width: tiLeDungLuong + '%' }" />
       </div>
-      <div v-if="consent.lastPurgedRows !== null" class="da-xoa-note" data-testid="u20-purged-notice">
+      <div v-if="typeof consent.lastPurgedRows === 'number'" class="da-xoa-note" data-testid="u20-purged-notice">
         {{
           vi
             ? `Đã xoá sạch ${consent.lastPurgedRows} bản ghi ở mức byte.`

@@ -106,4 +106,16 @@ describe('ObservationConsentPanel.vue (U20 PR 3/3)', () => {
     await w.get('[data-testid="u20-revoke-btn"]').trigger('click');
     expect(sendMsgSpy).toHaveBeenCalledWith('consent:revoke');
   });
+
+  it('không văng lỗi khi observationConsent thiếu trường thống kê (mock cũ / lõi cũ)', () => {
+    consentRef.value = {
+      granted: false,
+      active: false,
+      updatedAt: null,
+    } as unknown as ObservationConsentState;
+    const w = mount(ObservationConsentPanel);
+    expect(w.get('[data-testid="u20-storage-stats"]').text()).toContain('—');
+    expect(w.find('[data-testid="u20-purged-notice"]').exists()).toBe(false);
+    expect((w.get('[data-testid="u20-purge-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+  });
 });

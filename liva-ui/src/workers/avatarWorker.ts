@@ -33,6 +33,7 @@ import {
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -83,6 +84,9 @@ export type AvatarWorkerInbound =
   | { type: 'PLAY_GESTURE'; name: 'wave' | 'nod' | 'shake' }
   | { type: 'SET_INSPECTING'; active: boolean }
   | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
+  | { type: 'SET_RIM_STATE'; state: AvatarRimState }
+  | { type: 'SET_SACCADES_ENABLED'; enabled: boolean }
+  | { type: 'TRIGGER_SACCADE'; targetYaw?: number; targetPitch?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -322,7 +326,7 @@ let blinkProgress = 0;
 let pendingDoubleBlink = false;
 
 // Saccades
-const saccadesEnabled = true;
+let saccadesEnabled = true;
 let saccadeTimer = 0;
 let nextSaccadeInterval = randomSaccadeInterval();
 let saccadePhase: 'jump' | 'drift' = 'drift';
@@ -351,6 +355,8 @@ let microExprFading = false;
 // Cảm xúc do LLM (SET_EXPRESSION) hoặc phản ứng ngắn (TRIGGER_MOTION): lên, giữ, tự tắt.
 const emotionLayer = new EmotionLayer();
 const TRIGGER_MOTION_HOLD_S = 0.6;
+// Trạng thái viền sáng (rimListen / rimThink / rimSpeak) dùng lại logic từ useAvatarRimState.
+const rimState = useAvatarRimState();
 
 // Audio & Lip-sync
 let audioClockOffset = 0;
@@ -746,6 +752,7 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
+    !rimState.isTransitioning() &&
     !faceTrackingActive &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
@@ -810,6 +817,7 @@ function renderLoop(now: number) {
     updateMicroExpressions(delta);
     updateEmotions(delta);
     updateBargeIn(delta);
+    rimState.update(vrm.expressionManager, delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
     const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
@@ -981,6 +989,7 @@ function disposeAll() {
     vrm = null;
   }
   emotionLayer.reset();
+  rimState.reset();
   if (contactShadowMesh) {
     avatarRoot.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
@@ -1240,6 +1249,46 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         msg.intensity,
         msg.holdMs === undefined ? undefined : msg.holdMs / 1000
       );
+      break;
+    }
+
+    case 'SET_RIM_STATE': {
+      rimState.setState(msg.state);
+      break;
+    }
+
+    case 'SET_SACCADES_ENABLED': {
+      saccadesEnabled = msg.enabled;
+      if (!msg.enabled) {
+        saccadeYaw = 0;
+        saccadePitch = 0;
+        saccadePhase = 'drift';
+        saccadeTimer = 0;
+      }
+      break;
+    }
+
+    case 'TRIGGER_SACCADE': {
+      saccadeTimer = 0;
+      nextSaccadeInterval = randomSaccadeInterval();
+      saccadePhase = 'jump';
+      saccadePhaseTimer = 0;
+      saccadeStartX = saccadeYaw;
+      saccadeStartY = saccadePitch;
+      if (msg.targetYaw !== undefined && msg.targetPitch !== undefined) {
+        saccadeTargetX = Math.max(
+          -MAX_SACCADE_AMPLITUDE_DEG,
+          Math.min(MAX_SACCADE_AMPLITUDE_DEG, msg.targetYaw)
+        );
+        saccadeTargetY = Math.max(
+          -MAX_SACCADE_AMPLITUDE_DEG,
+          Math.min(MAX_SACCADE_AMPLITUDE_DEG, msg.targetPitch)
+        );
+      } else {
+        const disp = randomSaccadeDisplacement(MAX_SACCADE_AMPLITUDE_DEG);
+        saccadeTargetX = disp.yaw;
+        saccadeTargetY = disp.pitch;
+      }
       break;
     }
 

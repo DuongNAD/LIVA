@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-12-03
-commit: 352edfa6
+commit: 42db9c27
 status: living
 covers:
   - .github/workflows/test.yml
@@ -78,13 +78,13 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Test giao diện + độ phủ | `npm run test:coverage -w liva-ui` | Có |
 | ESLint | `cd liva-ui; npx eslint . --max-warnings 0 --no-warn-ignored` | Có |
 | Bộ gom độ trễ lượt thoại | `npm run test:voice-turn` | Có |
-| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:49-50`) | Có |
+| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51-52`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
 | Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--json`; chạy `scripts/e2e-live-models.mjs`) | **Không** (chạy tay, cần model thật) |
 | Unit test của script `e2e-live-models.mjs` | `npm run test:e2e-live-models` (chạy `node --test scripts/e2e-live-models.test.mjs`, không cần model/binary) | **Không** |
 | Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
-| Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:40`) | Có |
+| Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:42`) | Có |
 
 `npm run docs:check` (script `docs:check` trong `package.json` gốc) chạy thêm các test Node của script tài liệu nhưng gọi `docs-check.mjs` **không** có `--strict-stale`, nên kết quả có thể xanh trong khi CI đỏ. Muốn tái hiện CI thì dùng đúng lệnh trong bảng.
 
@@ -126,6 +126,14 @@ Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng
 7. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
 Nguồn: `.github/workflows/release.yml:38-145`.
+
+**Kiểm tra bắt buộc delay-load `nvcuda.dll` cho bản CUDA (C36b, PR `#103` / `58723b3b`, `QD-C36`):**
+
+- **Đọc tách bảng `IMPORT` và `DELAY_IMPORT`:** `scripts/check-dll-deps.mjs#docImportPEChiTiet` đọc riêng thư mục PE `1` (`IMPORT`, nạp tĩnh lúc khởi động) và thư mục PE `13` (`DELAY_IMPORT`, nạp trễ khi gọi lần đầu), rồi `scripts/check-dll-deps.mjs#quetPhuThuoc` giữ cờ `regular` / `delay` tách biệt cho từng DLL (gồm cả các DLL nằm cạnh binary được quét đệ quy).
+- **Danh sách chỉ cho phép delay-load & điều kiện trượt:** hằng `scripts/check-dll-deps.mjs#CHI_CHO_DELAY_LOAD` hiện chứa `nvcuda.dll` (thuộc nhóm `driver-nvidia` trong `scripts/dll-allowlist.json`). `scripts/check-dll-deps.mjs#main` thoát mã **`1` (FAIL)** khi gặp bất kỳ DLL nào ngoài allowlist (`[LẠ]`), **hoặc** khi một DLL thuộc `CHI_CHO_DELAY_LOAD` xuất hiện trong bảng `IMPORT` tĩnh (`regular === true`, in nhãn `[PHẢI DELAY-LOAD]`, kể cả khi tên DLL có trong allowlist). Khi `nvcuda.dll` chỉ nằm trong `DELAY_IMPORT`, script in `[ok, delay-load]` và thoát `0`.
+- **Vì sao cần delay-load (`QD-C36`):** `nvcuda.dll` đi kèm driver NVIDIA, không có sẵn trên Windows hay trong bộ cài. Nếu `nvcuda.dll` nằm trong bảng `IMPORT` tĩnh, trình nạp PE trên máy không có driver NVIDIA sẽ chấm dứt tiến trình với lỗi `0xC0000135` (`STATUS_DLL_NOT_FOUND`) trước khi vào `main()`; chuyển sang delay-load cho phép binary khởi động tới `main()`, phát hiện không có thiết bị CUDA và tự lùi về chạy CPU sạch.
+- **Hai `build.rs` gắn cờ có điều kiện:** cả `liva-native-core/build.rs#main` và `liva-desktop/src-tauri/build.rs#main` đều chỉ phát `cargo:rustc-link-lib=delayimp` và `cargo:rustc-link-arg=/DELAYLOAD:nvcuda.dll` khi **đồng thời** `CARGO_CFG_TARGET_ENV == "msvc"` và có biến môi trường `CARGO_FEATURE_CUDA` (kèm `cargo:rerun-if-env-changed=CARGO_FEATURE_CUDA`), không tác động tới bản CPU hay Linux/macOS.
+- **Giới hạn phạm vi CI & bằng chứng thực nghiệm:** job Windows của `test.yml` và `release.yml` build bản **không bật feature `cuda`** (bước 2 ở trên), nên CI không chạy nhánh `/DELAYLOAD:nvcuda.dll` trên binary CUDA thật (chỉ chạy bộ unit test PE tổng hợp `scripts/check-dll-deps.test.mjs` qua `npm run test:installer`). Bằng chứng kiểm chứng trên binary CUDA thật và Windows Sandbox sạch không có `nvcuda.dll` nằm ở PR `#103` (`58723b3b`) và báo cáo C36b (`test_runs/liva-case_C36b_report.md` trên hub).
 
 ## 5. Hiện trạng đo được
 

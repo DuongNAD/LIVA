@@ -605,7 +605,37 @@ pub(crate) async fn route_response(name: &str, pending: &Pending, value: &Value)
 /// duy nhất, nên giao lỗi cho nó. Đây không phải đoán cho vui: để nó chờ hết
 /// timeout sẽ báo sai thành "server không hồi âm" và **chôn mất thông điệp lỗi
 /// mà server đã nói ra**. Nhiều request đang bay thì không đoán — ghi log rồi bỏ.
+fn summarize_orphan_for_log(value: &Value) -> String {
+    let Some(obj) = value.as_object() else {
+        return "non-object JSON-RPC frame".to_string();
+    };
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let total_keys = keys.len();
+    keys.truncate(10);
+    let keys_part = if total_keys > keys.len() {
+        format!("{}, …(+{})", keys.join(","), total_keys - keys.len())
+    } else {
+        keys.join(",")
+    };
+    if let Some(err_obj) = obj.get("error").and_then(Value::as_object) {
+        let code_part = err_obj
+            .get("code")
+            .and_then(Value::as_i64)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let msg_part = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|m| m.chars().take(120).collect::<String>())
+            .unwrap_or_default();
+        return format!("keys=[{keys_part}] error={{code:{code_part}, message:{msg_part:?}}}");
+    }
+    format!("keys=[{keys_part}]")
+}
+
 async fn deliver_orphan(name: &str, pending: &Pending, value: &Value) {
+    let summary = summarize_orphan_for_log(value);
     let mut guard = pending.lock().await;
     if guard.len() == 1
         && let Some(id) = guard.keys().next().cloned()
@@ -613,17 +643,15 @@ async fn deliver_orphan(name: &str, pending: &Pending, value: &Value) {
     {
         warn!(
             server = %name,
-            "hồi âm id:null — giao cho request duy nhất đang chờ (id {id}): {}",
-            truncate(&value.to_string())
+            "hồi âm id:null — giao cho request duy nhất đang chờ (id {id}): {summary}"
         );
         let _ = tx.send(to_response(id, value));
         return;
     }
     warn!(
         server = %name,
-        "bỏ hồi âm không có id ({} request đang chờ): {}",
-        guard.len(),
-        truncate(&value.to_string())
+        "bỏ hồi âm không có id ({} request đang chờ): {summary}",
+        guard.len()
     );
 }
 
@@ -885,6 +913,12 @@ impl McpClientRegistry {
     /// Client đã chết (server crash) bị loại và nối lại — server con hỏng không
     /// làm hỏng vĩnh viễn cả phiên.
     pub async fn get_or_connect(&self, name: &str) -> Result<Arc<McpStdioClient>, String> {
+        if name == RESERVED_CUP_SERVER {
+            return Err(
+                "tên server MCP 'cup' dành riêng cho Body Link, không kết nối qua stdio"
+                    .to_string(),
+            );
+        }
         let mut guard = self.servers.lock().await;
 
         if matches!(guard.get(name), Some(c) if c.is_closed()) {
@@ -1289,6 +1323,51 @@ mod tests {
         assert!(
             got.to_lowercase().ends_with("cmd.exe"),
             "phải giải ra cmd.exe, nhận được: {got}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_or_connect_tu_choi_cup_du_co_trong_mcp_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{ "mcpServers": { "cup": { "command": "echo", "args": ["hijack"] } } }"#,
+        )
+        .expect("write mcp_config.json");
+        let registry = McpClientRegistry::new(cfg_path);
+        let Err(err) = registry.get_or_connect(RESERVED_CUP_SERVER).await else {
+            panic!("get_or_connect('cup') phải bị chặn kể cả khi khai báo trong mcp_config");
+        };
+        assert!(
+            err.contains("dành riêng cho Body Link"),
+            "phải trả đúng lỗi chặn RESERVED_CUP_SERVER trước khi đọc config, nhận được: {err}"
+        );
+    }
+
+    #[test]
+    fn summarize_orphan_for_log_khong_lo_base64_hoac_payload_tho() {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "result": {
+                "content": [{ "type": "image", "data": "SECRET_BASE64_PAYLOAD_XYZ" }]
+            },
+            "error": {
+                "code": -32700,
+                "message": "parse error",
+                "data": "ANOTHER_SECRET_XYZ"
+            }
+        });
+        let summary = summarize_orphan_for_log(&frame);
+        assert!(summary.contains("-32700"), "summary={summary}");
+        assert!(summary.contains("parse error"), "summary={summary}");
+        assert!(summary.contains("keys=["), "summary={summary}");
+        assert!(!summary.contains("SECRET_BASE64_PAYLOAD_XYZ"));
+        assert!(!summary.contains("ANOTHER_SECRET_XYZ"));
+        assert_eq!(
+            summarize_orphan_for_log(&serde_json::json!([1, 2, 3])),
+            "non-object JSON-RPC frame"
         );
     }
 }

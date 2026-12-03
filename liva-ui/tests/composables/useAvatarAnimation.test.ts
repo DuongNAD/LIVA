@@ -1118,4 +1118,168 @@ describe("useAvatarAnimation", () => {
       expect(hips.position.z).toBeCloseTo(-0.03, 4);
     });
   });
+
+  describe("U33b / D39 — đồng bộ hipsPosition theo gaitPhase và trọng số blendspace", () => {
+    /** Tạo clip tuần hoàn cho cả đùi trái lẫn hipsPosition.y với cùng độ dịch pha `phaseShiftCycles`. */
+    function makePeriodicLegAndHipsClip(
+      name: string,
+      duration: number,
+      legAmp: number,
+      hipsAmp: number,
+      phaseShiftCycles: number,
+    ) {
+      const steps = 32;
+      const times: number[] = [];
+      const rotValues: number[] = [];
+      const hipsValues: number[] = [];
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        times.push(u * duration);
+        const wave = Math.sin(Math.PI * 2 * (u - phaseShiftCycles));
+        const angle = -wave * legAmp;
+        const half = angle / 2;
+        rotValues.push(Math.sin(half), 0, 0, Math.cos(half));
+        hipsValues.push(0, -wave * hipsAmp, 0);
+      }
+      return {
+        name,
+        duration,
+        tracks: {
+          leftUpperLeg: { times, values: rotValues },
+        },
+        hipsPosition: { times, values: hipsValues },
+      };
+    }
+
+    it("đồng bộ hipsPosition theo gaitPhase suốt quá trình tăng tốc walk → run trên 2 clip lệch chu kỳ và lệch pha 180°, không nhảy bậc khi đổi state", () => {
+      const globalFlags = globalThis as unknown as Record<string, unknown>;
+      const prevFlag = globalFlags.LIVA_FOOT_PLANT;
+      globalFlags.LIVA_FOOT_PLANT = false;
+
+      try {
+        const walkClip = makePeriodicLegAndHipsClip("walk", 1.03, 0.55, 0.04, 0.0);
+        const runClip = makePeriodicLegAndHipsClip("run", 0.7, 0.72, 0.08, 0.5);
+
+        const runRamp = (blendspace: boolean) => {
+          const anim = useAvatarAnimation({ blendspace });
+          const { vrm, nodes } = makeVRM();
+          const hips = new THREE.Object3D();
+          hips.position.set(0, 1.0, 0);
+          nodes.set("hips", hips);
+          anim.registerClip("walk", walkClip);
+          anim.registerClip("run", runClip);
+
+          const dt = 1 / 60;
+          // Đi bộ 20 khung để stateTime != syncedTime rõ rệt trước khi tăng tốc sang chạy
+          for (let i = 0; i < 20; i++) {
+            anim.updateLocomotionStep?.(WALK_SPEED * dt, WALK_SPEED, false, dt);
+            anim.update(vrm, dt);
+          }
+
+          let prevY = hips.position.y;
+          let maxHipsError = 0;
+          let maxFrameJumpY = 0;
+          for (let i = 1; i <= 24; i++) {
+            const speed = WALK_SPEED + ((RUN_SPEED - WALK_SPEED) * i) / 24;
+            anim.updateLocomotionStep?.(speed * dt, speed, false, dt);
+            anim.update(vrm, dt);
+
+            const phase = anim.getGaitPhase?.() ?? 0;
+            const { runWeight } = computeBlendspaceWeights(speed);
+            const expectedAmp = 0.04 + (0.08 - 0.04) * runWeight;
+            const expectedY = 1.0 - Math.sin(Math.PI * 2 * phase) * expectedAmp;
+
+            maxHipsError = Math.max(maxHipsError, Math.abs(hips.position.y - expectedY));
+            maxFrameJumpY = Math.max(maxFrameJumpY, Math.abs(hips.position.y - prevY));
+            prevY = hips.position.y;
+          }
+          return { maxHipsError, maxFrameJumpY };
+        };
+
+        const synced = runRamp(true);
+        const legacy = runRamp(false);
+
+        // U33b: hipsPosition bám sát sóng pha bước chung + nội suy mượt theo runWeight, không nhảy bậc tại runWeight = 0.5
+        expect(synced.maxHipsError).toBeLessThan(0.005);
+        expect(synced.maxFrameJumpY).toBeLessThan(0.02);
+
+        // Đối chứng với chế độ cũ không blendspace (lấy mẫu theo stateTime): lệch pha mạnh (> 10× U33b)
+        expect(legacy.maxHipsError).toBeGreaterThan(0.05);
+      } finally {
+        if (prevFlag === undefined) delete globalFlags.LIVA_FOOT_PLANT;
+        else globalFlags.LIVA_FOOT_PLANT = prevFlag;
+      }
+    });
+
+    it("nội suy tuyến tính hipsPosition theo đúng trọng số blendspace ở idle ↔ walk ↔ run và giữ rơi trục Y khi crossfade từ jump", () => {
+      const globalFlags = globalThis as unknown as Record<string, unknown>;
+      const prevFlag = globalFlags.LIVA_FOOT_PLANT;
+      globalFlags.LIVA_FOOT_PLANT = false;
+
+      try {
+        const scene = new THREE.Group();
+        const hips = new THREE.Object3D();
+        hips.position.set(0, 1.0, 0);
+        scene.add(hips);
+        const vrm = {
+          scene,
+          humanoid: {
+            normalizedRestPose: { hips: { position: [0, 1.0, 0] } },
+            getNormalizedBoneNode: (bone: string) => (bone === "hips" ? hips : null),
+          },
+        } as never;
+
+        const makeConstHipsClip = (name: string, offset: [number, number, number]) => ({
+          name,
+          duration: 1,
+          tracks: { hips: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+          hipsPosition: { times: [0, 1], values: [...offset, ...offset] },
+        });
+
+        const anim = useAvatarAnimation({ blendspace: true });
+        anim.registerClip("idle", makeConstHipsClip("idle", [0.02, -0.01, 0.0]));
+        anim.registerClip("walk", makeConstHipsClip("walk", [0.06, -0.05, 0.04]));
+        anim.registerClip("run", makeConstHipsClip("run", [0.1, -0.09, 0.08]));
+        anim.registerClip("jump", makeConstHipsClip("jump", [0.0, 0.6, 0.0]));
+
+        const dt = 1 / 60;
+
+        // 1. Đứng yên (walkWeight = 0) -> đúng offset idle
+        anim.updateLocomotionStep?.(0, 0, false, dt);
+        anim.update(vrm, dt);
+        expect(hips.position.x).toBeCloseTo(0.02, 4);
+        expect(hips.position.y).toBeCloseTo(0.99, 4);
+        expect(hips.position.z).toBeCloseTo(0.0, 4);
+
+        // 2. Giữa idle và walk (walkWeight = 0.5) -> trung bình cộng idle và walk
+        const halfWalk = WALK_SPEED * 0.5;
+        anim.updateLocomotionStep?.(halfWalk * dt, halfWalk, false, dt);
+        anim.update(vrm, dt);
+        expect(hips.position.x).toBeCloseTo(0.04, 4);
+        expect(hips.position.y).toBeCloseTo(0.97, 4);
+        expect(hips.position.z).toBeCloseTo(0.02, 4);
+
+        // 3. Giữa walk và run (runWeight = 0.5) -> trung bình cộng walk và run (không nhảy bậc)
+        const midRun = (WALK_SPEED + RUN_SPEED) * 0.5;
+        anim.updateLocomotionStep?.(midRun * dt, midRun, false, dt);
+        anim.update(vrm, dt);
+        expect(hips.position.x).toBeCloseTo(0.08, 4);
+        expect(hips.position.y).toBeCloseTo(0.93, 4);
+        expect(hips.position.z).toBeCloseTo(0.06, 4);
+
+        // 4. Nhảy (airborne) -> bỏ trục Y của jump clip; hạ cánh sang walk -> crossfade mượt sang walk
+        anim.updateLocomotionStep?.(0, 0, true, dt);
+        advance(anim, vrm, 0.3);
+        expect(hips.position.y).toBeCloseTo(1.0, 5);
+
+        anim.updateLocomotionStep?.(WALK_SPEED * dt, WALK_SPEED, false, dt);
+        anim.update(vrm, 0.01); // đầu crossfade jump -> walk: trung gian giữa 1.0 và 0.95
+        expect(hips.position.y).toBeLessThan(1.0);
+        expect(hips.position.y).toBeGreaterThan(0.95);
+      } finally {
+        if (prevFlag === undefined) delete globalFlags.LIVA_FOOT_PLANT;
+        else globalFlags.LIVA_FOOT_PLANT = prevFlag;
+      }
+    });
+  });
 });

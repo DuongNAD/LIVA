@@ -23,7 +23,10 @@ import {
   type LocomotionSnapshot,
   type MoveOptions,
 } from '../composables/useAvatarLocomotion';
-import { createFixedLocomotionStepper } from '../composables/fixedLocomotionStep';
+import {
+  createFixedLocomotionStepper,
+  FIXED_STEP_SECONDS,
+} from '../composables/fixedLocomotionStep';
 import { useFaceTracking } from '../composables/useFaceTracking';
 import { logger } from '../utils/logger';
 
@@ -65,7 +68,6 @@ const {
   lookAtScreenPoint,
   setInspecting,
   setThinking,
-  setLocomotionState,
   stepLocomotion,
   locomotionMoveTo,
   locomotionTeleport,
@@ -399,11 +401,13 @@ function moveToAvatar(x: number, y: number, options?: MoveOptions) {
 
 function teleportAvatar(x: number, y: number) {
   locomotion.teleport(x, y);
-  fallbackStepper.snapTo(locomotion.snapshot());
+  const snap = locomotion.snapshot();
+  fallbackStepper.snapTo(snap);
   if (isWorkerActive.value) {
     locomotionTeleport(x, y);
   } else {
     setScreenPosition(x, y);
+    stepLocomotion(0, 0, snap.airborne, FIXED_STEP_SECONDS);
   }
 }
 
@@ -417,9 +421,12 @@ function jumpAvatar() {
 
 function stopAvatarMoving() {
   locomotion.stop();
-  fallbackStepper.snapTo(locomotion.snapshot());
+  const snap = locomotion.snapshot();
+  fallbackStepper.snapTo(snap);
   if (isWorkerActive.value) {
     locomotionStop();
+  } else {
+    stepLocomotion(0, 0, snap.airborne, FIXED_STEP_SECONDS);
   }
 }
 
@@ -469,7 +476,8 @@ function locomotionLoop(delta: number) {
   const stepped = fallbackStepper.advance(delta);
   const snap = stepped.latest;
   setScreenPosition(stepped.interpolated.x, stepped.interpolated.y);
-  setLocomotionState(snap.state, snap.motion);
+  // U33b: không gọi `setLocomotionState` sau `fallbackStepper.advance` vì nó kéo
+  // `drivenByFixedStep` về false, làm lệch nhánh blendspace và tiến `gaitPhase` hai lần/khung.
   if (inspectionPoint && snap.state === 'idle') {
     setInspecting(true);
     lookAtScreenPoint(inspectionPoint.x, inspectionPoint.y);

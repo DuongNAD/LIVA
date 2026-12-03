@@ -2,6 +2,9 @@
 
 Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), script kiểm cấu hình âm thanh USB XVF3800 (`QD-CUP-SPEAKER`), và autostart Chromium kiosk xoay màn hình `180°` (`CR7`) cho Raspberry Pi 5.
 
+> - **Người dùng cuối** (ghép đôi, ý nghĩa màn hình & đèn LED, cách tắt/xoá dữ liệu U20): xem [Hướng dẫn người dùng Cốc Lyra](../../docs/03-phat-trien-van-hanh/06-huong-dan-nguoi-dung-coc-lyra.md).
+> - **Cài đặt phần cứng từng bước trên Raspberry Pi 5**: xem [Sổ tay bringup Raspberry Pi 5](RUNBOOK.md).
+
 ## 1. Thành phần trong `deploy/cup/`
 
 | Tệp | Đích cài đặt trên Pi | Vai trò |

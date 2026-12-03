@@ -255,6 +255,9 @@ pub struct ChatTurnGuard {
     turn_id: String,
     opened: Option<tokio::task::JoinHandle<()>>,
     drop_err_kind: Option<&'static str>,
+    /// Bộ ghi của lượt thoại (N13j): `Drop` đọc lý do huỷ ở đây để lượt bị
+    /// ngắt lời mà bị `abort()` vẫn mang `barge_in`.
+    cancel_tracker: Option<super::heard_reply::SpokenTracker>,
 }
 
 impl ChatTurnGuard {
@@ -268,13 +271,16 @@ impl ChatTurnGuard {
             turn_id,
             opened,
             drop_err_kind: None,
+            cancel_tracker: None,
         }
     }
 
     /// Mở lượt cho đường thoại với `turn_id` do `router` cấp (C31c-2).
     /// Khi tác vụ LLM bị `JoinHandle::abort()` (vd. ngắt lời lúc `k = 0`) trước
     /// khi nhánh đóng tường minh kịp chạy, `Drop` sẽ đóng dòng sổ với
-    /// `outcome = 'aborted'` và `err_kind = 'session_cancelled'`.
+    /// `outcome = 'aborted'` và `err_kind = 'session_cancelled'`, hoặc
+    /// `barge_in` nếu đã gắn bộ ghi bằng [`Self::with_cancel_tracker`] và lượt bị
+    /// huỷ vì ngắt lời bằng giọng.
     pub fn open_voice(db: &Database, turn_id: String) -> Self {
         let opened = Some(spawn_open(db, turn_id.clone()));
         Self {
@@ -282,6 +288,22 @@ impl ChatTurnGuard {
             turn_id,
             opened,
             drop_err_kind: Some("session_cancelled"),
+            cancel_tracker: None,
+        }
+    }
+
+    /// Gắn bộ ghi của lượt thoại. `WebRTCActor::cancel_active_operations` ghi lý
+    /// do huỷ vào bộ ghi trước khi `abort()` tác vụ LLM, nên lúc `Drop` lý do đã có.
+    pub fn with_cancel_tracker(mut self, tracker: super::heard_reply::SpokenTracker) -> Self {
+        self.cancel_tracker = Some(tracker);
+        self
+    }
+
+    /// Nhãn `err_kind` khi guard bị drop mà chưa `finish` (không do panic).
+    fn drop_abort_err_kind(&self) -> Option<&'static str> {
+        match &self.cancel_tracker {
+            Some(tracker) if tracker.is_barge_in_cancel() => Some("barge_in"),
+            _ => self.drop_err_kind,
         }
     }
 
@@ -304,7 +326,7 @@ impl Drop for ChatTurnGuard {
         let (outcome, err_kind) = if std::thread::panicking() {
             (TurnOutcome::Error, Some("panic"))
         } else {
-            (TurnOutcome::Aborted, self.drop_err_kind)
+            (TurnOutcome::Aborted, self.drop_abort_err_kind())
         };
         let close = chat_close(outcome, err_kind, "", None);
         spawn_close(&self.db, self.turn_id.clone(), opened, close);
@@ -659,6 +681,50 @@ mod tests {
         assert_eq!(outcome.as_deref(), Some("aborted"));
         assert_eq!(err_kind.as_deref(), Some("session_cancelled"));
         assert_eq!(entry_path, VOICE_ENTRY_PATH);
+    }
+
+    #[tokio::test]
+    async fn voice_guard_drop_after_barge_in_closes_with_barge_in() {
+        let db = Database::new_in_memory().expect("db");
+        let tracker = super::super::heard_reply::SpokenTracker::new();
+        let session_tracker = super::super::heard_reply::SpokenTracker::new();
+        let barge_id = next_turn_id();
+        let session_id = next_turn_id();
+        {
+            let _barge = ChatTurnGuard::open_voice(&db, barge_id.clone())
+                .with_cancel_tracker(tracker.clone());
+            let _session = ChatTurnGuard::open_voice(&db, session_id.clone())
+                .with_cancel_tracker(session_tracker.clone());
+            // `cancel_active_operations` ghi lý do trước khi `abort()`.
+            tracker.mark_cancel_reason(true);
+            session_tracker.mark_cancel_reason(false);
+        }
+        for (id, want) in [(barge_id, "barge_in"), (session_id, "session_cancelled")] {
+            let mut row: Option<(Option<i64>, Option<String>, Option<String>)> = None;
+            for _ in 0..60 {
+                let id_q = id.clone();
+                row = db
+                    .spawn_writer(move |conn| {
+                        conn.query_row(
+                            "SELECT ended_at, outcome, err_kind \
+                             FROM turn_ledger WHERE turn_id = ?1",
+                            [&id_q],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                    })
+                    .await
+                    .ok();
+                if row.as_ref().is_some_and(|r| r.0.is_some()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let (ended_at, outcome, err_kind) = row.expect("turn_ledger row must close on drop");
+            assert!(ended_at.is_some());
+            assert_eq!(outcome.as_deref(), Some("aborted"));
+            assert_eq!(err_kind.as_deref(), Some(want));
+            assert!(crate::db::turn_ledger::ABORT_ERR_KINDS.contains(&want));
+        }
     }
 
     #[tokio::test]

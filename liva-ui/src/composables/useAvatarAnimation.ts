@@ -16,12 +16,15 @@
 import type { VRM } from "@pixiv/three-vrm";
 import { Vector3 } from "three";
 import {
+  sampleHipsPosition,
   sampleRetargetedClip,
   type RetargetedClip,
   CONTROLLED_BONES,
+  UPPER_BODY_CLIP_BONES,
   type ControlledBone,
   type Euler3,
   type Pose,
+  type Vector3Tuple,
 } from "./mixamoRetarget";
 import { FootPlantIK, type LocomotionState } from "./footPlantIK";
 
@@ -31,9 +34,10 @@ export type GestureName = "wave" | "nod" | "shake";
 
 export type AvatarClipState = LocomotionState | "wave" | "thinking";
 
-/** Các xương mà lớp này điều khiển. Cố tình không có spine/head/neck. */
+/** Các xương mà lớp này điều khiển (U32: chi, hông, cổ tay, vai và chuỗi thân giữa; giữ neck/head ngoài danh sách). */
 export {
   CONTROLLED_BONES,
+  UPPER_BODY_CLIP_BONES,
   type ControlledBone,
   type Euler3,
   type Pose,
@@ -105,6 +109,8 @@ export interface AvatarAnimationApi {
   /** Đăng ký clip ngoài (Mixamo/VRMA) cho một trạng thái; ghi đè tư thế công thức. */
   registerClip: (state: AvatarClipState, clip: RetargetedClip) => void;
   hasClip: (state: AvatarClipState) => boolean;
+  /** `true` khi tư thế đang áp có xương thân giữa (`spine`/`chest`/`upperChest`) đến từ clip. */
+  isUpperBodyDrivenByClip: () => boolean;
   /** Ảnh chụp tư thế đang áp — dùng để kiểm thử, không dùng khi chạy thật. */
   debugPose: () => Pose;
   reset: () => void;
@@ -259,8 +265,14 @@ function basePose(state: LocomotionState, t: number, phase: number, motionWeight
 //  Trộn tư thế
 // ═══════════════════════════════════════════
 
+const ZERO_VEC: Vector3Tuple = [0, 0, 0];
+
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
+}
+
+function lerpVec3(a: Vector3Tuple, b: Vector3Tuple, t: number): Vector3Tuple {
+  return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
 }
 
 /** Trộn hai tư thế; xương chỉ có ở một bên vẫn được nội suy từ 0. */
@@ -347,10 +359,35 @@ export function useAvatarAnimation(): AvatarAnimationApi {
   let thinkingTime = 0;
 
   let lastApplied: Pose = {};
+  let upperBodyDrivenByClip = false;
   const clips = new Map<AvatarClipState, RetargetedClip>();
   const footPlantIk = new FootPlantIK();
   let footPlantVrm: VRM | null = null;
-  let hipsRestPosition: readonly [number, number, number] | null = null;
+  let hipsRestPosition: Vector3Tuple | null = null;
+
+  function ensureHipsRestPosition(vrm: VRM, hipsNode: { position: { x: number; y: number; z: number } }): Vector3Tuple {
+    if (footPlantVrm === vrm && hipsRestPosition) {
+      return hipsRestPosition;
+    }
+    footPlantVrm = vrm;
+    const humanoidWithRest = vrm.humanoid as unknown as {
+      normalizedRestPose?: { hips?: { position?: readonly number[] } };
+    };
+    const restPos = humanoidWithRest?.normalizedRestPose?.hips?.position;
+    if (
+      Array.isArray(restPos) &&
+      restPos.length >= 3 &&
+      Number.isFinite(restPos[0]) &&
+      Number.isFinite(restPos[1]) &&
+      Number.isFinite(restPos[2])
+    ) {
+      hipsRestPosition = [restPos[0], restPos[1], restPos[2]];
+    } else {
+      hipsRestPosition = [hipsNode.position.x, hipsNode.position.y, hipsNode.position.z];
+    }
+    footPlantIk.reset();
+    return hipsRestPosition;
+  }
 
   function setState(next: LocomotionState) {
     if (next === state) return;
@@ -376,9 +413,11 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     thinking = active;
   }
 
-  function applyFootPlant(vrm: VRM, delta: number) {
+  function applyFootPlant(vrm: VRM, delta: number, hipsOffset: Vector3Tuple) {
     const humanoid = vrm.humanoid;
     const scene = vrm.scene;
+    const hips = humanoid?.getNormalizedBoneNode("hips");
+    const hasNonZeroOffset = hipsOffset[0] !== 0 || hipsOffset[1] !== 0 || hipsOffset[2] !== 0;
 
     // ── Công tắc A/B cho mục U30 ─────────────────────────────────────────
     // Bù foot-plant hiện dịch cả `hips` theo phương NGANG để giữ bàn chân
@@ -392,31 +431,39 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     // Mặc định BẬT, nên không đặt gì thì hành vi y như trước.
     if (!footPlantEnabled()) {
       footPlantIk.reset();
-      // Phải TRẢ `hips` về tư thế gốc khi không ở trạng thái di chuyển
-      if (footPlantVrm === vrm && hipsRestPosition && (state !== "walk" && state !== "run")) {
-        humanoid?.getNormalizedBoneNode("hips")?.position.set(...hipsRestPosition);
+      // Trả `hips` về tư thế gốc (+ offset của clip nếu đang phát clip có hipsPosition)
+      if (hips?.position && footPlantVrm === vrm && hipsRestPosition && (state !== "walk" && state !== "run" || clips.has(state))) {
+        hips.position.set(
+          hipsRestPosition[0] + hipsOffset[0],
+          hipsRestPosition[1] + hipsOffset[1],
+          hipsRestPosition[2] + hipsOffset[2],
+        );
       }
       return;
     }
 
     if (!humanoid || !scene || !clips.has(state) || (state !== "walk" && state !== "run")) {
       footPlantIk.reset();
-      if (footPlantVrm === vrm && hipsRestPosition && (state !== "walk" && state !== "run")) {
-        humanoid?.getNormalizedBoneNode("hips")?.position.set(...hipsRestPosition);
+      if (hips?.position && footPlantVrm === vrm && hipsRestPosition && (state !== "walk" && state !== "run" || hasNonZeroOffset)) {
+        hips.position.set(
+          hipsRestPosition[0] + hipsOffset[0],
+          hipsRestPosition[1] + hipsOffset[1],
+          hipsRestPosition[2] + hipsOffset[2],
+        );
       }
       return;
     }
-    const hips = humanoid.getNormalizedBoneNode("hips");
     const leftFoot = humanoid.getNormalizedBoneNode("leftFoot");
     const rightFoot = humanoid.getNormalizedBoneNode("rightFoot");
     if (!hips?.parent || !leftFoot || !rightFoot) return;
 
-    if (footPlantVrm !== vrm || !hipsRestPosition) {
-      footPlantVrm = vrm;
-      hipsRestPosition = [hips.position.x, hips.position.y, hips.position.z];
-      footPlantIk.reset();
-    }
-    hips.position.set(...hipsRestPosition);
+    const rest = ensureHipsRestPosition(vrm, hips);
+    const baseHipsPos: Vector3Tuple = [
+      rest[0] + hipsOffset[0],
+      rest[1] + hipsOffset[1],
+      rest[2] + hipsOffset[2],
+    ];
+    hips.position.set(baseHipsPos[0], baseHipsPos[1], baseHipsPos[2]);
     scene.updateWorldMatrix(true, true);
     const leftWorld = leftFoot.getWorldPosition(new Vector3());
     const rightWorld = rightFoot.getWorldPosition(new Vector3());
@@ -434,9 +481,9 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     ));
     correctedLocal.sub(currentLocal);
     hips.position.set(
-      hipsRestPosition[0] + correctedLocal.x,
-      hipsRestPosition[1] + correctedLocal.y,
-      hipsRestPosition[2] + correctedLocal.z,
+      baseHipsPos[0] + correctedLocal.x,
+      baseHipsPos[1] + correctedLocal.y,
+      baseHipsPos[2] + correctedLocal.z,
     );
     // U31(a): KHÔNG duyệt lại đồ thị ở đây.
     //
@@ -511,10 +558,25 @@ export function useAvatarAnimation(): AvatarAnimationApi {
       if (!clip) return procedural;
       return { ...procedural, ...sampleRetargetedClip(clip, time, poseState !== "jump") };
     };
+    const hipsOffsetForState = (poseState: LocomotionState, time: number): Vector3Tuple => {
+      const clip = clips.get(poseState);
+      if (!clip) return ZERO_VEC;
+      const sampled = sampleHipsPosition(clip, time, poseState !== "jump");
+      if (!sampled) return ZERO_VEC;
+      // U32 / D16: bỏ trục Y của clip `jump` để tránh nhảy đúp với parabol `JUMP_HEIGHT` của `useAvatarLocomotion`.
+      if (poseState === "jump") return [sampled[0], 0, sampled[2]];
+      return sampled;
+    };
+
     const target = poseForState(state, stateTime);
     let pose = crossfade >= 1
       ? target
       : blendPose(poseForState(previousState, previousStateTime), target, crossfade);
+
+    const targetHipsOffset = hipsOffsetForState(state, stateTime);
+    let hipsOffset: Vector3Tuple = crossfade >= 1
+      ? targetHipsOffset
+      : lerpVec3(hipsOffsetForState(previousState, previousStateTime), targetHipsOffset, crossfade);
 
     const thinkingClip = clips.get("thinking");
     if (thinkingClip && thinkingWeight > 0) {
@@ -523,11 +585,17 @@ export function useAvatarAnimation(): AvatarAnimationApi {
         ...sampleRetargetedClip(thinkingClip, thinkingTime, true),
       };
       pose = blendPose(pose, thinkingPose, thinkingWeight);
+      const thinkingHips = sampleHipsPosition(thinkingClip, thinkingTime, true);
+      if (thinkingHips) {
+        hipsOffset = lerpVec3(hipsOffset, thinkingHips, thinkingWeight);
+      }
     }
 
     if (inspecting) {
       if (thinkingClip && thinkingWeight <= 0) {
         pose = { ...pose, ...sampleRetargetedClip(thinkingClip, clock, true) };
+        const thinkingHips = sampleHipsPosition(thinkingClip, clock, true);
+        if (thinkingHips) hipsOffset = thinkingHips;
       }
       pose = applyInspection(pose);
     }
@@ -541,12 +609,15 @@ export function useAvatarAnimation(): AvatarAnimationApi {
         gesture = null;
       } else if (gestureClip) {
         pose = { ...pose, ...sampleRetargetedClip(gestureClip, gestureTime, false) };
+        const gestureHips = sampleHipsPosition(gestureClip, gestureTime, false);
+        if (gestureHips) hipsOffset = gestureHips;
       } else {
         pose = applyGesture(pose, gesture, progress);
       }
     }
 
     lastApplied = pose;
+    upperBodyDrivenByClip = UPPER_BODY_CLIP_BONES.some((bone) => Boolean(pose[bone]));
 
     const humanoid = vrm?.humanoid;
     if (!humanoid) return;
@@ -561,24 +632,32 @@ export function useAvatarAnimation(): AvatarAnimationApi {
       node.rotation.z = angles[2];
     }
 
-    // Procedural pelvis vertical bobbing (nhấp nhô trọng tâm 2x theo chu kỳ bước)
+    // Vị trí trọng tâm hông: nếu đang ở chế độ clip (hoặc có hipsOffset từ clip) thì áp hipsOffset lên rest;
+    // nếu không có clip thì giữ nhịp nhấp nhô trọng tâm thủ tục 2x theo chu kỳ bước.
     const hipsNode = humanoid.getNormalizedBoneNode("hips");
-    if (hipsNode?.position && !clips.has(state)) {
-      if (footPlantVrm !== vrm || !hipsRestPosition) {
-        footPlantVrm = vrm;
-        hipsRestPosition = [hipsNode.position.x, hipsNode.position.y, hipsNode.position.z];
-      }
-      const isLocomotion = state === "walk" || state === "run";
-      const motionEnvelope = smoothstep01(motionWeight);
-      if (isLocomotion && hipsRestPosition) {
-        const pelvisBob = -Math.abs(Math.sin(stridePhase * 2)) * (state === "run" ? 0.035 : 0.02) * motionEnvelope;
-        hipsNode.position.y = hipsRestPosition[1] + pelvisBob;
-      } else if (hipsRestPosition) {
-        hipsNode.position.y = hipsRestPosition[1];
+    const hasClipHipsOffset = hipsOffset[0] !== 0 || hipsOffset[1] !== 0 || hipsOffset[2] !== 0;
+    if (hipsNode?.position) {
+      if (clips.has(state) || hasClipHipsOffset) {
+        const rest = ensureHipsRestPosition(vrm, hipsNode);
+        hipsNode.position.set(
+          rest[0] + hipsOffset[0],
+          rest[1] + hipsOffset[1],
+          rest[2] + hipsOffset[2],
+        );
+      } else {
+        const rest = ensureHipsRestPosition(vrm, hipsNode);
+        const isLocomotion = state === "walk" || state === "run";
+        const motionEnvelope = smoothstep01(motionWeight);
+        if (isLocomotion) {
+          const pelvisBob = -Math.abs(Math.sin(stridePhase * 2)) * (state === "run" ? 0.035 : 0.02) * motionEnvelope;
+          hipsNode.position.set(rest[0], rest[1] + pelvisBob, rest[2]);
+        } else {
+          hipsNode.position.set(rest[0], rest[1], rest[2]);
+        }
       }
     }
 
-    applyFootPlant(vrm, safeDelta);
+    applyFootPlant(vrm, safeDelta, hipsOffset);
   }
 
   function reset() {
@@ -600,6 +679,7 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     footPlantVrm = null;
     hipsRestPosition = null;
     lastApplied = {};
+    upperBodyDrivenByClip = false;
   }
 
   return {
@@ -624,6 +704,7 @@ export function useAvatarAnimation(): AvatarAnimationApi {
     update,
     registerClip: (s, clip) => { clips.set(s, clip); },
     hasClip: (s) => clips.has(s),
+    isUpperBodyDrivenByClip: () => upperBodyDrivenByClip,
     debugPose: () => lastApplied,
     reset,
   };

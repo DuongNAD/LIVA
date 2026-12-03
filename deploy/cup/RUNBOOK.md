@@ -1,0 +1,365 @@
+# Sổ tay Bringup Raspberry Pi 5 — "Lyra trong cốc" (`RUNBOOK.md`)
+
+Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`.
+
+> **Nguyên tắc chung:** Mỗi bước đều có khối **Kiểm tra đúng / sai**. Không qua **Đúng** ở bước hiện tại thì **không** đi tiếp bước sau; tra nhanh Mục 8 (Bảng xử lý sự cố nhanh) nếu gặp **Sai**.
+
+---
+
+## 0. Tổng quan & kiểm tra phần cứng trước khi cấp nguồn
+
+### 0.1 Danh sách phần cứng tối thiểu GĐ0 & lưu ý đấu nối
+
+| Thành phần | Quy cách chuẩn đã chốt | Lưu ý an toàn bắt buộc |
+|---|---|---|
+| Máy tính nhúng | **Raspberry Pi 5 (8 GB)** + **Active Cooler** | Bắt buộc gắn Active Cooler; không gắn sẽ hạ xung `2,4 GHz → 1,5 GHz` khi chạy WebGL + âm thanh |
+| Nguồn Pi 5 | **27 W USB-C PD (`5 V / 5 A`)** chính hãng | Không dùng sạc điện thoại yếu (< 5 A) khiến Pi báo sụt áp và cắt dòng USB |
+| Thẻ nhớ | **microSD 64 GB** (`A1 / C10 / U1`) | Đọc/ghi tốt; gắn khớp khe dưới đáy Pi (`-1,45 mm` so với PCB) |
+| Màn hình dọc | **DFR1262 AMOLED `1080×2400 @ 50 Hz`** | Cấp nguồn bằng cáp **micro-USB lõi to `22–24 AWG`** (`~600 mA`), cáp mỏng gây sụt áp nhấp nháy hình; kiểm chiều hình thang Micro-HDMI Pi 5 (**cạnh rộng `5,84 mm` quay lên**, cạnh vát `4,56 mm` quay xuống PCB) |
+| Mic + Mạch loa | **ReSpeaker XVF3800 USB (`2886:001a`, không XIAO)** | Cắm cổng USB Pi 5 (`UAC 2.0`) |
+| Loa cốc | **Loa `4 Ω 3 W` (`Ø50 mm`)** | Cắm **thẳng vào cổng JST PH 2,0 mm (`B2B-PH-SM4-TB`)** cắm đứng mặt đáy bo XVF3800 (`LM48511` chịu `5,4 W @ 4 Ω`). **Không** nối vào cổng HDMI hay jack 3,5 mm của Pi để giữ khử vọng phần cứng (`hardware_aec`). Nếu từng thử nghiệm `PAM8403`, tuyệt đối không nối `OUTL−`/`OUTR−` xuống `GND` |
+| LED vòng *(Đợt 3, tuỳ chọn)* | **LOLIN32 Lite (ESP32 4 MB, không PSRAM)** + **`20 × WS2812B`** | LOLIN32 Lite **không có chân `5V/VBUS` trên header**: cấp nguồn qua **Micro-USB**; dữ liệu LED vào **`GPIO16`** (+ trở `330 Ω` nối tiếp nếu dây dài); nguồn `5 V` LED trích tách hợp dòng (`ABL 500 mA`) và nối chung `GND` |
+
+### 0.2 Kiểm tra lần bật nguồn đầu tiên
+
+Nối màn hình DFR1262, XVF3800 (đã cắm sẵn loa JST PH 2,0 mm), bàn phím/chuột tạm (hoặc SSH), rồi cắm nguồn 27 W:
+
+```bash
+vcgencmd get_throttled
+```
+
+- **Kiểm tra đúng / sai:**
+  - **Đúng:** In chính xác `throttled=0x0` (đủ nguồn `5 V`, không quá nhiệt, không tụt xung).
+  - **Sai:** In giá trị khác `0x0` (ví dụ `0x50000`, `0x50005` — sụt áp nguồn hoặc quá nhiệt). Thay nguồn `27 W` / cáp tốt hơn hoặc kiểm lại quạt Active Cooler trước khi tiếp tục.
+
+---
+
+## 1. Ghi Raspberry Pi OS 64-bit, cấu hình Wi-Fi, SSH và Auto-login
+
+1. Dùng **Raspberry Pi Imager** trên máy tính:
+   - *Raspberry Pi Device:* **Raspberry Pi 5**
+   - *Operating System:* **Raspberry Pi OS (64-bit)** (bản Desktop, Debian **Bookworm**, dùng Wayland `labwc`)
+   - *Storage:* Thẻ microSD 64 GB
+2. Bấm **Edit Settings** (*OS Customisation*):
+   - **Hostname:** `lyra-cup`
+   - **Username / Password:** tạo tài khoản (ví dụ `pi` hoặc `duong`), nhớ kỹ để SSH.
+   - **Configure wireless LAN:** nhập SSID + mật khẩu Wi-Fi cùng LAN với máy Windows chạy LIVA (ưu tiên băng tần **5 GHz**, **tắt AP Isolation / Client Isolation** trên router nếu có); **Wireless LAN country:** `VN`.
+   - **Services:** bật **Enable SSH** (*Use password authentication* hoặc public key).
+   - **Time zone / Keyboard:** `Asia/Ho_Chi_Minh`.
+3. Tìm địa chỉ `<IP_WINDOWS_LIVA>` trên máy Windows chạy LIVA (mở PowerShell/Command Prompt trên Windows chạy `ipconfig`, lấy dòng `IPv4 Address` của card **Wi-Fi** hoặc **Ethernet** thật đang nối LAN — bỏ qua các card ảo `vEthernet` của WSL/Docker).
+4. Sau khi Pi boot vào Desktop lần đầu, bật **Desktop Auto-login** (cần cho `liva-cup-kiosk.desktop` tự mở khi khởi động lại):
+   ```bash
+   sudo raspi-config
+   # Chọn: 1 System Options -> S5 Boot / Auto Login -> B4 Desktop Autologin -> Finish -> Reboot
+   ```
+5. Cập nhật hệ thống tối thiểu và cài công cụ kiểm thử nếu thiếu (`curl`, `alsa-utils`, `wlr-randr`, `kanshi`, `netcat-openbsd`):
+   ```bash
+   sudo apt-get update && sudo apt-get install -y curl alsa-utils wlr-randr kanshi netcat-openbsd
+   ```
+
+- **Kiểm tra đúng / sai:**
+  ```bash
+  uname -m
+  grep '^VERSION_CODENAME=' /etc/os-release
+  ip -4 addr show wlan0 | grep 'inet '
+  nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi list | grep '^yes:'
+  ping -c 3 <IP_WINDOWS_LIVA>
+  vcgencmd get_throttled
+  ```
+  - **Đúng:**
+    - `uname -m` → `aarch64`
+    - `VERSION_CODENAME=bookworm`
+    - `wlan0` có địa chỉ `inet <IPv4_PI>/...`
+    - `nmcli` hiện `yes:<TEN_WIFI>:<SIGNAL>` (nên ≥ 55)
+    - `ping -c 3 <IP_WINDOWS_LIVA>` → `0% packet loss`
+    - `vcgencmd get_throttled` → `throttled=0x0`
+  - **Sai:** `uname -m` không phải `aarch64` (cài nhầm bản 32-bit); `wlan0` không có IPv4; `ping` 100% packet loss (lấy nhầm IP `vEthernet` trên Windows, sai VLAN/mạng, hoặc router bật AP Isolation).
+
+---
+
+## 2. Xoay màn hình DFR1262 `180°` trên Wayland `labwc`
+
+- DFR1262 tự nhận EDID **`2400×1080 @ 50 Hz`** qua micro-HDMI → HDMI (**tần số `60 Hz` không được hỗ trợ chuẩn**). **Không** cần chỉnh `/boot/firmware/config.txt`, và **không** đặt `rotate=180` trong `cmdline.txt` vì dễ gây lệch/ngược con trỏ trên Wayland.
+- Đuôi FPC trong vỏ cốc quay lên `+Z`, nên giao diện trên màn hình cần xoay **`180°`**:
+
+1. Kiểm tra tên cổng hiển thị đang hoạt động (thường là `HDMI-A-1`):
+   ```bash
+   WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" wlr-randr
+   ```
+2. Thử xoay `180°` ngay:
+   ```bash
+   WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" wlr-randr --output HDMI-A-1 --transform 180
+   ```
+   *(Lưu ý: không dùng `wlr-randr --off` vì `labwc` có thể xáo trộn cửa sổ; nếu cần tắt màn tiết kiệm điện dùng `wlopm`. Nếu tên cổng không phải `HDMI-A-1`, thay đúng tên đó — và nhớ đặt biến `LIVA_CUP_DISPLAY_OUTPUT=<TÊN_CỔNG>` tương ứng cho `liva-cup-kiosk`.)*
+3. Cấu hình **`kanshi`** để giữ xoay `180°` ổn định qua mọi lần cắm/rút hoặc khởi động lại:
+   ```bash
+   mkdir -p ~/.config/kanshi
+   cat > ~/.config/kanshi/config <<'EOF'
+   profile {
+     output HDMI-A-1 transform 180
+   }
+   EOF
+   # Lưu ý: giữ mặc định không ép cứng chuỗi `mode` để khớp mọi biến thể EDID (2400x1080 hoặc 1080x2400 @ 50 Hz);
+   # chỉ thêm `mode <CHUỖI_TỪ_wlr-randr>` khi cần ghim độ phân giải cụ thể.
+   ```
+   Đảm bảo `kanshi` chạy khi `labwc` khởi động (`~/.config/labwc/autostart` thêm `kanshi &` nếu chưa có). Ngoài ra `kiosk-autostart.sh` cũng gọi `wlr-randr --output "${LIVA_CUP_DISPLAY_OUTPUT:-HDMI-A-1}" --transform 180` trước khi mở Chromium.
+
+- **Kiểm tra đúng / sai:**
+  ```bash
+  WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" wlr-randr | grep -E 'HDMI|Enabled|Modes|current|Transform'
+  ```
+  - **Đúng:** Có `HDMI-A-1`, `Enabled: yes`, mode hiện tại `2400x1080` hoặc `1080x2400` ở `50.000 Hz` (`current`), và `Transform: 180`; ảnh Desktop trên mặt kính cốc dựng đứng đúng chiều.
+  - **Sai:** `Transform: normal` (chữ/ảnh bị lộn ngược); ép `60 Hz` gây tắt hình hoặc nhấp nháy; `wlr-randr` báo không có Wayland display (chưa đăng nhập Desktop Auto-login hoặc thiếu `WAYLAND_DISPLAY`).
+
+---
+
+## 3. Kiểm tra âm thanh song công qua ReSpeaker XVF3800 USB
+
+Chip XMOS trên ReSpeaker XVF3800 gom cả **4 micro** lẫn **kênh phát loa LM48511** qua **cùng 1 thiết bị USB UAC 2.0 (`2886:001a`)**, đảm bảo đồng bộ đồng hồ tuyệt đối và chạy khử vọng phần cứng **`hardware_aec`** ngay trên bo mic. Nếu Pi lỡ chọn ngõ ra mặc định là HDMI (`vc4hdmi`) hoặc onboard, `hardware_aec` sẽ mất tín hiệu tham chiếu và LIVA bị vọng tiếng.
+
+1. Cắm ReSpeaker XVF3800 (đã cắm loa `4 Ω 3 W` vào cổng JST PH 2,0 mm `B2B-PH-SM4-TB`) vào cổng USB của Pi 5.
+2. Kiểm tra USB và danh sách thiết bị PipeWire/WirePlumber:
+   ```bash
+   lsusb | grep -i '2886:001a'
+   wpctl status
+   ```
+3. Tìm ID của Audio Sink và Audio Source mang tên `reSpeaker XVF3800` trong mục `Audio -> Sinks:` và `Audio -> Sources:` của `wpctl status`, đặt làm mặc định:
+   ```bash
+   wpctl set-default <SINK_ID_XVF3800>
+   wpctl set-default <SOURCE_ID_XVF3800>
+   ```
+4. *(Tham chiếu nâng cao)* Nếu cần kiểm tra nút Mute cứng (`X1D09` / LED đỏ `X0D30`) hoặc đọc thanh ghi mức khuếch đại/AEC, dùng công cụ `host_control/rpi_64bit/xvf_host` của Seeed. Firmware USB **`16 kHz` (`16k6ch`)** khớp trực tiếp đường thu âm 16 kHz của LIVA (không cần resample); với PipeWire chia sẻ giữa Chromium và cầu nối, giữ rate sạch (`16000` / `48000`).
+
+- **Kiểm tra đúng / sai (tại bước này dùng công cụ sẵn có trên Pi OS; sau Bước 4.2 sẽ xác nhận thêm bằng `/usr/local/bin/liva-cup-check-audio`):**
+  1. Kiểm tra thiết bị mặc định hiện tại của PipeWire/ALSA:
+     ```bash
+     lsusb | grep -i '2886:001a'
+     wpctl inspect @DEFAULT_AUDIO_SINK@ | grep -E 'node\.(description|name)|alsa\.card_name'
+     arecord -l | grep -i xvf3800
+     aplay -l | grep -i xvf3800
+     ```
+     - **Đúng:** Thấy thiết bị USB `2886:001a`; `wpctl inspect @DEFAULT_AUDIO_SINK@` in tên chứa `reSpeaker XVF3800` (tuyệt đối **không** phải `vc4hdmi` / `hdmi` / `bcm2835`); cả `arecord -l` và `aplay -l` đều liệt kê `reSpeaker XVF3800`.
+     - **Sai:** Sink mặc định đang là `vc4hdmi`/`hdmi` hoặc không thấy XVF3800 → kiểm tra lại dây USB và chạy `wpctl set-default <SINK_ID_XVF3800>`.
+  2. Thử thu và phát trực tiếp 3 giây bằng tiếng nói thật *(ưu tiên `-D default` qua PipeWire; nếu chạy trực tiếp thiết bị `hw:` bị lỗi số kênh/tốc độ mẫu thì giữ nguyên `-D default`)*:
+     ```bash
+     arecord -D default -f S16_LE -r 16000 -c 1 -d 3 /tmp/xvf_test.wav && aplay -D default /tmp/xvf_test.wav && rm -f /tmp/xvf_test.wav
+     ```
+     - **Đúng:** Thu xong phát lại rõ tiếng qua loa cốc `4 Ω 3 W`, không rè/câm.
+     - **Sai:** Không có âm thanh phát ra (kiểm tra nút Mute LED đỏ trên bo mic XVF3800 hoặc giắc JST `PHR-2` đã cắm sát chân chưa).
+
+---
+
+## 4. Build, chép và cài đặt gói `deploy/cup/` lên Pi 5
+
+### 4.1 Chuẩn bị trên máy phát triển (Mac Apple Silicon hoặc Linux có Docker `arm64`)
+
+Trong bản checkout sạch của repo LIVA (đảm bảo code từ nhánh đã có đầy đủ server Body Link ở LIVA Core; dùng một thư mục/worktree sạch khi build):
+
+```bash
+# 1) Cross-build binary liva-cup-bridge (aarch64-unknown-linux-gnu)
+./deploy/cup/build-arm64.sh /tmp/cup-arm64-out
+file /tmp/cup-arm64-out/liva-cup-bridge
+
+# 2) Build bundle giao diện web liva-ui/dist (chứa cup.html + avatarWorker-*.js)
+npm run build -w liva-ui
+node scripts/check-ui-dist.mjs
+
+# 3) Chép lên Pi 5 (thay <USER> bằng tài khoản đã tạo ở Bước 1)
+ssh <USER>@lyra-cup.local 'mkdir -p ~/cup-stage/dist ~/cup-stage/cup'
+scp /tmp/cup-arm64-out/liva-cup-bridge <USER>@lyra-cup.local:~/cup-stage/
+scp -r liva-ui/dist/. <USER>@lyra-cup.local:~/cup-stage/dist/
+scp -r deploy/cup/. <USER>@lyra-cup.local:~/cup-stage/cup/
+```
+
+- **Kiểm tra đúng / sai (trên máy build):**
+  - `file /tmp/cup-arm64-out/liva-cup-bridge` → `ELF 64-bit LSB pie executable, ARM aarch64` (**Đúng**). Nếu ra `Mach-O` hoặc `x86-64` (**Sai**).
+  - `node scripts/check-ui-dist.mjs` → in `0 lỗi` và có `liva-ui/dist/cup.html` (**Đúng**).
+
+### 4.2 Cài đặt trên Raspberry Pi 5 (idempotent)
+
+SSH vào Pi 5 (`ssh <USER>@lyra-cup.local`) và chạy:
+
+```bash
+sudo ~/cup-stage/cup/install.sh \
+  --bin ~/cup-stage/liva-cup-bridge \
+  --web-dir ~/cup-stage/dist
+```
+
+*(Ghi chú: `install.sh` tự tạo user hệ thống `liva`, đặt quyền `/var/lib/liva-cup-bridge` thành `0700`, chép web tĩnh vào `/opt/liva-cup/web`, cài `liva-cup-bridge.service`, `liva-cup-kiosk.desktop`, `/usr/local/bin/liva-cup-kiosk` và `/usr/local/bin/liva-cup-check-audio`, rồi bật dịch vụ systemd. Có thể chạy lại lần 2 để kiểm tính idempotent mà không làm mất dữ liệu ghép đôi.)*
+
+- **Kiểm tra đúng / sai (trên Pi 5):**
+  ```bash
+  systemctl is-active liva-cup-bridge.service
+  systemd-analyze verify /etc/systemd/system/liva-cup-bridge.service
+  sudo stat -c '%a %U:%G %n' /var/lib/liva-cup-bridge /var/lib/liva-cup-bridge/session.token
+  sudo ss -tlnp | grep 9444
+  curl -fsS http://127.0.0.1:9444/cup.html | grep -q 'name="liva-cup-token"' && echo "HTML_TOKEN_OK"
+  /usr/local/bin/liva-cup-kiosk --dry-run
+  /usr/local/bin/liva-cup-check-audio
+  ```
+  - **Đúng:**
+    - `systemctl is-active` → `active`
+    - `systemd-analyze verify` → exit `0`
+    - `stat`: `/var/lib/liva-cup-bridge` quyền **`700 liva:liva`**; `session.token` quyền **`600 liva:liva`**
+    - `sudo ss -tlnp | grep 9444` → chỉ nghe trên **`127.0.0.1:9444`** kèm tên tiến trình `liva-cup-bridge` (tuyệt đối không lộ `0.0.0.0:9444`)
+    - `curl` → in `HTML_TOKEN_OK`
+    - `liva-cup-kiosk --dry-run` → exit `0`, in lệnh `wlr-randr`, `curl`, `chromium --kiosk`
+    - `/usr/local/bin/liva-cup-check-audio` → exit **`0`**, in đúng stdout của script:
+      ```text
+      [OK] Âm thanh Pi đạt chuẩn QD-CUP-SPEAKER:
+        - Playback mặc định (USB): <...reSpeaker XVF3800...>
+        - Capture XVF3800 USB    : đã phát hiện
+      ```
+  - **Sai:** Dịch vụ `failed`/`activating`; `0.0.0.0:9444`; thiếu `<meta name="liva-cup-token">`; hoặc `liva-cup-check-audio` exit `1` (`SAI chuẩn QD-CUP-SPEAKER`) → kiểm `sudo journalctl -u liva-cup-bridge -n 50 --no-pager` hoặc `wpctl set-default`.
+
+---
+
+## 5. Ghép đôi SPAKE2 (TLS 1.3 mTLS) với LIVA trên máy Windows
+
+> **Điều kiện tiên quyết:** Bản LIVA chạy trên máy Windows phải là bản đã bật/gộp máy chủ Body Link (`LIVA_CUP_ENABLE` / `cup:pair_start` / `cup:status`).
+
+Kiến trúc cốc áp dụng mô hình outbound duy nhất (`10-body-link-spec.md`): **chỉ Pi 5 chủ động nối ra** cổng TCP `9443` trên máy Windows LIVA (mạng `Private`), xác thực lẫn nhau bằng chứng chỉ tự ký + ghim dấu vân tay SHA-256 qua SPAKE2 2 vòng.
+
+### 5.1 Chuẩn bị phía máy Windows LIVA
+1. Đảm bảo kết nối mạng trên máy Windows đang đặt là **Private** (không dùng profile *Public*).
+2. Mở cổng inbound **TCP `9443`** trong Windows Defender Firewall chỉ cho profile `Private` (giới hạn vào tiến trình `liva-desktop.exe` / `liva-native-core.exe`).
+3. Bật server Body Link bằng cấu hình / biến môi trường trước khi khởi động LIVA (lấy `<IP_WINDOWS_LIVA>` bằng `ipconfig` trên card Wi-Fi/Ethernet thật):
+   ```powershell
+   $env:LIVA_CUP_ENABLE = "1"
+   $env:LIVA_CUP_BIND = "0.0.0.0:9443"
+   # Bắt buộc đặt LIVA_CUP_ADVERTISE_HOST khi bind 0.0.0.0:9443 (trừ khi nhập tay Host trong hộp thoại ghép đôi ở Dashboard):
+   $env:LIVA_CUP_ADVERTISE_HOST = "<IP_WINDOWS_LIVA>"
+   ```
+   *(Cảnh báo kỹ thuật: server Body Link mặc định tắt khi không đặt `LIVA_CUP_ENABLE=1`, và mặc định chỉ bind loopback `127.0.0.1:9443` nếu bỏ trống `LIVA_CUP_BIND`. Khi bind `0.0.0.0:9443`, `cup:pair_start` sẽ từ chối chạy với lỗi không thể quảng bá `0.0.0.0` nếu thiếu cả `LIVA_CUP_ADVERTISE_HOST` lẫn trường `host` truyền từ Dashboard.)*
+
+### 5.2 Thực hiện ghép đôi & kiểm tra hội thoại đầu tiên
+1. Từ Pi 5, kiểm tra trước khả năng mở TCP tới Windows:
+   ```bash
+   nc -zv -w 3 <IP_WINDOWS_LIVA> 9443
+   ```
+2. Trên **LIVA Dashboard (Windows)**, mở phiên ghép đôi (`cup:pair_start`) để lấy **mã ghép 6 chữ số** (có thời hạn TTL ngắn; nhập sai sẽ tự huỷ mã `ErrPairLocked` và buộc phải mở mã mới).
+3. Trên **màn hình `cup.html` (hoặc kiosk Pi 5)**: nhập `<IP_WINDOWS_LIVA>`, cổng `9443` và mã 6 số, rồi bấm ghép đôi.
+4. Khi màn hình chuyển trạng thái **Đã nối**, thử bấm nút nói (hoặc nói một câu tiếng Việt qua mic XVF3800), chờ Lyra trả lời có tiếng qua loa cốc + khẩu hình viseme đồng bộ; sau đó thử **nói chen giữa câu** để xác nhận `FLUSH (barge_in)` cắt loa ngay lập tức.
+
+- **Kiểm tra đúng / sai:**
+  ```bash
+  # Trên Pi 5:
+  nc -zv -w 3 <IP_WINDOWS_LIVA> 9443
+  sudo stat -c '%a %U:%G %n' /var/lib/liva-cup-bridge/cup_identity.json /var/lib/liva-cup-bridge/paired_server.json /var/lib/liva-cup-bridge/session.token
+  sudo journalctl -u liva-cup-bridge -n 40 --no-pager
+  ```
+  - **Đúng:**
+    - `nc` báo `succeeded!` (exit `0`).
+    - Cả 3 tệp trạng thái đều tồn tại với quyền **`600 liva:liva`**.
+    - Log `journalctl` cho thấy bắt tay TLS 1.3 + ghim vân tay thành công và **tuyệt đối không in mã ghép đôi 6 số hay `session.token`**.
+    - Trên Windows LIVA, `cup:status` trả `connected: true`, `pairedDevices` có 1 thiết bị hợp lệ (`cup-trust` đã lưu `<data_dir>/cup_trust.enc`).
+  - **Sai:** `nc` timeout/refused (lỗi Windows Firewall, sai IP LAN hoặc chưa đặt `LIVA_CUP_ENABLE=1` + `LIVA_CUP_BIND=0.0.0.0:9443`); báo `không thể quảng bá địa chỉ không xác định '0.0.0.0'` (chưa đặt `LIVA_CUP_ADVERTISE_HOST`); báo `ErrPairLocked` (nhập sai mã 6 số hoặc quá TTL — gọi lại `cup:pair_start` để lấy mã mới); thiếu `paired_server.json`.
+
+---
+
+## 6. (Tuỳ chọn Đợt 3) Cấu hình ESP32 WLED & vòng `20 × WS2812B`
+
+> **Điều kiện tiên quyết:** Bản binary `liva-cup-bridge` cài trên Pi 5 phải hỗ trợ cờ WLED/MCP. **Bắt buộc chạy lệnh kiểm tra trước khi tạo drop-in `wled.conf`** để tránh làm dịch vụ crash-loop vì tham số không tồn tại:
+> ```bash
+> /usr/local/bin/liva-cup-bridge --help | grep -q -- '--wled-url' && echo "WLED_SUPPORTED" || echo "CHUA_CO_WLED_BO_QUA_BUOC_6"
+> ```
+> Nếu in `CHUA_CO_WLED_BO_QUA_BUOC_6`, dừng Mục 6 tại đây và đi tiếp Mục 7 cho tới khi cập nhật binary cầu nối mới hơn.
+
+1. **Nạp firmware WLED lên LOLIN32 Lite:**
+   - Tải bản **`WLED_16.0.1_ESP32.bin`** (`WLED_x.x.x_ESP32.bin` bản thường 4 MB; **không** dùng `_WROVER.bin`).
+   - Nạp qua cổng Micro-USB (`CH340G`, `115200` / `460800 bps`). Bo không có nút `BOOT` cứng: nếu không tự vào bootloader, nối tạm chân `GPIO0` xuống `G` trong lúc nhấn `RST`.
+2. **Đấu nối & cấu hình WLED UI:**
+   - Nối chân dữ liệu LED vào **`GPIO16`** (+ trở `330 Ω` nối tiếp nếu dây dài). Nguồn `5 V` LED trích riêng từ đường 5 V Pi/USB, nối chung `GND`.
+   - Vào trang web WLED (*Config → LED Preferences*):
+     - *Length:* **`20`**
+     - *Data GPIO:* **`16`**
+     - **Automatic Brightness Limiter (ABL):** bật cứng **`500 mA`** để 20 bóng không quá dòng USB (`20` bóng trắng tối đa không ABL ăn `~1,2 A`).
+3. **Ghim IPv4 tĩnh + drop-in systemd cho `liva-cup-bridge` (tránh bẫy mDNS `fe80::`):**
+   - Đặt **DHCP Reservation (IPv4 tĩnh)** cho địa chỉ MAC của ESP32 trên router Wi-Fi (ví dụ `192.168.1.55`).
+   - **Lý do kỹ thuật:** Lớp chống SSRF trong `liva-cup-bridge` từ chối an toàn các dải link-local (`169.254.0.0/16` và `fe80::/10`). Nếu cấu hình `--wled-url http://wled-lyra.local` mà mDNS trong mạng LAN phân giải tên `.local` ra IPv6 link-local `fe80::`, kết nối tới WLED sẽ bị từ chối và tool `cup_set_led` báo lỗi. Đặt IPv4 tĩnh tránh hoàn toàn bẫy này.
+   - Sau khi lệnh kiểm `--help` ở đầu Mục 6 in `WLED_SUPPORTED`, tạo systemd drop-in để truyền `--wled-url` và `--wled-max-brightness 128` (cầu nối luôn kẹp trần độ sáng `≤ 128`):
+     ```bash
+     sudo mkdir -p /etc/systemd/system/liva-cup-bridge.service.d
+     sudo tee /etc/systemd/system/liva-cup-bridge.service.d/wled.conf <<'EOF'
+     [Service]
+     ExecStart=
+     ExecStart=/usr/local/bin/liva-cup-bridge \
+       --ws-bind 127.0.0.1:9444 \
+       --state-dir /var/lib/liva-cup-bridge \
+       --web-dir /opt/liva-cup/web \
+       --session-token-file /var/lib/liva-cup-bridge/session.token \
+       --wled-url http://<IPv4_TINH_ESP32> \
+       --wled-max-brightness 128
+     EOF
+     sudo systemctl daemon-reload
+     sudo systemctl restart liva-cup-bridge.service
+     ```
+
+- **Kiểm tra đúng / sai:**
+  ```bash
+  curl -fsS http://<IPv4_TINH_ESP32>/json/info | head -c 400; echo
+  getent ahosts wled-lyra.local || true
+  systemctl is-active liva-cup-bridge.service
+  systemctl cat liva-cup-bridge.service | grep wled
+  ```
+  - **Đúng:** `/json/info` trả JSON hợp lệ (`"ver":"0.16..."` / `"leds":{"count":20,...}`); `liva-cup-bridge.service` vẫn `active`; `ExecStart` dùng `--wled-url http://<IPv4_TINH_ESP32>` (không dính `fe80::`) và `--wled-max-brightness 128`; gọi `cup_set_led` từ LIVA đổi màu vòng LED mượt không làm Pi sụt áp.
+  - **Sai:** Dịch vụ `failed` sau khi thêm drop-in (do binary chưa hỗ trợ `--wled-url` → xoá `wled.conf` rồi `systemctl daemon-reload && systemctl restart liva-cup-bridge.service`); `getent ahosts` chỉ ra `fe80::...`; `/json/info` timeout; hoặc bật LED sáng trắng làm `vcgencmd get_throttled` nhảy khác `0x0` (kiểm lại ABL `500 mA` trong WLED).
+
+---
+
+## 7. Đo chuẩn GĐ0 trên phần cứng thật: FPS WebGL, RAM, CPU và nhiệt độ
+
+Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chromium kiosk chạy thật `cup.html` (VRM 3D toàn màn `1080×2400 @ 50 Hz`) trong **30 phút** liên tục kèm vài lượt hỏi đáp qua XVF3800:
+
+1. **Kiểm tra tăng tốc phần cứng VideoCore VII trong Chromium:**
+   - Ở chế độ `--kiosk`, thanh địa chỉ bị ẩn nên không gõ trực tiếp được `chrome://gpu`. Trên máy Desktop Pi 5 (tạm đóng kiosk bằng `Alt+F4` hoặc mở thêm cửa sổ thường trong Terminal Desktop):
+     ```bash
+     WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" chromium --ozone-platform=wayland chrome://gpu
+     ```
+   - Xác nhận mục **WebGL** và **WebGL2** ghi **`Hardware accelerated`** (không rơi về *Software only* / *SwiftShader*), sau đó đóng cửa sổ này và khởi động lại kiosk (`/usr/local/bin/liva-cup-kiosk &` hoặc reboot).
+   - Khi cần đo FPS khung hình thực tế, kiểm qua DevTools (*Rendering → Frame Rendering Stats*) khi mở cửa sổ thường hoặc log perf của trang.
+2. **Chạy đo log tài nguyên 30 phút (trên một phiên SSH riêng):**
+   ```bash
+   # Lấy mẫu mỗi 10 giây trong 30 phút (180 mẫu) ra /tmp/pi_gd0_bench.log
+   for i in $(seq 1 180); do
+     printf '%s temp=%s arm_hz=%s thr=%s ' \
+       "$(date -Is)" \
+       "$(vcgencmd measure_temp | cut -d= -f2)" \
+       "$(vcgencmd measure_clock arm | cut -d= -f2)" \
+       "$(vcgencmd get_throttled | cut -d= -f2)"
+     free -m | awk '/^Mem:/ {printf "mem_used=%sMiB mem_avail=%sMiB ", $3, $7}'
+     ps -eo rss,pcpu,comm | awk '/liva-cup-bridge|chromium/ {printf "%s(%sKB,%s%%) ", $3, $1, $2}'
+     echo
+     sleep 10
+   done | tee /tmp/pi_gd0_bench.log
+   ```
+3. Kiểm tra thêm lỗi nhân Linux sau 30 phút:
+   ```bash
+   dmesg -T | grep -iE 'oom|killed process|under-voltage|thermal' | tail -n 20 || true
+   ```
+
+- **Kiểm tra đúng / sai (Ghi lại kết quả thực đo vào bảng GĐ0):**
+
+| Hạng mục đo | Tiêu chí **Đúng** | Dấu hiệu **Sai** & cách xử lý |
+|---|---|---|
+| `chrome://gpu` WebGL/WebGL2 | `Hardware accelerated` | `Software only` / `SwiftShader` → kiểm flag `--ozone-platform=wayland`, thử cập nhật hệ điều hành Pi OS Bookworm mới nhất |
+| FPS VRM `1080×2400 @ 50 Hz` | Ổn định mượt (≥ `24–30 FPS`, không khựng lúc nói/viseme) | `< 20 FPS` → kiểm DPR của canvas (đặt `renderer.setPixelRatio(1)`) |
+| Nhiệt SoC (`measure_temp`) | `< 75,0°C` suốt 30 phút | `≥ 80°C` → kiểm tra miếng tản nhiệt & quạt Active Cooler, khe thoát gió đế cốc |
+| Xung ARM (`measure_clock arm`) | Giữ ổn định `~2400000000` khi tải, `thr=0x0` | Tụt xuống `1500000000` hoặc `thr != 0x0` → quá nhiệt hoặc sụt áp nguồn 27 W |
+| RAM trống (`mem_avail`) & RSS bridge | `mem_avail ≥ 3000 MiB`; `liva-cup-bridge` RSS `< 100 MiB`, không tăng dần (no leak) | `dmesg` có `Out of memory` / RSS bridge tăng tuyến tính → thu log `journalctl` & `free -m` để điều tra |
+
+---
+
+## 8. Bảng xử lý sự cố nhanh (Troubleshooting)
+
+| # | Triệu chứng | Nguyên nhân thường gặp | Lệnh kiểm tra nhanh | Cách xử lý |
+|---|---|---|---|---|
+| 1 | Màn hình DFR1262 nhấp nháy hoặc tắt khi bật nền sáng | Cáp nguồn micro-USB tiết diện nhỏ gây sụt áp (`~600 mA`), hoặc nguồn Pi yếu | `vcgencmd get_throttled` | Đổi cáp micro-USB lõi **`22–24 AWG`**, cắm nguồn Pi 5 **27 W (5 V / 5 A)** chính hãng |
+| 2 | Màn hình không xoay `180°` hoặc tự quay lại `normal` sau khi rút/cắm HDMI | Chưa cấu hình `kanshi`, ép `mode` không khớp EDID thật, hoặc sai tên output (khác `HDMI-A-1`) | `WAYLAND_DISPLAY=wayland-0 wlr-randr` | Kiểm tên output thật; dùng `~/.config/kanshi/config` dạng `output HDMI-A-1 transform 180` và đặt `LIVA_CUP_DISPLAY_OUTPUT=<OUTPUT>` cho `liva-cup-kiosk` |
+| 3 | Không có tiếng, tiếng phát ra HDMI/màn hình, hoặc LIVA nghe vọng lại tiếng chính mình | Sink mặc định PipeWire trỏ vào `vc4hdmi` / `bcm2835` thay vì XVF3800 USB, hoặc ấn nhầm nút Mute trên bo mic (LED đỏ) | `/usr/local/bin/liva-cup-check-audio` ; `wpctl status` | Cắm loa vào cổng JST trên **XVF3800**, chạy `wpctl set-default <SINK_ID_XVF3800>`, tắt mute nút trên bo XVF3800 |
+| 4 | `cup.html` báo lỗi kết nối cầu nối hoặc HTTP `127.0.0.1:9444` không mở | `liva-cup-bridge.service` chưa chạy, sai quyền `/var/lib/liva-cup-bridge`, hoặc mở sai URL | `systemctl status liva-cup-bridge` ; `sudo ss -tlnp \| grep 9444` ; `sudo journalctl -u liva-cup-bridge -n 50` | Sửa quyền `sudo chown -R liva:liva /var/lib/liva-cup-bridge && sudo chmod 0700 /var/lib/liva-cup-bridge`; kiểm `/opt/liva-cup/web/cup.html`; khởi động lại dịch vụ |
+| 5 | Ghép đôi SPAKE2 thất bại (`ErrPairLocked`, lỗi `0.0.0.0`, hoặc timeout) | LIVA chưa bật `LIVA_CUP_ENABLE=1`; bind `0.0.0.0:9443` nhưng thiếu `LIVA_CUP_ADVERTISE_HOST`; tường lửa Windows chặn TCP `9443`; nhập sai mã 6 số/hết TTL; AP Isolation | Trên Pi: `nc -zv -w 3 <IP_WIN> 9443` | Đặt `LIVA_CUP_BIND=0.0.0.0:9443` + `LIVA_CUP_ADVERTISE_HOST=<IP_WIN>`, mở TCP `9443` profile **Private** trên Windows Firewall, tắt AP Isolation, bấm lại `cup:pair_start` để xin mã mới |
+| 6 | Hôm sau bật lại cốc không nối được dù đã ghép đôi | Router đổi IP DHCP của máy Windows LIVA, hoặc chưa giữ cố định `paired_server.json` | `sudo ls -la /var/lib/liva-cup-bridge/` ; `ping <IP_WIN>` | Đặt DHCP reservation cho máy Windows LIVA; nếu IP thay đổi lớn, thực hiện ghép đôi lại (máy Windows giữ vân tay chứng chỉ TLS trừ khi reset `cup_trust.enc`) |
+| 7 | Tool `cup_set_led` lỗi hoặc dịch vụ crash-loop sau khi cấu hình WLED | Binary chưa có cờ `--wled-url`; dùng `.local` phân giải ra **`fe80::`** (bị cầu nối chặn an toàn chống SSRF); sai chân `GPIO16`; hoặc ESP32 sập nguồn quá `500 mA` | `/usr/local/bin/liva-cup-bridge --help \| grep -- --wled-url` ; `getent ahosts wled-lyra.local` ; `curl -fsS http://<IP_ESP32>/json/info` | Kiểm binary hỗ trợ `--wled-url` trước (thiếu thì xoá `wled.conf`); đặt IPv4 tĩnh cho ESP32 + `--wled-url http://<IPv4_TINH_ESP32> --wled-max-brightness 128` trong drop-in systemd (Mục 6); bật ABL `500 mA` trong WLED |
+| 8 | Chromium giật/tụt FPS hoặc Pi báo quá nhiệt sau vài phút | Quên gắn Active Cooler, tản gió bị bít, hoặc render DPR quá cao trên `1080×2400` | `vcgencmd measure_temp` ; `vcgencmd measure_clock arm` ; `vcgencmd get_throttled` | Gắn chặt Active Cooler (`2,4 GHz` ổn định); kiểm `chrome://gpu` bật GPU VideoCore VII; cân nhắc `pixelRatio=1` nếu nghẽn fill-rate |
+| 9 | Muốn gỡ gói hoặc xoá sạch cặp khoá ghép đôi để ghép lại với máy LIVA khác | Cần gỡ cài đặt hoặc xoá trạng thái `cup_identity.json` / `paired_server.json` | `sudo ls -la /var/lib/liva-cup-bridge` | Gỡ giữ pairing: `sudo ~/cup-stage/cup/uninstall.sh`. Xoá sạch để ghép lại từ đầu: `sudo ~/cup-stage/cup/uninstall.sh --purge-state` (cùng `cup:unpair` bên LIVA Windows) |

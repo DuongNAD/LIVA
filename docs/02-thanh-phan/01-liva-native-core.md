@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-03
-commit: 4057fcbf
-stale-ok: 431da235
+commit: 863c6b7a
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -33,7 +32,7 @@ Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào kh�
 
 ## 2. Trạng thái dùng chung `AppState`
 
-Định nghĩa ở `liva-native-core/src/lib.rs:82-107`; mọi trường được dựng trong `build_app_state`.
+Định nghĩa ở `liva-native-core/src/lib.rs:83-108`; mọi trường được dựng trong `build_app_state`.
 
 | Trường | Kiểu | Ghi chú |
 |---|---|---|
@@ -111,7 +110,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 - **Tìm file qua SmartDrive-OS (N29)** — **[MỘT PHẦN]**: `liva-native-core/src/smart_drive.rs#find_file_tool` đưa vào catalog công cụ `find_file`, chỉ gọi `ssd_search` của SmartDrive-OS qua MCP client sẵn có; chỉ có mặt khi cấu hình MCP có server SmartDrive (xem [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Chỉ đọc và tự chạy; `ssd_clean` và `ssd_auto_organize` không được nối. Chưa chạy với SmartDrive-OS thật.
 - **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
 - **Actor phiên hội thoại** — **[THIẾU]**: `liva-native-core/src/agent/session_actor.rs#SessionMessage` có biến thể `ExecuteTurn { request: Box<SessionTurnRequest>, stream_tx, responder }`, hộp thư `DEFAULT_MAILBOX_CAPACITY` = 64 (`liva-native-core/src/agent/session_actor.rs#DEFAULT_MAILBOX_CAPACITY`). `SessionActor`/`SessionManager` chỉ được dùng trong test.
-- **Module thử nghiệm** — **[MỘT PHẦN]**: Cargo feature `experimental` (`liva-native-core/Cargo.toml:121`) mới đưa `evolution/`, `passive/` (hook bàn phím/chuột) và `agent/dispatcher.rs` vào build (`liva-native-core/src/lib.rs#evolution`, `liva-native-core/src/lib.rs#passive`). Build mặc định không có chúng.
+- **Module thử nghiệm** — **[MỘT PHẦN]**: Cargo feature `experimental` (`liva-native-core/Cargo.toml:134`) mới đưa `evolution/`, `passive/` (hook bàn phím/chuột) và `agent/dispatcher.rs` vào build (`liva-native-core/src/lib.rs#evolution`, `liva-native-core/src/lib.rs#passive`). Build mặc định không có chúng.
 
 ## 8. Hạn chế đã biết
 

@@ -870,6 +870,55 @@ const avatarScale = ref(0.6);
 const chatUIRef = ref<HTMLElement | null>(null);
 const miniIconsRef = ref<HTMLElement | null>(null);
 const toolPanelZoneRef = ref<HTMLElement | null>(null);
+const recordingBadgeRef = ref<HTMLElement | null>(null);
+
+// U20 — chỉ báo "Đang ghi" thường trực (fail-closed mặc định false).
+// Bấm vào là thu hồi đồng ý + xoá sạch lịch sử quan sát ngay lập tức (1 cú nhấp).
+const observationRecordingActive = ref(false);
+const observationRevoking = ref(false);
+let consentChangedUnlisten: (() => void) | null = null;
+let widgetUnmounted = false;
+
+const applyWidgetConsentPayload = (payload: unknown) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  const p = payload as { active?: boolean; granted?: boolean };
+  const nextActive = Boolean(p.active) && p.granted !== false;
+  if (observationRecordingActive.value !== nextActive) {
+    observationRecordingActive.value = nextActive;
+    nextTick(updateInteractiveZones);
+  }
+};
+
+const syncWidgetConsentStatus = async () => {
+  if (!platform || platform.platformName !== 'tauri') return;
+  try {
+    const res = await platform.invokeBackend('native_ipc_call', {
+      command: 'consent:get',
+      payload: {},
+    });
+    applyWidgetConsentPayload(res);
+  } catch (err) {
+    logger.warn('[Widget] Failed to query consent:get:', err);
+  }
+};
+
+const revokeObservationConsent = async () => {
+  if (!platform || platform.platformName !== 'tauri' || observationRevoking.value) return;
+  observationRevoking.value = true;
+  try {
+    const res = await platform.invokeBackend('native_ipc_call', {
+      command: 'consent:revoke',
+      payload: {},
+    });
+    applyWidgetConsentPayload(res);
+    observationRecordingActive.value = false;
+    nextTick(updateInteractiveZones);
+  } catch (err) {
+    logger.warn('[Widget] Failed to revoke U20 consent:', err);
+  } finally {
+    observationRevoking.value = false;
+  }
+};
 
 const messagesLength = computed(() => messages.value.length);
 const {
@@ -893,6 +942,7 @@ const {
   chatContainer,
   miniIconsRef,
   toolPanelZoneRef,
+  extraZoneRefs: [recordingBadgeRef],
   engineRef,
   platform,
 });
@@ -1139,13 +1189,38 @@ onMounted(() => {
     }
   };
 
-  // 3. Connect WebSocket
-  // Connect directly because the Tauri event might fire before this component mounts.
-
-
+  // 3. Đồng bộ chỉ báo "Đang ghi" U20 (fail-closed) và nghe sự kiện consent:changed.
+  if (platform?.platformName === 'tauri') {
+    void syncWidgetConsentStatus();
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('consent:changed', (ev: { payload: unknown }) => {
+          applyWidgetConsentPayload(ev.payload);
+        }),
+      )
+      .then((unlisten) => {
+        if (widgetUnmounted) {
+          unlisten();
+          return;
+        }
+        consentChangedUnlisten = unlisten;
+      })
+      .catch((err) => {
+        logger.warn('[Widget] Failed to listen consent:changed:', err);
+      });
+  }
 });
 
 onUnmounted(() => {
+  widgetUnmounted = true;
+  if (consentChangedUnlisten) {
+    try {
+      consentChangedUnlisten();
+    } catch (err) {
+      logger.warn('[Widget] Failed to unlisten consent:changed:', err);
+    }
+    consentChangedUnlisten = null;
+  }
   globalThis.removeEventListener('keydown', handleKeydown);
   closeTransport();
   speaker.close();
@@ -1206,6 +1281,31 @@ onDeactivated(() => {
     <div class="resource-meter-slot">
       <ResourceMeter />
     </div>
+
+    <!-- U20: chỉ báo "● Đang ghi" thường trực (không thể ẩn khi collector thật sự chạy).
+         Đăng ký trong interactive zones để bấm thu hồi ngay trong 1 nhấp kể cả khi ở Ghost Mode. -->
+    <button
+      v-if="observationRecordingActive"
+      ref="recordingBadgeRef"
+      type="button"
+      class="u20-recording-badge"
+      data-testid="u20-recording-badge"
+      :disabled="observationRevoking"
+      :title="
+        t('u20_recording_tooltip') !== 'u20_recording_tooltip'
+          ? t('u20_recording_tooltip')
+          : 'Lyra đang đọc cấu trúc chữ UI cục bộ (không lưu ảnh, không móc phím). Nhấp để dừng và xoá sạch ngay lập tức.'
+      "
+      @click="revokeObservationConsent"
+    >
+      <span class="u20-rec-dot" aria-hidden="true" />
+      <span>{{
+        t('u20_recording_label') !== 'u20_recording_label'
+          ? t('u20_recording_label')
+          : 'Đang ghi'
+      }}</span>
+      <span class="u20-rec-stop" aria-hidden="true">×</span>
+    </button>
 
     <Transition name="tool-panel-fade">
       <div v-if="toolPanel" ref="toolPanelZoneRef" class="tool-panel-zone">
@@ -2104,6 +2204,59 @@ onDeactivated(() => {
   right: 12px;
   z-index: 5;
   pointer-events: none;
+}
+
+.u20-recording-badge {
+  position: fixed;
+  top: 10px;
+  left: 12px;
+  z-index: 20;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(248, 113, 113, 0.75);
+  background: rgba(24, 10, 14, 0.82);
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.u20-recording-badge:hover {
+  background: rgba(127, 29, 29, 0.92);
+  border-color: #fca5a5;
+}
+.u20-recording-badge:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.u20-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 6px #ef4444;
+  animation: u20-pulse 1.6s ease-in-out infinite;
+}
+.u20-rec-stop {
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.85;
+  margin-left: 2px;
+}
+@keyframes u20-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .tool-panel-zone {

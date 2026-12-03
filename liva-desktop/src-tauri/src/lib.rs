@@ -706,6 +706,18 @@ pub async fn dispatch_voice_ack_playing(
     }))
 }
 
+/// Tên sự kiện Tauri phát tới mọi cửa sổ (widget + dashboard) khi trạng thái
+/// đồng ý quan sát thụ động U20 thay đổi (`consent:grant`, `consent:revoke`, `consent:purge`).
+pub const CONSENT_CHANGED_EVENT: &str = "consent:changed";
+
+/// Chỉ phát sự kiện `consent:changed` cho các lệnh thay đổi trạng thái hoặc dữ liệu U20.
+pub fn should_broadcast_consent_changed(command: &str) -> bool {
+    matches!(
+        command,
+        "consent:grant" | "consent:revoke" | "consent:purge"
+    )
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
@@ -718,7 +730,11 @@ async fn native_ipc_call(
         return dispatch_voice_ack_playing(window.label(), &payload, &coordinator_state).await;
     }
     let principal = authorize_tauri_principal(window.label(), &command)?;
-    handle_command_as(principal, state.0.clone(), &command, payload, None, None).await
+    let res = handle_command_as(principal, state.0.clone(), &command, payload, None, None).await?;
+    if should_broadcast_consent_changed(&command) {
+        let _ = window.app_handle().emit(CONSENT_CHANGED_EVENT, &res);
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1254,6 +1270,22 @@ mod h2_migration_tests {
                 body.contains("window: tauri::Window")
                     && body.contains("authorize_vault_window(window.label())"),
                 "handler {handler} missing Rust-side Dashboard window guard"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_changed_broadcast_chi_phat_khi_thay_doi_trang_thai() {
+        for cmd in ["consent:grant", "consent:revoke", "consent:purge"] {
+            assert!(
+                super::should_broadcast_consent_changed(cmd),
+                "{cmd} phải phát consent:changed"
+            );
+        }
+        for cmd in ["consent:get", "consent:stats", "get_config", "ping"] {
+            assert!(
+                !super::should_broadcast_consent_changed(cmd),
+                "{cmd} không được phát consent:changed"
             );
         }
     }

@@ -43,22 +43,79 @@ const vieneuEnabled = ref(false);
 /** Câu lõi trả về mô tả nó đã làm gì thật (đổi ngay / đã nạp / chỉ ghi cấu hình). */
 const vieneuNotice = ref('');
 
+export interface ObservationConsentState {
+  granted: boolean;
+  active: boolean;
+  updatedAt: number | null;
+  pausedReason: string | null;
+  rows: number | null;
+  totalBytes: number | null;
+  lastPurgedRows: number | null;
+}
+
 /**
- * Cổng đồng ý quan sát thụ động (U20). `granted` mặc định `false` để khớp
- * fail-closed của lõi: cho tới khi có đáp ứng thật, giao diện coi như CHƯA bật.
+ * Cổng đồng ý quan sát thụ động (U20). `granted` và `active` mặc định `false`
+ * để khớp fail-closed của lõi: cho tới khi có đáp ứng thật, giao diện coi như CHƯA bật.
  */
-const observationConsent = ref<{ granted: boolean; active: boolean; updatedAt: number | null }>({
+const observationConsent = ref<ObservationConsentState>({
   granted: false,
   active: false,
   updatedAt: null,
+  pausedReason: null,
+  rows: null,
+  totalBytes: null,
+  lastPurgedRows: null,
 });
 const applyConsentPayload = (payload: unknown) => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-  const p = payload as { granted?: boolean; active?: boolean; updatedAt?: number | null };
+  const p = payload as {
+    granted?: boolean;
+    active?: boolean;
+    updatedAt?: number | null;
+    pausedReason?: string | null;
+    rows?: number | null;
+    totalBytes?: number | null;
+    purgedRows?: number | null;
+    deletedRows?: number | null;
+  };
+  const prev = observationConsent.value;
+  const purged =
+    typeof p.deletedRows === 'number'
+      ? p.deletedRows
+      : typeof p.purgedRows === 'number'
+        ? p.purgedRows
+        : null;
+  const rows =
+    typeof p.rows === 'number'
+      ? p.rows
+      : purged !== null
+        ? 0
+        : prev.rows;
+  const totalBytes =
+    typeof p.totalBytes === 'number'
+      ? p.totalBytes
+      : purged !== null
+        ? 0
+        : prev.totalBytes;
+
   observationConsent.value = {
-    granted: Boolean(p.granted),
-    active: Boolean(p.active),
-    updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : null,
+    granted: typeof p.granted === 'boolean' ? p.granted : prev.granted,
+    active: typeof p.active === 'boolean' ? p.active : (p.granted === false ? false : prev.active),
+    updatedAt:
+      typeof p.updatedAt === 'number'
+        ? p.updatedAt
+        : p.updatedAt === null
+          ? null
+          : prev.updatedAt,
+    pausedReason:
+      typeof p.pausedReason === 'string'
+        ? p.pausedReason
+        : p.pausedReason === null || p.granted === false || p.active === true
+          ? null
+          : prev.pausedReason,
+    rows,
+    totalBytes,
+    lastPurgedRows: purged !== null ? purged : prev.lastPurgedRows,
   };
 };
 
@@ -324,6 +381,8 @@ const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
     case 'consent:get':
     case 'consent:grant':
     case 'consent:revoke':
+    case 'consent:stats':
+    case 'consent:purge':
       applyConsentPayload(res);
       break;
     case 'get_system_status':
@@ -400,10 +459,12 @@ const WIDGET_BOOTSTRAP_COMMANDS = [
   'get_system_status',
   'get_user_profile',
   'get_avatar_models',
+  'consent:get',
 ] as const;
 
 const DASHBOARD_BOOTSTRAP_COMMANDS = [
   ...WIDGET_BOOTSTRAP_COMMANDS,
+  'consent:stats',
   'get_skills_list',
   'get_tasks',
   'get_memory_data',
@@ -437,6 +498,31 @@ const requestBootstrapData = () => {
 
 // Track active stream unlisten callbacks to prevent memory leaks and support cleanup on destroy
 const activeStreamUnlistens = new Map<string, () => void>();
+let consentChangedUnlisten: (() => void) | null = null;
+let consentChangedListening = false;
+
+const ensureConsentChangedListener = () => {
+  if (!isTauri || consentChangedUnlisten || consentChangedListening) return;
+  consentChangedListening = true;
+  import('@tauri-apps/api/event')
+    .then(({ listen }) =>
+      listen('consent:changed', (tauriEvent: { payload: unknown }) => {
+        applyConsentPayload(tauriEvent.payload);
+      }),
+    )
+    .then((unlisten) => {
+      consentChangedListening = false;
+      if (isTearingDown) {
+        unlisten();
+        return;
+      }
+      consentChangedUnlisten = unlisten;
+    })
+    .catch((err) => {
+      consentChangedListening = false;
+      logger.warn('[useGateway] Failed to subscribe to consent:changed:', err);
+    });
+};
 
 // Safety timeout (5 minutes) for Tauri IPC streams. Complex LLM task planning
 // can stream tokens for several minutes, but any stream should conclude within 5m.
@@ -579,6 +665,7 @@ const connect = () => {
   if (isTauri) {
     isConnected.value = true;
     isProfileLoading.value = false;
+    ensureConsentChangedListener();
     requestBootstrapData();
     return;
   }
@@ -616,6 +703,15 @@ export function useGateway() {
       }
     }
     activeStreamUnlistens.clear();
+    if (consentChangedUnlisten) {
+      try {
+        consentChangedUnlisten();
+      } catch (err) {
+        logger.warn('[useGateway] Error unlistening consent:changed on destroy:', err);
+      }
+      consentChangedUnlisten = null;
+    }
+    consentChangedListening = false;
     _taskPlanReplyCallbacks.clear();
     _skillCheckResultCallbacks.clear();
     _allSkillsCheckCompleteCallbacks.clear();

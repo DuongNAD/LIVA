@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  CONTROLLED_BONES,
   MixamoRetargeter,
   mixamoBoneToVrm,
+  sampleHipsPosition,
   sampleRetargetedClip,
   type QuaternionTuple,
   type RetargetBinding,
@@ -16,14 +18,20 @@ const axisAngle = (axis: "x" | "y" | "z", radians: number): QuaternionTuple => {
 const identity: QuaternionTuple = [0, 0, 0, 1];
 
 describe("MixamoRetargeter", () => {
-  it("maps mixamorig names only to the limb and hips bones owned by avatar animation", () => {
+  it("maps mixamorig names to limbs, hands, shoulders, spine chain and hips while keeping neck/head/fingers out", () => {
+    expect(CONTROLLED_BONES).toHaveLength(18);
     expect(mixamoBoneToVrm("mixamorig:Hips")).toBe("hips");
+    expect(mixamoBoneToVrm("mixamorig:Spine")).toBe("spine");
+    expect(mixamoBoneToVrm("mixamorig:Spine1")).toBe("chest");
+    expect(mixamoBoneToVrm("mixamorig:Spine2")).toBe("upperChest");
+    expect(mixamoBoneToVrm("mixamorig:LeftShoulder")).toBe("leftShoulder");
+    expect(mixamoBoneToVrm("mixamorig:RightShoulder")).toBe("rightShoulder");
     expect(mixamoBoneToVrm("mixamorigLeftUpLeg")).toBe("leftUpperLeg");
     expect(mixamoBoneToVrm("mixamorig:RightForeArm")).toBe("rightLowerArm");
     expect(mixamoBoneToVrm("mixamorig:LeftHand")).toBe("leftHand");
     expect(mixamoBoneToVrm("mixamorig:RightHand")).toBe("rightHand");
     expect(mixamoBoneToVrm("mixamorig:LeftHandIndex1")).toBeNull();
-    expect(mixamoBoneToVrm("mixamorig:Spine")).toBeNull();
+    expect(mixamoBoneToVrm("mixamorig:Neck")).toBeNull();
     expect(mixamoBoneToVrm("mixamorig:Head")).toBeNull();
   });
 
@@ -44,10 +52,17 @@ describe("MixamoRetargeter", () => {
     expect(alignment).toBeCloseTo(1, 5);
   });
 
-  it("drops spine and head tracks while retargeting quaternion keyframes", () => {
+  it("retargets upper-body spine/shoulder tracks while dropping neck, head and unbound bones", () => {
     const retargeter = new MixamoRetargeter([
       {
         bone: "leftUpperArm",
+        sourceRestLocal: identity,
+        sourceRestWorld: identity,
+        targetRestLocal: identity,
+        targetRestWorld: identity,
+      },
+      {
+        bone: "spine",
         sourceRestLocal: identity,
         sourceRestWorld: identity,
         targetRestLocal: identity,
@@ -60,13 +75,66 @@ describe("MixamoRetargeter", () => {
       duration: 1,
       tracks: [
         { name: "mixamorig:LeftArm.quaternion", times: [0, 1], values: [...identity, ...axisAngle("x", 1)] },
-        { name: "mixamorig:Spine.quaternion", times: [0, 1], values: [...identity, ...identity] },
+        { name: "mixamorig:Spine.quaternion", times: [0, 1], values: [...identity, ...axisAngle("y", 0.3)] },
+        { name: "mixamorig:Spine2.quaternion", times: [0, 1], values: [...identity, ...identity] },
+        { name: "mixamorig:Neck.quaternion", times: [0, 1], values: [...identity, ...identity] },
         { name: "mixamorig:Head.quaternion", times: [0, 1], values: [...identity, ...identity] },
       ],
     });
 
-    expect(Object.keys(clip.tracks)).toEqual(["leftUpperArm"]);
+    expect(Object.keys(clip.tracks)).toEqual(["leftUpperArm", "spine"]);
     expect(clip.tracks.leftUpperArm?.times).toEqual([0, 1]);
+    expect(clip.tracks.spine?.times).toEqual([0, 1]);
+  });
+
+  it("retargets and samples hipsPosition with hip-height scaling, VRM 0.x XZ sign inversion and clamping", () => {
+    const binding: RetargetBinding = {
+      bone: "hips",
+      sourceRestLocal: identity,
+      sourceRestWorld: identity,
+      targetRestLocal: identity,
+      targetRestWorld: identity,
+    };
+    const sourceClip = {
+      name: "walk-hips",
+      duration: 2,
+      tracks: [
+        { name: "mixamorig:Hips.quaternion", times: [0, 2], values: [...identity, ...identity] },
+        {
+          name: "mixamorig:Hips.position",
+          times: [0, 1, 2],
+          values: [
+            0, 200, 0,
+            20, 180, 10,
+            0, 200, 0,
+          ],
+        },
+      ],
+    };
+
+    const vrm1Clip = new MixamoRetargeter([binding], {
+      sourceRestPosition: [0, 200, 0],
+      scale: 0.005, // target restY=1.0 / source restY=200
+      xzSign: 1,
+    }).retargetClip(sourceClip);
+
+    expect(vrm1Clip.hipsPosition?.times).toEqual([0, 1, 2]);
+    expect(sampleHipsPosition(vrm1Clip, 1, false)).toEqual([0.1, -0.1, 0.05]);
+    expect(sampleHipsPosition(vrm1Clip, 0.5, false)).toEqual([0.05, -0.05, 0.025]);
+    expect(sampleHipsPosition(vrm1Clip, -3, false)).toEqual([0, 0, 0]);
+    expect(sampleHipsPosition(vrm1Clip, 10, false)).toEqual([0, 0, 0]);
+    expect(sampleHipsPosition(vrm1Clip, 3, true)).toEqual([0.1, -0.1, 0.05]);
+
+    const vrm0Clip = new MixamoRetargeter([binding], {
+      sourceRestPosition: [0, 200, 0],
+      scale: 0.005,
+      xzSign: -1,
+    }).retargetClip(sourceClip);
+    expect(sampleHipsPosition(vrm0Clip, 1, false)).toEqual([-0.1, -0.1, -0.05]);
+
+    const noHipsPosClip = new MixamoRetargeter([binding]).retargetClip(sourceClip);
+    expect(noHipsPosClip.hipsPosition).toBeUndefined();
+    expect(sampleHipsPosition(noHipsPosClip, 0.5, true)).toBeNull();
   });
 
   it("samples quaternion keyframes with spherical interpolation and looping", () => {

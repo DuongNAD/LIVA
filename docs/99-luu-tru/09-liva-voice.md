@@ -1,24 +1,11 @@
 ---
 title: "Thành phần liva-voice: dịch vụ nhân bản giọng nói (Python)"
-updated: 2026-11-30
+updated: 2026-12-02
 commit: e0cd2dc3
-status: living
-covers:
-  - liva-voice/liva_api.py
-  - liva-voice/liva_voice.py
-  - liva-voice/requirements.txt
-  - liva-voice/src/voice_pipeline.py
-  - liva-voice/src/audio_processor.py
-  - liva-voice/src/speaker_verifier.py
-  - liva-voice/src/hallucination_filter.py
-  - liva-voice/src/vietnamese_normalizer.py
-  - liva-voice/src/gpt_sovits_core.py
-  - liva-voice/src/vram_manager.py
-  - liva-voice/src/safety.py
-  - liva-voice/tests/test_safety.py
-  - liva-voice/test_integration.py
-  - liva-voice/test_voices.py
+status: frozen
 ---
+
+> **Đóng băng lịch sử (2026-12-02, `QD-OWNER-2026-12-02` mục 3 / N5):** thư mục `liva-voice/` đã bị gỡ khỏi repo (lịch sử mã nguồn còn lưu trong git); chức năng nhân bản giọng nói chuyển hẳn sang lõi Rust theo `U17b` (VieNeu/MOSS).
 
 # Thành phần liva-voice: dịch vụ nhân bản giọng nói (Python)
 

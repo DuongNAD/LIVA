@@ -36,7 +36,13 @@ test('văn bản sạch và các mẫu không phải dấu xung đột không b�
   assert.deepEqual(findConflictMarkersInText(sample), [])
 })
 
-test('bắt đủ 3 loại dấu xung đột trên cả LF, CRLF (Windows) và cuối file không newline', () => {
+test('tiêu đề Markdown setext H1 7 dấu = đứng độc lập không bị báo nhầm', () => {
+  assert.deepEqual(findConflictMarkersInText(`Heading\n${MID}\nBody\n`), [])
+  assert.deepEqual(findConflictMarkersInText(`Heading\r\n${MID}\r\nBody\r\n`), [])
+  assert.deepEqual(findConflictMarkersInText(`a\n${MID}`), [])
+})
+
+test('bắt đủ 3 loại dấu xung đột trên cả LF, CRLF (Windows), cuối file không newline và xung đột lồng nhau', () => {
   const crlfSample = [
     'dòng thường',
     `${OPEN} HEAD`,
@@ -57,11 +63,41 @@ test('bắt đủ 3 loại dấu xung đột trên cả LF, CRLF (Windows) và c
     ],
   )
 
-  // Dòng ngăn cách ở cuối file không có \n
-  const eofHits = findConflictMarkersInText(`a\n${MID}`)
-  assert.equal(eofHits.length, 1)
-  assert.equal(eofHits[0].line, 2)
-  assert.equal(eofHits[0].marker, MID)
+  // Dòng ngăn cách ở cuối file không có \n bên trong khối xung đột đang mở
+  const eofHits = findConflictMarkersInText(`${OPEN} HEAD\na\n${MID}`)
+  assert.deepEqual(
+    eofHits.map((h) => [h.line, h.marker]),
+    [
+      [1, OPEN],
+      [3, MID],
+    ],
+  )
+
+  // Xung đột lồng nhau: giữ đủ mọi dấu và chỉ reset sau dấu đóng ngoài cùng
+  const nested = [
+    `${OPEN} HEAD`,
+    'a',
+    MID,
+    `${OPEN} branch`,
+    'b',
+    MID,
+    'c',
+    `${CLOSE} branch`,
+    `${CLOSE} origin/main`,
+    'Heading sau xung đột',
+    MID,
+  ].join('\n')
+  assert.deepEqual(
+    findConflictMarkersInText(nested).map((h) => [h.line, h.marker]),
+    [
+      [1, OPEN],
+      [3, MID],
+      [4, OPEN],
+      [6, MID],
+      [8, CLOSE],
+      [9, CLOSE],
+    ],
+  )
 })
 
 test('bỏ qua bộ đệm nhị phân (có byte NUL) và phần mở rộng testdata nhị phân', () => {

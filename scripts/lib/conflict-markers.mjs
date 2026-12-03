@@ -10,9 +10,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
+export const CONFLICT_OPEN_RE = /^<<<<<<<( |$)/
+export const CONFLICT_MID_RE = /^=======( |$)/
+export const CONFLICT_CLOSE_RE = /^>>>>>>>( |$)/
 export const CONFLICT_MARKER_RE = /^(<<<<<<<|=======|>>>>>>>)( |$)/
 
 const BINARY_PROBE_BYTES = 8192
+const SINGLE_READ_MAX_BYTES = 4 * 1024 * 1024
 
 const BINARY_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.icns', '.bmp',
@@ -39,22 +43,33 @@ export function hasBinaryExtension(relPath) {
 }
 
 /**
- * Tìm mọi dòng khớp `CONFLICT_MARKER_RE` trong chuỗi văn bản (đã chuẩn hoá CRLF/CR).
+ * Tìm mọi dòng dấu xung đột git trong chuỗi văn bản (đã chuẩn hoá CRLF/CR).
+ *
+ * - `<<<<<<<` và `>>>>>>>` ở cột 0 luôn bị báo lỗi.
+ * - `=======` chỉ bị báo lỗi khi đang nằm trong một khối `<<<<<<<` đang mở,
+ *   nhờ vậy tiêu đề setext H1 hợp lệ trong Markdown (`Heading\n=======\n`)
+ *   không bị báo nhầm, trong khi khối xung đột thật (kể cả xung đột lồng nhau)
+ *   vẫn bị bắt đủ cả 3 dòng.
+ *
  * Trả về danh sách `{ line, marker, snippet }` với `line` đánh số từ 1.
  */
 export function findConflictMarkersInText(text) {
   const normalized = text.replace(/\r\n/g, '\n')
   const lines = normalized.split('\n')
   const hits = []
+  let openDepth = 0
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i]
-    const m = line.match(CONFLICT_MARKER_RE)
-    if (m) {
-      hits.push({
-        line: i + 1,
-        marker: m[1],
-        snippet: line.slice(0, 80),
-      })
+    if (CONFLICT_OPEN_RE.test(line)) {
+      openDepth++
+      hits.push({ line: i + 1, marker: '<<<<<<<', snippet: line.slice(0, 80) })
+    } else if (CONFLICT_MID_RE.test(line)) {
+      if (openDepth > 0) {
+        hits.push({ line: i + 1, marker: '=======', snippet: line.slice(0, 80) })
+      }
+    } else if (CONFLICT_CLOSE_RE.test(line)) {
+      if (openDepth > 0) openDepth--
+      hits.push({ line: i + 1, marker: '>>>>>>>', snippet: line.slice(0, 80) })
     }
   }
   return hits
@@ -95,11 +110,19 @@ export function scanTrackedFilesForConflictMarkers(repoDir, options = {}) {
       continue
     }
 
-    if (stat.size > 0) {
+    let text
+    if (stat.size <= SINGLE_READ_MAX_BYTES) {
+      const buf = fs.readFileSync(abs)
+      if (isBinaryBuffer(buf, buf.length)) {
+        skippedBinary++
+        continue
+      }
+      text = buf.toString('utf8')
+    } else {
       const fd = fs.openSync(abs, 'r')
       let bytesRead = 0
       try {
-        bytesRead = fs.readSync(fd, probe, 0, Math.min(stat.size, BINARY_PROBE_BYTES), 0)
+        bytesRead = fs.readSync(fd, probe, 0, BINARY_PROBE_BYTES, 0)
       } finally {
         fs.closeSync(fd)
       }
@@ -107,10 +130,10 @@ export function scanTrackedFilesForConflictMarkers(repoDir, options = {}) {
         skippedBinary++
         continue
       }
+      text = fs.readFileSync(abs, 'utf8')
     }
 
     scannedFiles++
-    const text = fs.readFileSync(abs, 'utf8')
     const hits = findConflictMarkersInText(text)
     for (const hit of hits) {
       findings.push({

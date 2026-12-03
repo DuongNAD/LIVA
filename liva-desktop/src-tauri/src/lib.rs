@@ -650,13 +650,73 @@ async fn voice_interrupt(
     coordinator.interrupt()
 }
 
+/// Tên lệnh IPC đặc biệt được `native_ipc_call` chặn và chuyển thẳng tới
+/// [`VoiceCoordinator::ack_playing`] mà không cần đăng ký thêm lệnh Tauri mới (N23c).
+pub const VOICE_ACK_PLAYING_COMMAND: &str = "voice:ack_playing";
+
+/// Phân tích và kiểm quyền yêu cầu `voice:ack_playing` gửi qua `native_ipc_call`.
+///
+/// Chỉ cửa sổ `widget` được phép gọi; `payload` phải là JSON object chứa `turn_epoch`
+/// và `seq_id` dạng số nguyên không âm nằm trong phạm vi `u32`.
+pub fn parse_voice_ack_playing_request(
+    window_label: &str,
+    payload: &serde_json::Value,
+) -> Result<(u32, u32), String> {
+    if window_label != "widget" {
+        return Err("Chỉ cửa sổ widget được gọi voice:ack_playing".to_string());
+    }
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| "Payload voice:ack_playing phải là JSON object".to_string())?;
+    let parse_u32_field = |name: &str| -> Result<u32, String> {
+        let val = obj
+            .get(name)
+            .ok_or_else(|| format!("Payload voice:ack_playing thiếu trường '{name}'"))?;
+        let raw = val.as_u64().ok_or_else(|| {
+            format!(
+                "Trường '{name}' của voice:ack_playing phải là số nguyên không âm trong phạm vi u32"
+            )
+        })?;
+        u32::try_from(raw).map_err(|_| {
+            format!("Trường '{name}' của voice:ack_playing vượt quá giới hạn u32 ({raw})")
+        })
+    };
+    let turn_epoch = parse_u32_field("turn_epoch")?;
+    let seq_id = parse_u32_field("seq_id")?;
+    Ok((turn_epoch, seq_id))
+}
+
+/// Xử lý `voice:ack_playing` trong vỏ desktop: kiểm tra cửa sổ/payload rồi chuyển
+/// thẳng tới [`VoiceCoordinator::ack_playing`], không đi qua `handle_command_as`.
+pub async fn dispatch_voice_ack_playing(
+    window_label: &str,
+    payload: &serde_json::Value,
+    coordinator_state: &VoiceCoordinatorState,
+) -> Result<serde_json::Value, String> {
+    let (turn_epoch, seq_id) = parse_voice_ack_playing_request(window_label, payload)?;
+    let guard = coordinator_state.0.lock().await;
+    let coordinator = guard
+        .as_ref()
+        .ok_or_else(|| "VoiceCoordinator chưa sẵn sàng".to_string())?;
+    coordinator.ack_playing(turn_epoch, seq_id)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "turn_epoch": turn_epoch,
+        "seq_id": seq_id,
+    }))
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
     state: tauri::State<'_, NativeCoreState>,
+    coordinator_state: tauri::State<'_, VoiceCoordinatorState>,
     command: String,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if command == VOICE_ACK_PLAYING_COMMAND {
+        return dispatch_voice_ack_playing(window.label(), &payload, &coordinator_state).await;
+    }
     let principal = authorize_tauri_principal(window.label(), &command)?;
     handle_command_as(principal, state.0.clone(), &command, payload, None, None).await
 }

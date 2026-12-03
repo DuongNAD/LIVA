@@ -1,8 +1,8 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-12-01
+updated: 2026-12-02
 commit: f6c4f315
-stale-ok: 01e14d92
+stale-ok: b06f2f6
 status: living
 covers:
   - Cargo.toml
@@ -25,9 +25,9 @@ LIVA là trợ lý AI chạy cục bộ trên máy người dùng (mục tiêu c
 
 Dữ liệu (SQLite, vector, đồ thị tri thức) nằm trên máy. Các đường đưa dữ liệu ra ngoài đều phải bật tay: bot Telegram chỉ chạy khi có `TELEGRAM_BOT_TOKEN` (`liva-native-core/src/boot.rs#spawn_background_services`), gửi tin nhắn đi phải qua bước xác nhận (mục 5). Từ N22a (`750d3e1d`) lõi có thêm sổ báo cáo riêng `lyra_reports` (`liva-native-core/src/reports.rs#record`): báo cáo nằm trong SQLite, nội dung mã hoá; chỉ tin mức `important`/`urgent` đẩy **một tiêu đề ngắn** (tối đa 80 ký tự) qua Telegram, tới các ID trong `TELEGRAM_ALLOWED_IDS`, và chỉ khi có cả `TELEGRAM_BOT_TOKEN` (cấu hình `LIVA_REPORT_*` ở [biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Nguồn báo cáo duy nhất đã nối ở HEAD là lúc khởi động mà model ngôn ngữ không nạp được (`liva-native-core/src/boot.rs#spawn_background_services`).
 
-## 2. Workspace: chín thành viên
+## 2. Workspace: mười thành viên
 
-Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng chín thành viên:
+Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng mười thành viên:
 
 | Crate | Đường dẫn | Vai trò thực tế |
 |---|---|---|
@@ -40,6 +40,7 @@ Mục `[workspace] members` của `Cargo.toml` ở gốc repo khai báo đúng c
 | `liva-cua` | `crates/liva-cua/` | Tự động hoá desktop (Win32, driver ADB cho Android), toạ độ theo DPI, công tắc ngắt bằng phím Esc |
 | `liva-body-link` | `crates/liva-body-link/` | Codec thuần giao thức Body Link v1 (khung 12 byte, âm thanh/viseme/MCP/ghép đôi SPAKE2, ranh giới trait OS, không `unsafe`, không phụ thuộc OS); chưa nối vào `liva-native-core` |
 | `liva-body-sim` | `crates/liva-body-sim/` | Binary `liva-sim` và bộ test E2E xây trực tiếp trên `liva-body-link` (phát WAV mẫu + viseme, đáp `PING`/`FLUSH`/`PRESENCE`/MCP trên loopback dev) |
+| `liva-cup-bridge` | `crates/liva-cup-bridge/` | Binary cầu nối trên Raspberry Pi: giữ kết nối TLS 1.3 mTLS ghim vân tay + SPAKE2 tới `:9443`, tự nối lại backoff, phục vụ bundle web và WebSocket `/ws` tại `127.0.0.1:9444` (`<meta name="liva-cup-token">`, xác thực `Sec-WebSocket-Protocol` `liva-cup-v1`, lưu bí mật vào tệp `0600` vì Pi chưa có OS keystore phần cứng, kèm systemd unit mẫu) |
 
 Giao diện `liva-ui/` (Vue 3 + Vite) không thuộc workspace Cargo; Tauri phục vụ bản build trong `liva-ui/dist`.
 

@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-native-core"
-updated: 2026-11-30
-commit: cf9c5299
-stale-ok: 4d72f585
+updated: 2026-12-01
+commit: 9ba6679e
+stale-ok: 2365d4da
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -25,7 +25,7 @@ Ba lối vào cùng dựng `AppState` bằng một hàm duy nhất `liva-native-
 
 | Lối vào | Cách gọi lệnh | Kiểm quyền |
 |---|---|---|
-| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`) | Gọi thẳng `handle_command` (`liva-native-core/src/main.rs:210`), không qua `authorize_command` |
+| Binary độc lập `liva-native-core` | Dòng JSON trên stdin/stdout (`liva-native-core/src/main.rs#main`, trần 16 MiB/dòng và 32 lệnh đồng thời ở `liva-native-core/src/main.rs#run_stdin_loop`) | Gọi `liva-native-core/src/lib.rs#handle_command_as` với `CommandPrincipal::LocalCli` (toàn quyền cho tiến trình cha tin cậy) |
 | Vỏ Tauri `liva-desktop/src-tauri` | Gọi trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as` | Có, theo `CommandPrincipal` của cửa sổ gọi |
 | API HTTP tương thích OpenAI | Chỉ mở khi đặt `LIVA_OPENAI_PORT` (`liva-native-core/src/openai_api.rs#configured_addr`); host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` | Riêng của `openai_api.rs` |
 
@@ -33,7 +33,7 @@ Cổng WebSocket cũ đã bị xoá ở `f041c08`; không còn listener nào kh�
 
 ## 2. Trạng thái dùng chung `AppState`
 
-Định nghĩa ở `liva-native-core/src/lib.rs:81-106`; mọi trường được dựng trong `build_app_state`.
+Định nghĩa ở `liva-native-core/src/lib.rs:82-107`; mọi trường được dựng trong `build_app_state`.
 
 | Trường | Kiểu | Ghi chú |
 |---|---|---|
@@ -57,7 +57,7 @@ Thứ tự đúng như trong `liva-native-core/src/boot.rs#build_app_state`:
 3. **Khoá mã hoá** (`liva-native-core/src/lib.rs#resolve_and_rekey`): dùng `LIVA_ENCRYPTION_KEY` nếu có và khác khoá mặc định; ngược lại dùng khoá thiết bị niêm phong DPAPI trong file `.device_key` cạnh DB (`liva-native-core/src/keystore.rs#load_or_create_device_key`), sinh mới nếu chưa có. Sau đó rekey dữ liệu đang mã bằng khoá mặc định hoặc `LIVA_ENCRYPTION_KEY_OLD`. Vault Stronghold không nằm ở đây mà ở vỏ Tauri ([liva-desktop](./07-liva-desktop-src-tauri.md)).
 4. **Thiết bị phát âm thanh** `rodio`; không có thiết bị thì chỉ mất tiếng, phần còn lại vẫn chạy.
 5. **STT và TTS**: `LIVA_STT_MODEL_DIR` (mặc định `models/nemotron-asr`), `LIVA_TTS_MODEL_PATH` (mặc định `models/kokoro-v1.0.onnx`). TTS khởi tạo lỗi thì `tts = None` và lệnh TTS báo lỗi.
-6. **LLM**: tạo `LlamaRouterManager` với `LIVA_LLM_N_CTX` (mặc định 4096) và `LIVA_LLM_N_GPU_LAYERS`; tạo kênh 128 phần tử cho `LlmActor` và cắm một backend streaming khoá chính engine đó (`liva-native-core/src/boot.rs:309-349`). Chưa nạp model ở bước này.
+6. **LLM**: tạo `LlamaRouterManager` với `LIVA_LLM_N_CTX` (mặc định 4096) và `LIVA_LLM_N_GPU_LAYERS`; tạo kênh 128 phần tử cho `LlmActor` và cắm một backend streaming khoá chính engine đó (`liva-native-core/src/boot.rs#build_app_state`). Chưa nạp model ở bước này.
 7. **MCP, vision, embedder, thành phần thoại** (`liva-native-core/src/webrtc/session.rs#VoiceRuntimeComponents::from_env`), rồi **CUA**. Đường dẫn voice embedding Kokoro (`LIVA_TTS_VOICE_PATH`) từ U7t (`ba1f183f`) mặc định là `models/af_heart.bin` dưới gốc tài nguyên (`liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/paths.rs#DEFAULT_TTS_VOICE_REL`), không còn trỏ vào `node_modules`; thiếu file thì `build_app_state` ghi cảnh báo và Kokoro không dùng được. Từ U7t2 (`4873af3b`) `data/models-manifest.json` có mục `models/af_heart.bin` (nhóm `tts-kokoro`, không bắt buộc, SHA-256 ghim) nên `scripts/models.mjs` tải được; chưa có lần tải thật hay log khởi động của bản cài nào xác nhận Kokoro có voice embedding. `models/kokoro-v1.0.onnx` vẫn không có trong manifest.
 8. Dựng `AppState`. `ActiveRecallManager::new()` tạo trie rỗng; trie chỉ được nạp lười từ SQLite khi có lượt chat và tính năng đang bật (`liva-native-core/src/active_recall.rs#ActiveRecallManager::refresh_from_db`).
 
@@ -98,7 +98,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 | Khử vọng | `SelfEchoCanceller` (crate `sonora`, AEC3) | `LIVA_AEC_ENABLED`; mặc định bật trên Windows, tắt ở nền tảng khác (`liva-native-core/src/webrtc/session.rs:20-24`) | **[OK]** trên Windows, **[MỘT PHẦN]** nơi khác |
 | Khử nhiễu | `GtcrnDenoiser` | `models/gtcrn_simple.onnx` (`liva-native-core/src/webrtc/denoise.rs#resolve_model_path`), `LIVA_DENOISE_ENABLED`; thiếu file model thì thành phần là `None` | **[OK]** |
 | Cổng từ đánh thức | `WakeGate` (`liva-native-core/src/wake.rs#WakeGate::from_env`) | `LIVA_WAKE_MODE` (mặc định `off`), cụm mặc định `DEFAULT_WAKE_PHRASES` (nhóm `hey lyra`/`lyra` + biến thể C12 + `lyra oi`/`chao lyra`/`hey liva`, so khớp theo ranh giới từ), cửa sổ `LIVA_WAKE_WINDOW_SECS` mặc định 45 s; chế độ dùng model cần file classifier | **[MỘT PHẦN]** |
-| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
+| Phát hiện tiếng nói | `VadEngine` (Silero) | `models/silero_vad_v6.onnx` (`liva-native-core/src/webrtc/vad.rs#resolve_model_path`); khung 512 mẫu (32 ms) ghép 64 mẫu ngữ cảnh trượt ở 16 kHz (`[1, 576]`, 32 mẫu ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`), thăm dò khoảng lặng ở khung 6 (~192 ms), kết thúc lượt ở khung 14 (~448 ms), đổi được qua `LIVA_VAD_*` (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`); thiếu file model thì không có VAD | **[OK]** |
 | Cổng ngắt lượt | `SmartTurnClassifier` (Smart Turn v3.2) | `models/smart_turn_v3.2_cpu.onnx` (`liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path`); ngưỡng xác suất ở [liva-core-types](./04-liva-core-types.md). Hằng `SLA_DEADLINE_MS = 225.0` là mục tiêu thiết kế, chưa đo trên đường thật (`liva-native-core/src/webrtc/turn_taking.rs#SLA_DEADLINE_MS`); thiếu file model thì lượt thoại chỉ dùng VAD. Mô hình chỉ rút ngắn lượt (`p > 0.92`); từ R5-3 (`cf9c5299`) có thêm cờ `LIVA_TURN_EXTEND_ENABLED` (tắt mặc định, chưa đo trên giọng thật) cho `TurnAudioBuffer` giữ lượt tối đa 3000 ms khi lần hỏi gần nhất trả `p < 0.50` (`liva-native-core/src/webrtc/turn_taking.rs#TURN_EXTEND_MAX_MS`). `ActiveTurnGate` đã bị gỡ ở R55 (`11da2489`) | **[OK]** |
 | Prefill từ bản STT tạm (N25) | `liva-native-core/src/webrtc/prefill_ahead.rs` (quyết định thuần, bộ lập lịch huỷ) và `liva-native-core/src/webrtc/pipeline.rs#WebRTCActor::handle_speculative_prefill` | `LIVA_SPECULATIVE_PREFILL` (tắt mặc định); bản tạm lấy từ mốc `LIVA_VAD_SPECULATIVE_FRAMES`. Chưa đo trên máy thật; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4 | **[MỘT PHẦN]** |
 | Nhận dạng | Parakeet cho tiếng Việt (mặc định), `LIVA_STT_VI_ENGINE=nemotron` để đổi (`liva-native-core/src/stt/mod.rs#prefers_parakeet_vi`) | `LIVA_PARAKEET_MODEL_PATH`. Từ R31 (`e1aac80a`) khúc mic trực tiếp không còn chạy suy luận Parakeet và bản tạm/bản cuối xoá bộ đệm trước khi nạp cả câu (`liva-native-core/src/stt/mod.rs#SttManager::feed_live_chunk`, `#SttManager::feed_full_utterance`; chi tiết ở [mô hình actor](../01-kien-truc/02-nguyen-ly-cognitive-actor.md) mục 4); chưa đo CPU tiết kiệm | **[OK]** |
@@ -111,7 +111,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 - **Tìm file qua SmartDrive-OS (N29)** — **[MỘT PHẦN]**: `liva-native-core/src/smart_drive.rs#find_file_tool` đưa vào catalog công cụ `find_file`, chỉ gọi `ssd_search` của SmartDrive-OS qua MCP client sẵn có; chỉ có mặt khi cấu hình MCP có server SmartDrive (xem [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Chỉ đọc và tự chạy; `ssd_clean` và `ssd_auto_organize` không được nối. Chưa chạy với SmartDrive-OS thật.
 - **Job Object cho tiến trình phụ** — **[THIẾU]**: `liva-native-core/src/llm/sidecar.rs` có `WindowsProcessGuard` tạo Job Object với `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` và trần bộ nhớ job/tiến trình `DEFAULT_JOB_MEMORY_LIMIT_BYTES` = 512 MiB (`liva-native-core/src/llm/sidecar.rs#DEFAULT_JOB_MEMORY_LIMIT_BYTES`), cùng `LlamaSidecarSupervisor`. Không có call-site ngoài file đó, `llm/mod.rs` (re-export) và test; chưa tiến trình phụ nào được spawn, và code không dùng `CREATE_SUSPENDED`. Thiếu: nơi spawn sidecar và gọi `assign_process`.
 - **Actor phiên hội thoại** — **[THIẾU]**: `liva-native-core/src/agent/session_actor.rs#SessionMessage` có biến thể `ExecuteTurn { request: Box<SessionTurnRequest>, stream_tx, responder }`, hộp thư `DEFAULT_MAILBOX_CAPACITY` = 64 (`liva-native-core/src/agent/session_actor.rs#DEFAULT_MAILBOX_CAPACITY`). `SessionActor`/`SessionManager` chỉ được dùng trong test.
-- **Module thử nghiệm** — **[MỘT PHẦN]**: Cargo feature `experimental` (`liva-native-core/Cargo.toml:121`) mới đưa `evolution/`, `passive/` (hook bàn phím/chuột) và `agent/dispatcher.rs` vào build (`liva-native-core/src/lib.rs:13-14`, `liva-native-core/src/lib.rs:24-25`). Build mặc định không có chúng.
+- **Module thử nghiệm** — **[MỘT PHẦN]**: Cargo feature `experimental` (`liva-native-core/Cargo.toml:121`) mới đưa `evolution/`, `passive/` (hook bàn phím/chuột) và `agent/dispatcher.rs` vào build (`liva-native-core/src/lib.rs#evolution`, `liva-native-core/src/lib.rs#passive`). Build mặc định không có chúng.
 
 ## 8. Hạn chế đã biết
 

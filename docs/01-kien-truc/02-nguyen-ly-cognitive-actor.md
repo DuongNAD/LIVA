@@ -1,8 +1,8 @@
 ---
 title: "Mô hình actor và vòng một lượt hội thoại"
-updated: 2026-11-30
-commit: cf9c5299
-stale-ok: 4d72f585
+updated: 2026-12-03
+commit: c9aa3d22
+stale-ok: 05e8f34d
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -39,7 +39,7 @@ Tài liệu này mô tả một lượt hội thoại đi qua lõi như thế n�
 
 Trần token sinh (N14, `3e4a3ba1`): trước khi sinh, bước 4 đặt `request_max_tokens` từ trường `max_tokens` của payload (chỉ API OpenAI điền trường này) và xoá nó sau lượt; kết quả trả thêm `stop_reason` (`liva-native-core/src/llm/engine.rs#StopReason`). Trần thực tế còn tính với `LIVA_LLM_MAX_TOKENS` và phần ngữ cảnh còn lại (`liva-native-core/src/llm/engine.rs#max_new_tokens`; chi tiết ở [cấu hình](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md)). Đường thoại không có `max_tokens` của request nên chỉ chịu hai ràng buộc còn lại.
 
-Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`). Từ N13f (`d00da2c2`) lượt `aborted` của đường thoại mang nhãn lý do huỷ trong `err_kind`, thuộc tập đóng `liva-native-core/src/db/turn_ledger.rs#ABORT_ERR_KINDS` (`session_cancelled`, `user_cancelled`, `cancelled_before_generation`), nên `err_kind` khác rỗng không còn đồng nghĩa với lỗi; đường văn bản vẫn đóng `aborted` với `err_kind` trống (harness mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). Nút `router` cấp mã lượt (`turn_id`) và `chat_completion` dùng lại mã đó (N13e, `f5a00a85`), để cặp sự kiện hỏi/quyết định khi `ExecPolicy` trả `ask` gắn đúng lượt (bảng `turn_events`). Đường thoại lúc bị ngắt: nếu người dùng đã nghe ≥ 1 mệnh đề thì checkpoint có tin `assistant` gồm đúng các mệnh đề đó (N23, `7532132d`; `SpokenTracker` nối vào đường phát ở N23b, `4b3a10ed`), nhưng điều kiện "đã nghe" cần khung `OP_ACK_PLAYING` từ client mà chưa có đường production nào đưa vào lõi (harness mục 10 điểm 17). Ngắt lời khi trợ lý đang nói chỉ có hiệu lực sau khi đoạn nói đủ ngưỡng thời lượng (N24, `ca15e598`, harness mục 10 điểm 16); ngoại lệ từ R52 (`148b4a43`, R5-2): đoạn ngắn đã kết thúc lúc `TtsSpeaking` được chạy STT một lần và chỉ huỷ lượt khi cả câu là lệnh dừng trong danh sách cố định, không phải tiếng đệm, không trùng mệnh đề đang phát (`liva-native-core/src/webrtc/stop_command.rs#classify`; chưa chạy trên giọng thật, harness mục 10 điểm 16). **[MỘT PHẦN]**
+Sổ lượt (N13a/N13b, `4f914ff8`, `b27d1198`; N13c, `7fad0203`; C31c-2, `c9aa3d22`): nút `chat_completion` của đường thoại mở một dòng `turn_ledger` qua guard RAII `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open_voice` khi vào nút và đóng ở mọi lối ra với lý do `completed`, `aborted` hoặc `error` (`liva-native-core/src/agent/graph/turn_record.rs#map_turn_result`); nếu tác vụ LLM bị `JoinHandle::abort()` lúc `k = 0` trước khi lối ra tường minh kịp chạy, `Drop` của guard tự đóng dòng sổ với `outcome = 'aborted'` và `err_kind = 'session_cancelled'` (tránh treo `ended_at IS NULL`). Từ N13f (`d00da2c2`) lượt `aborted` của đường thoại mang nhãn lý do huỷ trong `err_kind`, thuộc tập đóng `liva-native-core/src/db/turn_ledger.rs#ABORT_ERR_KINDS` (`session_cancelled`, `user_cancelled`, `cancelled_before_generation`), nên `err_kind` khác rỗng không còn đồng nghĩa với lỗi; đường văn bản vẫn đóng `aborted` với `err_kind` trống (harness mục 10 điểm 18). Từ N13c, đường văn bản (chat, Telegram, OpenAI) cũng ghi sổ này qua `liva-native-core/src/agent/graph/turn_record.rs#ChatTurnGuard::open`. Khi tráo model tự động lỗi, nút `chat_completion` ghi `tracing::warn!` rồi dùng model hiện có (N15, `9d4ba960`). Nút `router` cấp mã lượt (`turn_id`) và `chat_completion` dùng lại mã đó (N13e, `f5a00a85`), để cặp sự kiện hỏi/quyết định khi `ExecPolicy` trả `ask` gắn đúng lượt (bảng `turn_events`). Đường thoại lúc bị ngắt: nếu người dùng đã nghe ≥ 1 mệnh đề thì checkpoint có tin `assistant` gồm đúng các mệnh đề đó (N23, `7532132d`; `SpokenTracker` nối vào đường phát ở N23b, `4b3a10ed`), nhưng điều kiện "đã nghe" cần khung `OP_ACK_PLAYING` từ client mà chưa có đường production nào đưa vào lõi (harness mục 10 điểm 17). Ngắt lời khi trợ lý đang nói chỉ có hiệu lực sau khi đoạn nói đủ ngưỡng thời lượng (N24, `ca15e598`, harness mục 10 điểm 16); ngoại lệ từ R52 (`148b4a43`, R5-2): đoạn ngắn đã kết thúc lúc `TtsSpeaking` được chạy STT một lần và chỉ huỷ lượt khi cả câu là lệnh dừng trong danh sách cố định, không phải tiếng đệm, không trùng mệnh đề đang phát (`liva-native-core/src/webrtc/stop_command.rs#classify`; chưa chạy trên giọng thật, harness mục 10 điểm 16). **[MỘT PHẦN]**
 
 ## 2. Actor LLM và engine dùng chung
 
@@ -65,7 +65,7 @@ Actor ghi đang chạy là của `liva-native-core`, không phải của `liva-s
 
 ## 4. Ngắt lượt thoại
 
-VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms). Ba mốc đếm theo số khung im lặng liên tiếp, đều đổi được bằng biến môi trường (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`):
+VAD Silero chạy trên khung 512 mẫu ở 16 kHz (32 ms), ghép 64 mẫu ngữ cảnh trượt ở cuối khung trước thành đầu vào ONNX `[1, 576]` (32 mẫu ngữ cảnh ở 8 kHz) và xoá ngữ cảnh cùng trạng thái RNN khi reset phiên (`liva-native-core/src/webrtc/vad.rs#VadEngine::reset`). Ba mốc đếm theo số khung im lặng liên tiếp, đều đổi được bằng biến môi trường (`liva-native-core/src/webrtc/vad.rs#VadConfig::from_env`):
 
 | Mốc | Mặc định | Việc xảy ra |
 |---|---|---|
@@ -110,7 +110,7 @@ Trần độ dài kết quả công cụ (N26, `c367280e`): mọi nhánh đẩy 
 
 Gửi tin nhắn đi theo hai pha: nút `message_draft` của đồ thị chỉ gọi `message:draft`; việc gửi chỉ xảy ra khi UI phát `message:confirm`. **[OK]**
 
-Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-28`) có năm mức: R0 (chỉ đọc), R1 (thay đổi hoàn tác được), R2 (quyền cấp sẵn trong phạm vi hẹp), R3 (bắt buộc người dùng duyệt), R4 (cấm hẳn). Bộ phân loại `liva-native-core/src/cognitive/policy.rs#PolicyEngine::classify_tool` chỉ được gọi từ `ScopedToolRegistry` và `ExecutorPolicy`, mà cả hai không có call-site runtime. **[THIẾU]** trên đường chạy.
+Phân hạng rủi ro `RiskTier` (`liva-native-core/src/cognitive/policy.rs:9-29`) có năm mức: R0 (chỉ đọc), R1 (thay đổi hoàn tác được), R2 (quyền cấp sẵn trong phạm vi hẹp), R3 (bắt buộc người dùng duyệt), R4 (cấm hẳn). Bộ phân loại `liva-native-core/src/cognitive/policy.rs#PolicyEngine::classify_tool` chỉ được gọi từ `ScopedToolRegistry` và `ExecutorPolicy`, mà cả hai không có call-site runtime. **[THIẾU]** trên đường chạy.
 
 ## 6. Hạn chế đã biết
 

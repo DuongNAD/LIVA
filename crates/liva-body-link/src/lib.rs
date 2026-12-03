@@ -7,7 +7,9 @@
 pub mod error;
 pub mod frame;
 pub mod message;
+pub mod pairing;
 pub mod platform;
+pub mod tls;
 pub mod transport;
 
 pub use error::{CodecError, ErrorCode, PlatformError};
@@ -23,7 +25,18 @@ pub use message::{
     PairStart, PresencePayload, PresenceSource, PresenceState, SpeakerOut, StatePayload, Viseme,
     VisemeCue, VisemeKind, decode_envelope, encode_envelope, pcm_f32_to_i16, pcm_i16_to_f32,
 };
+pub use pairing::{
+    ClientPairingSession, PairedCredentials, PairedDeviceRecord, PairingError, PairingWindow,
+    ServerPairingSession, format_pairing_qr_uri, generate_device_token, generate_pairing_code,
+    hash_auth_token, normalize_pairing_code, verify_auth_token,
+};
 pub use platform::{FirewallGuard, KeyStore, SleepInhibitor, UnsupportedPlatform};
+pub use tls::{
+    BODY_LINK_SNI, CertFingerprint, ClientCertPolicy, IdentityRole, SelfSignedIdentity,
+    ServerCertPolicy, TlsError, body_link_server_name, build_client_config, build_server_config,
+    cert_fingerprint_sha256, ct_eq_32, extract_peer_fingerprint, fingerprint_to_hex,
+    parse_fingerprint_hex, ring_crypto_provider,
+};
 pub use transport::validate_plaintext_loopback_addr;
 
 #[cfg(test)]

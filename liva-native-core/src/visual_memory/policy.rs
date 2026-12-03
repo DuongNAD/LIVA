@@ -13,7 +13,6 @@
 
 use super::{DEFAULT_MAX_TEXT_CHARS, RawUiSnapshot, SanitizedObservation, UiElementNode};
 use crate::cognitive::redaction::SecretScrubber;
-use std::path::Path;
 
 /// Tiến trình mặc định bị cấm thu thập tuyệt đối (chữ thường, tên tệp cơ sở).
 pub const DEFAULT_BLOCKED_PROCESSES: &[&str] = &[
@@ -115,17 +114,14 @@ impl Default for PrivacyPolicy {
     }
 }
 
-/// Trích tên tệp cơ sở chữ thường từ tên hoặc đường dẫn tiến trình (hỗ trợ cả `\` và `/`).
+/// Trích tên tệp cơ sở chữ thường từ tên hoặc đường dẫn tiến trình (hỗ trợ cả `\` và `/`
+/// đồng nhất trên Windows, macOS và Linux — không lệ thuộc `std::path::Path`).
 pub fn normalize_process_basename(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
-    if base.is_empty() {
-        return Path::new(trimmed)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']).trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
     base.to_ascii_lowercase()
 }
 

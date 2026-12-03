@@ -30,7 +30,10 @@ pub const OP_VISME: u8 = 0x06;
 
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const SPEAKER_PAYLOAD_HEADER_BYTES: usize = 8;
-const SPEAKER_FRAME_DURATION_MS: u64 = 100;
+/// Duration of one `OP_SPEAKER_OUT` PCM chunk in milliseconds.
+/// Shared by `speaker_frames` and the AEC render pacer so far-end reference
+/// frames match outbound speaker frame boundaries 1:1.
+pub const SPEAKER_FRAME_DURATION_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
 pub struct VoiceFrame {
@@ -79,6 +82,14 @@ impl VoiceFrame {
     }
 }
 
+/// Number of mono PCM samples per `OP_SPEAKER_OUT` frame at `sample_rate`.
+pub fn speaker_frame_samples(sample_rate: u32) -> usize {
+    let max_samples_per_frame =
+        (MAX_PAYLOAD_BYTES - SPEAKER_PAYLOAD_HEADER_BYTES) / std::mem::size_of::<f32>();
+    ((u64::from(sample_rate) * SPEAKER_FRAME_DURATION_MS) / 1000)
+        .clamp(1, max_samples_per_frame as u64) as usize
+}
+
 /// Build bounded OP_SPEAKER_OUT frames without changing the 9-byte VoiceFrame header.
 /// Payload contract: [turn_epoch u32 LE][sample_rate u32 LE][f32 LE mono PCM...].
 pub fn speaker_frames(turn_epoch: u32, sample_rate: u32, samples: &[f32]) -> Vec<VoiceFrame> {
@@ -86,10 +97,7 @@ pub fn speaker_frames(turn_epoch: u32, sample_rate: u32, samples: &[f32]) -> Vec
         return Vec::new();
     }
 
-    let max_samples_per_frame =
-        (MAX_PAYLOAD_BYTES - SPEAKER_PAYLOAD_HEADER_BYTES) / std::mem::size_of::<f32>();
-    let samples_per_100ms = ((u64::from(sample_rate) * SPEAKER_FRAME_DURATION_MS) / 1000)
-        .clamp(1, max_samples_per_frame as u64) as usize;
+    let samples_per_100ms = speaker_frame_samples(sample_rate);
 
     samples
         .chunks(samples_per_100ms)

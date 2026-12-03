@@ -58,10 +58,12 @@ const mockAnimApi = {
   setState: vi.fn(),
   getState: vi.fn<() => string>(() => 'idle'),
   setMotionWeight: vi.fn(),
+  updateLocomotionStep: vi.fn(),
   getMotionWeight: vi.fn<() => number>(() => 0),
   getStridePhase: vi.fn<() => number>(() => 0.5),
   setThinking: vi.fn(),
   getThinkingWeight: vi.fn<() => number>(() => 0),
+  isUpperBodyDrivenByClip: vi.fn<() => boolean>(() => false),
   playGesture: vi.fn(),
   setInspecting: vi.fn(),
   reset: vi.fn(),
@@ -76,6 +78,9 @@ function createMockVrm(): MockVrmInstance {
   const bones: Record<string, MockBoneNode> = {
     spine: { rotation: { x: 0, y: 0, z: 0 } },
     chest: { rotation: { x: 0, y: 0, z: 0 } },
+    upperChest: { rotation: { x: 0, y: 0, z: 0 } },
+    leftShoulder: { rotation: { x: 0, y: 0, z: 0 } },
+    rightShoulder: { rotation: { x: 0, y: 0, z: 0 } },
     neck: { rotation: { x: 0, y: 0, z: 0 } },
     head: { rotation: { x: 0, y: 0, z: 0 } },
   };
@@ -240,9 +245,11 @@ describe('avatarWorker.ts', () => {
     mockRendererShouldThrow = false;
     latestVrm = null;
     mockSupportedExpressions = null;
+    mockAnimApi.update.mockReset();
     mockAnimApi.getState.mockReturnValue('idle');
     mockAnimApi.getMotionWeight.mockReturnValue(0);
     mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(false);
 
     vi.spyOn(Math, 'random').mockReturnValue(0.1);
     vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
@@ -1034,9 +1041,11 @@ describe('avatarWorker.ts', () => {
       modelPath: '/models/lyra.vrm',
     });
 
+    mockAnimApi.update.mockReset();
     mockAnimApi.getState.mockReturnValue('idle');
     mockAnimApi.getMotionWeight.mockReturnValue(0);
     mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(false);
     mockDeltaQueue = [0.016];
 
     const stepFrame = (dtMs: number) => {
@@ -1147,6 +1156,243 @@ describe('avatarWorker.ts', () => {
     expect(afterRestore).toBe(baseRenders + 3);
     stepFrame(16);
     expect(mockRendererRender.mock.calls.length).toBe(afterRestore + 1);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('U32: resetUpperBodyRestPose chạy trước animation.update, giữ góc clip thân trên và tắt nhịp thở thủ tục trên spine', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+    expect(latestVrm).not.toBeNull();
+
+    const stepFrame = (dtSec: number, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Bôi bẩn mọi xương thân trên trước khung hình để chắc chắn Step 1 xoá sạch trước Step 2
+    const dirtyBones = [
+      'spine',
+      'chest',
+      'upperChest',
+      'leftShoulder',
+      'rightShoulder',
+      'neck',
+      'head',
+    ] as const;
+    for (const name of dirtyBones) {
+      const node = latestVrm!.humanoid.getNormalizedBoneNode(name)!;
+      node.rotation.x = 1.1;
+      node.rotation.y = -0.9;
+      node.rotation.z = 0.7;
+    }
+
+    let sawCleanResetBeforeClip = false;
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(true);
+    mockAnimApi.getThinkingWeight.mockReturnValue(1);
+    mockAnimApi.update.mockImplementation((vrmObj: MockVrmInstance) => {
+      sawCleanResetBeforeClip = dirtyBones.every((name) => {
+        const rot = vrmObj.humanoid.getNormalizedBoneNode(name)!.rotation;
+        return rot.x === 0 && rot.y === 0 && rot.z === 0;
+      });
+      const setRot = (name: string, x: number, y: number, z: number) => {
+        const rot = vrmObj.humanoid.getNormalizedBoneNode(name)!.rotation;
+        rot.x = x;
+        rot.y = y;
+        rot.z = z;
+      };
+      setRot('spine', 0.14, -0.09, 0.03);
+      setRot('chest', 0.11, 0.05, -0.02);
+      setRot('upperChest', 0.07, -0.04, 0.01);
+      setRot('leftShoulder', 0.02, 0.08, -0.15);
+      setRot('rightShoulder', 0.02, -0.08, 0.15);
+    });
+
+    // dt = 0.1s (ngưỡng kẹp delta) đưa idleTime = 0.1s -> sin(0.1 * π/2) * 0.008 ≈ +0.001251 rad nếu còn thở thủ tục
+    stepFrame(0.1, 100);
+    expect(sawCleanResetBeforeClip).toBe(true);
+
+    const spine = latestVrm!.humanoid.getNormalizedBoneNode('spine')!;
+    const chest = latestVrm!.humanoid.getNormalizedBoneNode('chest')!;
+    const upperChest = latestVrm!.humanoid.getNormalizedBoneNode('upperChest')!;
+    const leftShoulder = latestVrm!.humanoid.getNormalizedBoneNode('leftShoulder')!;
+    const rightShoulder = latestVrm!.humanoid.getNormalizedBoneNode('rightShoulder')!;
+    const head = latestVrm!.humanoid.getNormalizedBoneNode('head')!;
+
+    // Góc clip được bảo toàn trọn vẹn và KHÔNG bị cộng chồng nhịp thở +0.001251 trên spine
+    expect(spine.rotation.x).toBeCloseTo(0.14, 6);
+    expect(spine.rotation.y).toBeCloseTo(-0.09, 6);
+    expect(spine.rotation.z).toBeCloseTo(0.03, 6);
+    expect(chest.rotation.x).toBeCloseTo(0.11, 6);
+    expect(upperChest.rotation.x).toBeCloseTo(0.07, 6);
+    expect(leftShoulder.rotation.z).toBeCloseTo(-0.15, 6);
+    expect(rightShoulder.rotation.z).toBeCloseTo(0.15, 6);
+
+    // Đầu vẫn nhận nghiêng thinkingWeight (+0.10 rad quanh Z) và OpenSimplex sway
+    expect(head.rotation.z).toBeCloseTo(0.1, 6);
+    expect(head.rotation.x).toBeGreaterThan(0.03);
+
+    // Chuyển về chế độ thủ tục (không có clip lái thân trên): các xương clip-only về đúng (0,0,0),
+    // còn spine chạy lại nhịp thở sine thủ tục.
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(false);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockAnimApi.update.mockImplementation(() => {});
+    // Thêm 0.016s để idleTime = 0.116s -> sin(0.116 * π/2) * 0.008 ≈ +0.001450
+    stepFrame(0.016, 50);
+
+    expect(chest.rotation).toEqual({ x: 0, y: 0, z: 0 });
+    expect(upperChest.rotation).toEqual({ x: 0, y: 0, z: 0 });
+    expect(leftShoulder.rotation).toEqual({ x: 0, y: 0, z: 0 });
+    expect(rightShoulder.rotation).toEqual({ x: 0, y: 0, z: 0 });
+    expect(spine.rotation.x).toBeCloseTo(Math.sin(0.116 * Math.PI * 0.5) * 0.008, 6);
+    expect(spine.rotation.y).toBe(0);
+    expect(spine.rotation.z).toBe(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('U32: khi walk/run có clip, clip thắng trên spine và head vẫn cân bằng; fallback thủ tục và dangle vẫn lái spine', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+    // Tắt micro-sway đầu để đo chính xác head leveling
+    await dispatchWorkerMessage({ type: 'SET_FACE_TRACKING_ACTIVE', active: true });
+
+    const stepFrame = (dtSec: number, stepMs = 50) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    mockAnimApi.getState.mockReturnValue('walk');
+    mockAnimApi.getMotionWeight.mockReturnValue(1);
+    mockAnimApi.getStridePhase.mockReturnValue(Math.PI / 2);
+
+    // 1. Có clip lái thân trên: không cộng chồng +0.06 lean / -0.08 yaw / +0.001251 thở vào spine
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(true);
+    mockAnimApi.update.mockImplementation((vrmObj: MockVrmInstance) => {
+      const spineRot = vrmObj.humanoid.getNormalizedBoneNode('spine')!.rotation;
+      spineRot.x = 0.12;
+      spineRot.y = 0.05;
+      spineRot.z = 0;
+    });
+    stepFrame(0.1, 100);
+
+    const spine = latestVrm!.humanoid.getNormalizedBoneNode('spine')!;
+    const head = latestVrm!.humanoid.getNormalizedBoneNode('head')!;
+    expect(spine.rotation.x).toBeCloseTo(0.12, 6);
+    expect(spine.rotation.y).toBeCloseTo(0.05, 6);
+    // Head vẫn tự cân bằng ngang tầm mắt theo độ nghiêng thật của spine từ clip
+    expect(head.rotation.x).toBeCloseTo(-0.12 * 0.6, 6);
+    expect(head.rotation.y).toBeCloseTo(Math.sin(Math.PI / 4) * 0.03, 6);
+
+    // 2. Fallback thủ tục khi walk không có clip: cộng đủ lean (+0.06), yaw (-0.08) và thở sine
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(false);
+    mockAnimApi.update.mockImplementation(() => {});
+    stepFrame(0.016, 50);
+    expect(spine.rotation.y).toBeCloseTo(-0.08, 6);
+    expect(spine.rotation.x).toBeCloseTo(0.06 + Math.sin(0.116 * Math.PI * 0.5) * 0.008, 6);
+    expect(head.rotation.x).toBeCloseTo(-0.06 * 0.6, 6);
+
+    // 3. Trạng thái bị xách gáy (dangle): luôn áp góc uốn lưng +0.16 và chúc đầu -0.12
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    await dispatchWorkerMessage({ type: 'SET_DANGLE', active: true, velocityX: 0 });
+    mockAnimApi.getState.mockReturnValue('dangle');
+    stepFrame(0.016, 50);
+    expect(spine.rotation.x).toBeCloseTo(0.16 + Math.sin(0.132 * Math.PI * 0.5) * 0.008, 6);
+    expect(head.rotation.x).toBeCloseTo(-0.12, 6);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('U33: chạy locomotion bước cố định 120 Hz trong worker, tiết lưu SCREEN_POSITION khi di chuyển và 0 msg/s khi đứng yên', async () => {
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 1920,
+      height: 1080,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    mockAnimApi.update.mockReset();
+    mockAnimApi.getState.mockReturnValue('idle');
+    mockAnimApi.getMotionWeight.mockReturnValue(0);
+    mockAnimApi.getThinkingWeight.mockReturnValue(0);
+    mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(false);
+    mockAnimApi.updateLocomotionStep.mockClear();
+
+    // Đặt vị trí ban đầu và ra lệnh đi tới x = 0.25 (mặc định wander = false)
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_TELEPORT', x: 0.1, y: 1.0 });
+    mockPostMessage.mockClear();
+
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_MOVE_TO', x: 0.25, y: 1.0, run: false });
+
+    const stepFrame = (dtSec: number, stepMs: number) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Chạy 60 khung @ 60 Hz (1 giây): worker phải gọi updateLocomotionStep đúng 120 lần (2 bước/khung)
+    // và không bị bóp 30fps khi đang đi dù mockAnimApi.getState trả 'idle'
+    const rendersStart = mockRendererRender.mock.calls.length;
+    for (let i = 0; i < 60; i++) {
+      stepFrame(1 / 60, 16);
+    }
+    expect(mockRendererRender.mock.calls.length).toBe(rendersStart + 60);
+    expect(mockAnimApi.updateLocomotionStep).toHaveBeenCalledTimes(120);
+
+    // SCREEN_POSITION được tiết lưu (<= 28 tin/giây ở 40 ms throttle, không phải 60 hay 180 tin/giây)
+    const movingPosMsgs = mockPostMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m) => m.type === 'SCREEN_POSITION');
+    expect(movingPosMsgs.length).toBeGreaterThan(5);
+    expect(movingPosMsgs.length).toBeLessThanOrEqual(30);
+    const lastMoving = movingPosMsgs.at(-1)!;
+    if (lastMoving.type === 'SCREEN_POSITION') {
+      expect(lastMoving.x).toBeGreaterThan(0.15);
+    }
+
+    // Dừng hẳn bằng LOCOMOTION_STOP, sau đó chạy thêm 30 khung -> phải phát 0 tin SCREEN_POSITION khi đứng yên
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_STOP' });
+    mockPostMessage.mockClear();
+    for (let i = 0; i < 30; i++) {
+      stepFrame(1 / 60, 40);
+    }
+    const idlePosMsgs = mockPostMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m) => m.type === 'SCREEN_POSITION');
+    expect(idlePosMsgs).toHaveLength(0);
+
+    // Kiểm tra LOCOMOTION_JUMP và LOCOMOTION_SET_WANDER xử lý sạch
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_JUMP' });
+    stepFrame(1 / 60, 16);
+    expect(mockAnimApi.updateLocomotionStep).toHaveBeenLastCalledWith(
+      expect.any(Number),
+      expect.any(Number),
+      true,
+      expect.closeTo(1 / 120, 6)
+    );
+    await dispatchWorkerMessage({ type: 'LOCOMOTION_SET_WANDER', enabled: false });
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });

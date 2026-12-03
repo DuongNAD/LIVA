@@ -3916,6 +3916,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-normalization",
  "uuid",
+ "windows 0.62.2",
  "windows-sys 0.52.0",
  "xcap",
 ]

@@ -628,7 +628,7 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1106,6 +1106,24 @@ const MIGRATIONS: &[(i64, &str)] = &[
          CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_events_ask_kind
              ON turn_events(ask_id, kind);
          CREATE INDEX IF NOT EXISTS idx_turn_events_turn ON turn_events(turn_id, ts);",
+    ),
+    // Bộ nhớ thị giác offline U20 (QD-OWNER-2026-12-02 mục 4): chỉ lưu văn bản
+    // UIA đã tẩy bí mật và siêu dữ liệu cửa sổ — KHÔNG lưu ảnh màn hình, KHÔNG
+    // tạo bảng FTS5 plaintext trên đĩa. `title_enc` và `text_enc` luôn mã hoá
+    // AES-256-GCM (v2: HKDF-SHA256).
+    (
+        16,
+        "CREATE TABLE IF NOT EXISTS visual_observations (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             ts_unix INTEGER NOT NULL,
+             process_name TEXT NOT NULL,
+             title_enc TEXT NOT NULL,
+             text_enc TEXT NOT NULL,
+             content_hash TEXT NOT NULL,
+             byte_len INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_visual_observations_ts
+             ON visual_observations(ts_unix);",
     ),
 ];
 

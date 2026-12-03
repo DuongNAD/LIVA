@@ -11,6 +11,7 @@ import {
   type SourceAnimationClip,
 } from "./mixamoRetarget";
 import type { AvatarClipState, ControlledBone } from "./useAvatarAnimation";
+import { isVrmaPath, loadVrmaClip } from "./vrmaClipLoader";
 
 export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>> = {
   idle: "/animations/mixamo/idle.fbx",
@@ -113,10 +114,15 @@ export function loadMixamoClip(path: string, targetVrm: VRM): Promise<Retargeted
   });
 }
 
+/** Nạp một clip animation theo phần mở rộng (`.vrma` dùng VRMA loader, còn lại dùng Mixamo FBX). */
+export function loadAvatarClip(path: string, targetVrm: VRM): Promise<RetargetedClip> {
+  return isVrmaPath(path) ? loadVrmaClip(path, targetVrm) : loadMixamoClip(path, targetVrm);
+}
+
 export async function loadMixamoAnimationSet(
   targetVrm: VRM,
   paths: Partial<Record<AvatarClipState, string>> = DEFAULT_MIXAMO_CLIP_PATHS,
-  loader: (path: string, vrm: VRM) => Promise<RetargetedClip> = loadMixamoClip,
+  loader: (path: string, vrm: VRM) => Promise<RetargetedClip> = loadAvatarClip,
 ): Promise<{
   clips: Partial<Record<AvatarClipState, RetargetedClip>>;
   failures: Partial<Record<AvatarClipState, string>>;

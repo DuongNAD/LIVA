@@ -466,18 +466,21 @@ const requestConsentBootstrapData = () => {
 const activeStreamUnlistens = new Map<string, () => void>();
 let consentChangedUnlisten: (() => void) | null = null;
 let consentChangedPromise: Promise<void> | null = null;
+let consentListenEpoch = 0;
 
 const ensureConsentChangedListener = (): Promise<void> => {
   if (!isTauri || consentChangedUnlisten) return Promise.resolve();
   if (consentChangedPromise) return consentChangedPromise;
-  consentChangedPromise = import('@tauri-apps/api/event')
+  const epoch = consentListenEpoch;
+  const pending = import('@tauri-apps/api/event')
     .then(({ listen }) =>
       listen('consent:changed', (tauriEvent: { payload: unknown }) => {
+        if (epoch !== consentListenEpoch) return;
         applyConsentEvent(tauriEvent.payload);
       }),
     )
     .then((unlisten) => {
-      if (isTearingDown) {
+      if (isTearingDown || epoch !== consentListenEpoch) {
         unlisten();
         return;
       }
@@ -487,9 +490,12 @@ const ensureConsentChangedListener = (): Promise<void> => {
       logger.warn('[useGateway] Failed to subscribe to consent:changed:', err);
     })
     .finally(() => {
-      consentChangedPromise = null;
+      if (consentChangedPromise === pending) {
+        consentChangedPromise = null;
+      }
     });
-  return consentChangedPromise;
+  consentChangedPromise = pending;
+  return pending;
 };
 
 // Safety timeout (5 minutes) for Tauri IPC streams. Complex LLM task planning
@@ -640,8 +646,9 @@ const connect = () => {
     requestNonConsentBootstrapData();
     // U20-FU: đăng ký xong listener `consent:changed` TRƯỚC khi gửi `consent:get` / `consent:stats`
     // để không bỏ lỡ sự kiện chuyển trạng thái collector trong lúc bootstrap.
+    const epoch = consentListenEpoch;
     void ensureConsentChangedListener().finally(() => {
-      if (!isTearingDown) {
+      if (!isTearingDown && epoch === consentListenEpoch) {
         requestConsentBootstrapData();
       }
     });
@@ -681,6 +688,7 @@ export function useGateway() {
       }
     }
     activeStreamUnlistens.clear();
+    consentListenEpoch += 1;
     if (consentChangedUnlisten) {
       try {
         consentChangedUnlisten();

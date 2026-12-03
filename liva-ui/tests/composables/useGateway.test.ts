@@ -572,4 +572,51 @@ describe('useGateway — Tauri IPC transport & mapTauriResponse (N4)', () => {
     gw.destroy();
     expect(unlistenConsent).toHaveBeenCalledTimes(1);
   });
+
+  it('không rò rỉ listener consent:changed khi init() -> destroy() -> init() nhanh trước khi listen() lần đầu resolve', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke: vi.fn() };
+    vi.resetModules();
+
+    const pendingListens: Array<{
+      cb: (e: { payload: unknown }) => void;
+      resolve: (unlisten: () => void) => void;
+    }> = [];
+    tauriListenSpy.mockImplementation((eventName: string, cb: (e: { payload: unknown }) => void) => {
+      if (eventName === 'consent:changed') {
+        return new Promise<() => void>((resolve) => {
+          pendingListens.push({ cb, resolve });
+        });
+      }
+      return Promise.resolve(vi.fn());
+    });
+    tauriInvokeSpy.mockResolvedValue({ granted: false, active: false });
+
+    const { useGateway: useTauriGateway } = await import('../../src/composables/useGateway');
+    const gw = useTauriGateway();
+
+    // Lần init thứ nhất (listen chưa resolve) -> destroy ngay -> init lần hai
+    gw.init();
+    await vi.waitFor(() => expect(pendingListens.length).toBe(1));
+    gw.destroy();
+    gw.init();
+    await vi.waitFor(() => expect(pendingListens.length).toBe(2));
+
+    const unlisten1 = vi.fn();
+    const unlisten2 = vi.fn();
+
+    // listen() lần 1 resolve muộn -> phải tự huỷ ngay và bỏ qua event cũ
+    pendingListens[0].resolve(unlisten1);
+    await vi.waitFor(() => expect(unlisten1).toHaveBeenCalledTimes(1));
+    pendingListens[0].cb({ payload: { granted: true, active: true, stateSeq: 99 } });
+    expect(gw.observationConsent.value.active).toBe(false);
+
+    // listen() lần 2 resolve -> hoạt động bình thường và được huỷ sạch khi destroy
+    pendingListens[1].resolve(unlisten2);
+    await vi.waitFor(() => expect(tauriInvokeSpy).toHaveBeenCalledWith('native_ipc_call', expect.objectContaining({ command: 'consent:get' })));
+    pendingListens[1].cb({ payload: { granted: true, active: true, stateSeq: 2 } });
+    expect(gw.observationConsent.value.active).toBe(true);
+
+    gw.destroy();
+    expect(unlisten2).toHaveBeenCalledTimes(1);
+  });
 });

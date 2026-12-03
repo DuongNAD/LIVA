@@ -96,7 +96,7 @@ function hasLifecycleFields(p: RawConsentPayload): boolean {
 function mergeStatsAndWarning(
   prev: ObservationConsentState,
   p: RawConsentPayload,
-  allowClearDiskWarning: boolean,
+  allowUpdateDiskWarning: boolean,
 ): Pick<ObservationConsentState, 'rows' | 'totalBytes' | 'lastPurgedRows' | 'diskWarning'> {
   const purged =
     typeof p.deletedRows === 'number'
@@ -118,13 +118,12 @@ function mergeStatsAndWarning(
         : prev.totalBytes;
 
   let diskWarning = prev.diskWarning ?? null;
-  if (typeof p.diskWarning === 'string' && p.diskWarning.trim().length > 0) {
-    diskWarning = p.diskWarning;
-  } else if (
-    allowClearDiskWarning &&
-    (p.diskWarning === null || p.diskPersisted === true || p.granted === true)
-  ) {
-    diskWarning = null;
+  if (allowUpdateDiskWarning) {
+    if (typeof p.diskWarning === 'string' && p.diskWarning.trim().length > 0) {
+      diskWarning = p.diskWarning;
+    } else if (p.diskWarning === null || p.diskPersisted === true || p.granted === true) {
+      diskWarning = null;
+    }
   }
 
   return {
@@ -197,15 +196,16 @@ export function createConsentStateSync(): ConsentStateSync {
     const incomingSeq = extractConsentBackendSeq(p);
     const hasLifecycle = hasLifecycleFields(p);
 
-    if (!hasLifecycle) {
-      // Broadcast phụ từ `consent:purge` / `consent:revoke` không mang trạng thái vòng đời:
-      // chỉ cập nhật thống kê / cảnh báo đĩa, không chạm `granted`/`active` và không tăng mốc thứ tự.
-      const extra = mergeStatsAndWarning(state, p, true);
-      state = { ...state, ...extra };
+    if (incomingSeq !== null && lastBackendSeq !== null && incomingSeq < lastBackendSeq) {
       return { state, appliedLifecycle: false };
     }
 
-    if (incomingSeq !== null && lastBackendSeq !== null && incomingSeq < lastBackendSeq) {
+    if (!hasLifecycle) {
+      // Broadcast phụ từ `consent:purge` / `consent:revoke` không mang trạng thái vòng đời:
+      // chỉ cập nhật thống kê / cảnh báo đĩa khi không cũ hơn `lastBackendSeq`, không chạm
+      // `granted`/`active` và không tăng mốc thứ tự.
+      const extra = mergeStatsAndWarning(state, p, true);
+      state = { ...state, ...extra };
       return { state, appliedLifecycle: false };
     }
 
@@ -229,23 +229,37 @@ export function createConsentStateSync(): ConsentStateSync {
     const incomingSeq = extractConsentBackendSeq(p);
     const hasLifecycle = hasLifecycleFields(p);
 
+    const strictlyOlderByBackendSeq =
+      incomingSeq !== null && lastBackendSeq !== null && incomingSeq < lastBackendSeq;
+    const strictlyNewerByBackendSeq =
+      incomingSeq !== null && lastBackendSeq !== null && incomingSeq > lastBackendSeq;
     const staleByBackendSeq =
-      incomingSeq !== null &&
-      lastBackendSeq !== null &&
-      (incomingSeq < lastBackendSeq || (incomingSeq === lastBackendSeq && lastBackendSeqFromEvent));
+      strictlyOlderByBackendSeq ||
+      (incomingSeq !== null &&
+        lastBackendSeq !== null &&
+        incomingSeq === lastBackendSeq &&
+        lastBackendSeqFromEvent);
     const staleByEventGen = eventGeneration > token.startedAtEventGen;
     const staleByIpcSeq = token.ipcSeq < lastAppliedLifecycleIpcSeq;
-    const lifecycleStale = staleByBackendSeq || staleByEventGen || staleByIpcSeq;
+    // Khi lõi đã gửi `stateSeq` lớn hơn hẳn mốc hiện tại, số thứ tự đơn điệu của lõi thắng
+    // heuristic cục bộ (`staleByEventGen` / `staleByIpcSeq`) để không bỏ lỡ trạng thái mới hơn.
+    const lifecycleStale =
+      staleByBackendSeq || (!strictlyNewerByBackendSeq && (staleByEventGen || staleByIpcSeq));
+
+    if (strictlyOlderByBackendSeq) {
+      // Phản hồi mang `stateSeq` cũ hơn hẳn KHÔNG được ghi đè bất kỳ trường nào
+      // (kể cả `rows`/`totalBytes`/`lastPurgedRows` hay bơm `diskWarning` sang epoch mới).
+      return { state, appliedLifecycle: false };
+    }
 
     if (!hasLifecycle || lifecycleStale) {
-      // Phản hồi cũ (tới sau sự kiện mới hơn hoặc lệnh IPC mới hơn) KHÔNG được ghi đè
-      // `granted`/`active`/`pausedReason`/`updatedAt` và không được xoá `diskWarning` mới hơn.
-      // Riêng thống kê lưu trữ từ `consent:stats`/`consent:purge`/`consent:revoke` vẫn được gộp an toàn.
-      const isStatsOrPurge =
+      // Phản hồi vòng đời cũ (như `consent:revoke` trễ) không được xoá thống kê hay bơm `diskWarning`.
+      // Chỉ gộp thống kê khi là phản hồi `consent:stats` (không có `stateSeq` cũ hơn) hoặc
+      // phản hồi phi-vòng-đời / `consent:purge` không bị cũ.
+      const allowStatsMerge =
         token.command === 'consent:stats' ||
-        token.command === 'consent:purge' ||
-        token.command === 'consent:revoke';
-      if (isStatsOrPurge || !hasLifecycle) {
+        (!lifecycleStale && (token.command === 'consent:purge' || !hasLifecycle));
+      if (allowStatsMerge) {
         const extra = mergeStatsAndWarning(state, p, !lifecycleStale);
         state = { ...state, ...extra };
       }

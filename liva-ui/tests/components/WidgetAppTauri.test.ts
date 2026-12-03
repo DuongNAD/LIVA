@@ -577,6 +577,14 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     expect(badge.exists()).toBe(true);
     expect(badge.text()).toContain('Đang ghi');
 
+    // Broadcast từ consent:purge ({ deletedRows, walTruncated }, không có active/granted)
+    // TUYỆT ĐỐI KHÔNG được ẩn đèn báo trong lúc collector vẫn đang ghi!
+    tauri.listeners.get('consent:changed')!({
+      payload: { deletedRows: 12, walTruncated: true },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(true);
+
     // Nhấp 1 lần vào badge -> gửi consent:revoke và ẩn badge tức thì
     await badge.trigger('click');
     await vi.waitFor(() => expect(nativeCallArgs('consent:revoke')).toHaveLength(1));

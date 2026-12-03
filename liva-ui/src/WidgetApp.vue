@@ -881,8 +881,18 @@ let widgetUnmounted = false;
 
 const applyWidgetConsentPayload = (payload: unknown) => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-  const p = payload as { active?: boolean; granted?: boolean };
-  const nextActive = Boolean(p.active) && p.granted !== false;
+  const p = payload as { active?: unknown; granted?: unknown };
+  const hasActive = typeof p.active === 'boolean';
+  const hasGranted = typeof p.granted === 'boolean';
+  // Bỏ qua các broadcast không mang trạng thái ghi (ví dụ consent:purge chỉ trả
+  // { deletedRows, walTruncated }) để không ẩn nhầm đèn báo khi collector vẫn đang ghi.
+  if (!hasActive && !hasGranted) return;
+  const nextActive =
+    p.granted === false
+      ? false
+      : hasActive
+        ? (p.active as boolean)
+        : observationRecordingActive.value;
   if (observationRecordingActive.value !== nextActive) {
     observationRecordingActive.value = nextActive;
     nextTick(updateInteractiveZones);

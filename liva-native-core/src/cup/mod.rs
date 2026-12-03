@@ -11,6 +11,8 @@
 //!   để test song song không giẫm lên nhau.
 
 pub mod audio;
+#[cfg(feature = "test-voice-hooks")]
+mod e2e_hooks;
 pub mod server;
 pub mod store;
 
@@ -254,11 +256,15 @@ pub async fn serve_global_with_app_state_until_cancelled(
     state: Arc<AppState>,
 ) {
     let crypto = state.crypto.clone();
+    #[cfg(feature = "test-voice-hooks")]
+    let test_voice_hooks = e2e_hooks::maybe_from_env();
     serve_global_with_options(
         CupConfig::for_bind(bind_addr),
         crypto,
         CupServerOptions {
             app_state: Some(state),
+            #[cfg(feature = "test-voice-hooks")]
+            test_voice_hooks,
             ..CupServerOptions::default()
         },
     )

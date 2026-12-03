@@ -780,3 +780,165 @@ describe('CupApp.vue — D21 MCP UI Delegate (QD-D21-CUP-MCP Phương án C)', (
     }
   });
 });
+
+describe('CupApp.vue — M32 ACK_PLAYING & loopback WebSocket URL', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetVisemes();
+    setVisemeClock(null);
+    setAvatarRimState('idle');
+  });
+
+  it('gửi ACK_PLAYING đúng (turn_epoch, played_seq_id) khi SPEAKER_OUT được xếp lịch và xoá hàng chờ khi FLUSH', async () => {
+    const transport = new MockCupTransport();
+    const ft = makeMockFaceTracking();
+    const wrapper = mount(CupApp, {
+      props: { transport, faceTracking: ft.api },
+      global: { stubs: { VRMEngine: VRMEngineStub } },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    transport.emitControl({ type: 'status', connection: 'connected', paired: true });
+    await nextTick();
+
+    // Nhận 2 gói SPEAKER_OUT (turn_epoch=5, chunk_seq=0..1)
+    for (const chunkSeq of [0, 1]) {
+      transport.emitEnvelope(200 + chunkSeq, {
+        type: 'speaker_out',
+        data: {
+          turn_epoch: 5,
+          chunk_seq: chunkSeq,
+          sample_rate: 24000,
+          samples: [4000, -4000],
+        },
+      });
+    }
+
+    // Xếp lịch chunk 0 -> phát ACK_PLAYING(turn_epoch=5, played_seq_id=0)
+    speakerMock.__options?.onChunkScheduled?.({ startTimeSec: 1.0, durationSec: 0.08 });
+    expect(transport.sentFrames).toHaveLength(1);
+    expect(transport.sentFrames[0].message).toEqual({
+      type: 'ack_playing',
+      data: { turn_epoch: 5, played_seq_id: 0 },
+    });
+
+    // FLUSH nâng min_turn_epoch = 6 -> xoá sạch chunk chờ (chunk 1) để không gửi ack lỗi thời
+    transport.emitEnvelope(205, {
+      type: 'flush',
+      data: { min_turn_epoch: 6, reason: 'barge_in' },
+    });
+    speakerMock.__options?.onChunkScheduled?.({ startTimeSec: 1.1, durationSec: 0.08 });
+    expect(transport.sentFrames).toHaveLength(1);
+
+    wrapper.unmount();
+  });
+
+  it('bỏ qua SPEAKER_OUT rỗng/sample_rate<=0 để không lệch hàng chờ ACK_PLAYING', async () => {
+    const transport = new MockCupTransport();
+    const ft = makeMockFaceTracking();
+    const wrapper = mount(CupApp, {
+      props: { transport, faceTracking: ft.api },
+      global: { stubs: { VRMEngine: VRMEngineStub } },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    transport.emitControl({ type: 'status', connection: 'connected', paired: true });
+    await nextTick();
+
+    // Gói rỗng / sample_rate<=0 đi thẳng qua handleEnvelope không được phép chèn vào pendingSpeakerAcks
+    const vm = wrapper.vm as unknown as {
+      handleEnvelope: (env: {
+        header: { version: number; frameType: number; seqId: number };
+        message: {
+          type: 'speaker_out';
+          data: { turn_epoch: number; chunk_seq: number; sample_rate: number; samples: number[] };
+        };
+      }) => void;
+    };
+    vm.handleEnvelope({
+      header: { version: 1, frameType: 0x02, seqId: 300 },
+      message: {
+        type: 'speaker_out',
+        data: { turn_epoch: 7, chunk_seq: 0, sample_rate: 24000, samples: [] },
+      },
+    });
+    vm.handleEnvelope({
+      header: { version: 1, frameType: 0x02, seqId: 301 },
+      message: {
+        type: 'speaker_out',
+        data: { turn_epoch: 7, chunk_seq: 99, sample_rate: 0, samples: [1000] },
+      },
+    });
+    // Gói hợp lệ tiếp theo (chunk_seq=1)
+    transport.emitEnvelope(302, {
+      type: 'speaker_out',
+      data: {
+        turn_epoch: 7,
+        chunk_seq: 1,
+        sample_rate: 24000,
+        samples: [2000, -2000],
+      },
+    });
+
+    speakerMock.__options?.onChunkScheduled?.({ startTimeSec: 1.0, durationSec: 0.05 });
+    expect(transport.sentFrames).toHaveLength(1);
+    expect(transport.sentFrames[0].message).toEqual({
+      type: 'ack_playing',
+      data: { turn_epoch: 7, played_seq_id: 1 },
+    });
+
+    wrapper.unmount();
+  });
+
+  it('suy diễn URL ws://127.0.0.1:<port>/ws từ window.location khi bridge phục vụ trực tiếp trên loopback', async () => {
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'liva-cup-token');
+    meta.setAttribute('content', 'abcdef0123456789');
+    document.head.appendChild(meta);
+
+    const origLocation = window.location;
+    const mockWsFactory = vi.fn();
+    const fakeWs = {
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as WebSocket;
+
+    try {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: new URL('http://127.0.0.1:41999/cup.html'),
+      });
+      vi.stubGlobal(
+        'WebSocket',
+        vi.fn(function (url: string, protocols: string[]) {
+          mockWsFactory(url, protocols);
+          return fakeWs;
+        }),
+      );
+
+      const ft = makeMockFaceTracking();
+      const wrapper = mount(CupApp, {
+        props: { faceTracking: ft.api },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+
+      expect(mockWsFactory).toHaveBeenCalledWith(
+        'ws://127.0.0.1:41999/ws',
+        ['liva-cup-v1', 'liva-token.abcdef0123456789'],
+      );
+      wrapper.unmount();
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: origLocation,
+      });
+      vi.unstubAllGlobals();
+      meta.remove();
+    }
+  });
+});

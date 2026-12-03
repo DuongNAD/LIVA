@@ -56,6 +56,7 @@ import {
   type CupExpressionName,
 } from './cupMcpDelegate';
 import { CupPresenceTracker } from './cupPresence';
+import { createCupMicCapture } from './cupMicCapture';
 import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
 
 interface CupAvatarEngineApi {
@@ -101,6 +102,8 @@ const bridgeStatus = ref<CupControlStatusInbound | null>(null);
 const bridgeError = ref<CupControlErrorInbound | null>(null);
 
 const epochGate = new SpeakerEpochGate();
+const MAX_PENDING_SPEAKER_ACKS = 256;
+const pendingSpeakerAcks: Array<{ turnEpoch: number; chunkSeq: number }> = [];
 let outboundSeqId = 1;
 const nextSeqId = (): number => {
   const id = outboundSeqId;
@@ -116,6 +119,26 @@ const speaker = useSpeakerPlayback({
   onChunkScheduled: ({ startTimeSec, durationSec }) => {
     noteChunkScheduled(startTimeSec, durationSec);
     engineRef.value?.scheduleChunk?.(startTimeSec, durationSec);
+    while (pendingSpeakerAcks.length > 0 && !epochGate.accepts(pendingSpeakerAcks[0].turnEpoch)) {
+      pendingSpeakerAcks.shift();
+    }
+    const ackTarget = pendingSpeakerAcks.shift();
+    if (ackTarget && activeTransport.state === 'connected') {
+      try {
+        activeTransport.sendFrame(nextSeqId(), {
+          type: 'ack_playing',
+          data: {
+            turn_epoch: ackTarget.turnEpoch,
+            played_seq_id: ackTarget.chunkSeq,
+          },
+        });
+      } catch (err) {
+        logger.warn(
+          '[Cup]',
+          `Không gửi được ACK_PLAYING: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   },
   onPlaybackStarted: () => {
     setVisemeClock(() => speaker.getContext()?.currentTime ?? null);
@@ -175,6 +198,22 @@ function resolveDefaultTransport(): ResolvedTransport {
   let useMock = false;
   let demoMockStatus: CupControlStatusInbound | null = null;
   let demoCameraNotice = false;
+
+  if (
+    !props.wsUrl &&
+    token &&
+    typeof window !== 'undefined' &&
+    window.location?.host &&
+    window.location.port !== '' &&
+    window.location.port !== '5173'
+  ) {
+    const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    const isLoopbackHost = LOOPBACK_PREVIEW_HOSTS.has(window.location.hostname.toLowerCase());
+    if (isHttp && isLoopbackHost) {
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${wsProto}//${window.location.host}/ws`;
+    }
+  }
 
   if (typeof window !== 'undefined' && window.location?.search) {
     const params = new URLSearchParams(window.location.search);
@@ -286,6 +325,27 @@ function sendMicSamples(samples: number[], timestampMs: number = Date.now()): bo
   }
 }
 
+const micCapture = createCupMicCapture({
+  onSamples: (samples, timestampMs) => {
+    sendMicSamples(samples, timestampMs);
+  },
+  onError: (err) => {
+    logger.warn('[Cup]', `Lỗi thu micro cốc: ${err instanceof Error ? err.message : String(err)}`);
+  },
+});
+
+watch(
+  [micMode, () => uiState.value.connectionState, isSleeping],
+  ([mode, conn, sleeping]) => {
+    if (mode === 'talking' && conn === 'connected' && !sleeping) {
+      void micCapture.start();
+    } else {
+      micCapture.stop();
+    }
+  },
+  { flush: 'post' },
+);
+
 // ── Nhận diện hiện diện (`PRESENCE`, khử rung 500 ms / 15 000 ms, không gửi ảnh) ──
 const faceTracking = props.faceTracking ?? useFaceTracking();
 const presenceState = ref<PresenceState | 'unknown'>('unknown');
@@ -382,7 +442,9 @@ async function handleMcpUiRequest(request: CupControlMcpUiRequestInbound): Promi
 // ── Ngủ / tự tỉnh khi mất hoặc phục hồi kết nối LIVA (GĐ5) ───────────────────
 watch(isSleeping, (sleeping, wasSleeping) => {
   if (sleeping) {
+    micCapture.stop();
     talkController.forceIdleIfTalking();
+    pendingSpeakerAcks.length = 0;
     if (hasQueuedAudio) {
       speaker.flush();
       hasQueuedAudio = false;
@@ -449,6 +511,7 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
       setAvatarRimState(mapBrainStateToRimState(state));
       engineRef.value?.setThinking?.(state === 'thinking');
       if (state === 'interrupted') {
+        pendingSpeakerAcks.length = 0;
         speaker.flush();
         resetVisemes();
         engineRef.value?.flush?.();
@@ -458,7 +521,15 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
     case 'speaker_out': {
       if (!epochGate.accepts(message.data.turn_epoch)) return;
+      if (message.data.samples.length === 0 || message.data.sample_rate <= 0) return;
       const payload = encodeSpeakerPayloadFromBodyLink(message.data);
+      if (pendingSpeakerAcks.length >= MAX_PENDING_SPEAKER_ACKS) {
+        pendingSpeakerAcks.shift();
+      }
+      pendingSpeakerAcks.push({
+        turnEpoch: message.data.turn_epoch,
+        chunkSeq: message.data.chunk_seq,
+      });
       hasQueuedAudio = true;
       void speaker.enqueueSpeakerPayload(payload);
       break;
@@ -466,6 +537,7 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
     case 'flush': {
       epochGate.observeFlush(message.data.min_turn_epoch);
+      pendingSpeakerAcks.length = 0;
       resetVisemes();
       hasQueuedAudio = false;
       speaker.flush();
@@ -547,6 +619,8 @@ onUnmounted(() => {
     const unsub = unsubscribers.pop();
     unsub?.();
   }
+  micCapture.stop();
+  pendingSpeakerAcks.length = 0;
   talkController.dispose();
   presenceTracker.dispose();
   mcpDelegate.dispose();

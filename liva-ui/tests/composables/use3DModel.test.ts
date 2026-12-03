@@ -22,6 +22,7 @@ const {
   animationGetMotionWeightMock,
   animationGetStridePhaseMock,
   animationGetThinkingWeightMock,
+  animationIsUpperBodyDrivenByClipMock,
   animationClips,
   rendererInstances,
 } = vi.hoisted(() => ({
@@ -34,6 +35,7 @@ const {
   animationGetMotionWeightMock: vi.fn(() => 0),
   animationGetStridePhaseMock: vi.fn(() => 0),
   animationGetThinkingWeightMock: vi.fn(() => 0),
+  animationIsUpperBodyDrivenByClipMock: vi.fn(() => false),
   animationClips: new Set<string>(),
   rendererInstances: [] as Array<{ setPixelRatio: ReturnType<typeof vi.fn> }>,
 }));
@@ -72,6 +74,7 @@ vi.mock('../../src/composables/useAvatarAnimation', () => ({
     update: animationUpdateMock,
     registerClip: (state: string) => animationClips.add(state),
     hasClip: (state: string) => animationClips.has(state),
+    isUpperBodyDrivenByClip: animationIsUpperBodyDrivenByClipMock,
     debugPose: vi.fn(() => ({})),
     reset: vi.fn(),
   }),
@@ -159,6 +162,12 @@ vi.mock('@pixiv/three-vrm', () => ({
 describe('use3DModel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    animationUpdateMock.mockReset();
+    animationGetStateMock.mockReturnValue('idle');
+    animationGetMotionWeightMock.mockReturnValue(0);
+    animationGetStridePhaseMock.mockReturnValue(0);
+    animationGetThinkingWeightMock.mockReturnValue(0);
+    animationIsUpperBodyDrivenByClipMock.mockReturnValue(false);
     vi.spyOn(Math, 'random').mockImplementation(createSeededRandom(0x3d012026));
     animationClips.clear();
     rendererInstances.length = 0;
@@ -1432,6 +1441,146 @@ describe('use3DModel', () => {
 
       expect(happyHistory.some((val) => val > 0)).toBe(true);
       expect(happyHistory[happyHistory.length - 1]).toBe(0);
+      model.dispose();
+    });
+  });
+
+  describe('U32: thứ tự resetUpperBodyRestPose trước animation.update và quyền sở hữu thân trên', () => {
+    function setupUpperBodyVrm() {
+      const scene = new THREE.Object3D();
+      const boneNames = [
+        'spine',
+        'chest',
+        'upperChest',
+        'leftShoulder',
+        'rightShoulder',
+        'neck',
+        'head',
+      ] as const;
+      const bones = new Map<string, THREE.Object3D>();
+      for (const name of boneNames) {
+        bones.set(name, new THREE.Object3D());
+      }
+
+      const vrmInstance = {
+        scene,
+        humanoid: {
+          getNormalizedBoneNode: (name: string) => bones.get(name) ?? null,
+        },
+        expressionManager: { setValue: vi.fn(), getValue: vi.fn(() => 0), update: vi.fn() },
+        lookAt: { applier: { lookAt: vi.fn(), applyYawPitch: vi.fn() } },
+        update: vi.fn(),
+      };
+
+      mockLoadGLTF.mockImplementation((_url, onLoad) => {
+        onLoad({ userData: { vrm: vrmInstance }, scene });
+      });
+
+      return { boneNames, bones, vrmInstance };
+    }
+
+    it('bảo toàn góc thân trên từ clip, tắt thở thủ tục trên spine và xoá sạch xương clip-only khi quay về thủ tục', async () => {
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.1);
+      const { boneNames, bones } = setupUpperBodyVrm();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+
+      // Đặt góc bẩn cho toàn bộ 7 xương thân trên để chứng minh Step 1 xoá sạch trước Step 2
+      for (const name of boneNames) {
+        bones.get(name)!.rotation.set(0.9, -0.7, 0.5);
+      }
+
+      let sawCleanReset = false;
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(true);
+      animationGetThinkingWeightMock.mockReturnValue(1);
+      animationUpdateMock.mockImplementation(() => {
+        sawCleanReset = boneNames.every((name) => {
+          const r = bones.get(name)!.rotation;
+          return r.x === 0 && r.y === 0 && r.z === 0;
+        });
+        bones.get('spine')!.rotation.set(0.15, -0.06, 0.02);
+        bones.get('chest')!.rotation.set(0.09, 0.04, -0.01);
+        bones.get('upperChest')!.rotation.set(0.06, -0.03, 0.01);
+        bones.get('leftShoulder')!.rotation.set(0.01, 0.07, -0.14);
+        bones.get('rightShoulder')!.rotation.set(0.01, -0.07, 0.14);
+      });
+
+      // Chạy 1 frame với dt = 0.1s (idleTime = 0.1s -> +0.001251 rad nếu thở thủ tục còn chạy)
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      expect(sawCleanReset).toBe(true);
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(0.15, 6);
+      expect(bones.get('spine')!.rotation.y).toBeCloseTo(-0.06, 6);
+      expect(bones.get('spine')!.rotation.z).toBeCloseTo(0.02, 6);
+      expect(bones.get('chest')!.rotation.x).toBeCloseTo(0.09, 6);
+      expect(bones.get('upperChest')!.rotation.x).toBeCloseTo(0.06, 6);
+      expect(bones.get('leftShoulder')!.rotation.z).toBeCloseTo(-0.14, 6);
+      expect(bones.get('rightShoulder')!.rotation.z).toBeCloseTo(0.14, 6);
+      // Head vẫn nghiêng theo thinkingWeight (+0.10 rad)
+      expect(bones.get('head')!.rotation.z).toBeCloseTo(0.1, 6);
+
+      // Chuyển sang fallback thủ tục: upperChest / shoulders về (0,0,0), spine thở lại bình thường
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.016);
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(false);
+      animationGetThinkingWeightMock.mockReturnValue(0);
+      animationUpdateMock.mockImplementation(() => {});
+
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      expect(bones.get('chest')!.rotation.x).toBe(0);
+      expect(bones.get('upperChest')!.rotation.x).toBe(0);
+      expect(bones.get('leftShoulder')!.rotation.z).toBe(0);
+      expect(bones.get('rightShoulder')!.rotation.z).toBe(0);
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(Math.sin(0.116 * Math.PI * 0.5) * 0.008, 6);
+      expect(bones.get('spine')!.rotation.y).toBe(0);
+
+      model.dispose();
+    });
+
+    it('clip thắng trên spine khi walk/run nhưng vẫn cân bằng head; dangle vẫn chạy dù motionWeight = 0', async () => {
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.1);
+      const { bones } = setupUpperBodyVrm();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+      model.setFaceTrackingActive(true);
+
+      animationGetStateMock.mockReturnValue('run');
+      animationGetMotionWeightMock.mockReturnValue(1);
+      animationGetStridePhaseMock.mockReturnValue(Math.PI / 2);
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(true);
+      animationUpdateMock.mockImplementation(() => {
+        bones.get('spine')!.rotation.set(0.18, 0.04, 0);
+      });
+
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      // Không bị cộng đôi +0.20 run lean / -0.08 yaw / +0.001251 thở
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(0.18, 6);
+      expect(bones.get('spine')!.rotation.y).toBeCloseTo(0.04, 6);
+      // Head vẫn bù -spine.x * 0.6 và cân bằng yaw
+      expect(bones.get('head')!.rotation.x).toBeCloseTo(-0.18 * 0.6, 6);
+      expect(bones.get('head')!.rotation.y).toBeCloseTo(Math.sin(Math.PI / 4) * 0.03, 6);
+
+      // Dangle với motionWeight = 0 vẫn áp góc uốn lưng +0.16 và chúc đầu -0.12
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.016);
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(false);
+      animationUpdateMock.mockImplementation(() => {});
+      model.setDangleState(true, 0);
+      animationGetMotionWeightMock.mockReturnValue(0);
+
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(0.16 + Math.sin(0.116 * Math.PI * 0.5) * 0.008, 6);
+      expect(bones.get('head')!.rotation.x).toBeCloseTo(-0.12, 6);
+
       model.dispose();
     });
   });

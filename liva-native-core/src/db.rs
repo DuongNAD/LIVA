@@ -1109,8 +1109,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     // Bộ nhớ thị giác offline U20 (QD-OWNER-2026-12-02 mục 4): chỉ lưu văn bản
     // UIA đã tẩy bí mật và siêu dữ liệu cửa sổ — KHÔNG lưu ảnh màn hình, KHÔNG
-    // tạo bảng FTS5 plaintext trên đĩa. `title_enc` và `text_enc` luôn mã hoá
-    // AES-256-GCM (v2: HKDF-SHA256).
+    // tạo bảng FTS5 plaintext trên đĩa. `process_name`, `title_enc` và `text_enc` luôn mã hoá
+    // AES-256-GCM (v2: HKDF-SHA256); `content_hash` dùng keyed BLAKE3 theo khoá thiết bị.
     (
         16,
         "CREATE TABLE IF NOT EXISTS visual_observations (

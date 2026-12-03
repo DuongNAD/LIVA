@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint-and-docs:
     name: Lint & Documentation
@@ -88,6 +92,11 @@ jobs:
         npm run build -w liva-ui
         npm run build -w liva-desktop
         npm run build -w liva-mobile-client
+
+    - name: Verify UI Dist Bundle
+      run: |
+        node --test scripts/check-ui-dist.test.mjs
+        node scripts/check-ui-dist.mjs
 
     - name: Validate Knowledge Vault
       run: |
@@ -191,11 +200,19 @@ jobs:
         key: ${{ runner.os }}-cargo-native-${{ hashFiles('Cargo.lock') }}
         restore-keys: ${{ runner.os }}-cargo-native-
 
+    # Skip native postinstall scripts (better-sqlite3, onnxruntime-node, tree-sitter,
+    # husky) on the Windows Rust job: they are dev-only dependencies for Ubuntu lint/vault
+    # jobs, unused by `liva-ui` build or Rust/gateway tests. On `windows-2025-vs2026`,
+    # when `prebuild-install` misses (e.g. GitHub Release rate limits), fallback
+    # `node-gyp@11.5.0` fails because it does not recognize Visual Studio 18 (VS 2026).
     - name: Install Dependencies
-      run: npm ci
+      run: npm ci --ignore-scripts
 
     - name: Build UI Frontend
       run: npm run build -w liva-ui
+
+    - name: Verify UI Dist Bundle
+      run: node scripts/check-ui-dist.mjs
 
     - name: Run Native Core Tests
       run: cargo test -p liva-native-core -j 2 -- --test-threads 2

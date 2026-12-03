@@ -13,6 +13,10 @@ import {
   calculateClockOffset,
   wireAudioClockToBridge,
   WorkerVisemeEvaluator,
+  MAX_RENDER_PIXELS,
+  getRenderPixelRatio,
+  readFootPlantFlag,
+  readEcoModeState,
 } from '../../src/composables/useAvatarWorkerBridge';
 import type { VisemeCue } from '../../src/utils/speakerFrame';
 
@@ -268,6 +272,71 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       expect(worker1.terminate).toHaveBeenCalledTimes(1);
       expect(MockWorker.terminatedWorkers).toContain(worker1);
     });
+
+    it('forwards explicit width/height from initRenderer into INIT payload instead of defaulting to 400x700 (Điểm 4)', () => {
+      const dprSpy = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(1);
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge();
+
+      bridge.initRenderer(canvas, 1280, 720);
+
+      expect(MockWorker.postedMessages.length).toBe(1);
+      expect(MockWorker.postedMessages[0].message).toMatchObject({
+        type: 'INIT',
+        width: 1280,
+        height: 720,
+        dpr: 1,
+      });
+
+      // Fallback về mặc định 400x700 nếu width/height không hợp lệ (<= 0 hoặc NaN)
+      const canvas2 = document.createElement('canvas');
+      const bridge2 = useAvatarWorkerBridge();
+      bridge2.initRenderer(canvas2, 0, Number.NaN);
+      expect(MockWorker.lastMessage).toMatchObject({
+        type: 'INIT',
+        width: 400,
+        height: 700,
+      });
+
+      bridge.dispose();
+      bridge2.dispose();
+      dprSpy.mockRestore();
+    });
+
+    it('caps DPR to MAX_RENDER_PIXELS (1920x1080) on both initRenderer and resize at 4K HiDPI (Điểm 4)', () => {
+      expect(MAX_RENDER_PIXELS).toBe(1920 * 1080);
+      const dprSpy = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(2);
+      const expected4kDpr = Math.min(2, Math.sqrt(MAX_RENDER_PIXELS / (3840 * 2160)));
+      expect(expected4kDpr).toBeCloseTo(0.5, 6);
+      expect(getRenderPixelRatio(3840, 2160)).toBeCloseTo(0.5, 6);
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge();
+
+      bridge.initRenderer(canvas, 3840, 2160);
+      expect(MockWorker.lastMessage).toMatchObject({
+        type: 'INIT',
+        width: 3840,
+        height: 2160,
+      });
+      expect(MockWorker.lastMessage.dpr).toBeCloseTo(0.5, 6);
+
+      // RESIZE ở 4K (cả khi dựa vào window.devicePixelRatio lẫn truyền dpr = 2 tường minh) đều bị kẹp 0.5
+      bridge.resize(3840, 2160);
+      expect(MockWorker.lastMessage.type).toBe('RESIZE');
+      expect(MockWorker.lastMessage.dpr).toBeCloseTo(0.5, 6);
+
+      bridge.resize(3840, 2160, 2);
+      expect(MockWorker.lastMessage.type).toBe('RESIZE');
+      expect(MockWorker.lastMessage.dpr).toBeCloseTo(0.5, 6);
+
+      // Ở kích thước nhỏ 800x600 với dpr = 2 không vượt trần -> giữ nguyên 2
+      bridge.resize(800, 600, 2);
+      expect(MockWorker.lastMessage.dpr).toBe(2);
+
+      bridge.dispose();
+      dprSpy.mockRestore();
+    });
   });
 
   // ═════════════════════════════════════════════════════════════════
@@ -335,10 +404,15 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       bridge.initBridge(canvas);
       const worker = MockWorker.instances[0];
 
+      // Khởi tạo null đồng nhất với use3DModel.ts trước khi worker phát BOUNDS_UPDATED đầu tiên (Điểm 13)
+      expect(bridge.interactiveBounds.value).toBeNull();
+      expect(bridge.getScreenBounds()).toBeNull();
+
       const bounds = { x: 50, y: 120, width: 250, height: 500 };
       worker.simulateMessage({ type: 'BOUNDS_UPDATED', bounds });
 
       expect(bridge.interactiveBounds.value).toEqual(bounds);
+      expect(bridge.getScreenBounds()).toEqual(bounds);
       expect(onBoundsUpdated).toHaveBeenCalledWith(bounds);
     });
 
@@ -443,6 +517,66 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
         type: 'FLUSH',
         seq_id: 42,
       });
+    });
+
+    it('keeps startAudioDrivenLipSync idempotent for the same analyser and sends STOP_AUDIO_LIP_SYNC on stop', () => {
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+      const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      const analyser = {
+        fftSize: 0,
+        smoothingTimeConstant: 0,
+        frequencyBinCount: 128,
+        getByteFrequencyData: vi.fn((arr: Uint8Array) => arr.fill(180)),
+      } as unknown as AnalyserNode;
+
+      bridge.startAudioDrivenLipSync(analyser);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+      expect(MockWorker.lastMessage.type).toBe('AUDIO_RMS');
+
+      // Gọi lại trên cùng analyser đang hoạt động -> không tạo RAF thứ hai và không reset bộ lọc
+      bridge.startAudioDrivenLipSync(analyser);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+
+      bridge.stopAudioDrivenLipSync();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(MockWorker.lastMessage).toEqual({ type: 'STOP_AUDIO_LIP_SYNC' });
+
+      bridge.dispose();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    });
+
+    it('sends ON_BARGE_IN without duplicating FLUSH when onBargeIn is triggered', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+      bridge.initBridge(canvas);
+      const countBefore = MockWorker.postedMessages.length;
+
+      bridge.onBargeIn();
+
+      const sent = MockWorker.postedMessages.slice(countBefore).map((r) => r.message.type);
+      expect(sent).toContain('STOP_AUDIO_LIP_SYNC');
+      expect(sent).toContain('STOP_LIP_SYNC');
+      expect(sent).toContain('ON_BARGE_IN');
+      expect(sent).not.toContain('FLUSH');
+
+      bridge.dispose();
     });
 
     it('wires audio clock hooks correctly using wireAudioClockToBridge', () => {
@@ -562,6 +696,128 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
         visible: false,
       });
     });
+
+    it('forwards SET_EXPRESSION with the emotion itself (not a random TRIGGER_MOTION)', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      bridge.setExpression('sad');
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_EXPRESSION',
+        emotion: 'sad',
+        intensity: undefined,
+        holdMs: undefined,
+      });
+
+      bridge.setExpression('angry', 0.5, 2000);
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_EXPRESSION',
+        emotion: 'angry',
+        intensity: 0.5,
+        holdMs: 2000,
+      });
+    });
+
+    it('forwards SET_RIM_STATE, SET_ECO_MODE, SET_SACCADES_ENABLED and TRIGGER_SACCADE to worker', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      bridge.setRimState('listen');
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_RIM_STATE', state: 'listen' });
+
+      bridge.setRimState('think');
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_RIM_STATE', state: 'think' });
+
+      bridge.setEcoMode(true);
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_ECO_MODE', eco: true });
+
+      bridge.setEcoMode(true, 'freeze');
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'freeze',
+      });
+
+      bridge.setEcoMode(false, 'normal');
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'SET_ECO_MODE',
+        eco: false,
+        demoteLevel: 'normal',
+      });
+
+      bridge.setSaccadesEnabled(false);
+      expect(MockWorker.lastMessage).toEqual({ type: 'SET_SACCADES_ENABLED', enabled: false });
+
+      bridge.triggerSaccade(0.5, -0.3);
+      expect(MockWorker.lastMessage).toEqual({
+        type: 'TRIGGER_SACCADE',
+        targetYaw: 0.5,
+        targetPitch: -0.3,
+      });
+
+      bridge.dispose();
+    });
+
+    it('replays non-default rim/eco/saccade state set before initBridge right after INIT', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+
+      bridge.setRimState('speak');
+      bridge.setEcoMode(true, 'eco');
+      bridge.setSaccadesEnabled(false);
+
+      expect(bridge.initBridge(canvas)).toBe(true);
+
+      const types = MockWorker.postedMessages.map((r) => r.message);
+      expect(types).toContainEqual({ type: 'SET_RIM_STATE', state: 'speak' });
+      expect(types).toContainEqual({ type: 'SET_ECO_MODE', eco: true, demoteLevel: 'eco' });
+      expect(types).toContainEqual({ type: 'SET_SACCADES_ENABLED', enabled: false });
+
+      bridge.dispose();
+    });
+
+    it('listens to document visibilitychange while worker is active and detaches on dispose', () => {
+      const canvas = document.createElement('canvas');
+      const removeListenerSpy = vi.spyOn(document, 'removeEventListener');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+
+      const hiddenSpy = vi.spyOn(document, 'hidden', 'get');
+      hiddenSpy.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'VISIBILITY_CHANGE', visible: false });
+
+      hiddenSpy.mockReturnValue(false);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'VISIBILITY_CHANGE', visible: true });
+
+      bridge.dispose();
+      expect(removeListenerSpy).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+      const callsAfterDispose = postSpy.mock.calls.length;
+      hiddenSpy.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(postSpy.mock.calls.length).toBe(callsAfterDispose);
+      hiddenSpy.mockRestore();
+      removeListenerSpy.mockRestore();
+    });
   });
 
   // ═════════════════════════════════════════════════════════════════
@@ -584,6 +840,340 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       expect(worker.terminate).toHaveBeenCalledTimes(1);
       expect(bridge.isWorkerActive.value).toBe(false);
       expect(bridge.isLoaded.value).toBe(false);
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════
+  // 8. Worker Entry Resolution & Async onerror Rejection
+  // ═════════════════════════════════════════════════════════════════
+  describe('Worker Entry Resolution & Error Rejection', () => {
+    it('passes explicit workerUrl or inline URL(avatarWorker.ts) with type module', () => {
+      const canvas1 = document.createElement('canvas');
+      const customUrl = new URL('http://localhost/custom-worker.js');
+      const b1 = useAvatarWorkerBridge({ width: 400, height: 700, workerUrl: customUrl });
+      expect(b1.initBridge(canvas1)).toBe(true);
+      expect(MockWorker.instances[0].url).toBe(customUrl);
+      expect(MockWorker.instances[0].options).toEqual({ type: 'module' });
+
+      const canvas2 = document.createElement('canvas');
+      const b2 = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(b2.initBridge(canvas2)).toBe(true);
+      const defaultUrl = MockWorker.instances[1].url;
+      expect(defaultUrl).toBeInstanceOf(URL);
+      expect(String(defaultUrl)).toContain('avatarWorker.ts');
+      expect(MockWorker.instances[1].options).toEqual({ type: 'module' });
+    });
+
+    it('rejects pending loadModel and invokes onError on worker.onerror (ErrorEvent & plain Event)', async () => {
+      const onError = vi.fn();
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+        onError,
+      });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+
+      const loadPromise1 = bridge.loadModel('/models/vrm/Liva.vrm');
+      expect(bridge.isLoading.value).toBe(true);
+      worker.simulateError(new Error('Failed to fetch dynamically imported module'));
+
+      await expect(loadPromise1).rejects.toThrow('Failed to fetch dynamically imported module');
+      expect(bridge.isLoading.value).toBe(false);
+      expect(bridge.error.value).toBe('Failed to fetch dynamically imported module');
+      expect(onError).toHaveBeenCalledTimes(1);
+
+      const loadPromise2 = bridge.loadModel('/models/vrm/Liva.vrm');
+      expect(bridge.isLoading.value).toBe(true);
+      worker.onerror?.(new Event('error') as ErrorEvent);
+
+      await expect(loadPromise2).rejects.toThrow('Worker error');
+      expect(bridge.isLoading.value).toBe(false);
+      expect(bridge.error.value).toBe('Worker error');
+      expect(onError).toHaveBeenCalledTimes(2);
+      bridge.dispose();
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════
+  //  LIVA_FOOT_PLANT Runtime Flag Propagation (D32)
+  // ═════════════════════════════════════════════════════════════════
+  describe('LIVA_FOOT_PLANT Worker Flag Propagation (D32)', () => {
+    const globalFlags = globalThis as unknown as Record<string, unknown>;
+
+    beforeEach(() => {
+      delete globalFlags.LIVA_FOOT_PLANT;
+    });
+
+    afterEach(() => {
+      delete globalFlags.LIVA_FOOT_PLANT;
+    });
+
+    it('keeps foot-plant ON by default when LIVA_FOOT_PLANT is undefined and pushes false when set before init', () => {
+      expect(readFootPlantFlag()).toBe(true);
+
+      const canvasDefault = document.createElement('canvas');
+      const bDefault = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bDefault.initBridge(canvasDefault)).toBe(true);
+      const wDefault = MockWorker.instances[0];
+      expect(wDefault.postMessage).toHaveBeenCalledTimes(1);
+      expect((wDefault.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0].type).toBe('INIT');
+      bDefault.dispose();
+
+      // Đặt LIVA_FOOT_PLANT = false trước khi khởi tạo worker -> đẩy SET_FOOT_PLANT { enabled: false } ngay sau INIT
+      globalFlags.LIVA_FOOT_PLANT = false;
+      expect(readFootPlantFlag()).toBe(false);
+      const canvasOff = document.createElement('canvas');
+      const bOff = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bOff.initBridge(canvasOff)).toBe(true);
+      const wOff = MockWorker.instances[1];
+      expect(wOff.postMessage).toHaveBeenCalledWith({ type: 'SET_FOOT_PLANT', enabled: false });
+      bOff.dispose();
+
+      // Đặt tường minh LIVA_FOOT_PLANT = true trước khi khởi tạo -> đẩy SET_FOOT_PLANT { enabled: true }
+      globalFlags.LIVA_FOOT_PLANT = true;
+      const canvasOn = document.createElement('canvas');
+      const bOn = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bOn.initBridge(canvasOn)).toBe(true);
+      const wOn = MockWorker.instances[2];
+      expect(wOn.postMessage).toHaveBeenCalledWith({ type: 'SET_FOOT_PLANT', enabled: true });
+      bOn.dispose();
+    });
+
+    it('propagates runtime globalThis.LIVA_FOOT_PLANT toggles immediately, deduplicates, and cleans up on dispose', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bridge.initBridge(canvas)).toBe(true);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+      postSpy.mockClear();
+
+      // Đổi qua console: LIVA_FOOT_PLANT = false -> gửi đúng 1 gói SET_FOOT_PLANT(false)
+      globalFlags.LIVA_FOOT_PLANT = false;
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'SET_FOOT_PLANT', enabled: false });
+
+      // Gán lặp cùng giá trị false -> không gửi trùng
+      globalFlags.LIVA_FOOT_PLANT = false;
+      expect(postSpy).toHaveBeenCalledTimes(1);
+
+      // Bật lại bằng true -> gửi SET_FOOT_PLANT(true)
+      globalFlags.LIVA_FOOT_PLANT = true;
+      expect(postSpy).toHaveBeenCalledTimes(2);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'SET_FOOT_PLANT', enabled: true });
+
+      // Đổi qua API setFootPlantEnabled(false) -> cập nhật globalThis & gửi đúng 1 gói
+      bridge.setFootPlantEnabled(false);
+      expect(globalFlags.LIVA_FOOT_PLANT).toBe(false);
+      expect(postSpy).toHaveBeenCalledTimes(3);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'SET_FOOT_PLANT', enabled: false });
+
+      // Dispose xong -> đổi LIVA_FOOT_PLANT không còn gửi vào worker đã huỷ
+      bridge.dispose();
+      postSpy.mockClear();
+      globalFlags.LIVA_FOOT_PLANT = true;
+      expect(postSpy).not.toHaveBeenCalled();
+    });
+
+    it('falls back cleanly when LIVA_FOOT_PLANT is deleted mid-session and syncs on next bridge frame', () => {
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+      const cancelSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bridge.initBridge(canvas)).toBe(true);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+      bridge.setFrameUpdate(vi.fn());
+
+      globalFlags.LIVA_FOOT_PLANT = false;
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'SET_FOOT_PLANT', enabled: false });
+
+      // Xoá hẳn property trên globalThis (trở về mặc định undefined = BẬT) -> đồng bộ ở khung tiếp theo
+      delete globalFlags.LIVA_FOOT_PLANT;
+      postSpy.mockClear();
+      const cb = rafCallbacks.shift();
+      cb?.(16);
+      expect(postSpy).toHaveBeenCalledWith({ type: 'SET_FOOT_PLANT', enabled: true });
+
+      bridge.dispose();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════
+  //  LIVA_ECO_MODE & LIVA_AVATAR_DEMOTE_LEVEL Propagation (D33)
+  // ═════════════════════════════════════════════════════════════════
+  describe('LIVA_ECO_MODE & LIVA_AVATAR_DEMOTE_LEVEL Worker Propagation (D33)', () => {
+    const globalFlags = globalThis as unknown as Record<string, unknown>;
+
+    beforeEach(() => {
+      delete globalFlags.LIVA_ECO_MODE;
+      delete globalFlags.LIVA_AVATAR_DEMOTE_LEVEL;
+    });
+
+    afterEach(() => {
+      delete globalFlags.LIVA_ECO_MODE;
+      delete globalFlags.LIVA_AVATAR_DEMOTE_LEVEL;
+    });
+
+    it('keeps default normal/eco=false without extra packet and pushes SET_ECO_MODE when pre-set before init', () => {
+      expect(readEcoModeState()).toEqual({ eco: false, demoteLevel: 'normal' });
+
+      const cDefault = document.createElement('canvas');
+      const bDefault = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bDefault.initBridge(cDefault)).toBe(true);
+      const wDefault = MockWorker.instances[0];
+      expect(wDefault.postMessage).toHaveBeenCalledTimes(1);
+      expect((wDefault.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0].type).toBe('INIT');
+      bDefault.dispose();
+
+      // Pre-set freeze trước khi init -> đẩy ngay SET_ECO_MODE { eco: true, demoteLevel: 'freeze' }
+      globalFlags.LIVA_ECO_MODE = true;
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+      expect(readEcoModeState()).toEqual({ eco: true, demoteLevel: 'freeze' });
+      const cFreeze = document.createElement('canvas');
+      const bFreeze = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bFreeze.initBridge(cFreeze)).toBe(true);
+      const wFreeze = MockWorker.instances[1];
+      expect(wFreeze.postMessage).toHaveBeenCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'freeze',
+      });
+      bFreeze.dispose();
+    });
+
+    it('forwards eco_mode_changed, avatar_demote (eco/freeze/preempted), and avatar_restore (normal) to worker', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bridge.initBridge(canvas)).toBe(true);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+      postSpy.mockClear();
+
+      // 1. eco_mode_changed: enabled = true
+      globalFlags.LIVA_ECO_MODE = true;
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'normal',
+      });
+
+      // 2. avatar_demote -> eco -> freeze -> preempted (đúng cặp cờ WidgetApp.vue:496-508)
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'eco';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'eco',
+      });
+
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'freeze',
+      });
+
+      // Gán lặp cùng trạng thái -> khử trùng lặp
+      const countAtFreeze = postSpy.mock.calls.length;
+      globalFlags.LIVA_ECO_MODE = true;
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+      expect(postSpy).toHaveBeenCalledTimes(countAtFreeze);
+
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'preempted';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'preempted',
+      });
+
+      // 3. avatar_restore -> LIVA_ECO_MODE = false; LIVA_AVATAR_DEMOTE_LEVEL = 'normal'
+      globalFlags.LIVA_ECO_MODE = false;
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'normal';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: false,
+        demoteLevel: 'normal',
+      });
+
+      // 4. Đặt trực tiếp freeze mà không động LIVA_ECO_MODE rồi quay về normal
+      postSpy.mockClear();
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'freeze',
+      });
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'normal';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: false,
+        demoteLevel: 'normal',
+      });
+
+      // 5. Giá trị lạ trên LIVA_AVATAR_DEMOTE_LEVEL rơi về 'normal' và API setEcoMode hoạt động
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'invalid-level';
+      expect(readEcoModeState()).toEqual({ eco: false, demoteLevel: 'normal' });
+      bridge.setEcoMode(true, 'eco');
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'eco',
+      });
+
+      // 6. Dispose xong -> đổi cờ không gửi thêm gói
+      bridge.dispose();
+      postSpy.mockClear();
+      globalFlags.LIVA_ECO_MODE = false;
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'normal';
+      expect(postSpy).not.toHaveBeenCalled();
+    });
+
+    it('resyncs eco/demote state in bridgeLoop if globals are deleted mid-session', () => {
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+      const cancelSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({ width: 400, height: 700 });
+      expect(bridge.initBridge(canvas)).toBe(true);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+      bridge.setFrameUpdate(vi.fn());
+
+      globalFlags.LIVA_ECO_MODE = true;
+      globalFlags.LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: true,
+        demoteLevel: 'freeze',
+      });
+
+      delete globalFlags.LIVA_ECO_MODE;
+      delete globalFlags.LIVA_AVATAR_DEMOTE_LEVEL;
+      postSpy.mockClear();
+      const cb = rafCallbacks.shift();
+      cb?.(16);
+      expect(postSpy).toHaveBeenCalledWith({
+        type: 'SET_ECO_MODE',
+        eco: false,
+        demoteLevel: 'normal',
+      });
+
+      bridge.dispose();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
     });
   });
 });

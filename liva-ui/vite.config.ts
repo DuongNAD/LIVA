@@ -33,6 +33,7 @@ export default defineConfig({
       input: {
         widget: resolve(__dirname, 'widget.html'),
         dashboard: resolve(__dirname, 'dashboard.html'),
+        cup: resolve(__dirname, 'cup.html'),
       },
       output: {
         manualChunks: vendorChunkName

@@ -40,6 +40,7 @@ pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<
         "list_windows" => list_windows(state, payload).await,
         "execute_action" => execute_action(state, payload).await,
         "emergency_stop" => emergency_stop(state, payload).await,
+        "reset_emergency_stop" => reset_emergency_stop(state).await,
         "set_mode" => set_mode(state, payload).await,
         "get_status" => get_status(state).await,
         "query_audit_logs" => query_audit_logs(state, payload).await,
@@ -90,11 +91,9 @@ async fn emergency_stop(state: Arc<AppState>, payload: Value) -> Result<Value, S
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        state.cua.reset_emergency_halt().map_err(map_cua_error)?;
-        return Ok(json!({
-            "halted": false,
-            "reset": true
-        }));
+        return Err(map_invalid_param(
+            "Resetting emergency halt is not allowed via 'cua:emergency_stop'; use 'cua:reset_emergency_stop' from Dashboard",
+        ));
     }
 
     let start = std::time::Instant::now();
@@ -104,6 +103,14 @@ async fn emergency_stop(state: Arc<AppState>, payload: Value) -> Result<Value, S
     Ok(json!({
         "halted": true,
         "latency_ms": latency_ms
+    }))
+}
+
+async fn reset_emergency_stop(state: Arc<AppState>) -> Result<Value, String> {
+    state.cua.reset_emergency_halt().map_err(map_cua_error)?;
+    Ok(json!({
+        "halted": false,
+        "reset": true
     }))
 }
 

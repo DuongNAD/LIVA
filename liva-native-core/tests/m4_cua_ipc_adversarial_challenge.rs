@@ -4,7 +4,7 @@
 //! 1. Authorization Boundary Stress:
 //!    - Unauthorized principals (`TauriSetup`, `Telegram`, forged/unknown principals) attempting CUA operations -> 100% fail-closed rejection.
 //!    - `TauriWidget` attempting to query audit logs (`cua:query_audit_logs`) -> strict rejection.
-//!    - `TauriWidget` allowed to invoke interactive CUA operations (`cua:execute_action`, `cua:emergency_stop`, `cua:get_status`, `cua:list_windows`, `cua:set_mode`).
+//!    - `TauriWidget` restricted to read-only CUA inspection (`cua:get_status`, `cua:list_windows`, `cua:inspect_ui_tree`, `cua:list_devices`) plus one-way emergency stop (`cua:emergency_stop`), with mutating actions (`cua:execute_action`, `cua:set_mode`, `cua:execute_som_action`, `cua:run_profile`), audit logs (`cua:query_audit_logs`), and halt reset (`cua:reset_emergency_stop`) restricted to Dashboard.
 //!    - Unknown CUA verbs -> fail-closed rejection.
 //! 2. IPC Payload Robustness & Fuzzing:
 //!    - Submitting malformed, truncated, null, array, and hostile payloads to all 6 CUA verbs.
@@ -218,16 +218,39 @@ async fn challenge_tauri_widget_audit_log_barrier_vs_interactive_access() {
         "TauriWidget must be allowed cua:emergency_stop"
     );
 
-    // Reset halt
-    let _ = handle_command_as(
-        CommandPrincipal::TauriWidget,
+    // 3. TauriWidget must be denied mutating CUA operations and halt reset
+    for denied in [
+        "cua:set_mode",
+        "cua:execute_action",
+        "cua:execute_som_action",
+        "cua:run_profile",
+        "cua:reset_emergency_stop",
+    ] {
+        let err = handle_command_as(
+            CommandPrincipal::TauriWidget,
+            state.clone(),
+            denied,
+            json!({}),
+            None,
+            None,
+        )
+        .await
+        .expect_err("TauriWidget must be denied mutating/reset CUA command");
+        assert!(err.contains("not authorized"), "{denied}: {err}");
+    }
+
+    // Dashboard resets halt cleanly
+    let reset_res = handle_command_as(
+        CommandPrincipal::TauriDashboard,
         state.clone(),
-        "cua:emergency_stop",
-        json!({ "reset": true }),
+        "cua:reset_emergency_stop",
+        json!({}),
         None,
         None,
     )
-    .await;
+    .await
+    .expect("TauriDashboard reset_emergency_stop succeeds");
+    assert_eq!(reset_res["halted"], false);
 }
 
 #[test]
@@ -559,17 +582,30 @@ async fn challenge_emergency_stop_latency_sla_under_50ms() {
         serde_json::from_str(&action_res.unwrap_err()).expect("must be valid JSON error");
     assert_eq!(err["error"]["code"], "emergency_halt");
 
-    // 4. Reset emergency stop and verify actions can resume
+    // 4. Widget reset attempts must fail; Dashboard resets emergency stop and actions can resume
+    assert!(
+        handle_command_as(
+            CommandPrincipal::TauriWidget,
+            state.clone(),
+            "cua:reset_emergency_stop",
+            json!({}),
+            None,
+            None,
+        )
+        .await
+        .is_err()
+    );
+
     let reset_res = handle_command_as(
-        CommandPrincipal::TauriWidget,
+        CommandPrincipal::TauriDashboard,
         state.clone(),
-        "cua:emergency_stop",
-        json!({ "reset": true }),
+        "cua:reset_emergency_stop",
+        json!({}),
         None,
         None,
     )
     .await
-    .expect("reset emergency stop");
+    .expect("dashboard reset emergency stop");
     assert_eq!(reset_res["halted"], false);
     assert_eq!(reset_res["reset"], true);
 

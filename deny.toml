@@ -76,7 +76,7 @@ ignore = [
 ]
 
 # ─────────────────────────────────────────────────────────────────────
-# Licenses — chỉ cho phép license tương thích với Personal & Internal Use
+# Licenses — chỉ cho phép license tương thích với MIT OR Apache-2.0
 # ─────────────────────────────────────────────────────────────────────
 [licenses]
 allow = [

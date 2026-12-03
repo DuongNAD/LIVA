@@ -13,7 +13,11 @@
  * - Face Tracking: webcam → MediaPipe → VRM lookAt + expressions
  */
 import { ref, onMounted, onUnmounted, watch, onActivated, onDeactivated } from 'vue';
-import { useAvatarWorkerBridge } from '../composables/useAvatarWorkerBridge';
+import {
+  useAvatarWorkerBridge,
+  type AvatarDemoteLevel,
+} from '../composables/useAvatarWorkerBridge';
+import { avatarRimState } from '../composables/useAvatarRimState';
 import { useAvatarLocomotion } from '../composables/useAvatarLocomotion';
 import { useFaceTracking } from '../composables/useFaceTracking';
 import { logger } from '../utils/logger';
@@ -65,6 +69,8 @@ const {
   startRenderLoop,
   stopRenderLoop,
   setVisibility,
+  setRimState,
+  setEcoMode,
   startAutoBlink,
   startLipSync,
   stopLipSync,
@@ -72,6 +78,7 @@ const {
   stopAudioDrivenLipSync,
   onBargeIn,
   triggerMotion,
+  setExpression: showExpression,
   updateLookAt,
   updateExpressions,
   setFaceTrackingActive,
@@ -81,7 +88,12 @@ const {
   flush,
   resetVisemes,
   dispose: disposeVRM,
-} = useAvatarWorkerBridge();
+} = useAvatarWorkerBridge({
+  onError: (err: Error) => {
+    logger.error('[VRMEngine]', 'Avatar worker error:', err.message, err);
+    loadError.value = `Avatar worker error: ${err.message}`;
+  },
+});
 
 const { faceData, isTracking, startTracking, stopTracking, captureFrame } = useFaceTracking();
 
@@ -162,35 +174,14 @@ function stopMouseLookAt() {
 //  LLM Emotion Tag → VRM Expression
 //  Backend sends [happy], [sad], etc. in AI stream
 // ═══════════════════════════════════════════════════════
-let currentEmotion: string | null = null;
-let emotionDecayTimer: ReturnType<typeof setTimeout> | null = null;
-
 /**
- * Set avatar expression from LLM emotion tag.
- * Auto-decays back to neutral after 4 seconds.
+ * Set avatar expression from an LLM emotion tag (`happy`, `sad`, `angry`,
+ * `surprised`, `relaxed`; `neutral` fades the current one out). The renderer
+ * ramps it in, holds it ~4 s, then fades it out on its own (EmotionLayer).
+ * Unknown names are ignored.
  */
 function setExpression(emotion: string) {
-  // Clear previous emotion
-  if (currentEmotion) {
-    triggerMotion(); // Use smooth triggerMotion for crossfade
-  }
-
-  const validEmotions = ['happy', 'sad', 'angry', 'surprised', 'neutral', 'relaxed'];
-  if (!validEmotions.includes(emotion)) return;
-
-  currentEmotion = emotion;
-
-  // Neutral = reset all
-  if (emotion === 'neutral') return;
-
-  // Trigger the emotion (triggerMotion handles smooth ramp)
-  triggerMotion();
-
-  // Auto-decay after 4s
-  if (emotionDecayTimer) clearTimeout(emotionDecayTimer);
-  emotionDecayTimer = setTimeout(() => {
-    currentEmotion = null;
-  }, 4000);
+  showExpression(emotion);
 }
 
 // ═══════════════════════════════════════════════════════
@@ -429,6 +420,33 @@ watch(
 );
 
 watch(
+  avatarRimState,
+  (state) => {
+    setRimState(state);
+  },
+  { immediate: true }
+);
+
+function syncInitialEcoMode() {
+  if (typeof window === 'undefined') return;
+  const win = window as typeof window & {
+    LIVA_ECO_MODE?: boolean;
+    LIVA_AVATAR_DEMOTE_LEVEL?: string;
+  };
+  const rawLevel = win.LIVA_AVATAR_DEMOTE_LEVEL;
+  const demoteLevel: AvatarDemoteLevel | undefined =
+    rawLevel === 'normal' ||
+    rawLevel === 'eco' ||
+    rawLevel === 'freeze' ||
+    rawLevel === 'preempted'
+      ? rawLevel
+      : undefined;
+  if (win.LIVA_ECO_MODE || demoteLevel !== undefined) {
+    setEcoMode(Boolean(win.LIVA_ECO_MODE), demoteLevel);
+  }
+}
+
+watch(
   () => props.avatarScale,
   (scale) => {
     if (typeof scale === 'number') setScale(scale);
@@ -469,6 +487,7 @@ const initEngine = async () => {
     const { width: canvasWidth, height: canvasHeight } = currentCanvasSize();
 
     initRenderer(canvas.value, canvasWidth, canvasHeight);
+    syncInitialEcoMode();
     globalThis.addEventListener('resize', handleResize);
     observeContainer();
     logger.info('[VRMEngine]', 'Renderer initialized', { canvasWidth, canvasHeight });
@@ -640,11 +659,6 @@ const cleanupEngine = () => {
     trackingRAF = null;
   }
 
-  if (emotionDecayTimer) {
-    clearTimeout(emotionDecayTimer);
-    emotionDecayTimer = null;
-  }
-
   // Deep Dispose: giải phóng VRAM hoàn toàn (Bao gồm renderer.forceContextLoss)
   disposeVRM();
 };
@@ -659,6 +673,7 @@ onActivated(() => {
     startRenderLoop();
     setVisibility(true);
     globalThis.addEventListener('resize', handleResize);
+    startMouseLookAt();
   } else {
     initEngine();
   }
@@ -714,6 +729,7 @@ defineExpose({
   syncClock,
   flush,
   resetVisemes,
+  setEcoMode,
 });
 </script>
 

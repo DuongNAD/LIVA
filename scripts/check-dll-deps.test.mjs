@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { docImportPE, napDanhSach, quetPhuThuoc } from './check-dll-deps.mjs'
+import { docImportPE, docImportPEChiTiet, napDanhSach, quetPhuThuoc } from './check-dll-deps.mjs'
 
 const SCRIPT = path.join(import.meta.dirname, 'check-dll-deps.mjs')
 
@@ -89,6 +89,32 @@ test('không có chữ ký MZ (đủ dài) thì ném lỗi', () => {
 
 test('đọc cả DLL trong bảng delay-import', () => {
   assert.deepEqual(docImportPE(dungPE(['kernel32.dll'], { delay: ['late.dll'] })), ['kernel32.dll', 'late.dll'])
+  assert.deepEqual(docImportPEChiTiet(dungPE(['kernel32.dll'], { delay: ['late.dll'] })), {
+    regular: ['kernel32.dll'],
+    delay: ['late.dll'],
+  })
+})
+
+test('QD-C36: nvcuda.dll import tĩnh → FAIL (mã 1); delay-load → PASS (mã 0)', () => {
+  const d = thuMucTam()
+  const staticExe = path.join(d, 'cuda-static.exe')
+  fs.writeFileSync(staticExe, dungPE(['KERNEL32.dll', 'nvcuda.dll']))
+  const kqStatic = quetPhuThuoc(staticExe, napDanhSach())
+  assert.deepEqual(kqStatic.la, [])
+  assert.deepEqual(kqStatic.chiDelayViPham, ['nvcuda.dll'])
+  const rStatic = chay(staticExe)
+  assert.equal(rStatic.status, 1)
+  assert.match(rStatic.stderr, /nvcuda\.dll/i)
+  assert.match(rStatic.stderr, /delay-load/i)
+
+  const delayExe = path.join(d, 'cuda-delay.exe')
+  fs.writeFileSync(delayExe, dungPE(['KERNEL32.dll'], { delay: ['nvcuda.dll'] }))
+  const kqDelay = quetPhuThuoc(delayExe, napDanhSach())
+  assert.deepEqual(kqDelay.la, [])
+  assert.deepEqual(kqDelay.chiDelayViPham, [])
+  const rDelay = chay(delayExe)
+  assert.equal(rDelay.status, 0, rDelay.stderr)
+  assert.match(rDelay.stdout, /\[ok, delay-load\] nvcuda\.dll/)
 })
 
 test('webview2loader.dll không nằm trong danh sách cho phép', () => {
@@ -112,19 +138,43 @@ test('DLL trong danh sách (kể cả api-ms-win-) → mã 0', () => {
 test('DLL ngoài danh sách → mã 1 và in tên', () => {
   const d = thuMucTam()
   const f = path.join(d, 'a.exe')
-  fs.writeFileSync(f, dungPE(['KERNEL32.dll', 'vcruntime140.dll']))
+  fs.writeFileSync(f, dungPE(['KERNEL32.dll', 'khong_cho_phep.dll']))
   const r = chay(f)
   assert.equal(r.status, 1)
-  assert.match(r.stderr, /vcruntime140\.dll/)
+  assert.match(r.stderr, /khong_cho_phep\.dll/)
+})
+
+test('nhóm vc-runtime-dong-kem và directml.dll được cho phép; bản debug (*d.dll) vẫn bị chặn', () => {
+  const d = thuMucTam()
+  const okExe = path.join(d, 'ok.exe')
+  fs.writeFileSync(
+    okExe,
+    dungPE([
+      'KERNEL32.dll',
+      'directml.dll',
+      'MSVCP140.dll',
+      'MSVCP140_1.dll',
+      'VCRUNTIME140.dll',
+      'VCRUNTIME140_1.dll',
+    ]),
+  )
+  const rOk = chay(okExe)
+  assert.equal(rOk.status, 0, rOk.stderr)
+
+  const dbgExe = path.join(d, 'dbg.exe')
+  fs.writeFileSync(dbgExe, dungPE(['KERNEL32.dll', 'vcruntime140d.dll', 'msvcp140d.dll']))
+  const rDbg = chay(dbgExe)
+  assert.equal(rDbg.status, 1)
+  assert.match(rDbg.stderr, /vcruntime140d\.dll/i)
 })
 
 test('đệ quy vào DLL nằm cạnh binary', () => {
   const d = thuMucTam()
   const f = path.join(d, 'a.exe')
   fs.writeFileSync(f, dungPE(['kernel32.dll', 'cudart64_12.dll']))
-  fs.writeFileSync(path.join(d, 'cudart64_12.dll'), dungPE(['kernel32.dll', 'msvcp140.dll']))
+  fs.writeFileSync(path.join(d, 'cudart64_12.dll'), dungPE(['kernel32.dll', 'phu_thuoc_la.dll']))
   const kq = quetPhuThuoc(f, napDanhSach())
-  assert.deepEqual(kq.la, ['msvcp140.dll'])
+  assert.deepEqual(kq.la, ['phu_thuoc_la.dll'])
   assert.equal(chay(f).status, 1)
 })
 

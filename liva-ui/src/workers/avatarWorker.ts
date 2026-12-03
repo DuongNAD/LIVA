@@ -32,6 +32,8 @@ import {
 } from '../utils/avatarMath';
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
+import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -59,10 +61,12 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted' }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_LOCOMOTION'; state: LocomotionState; motionWeight?: number }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
@@ -80,7 +84,10 @@ export type AvatarWorkerInbound =
   | { type: 'SET_THINKING'; active: boolean }
   | { type: 'PLAY_GESTURE'; name: 'wave' | 'nod' | 'shake' }
   | { type: 'SET_INSPECTING'; active: boolean }
-  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number }
+  | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
+  | { type: 'SET_RIM_STATE'; state: AvatarRimState }
+  | { type: 'SET_SACCADES_ENABLED'; enabled: boolean }
+  | { type: 'TRIGGER_SACCADE'; targetYaw?: number; targetPitch?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -119,7 +126,7 @@ const STRETCH_2D = (Math.sqrt(3) - 1) / 2;
 const SQUISH_2D = (1 / Math.sqrt(3) - 1) / 2;
 const GRADIENTS_2D = [5, 2, 2, 5, -5, 2, -2, 5, 5, -2, 2, -5, -5, -2, -2, -5];
 
-function buildPerm(seed: number): Int16Array {
+export function buildPerm(seed: number): Int16Array {
   const perm = new Int16Array(256);
   const source = new Int16Array(256);
   for (let i = 0; i < 256; i++) source[i] = i;
@@ -136,12 +143,12 @@ function buildPerm(seed: number): Int16Array {
 
 const PERM = buildPerm(42);
 
-function extrapolate(xsb: number, ysb: number, dx: number, dy: number): number {
+export function extrapolate(xsb: number, ysb: number, dx: number, dy: number): number {
   const index = (PERM[(PERM[xsb & 0xff] + ysb) & 0xff] % 8) * 2;
   return GRADIENTS_2D[index] * dx + GRADIENTS_2D[index + 1] * dy;
 }
 
-function simplex2D(x: number, y: number): number {
+export function simplex2D(x: number, y: number): number {
   const stretchOffset = (x + y) * STRETCH_2D;
   const xs = x + stretchOffset;
   const ys = y + stretchOffset;
@@ -290,13 +297,13 @@ function ensureLighting() {
 }
 
 // Projection math
-function getViewSize(): { width: number; height: number } {
+export function getViewSize(): { width: number; height: number } {
   const distance = Math.abs(camera.position.z);
   const height = 2 * distance * Math.tan((camera.fov * Math.PI) / 360);
   return { width: height * camera.aspect, height };
 }
 
-function applyScreenPosition() {
+export function applyScreenPosition() {
   const view = getViewSize();
   const worldX = (avatarScreenX - 0.5) * view.width;
   const topY = camera.position.y + view.height / 2;
@@ -320,7 +327,7 @@ let blinkProgress = 0;
 let pendingDoubleBlink = false;
 
 // Saccades
-const saccadesEnabled = true;
+let saccadesEnabled = true;
 let saccadeTimer = 0;
 let nextSaccadeInterval = randomSaccadeInterval();
 let saccadePhase: 'jump' | 'drift' = 'drift';
@@ -346,6 +353,11 @@ let nextMicroExprAt = 5 + Math.random() * 8;
 let activeMicroExpr: string | null = null;
 let microExprIntensity = 0;
 let microExprFading = false;
+// Cảm xúc do LLM (SET_EXPRESSION) hoặc phản ứng ngắn (TRIGGER_MOTION): lên, giữ, tự tắt.
+const emotionLayer = new EmotionLayer();
+const TRIGGER_MOTION_HOLD_S = 0.6;
+// Trạng thái viền sáng (rimListen / rimThink / rimSpeak) dùng lại logic từ useAvatarRimState.
+const rimState = useAvatarRimState();
 
 // Audio & Lip-sync
 let audioClockOffset = 0;
@@ -353,7 +365,6 @@ let isAudioActive = false;
 let bargeInTimer = 0;
 const BARGE_IN_DURATION_S = 0.35;
 const BAND_EXPRESSIONS: ReadonlyArray<string> = ['aa', 'oh', 'ee', 'ih', 'ou'];
-const BAND_SENSITIVITY: ReadonlyArray<number> = [1.2, 0.8, 0.6, 0.5, 0.4];
 const smoothedBandRMS = new Float32Array(5);
 let hasIncomingRms = false;
 let proceduralLipSyncActive = false;
@@ -436,18 +447,25 @@ function updateIdle(delta: number) {
     spine.rotation.x += breathCycle;
   }
 
-  const head = vrm.humanoid?.getNormalizedBoneNode('head');
-  if (head) {
-    const swayX = simplex2D(idleTime * 0.15, 0) * 0.005 + simplex2D(idleTime * 0.4, 1.7) * 0.002;
-    const swayY = simplex2D(0, idleTime * 0.12) * 0.004 + simplex2D(2.3, idleTime * 0.35) * 0.002;
-    head.rotation.x += swayX;
-    head.rotation.y += swayY;
+  if (!faceTrackingActive) {
+    const head = vrm.humanoid?.getNormalizedBoneNode('head');
+    if (head) {
+      const swayX = simplex2D(idleTime * 0.15, 0) * 0.005 + simplex2D(idleTime * 0.4, 1.7) * 0.002;
+      const swayY = simplex2D(0, idleTime * 0.12) * 0.004 + simplex2D(2.3, idleTime * 0.35) * 0.002;
+      head.rotation.x += swayX;
+      head.rotation.y += swayY;
 
-    const thinkingWeight = animation.getThinkingWeight ? animation.getThinkingWeight() : 0;
-    if (thinkingWeight > 0) {
-      head.rotation.z += 0.1 * thinkingWeight;
-      head.rotation.x += 0.04 * thinkingWeight;
-      head.rotation.y += -0.03 * thinkingWeight;
+      const rawThinkingWeight =
+        typeof animation.getThinkingWeight === 'function' ? animation.getThinkingWeight() : 0;
+      const thinkingWeight =
+        Number.isFinite(rawThinkingWeight) && rawThinkingWeight > 0
+          ? Math.min(1, rawThinkingWeight)
+          : 0;
+      if (thinkingWeight > 0) {
+        head.rotation.z += 0.1 * thinkingWeight;
+        head.rotation.x += 0.04 * thinkingWeight;
+        head.rotation.y += -0.03 * thinkingWeight;
+      }
     }
   }
 }
@@ -567,7 +585,33 @@ function updateAudioLipSync(delta: number) {
   const currentAudioTime = epochNowSec + audioClockOffset;
   const phonemeViseme = timelineQueue.currentViseme(currentAudioTime);
 
-  if (phonemeViseme !== null) {
+  if (hasIncomingRms) {
+    isAudioActive = true;
+    const values: number[] = new Array(BAND_EXPRESSIONS.length);
+    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
+      // Bridge đã áp BAND_SENSITIVITY và bộ lọc attack/decay trước khi gửi AUDIO_RMS;
+      // không nhân BAND_SENSITIVITY lần thứ hai.
+      values[band] = Math.max(0, Math.min(smoothedBandRMS[band], 1.0));
+    }
+
+    if (phonemeViseme !== null) {
+      const matchedBand = BAND_EXPRESSIONS.indexOf(phonemeViseme);
+      for (let band = 0; band < values.length; band++) {
+        if (phonemeViseme === 'nil') {
+          // Âm môi/không phát — ép miệng gần khép bất kể năng lượng RMS (khớp use3DModel.ts).
+          values[band] *= 0.12;
+        } else if (band === matchedBand) {
+          values[band] = Math.min(values[band] * 1.35 + 0.25, 1.0);
+        } else {
+          values[band] *= 0.55;
+        }
+      }
+    }
+
+    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
+      em.setValue(BAND_EXPRESSIONS[band], values[band]);
+    }
+  } else if (phonemeViseme !== null) {
     isAudioActive = true;
     for (const expr of BAND_EXPRESSIONS) {
       if (phonemeViseme === 'nil') {
@@ -578,17 +622,21 @@ function updateAudioLipSync(delta: number) {
         em.setValue(expr, 0);
       }
     }
-  } else if (hasIncomingRms) {
-    isAudioActive = true;
-    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
-      const val = Math.min(smoothedBandRMS[band] * BAND_SENSITIVITY[band], 1.0);
-      em.setValue(BAND_EXPRESSIONS[band], val);
-    }
   } else if (proceduralLipSyncActive) {
     isAudioActive = true;
     proceduralLipTime += delta;
-    const mouthOpen = (Math.sin(proceduralLipTime * 12) * 0.5 + 0.5) * 0.6;
-    em.setValue('aa', mouthOpen);
+    const speed = 8;
+    const jaw = Math.max(
+      0,
+      Math.sin(proceduralLipTime * speed) * 0.5 +
+        Math.sin(proceduralLipTime * speed * 1.7 + 0.5) * 0.25 +
+        Math.sin(proceduralLipTime * speed * 0.6 + 1.2) * 0.15
+    );
+    const vowelPhase = (proceduralLipTime * speed * 0.5) % 4;
+    em.setValue('aa', jaw * 0.8);
+    em.setValue('ih', vowelPhase > 1 && vowelPhase < 2 ? jaw * 0.3 : 0);
+    em.setValue('ou', vowelPhase > 2 && vowelPhase < 3 ? jaw * 0.4 : 0);
+    em.setValue('ee', vowelPhase > 3 ? jaw * 0.3 : 0);
   } else if (isAudioActive) {
     isAudioActive = false;
     for (const expr of BAND_EXPRESSIONS) {
@@ -602,6 +650,15 @@ function updateMicroExpressions(delta: number) {
     return;
   }
   const em = vrm.expressionManager;
+  if (emotionLayer.isActive()) {
+    // Cảm xúc thật đang hiện: bỏ vi biểu cảm đang dở (nếu không nó kẹt ở giá trị cuối).
+    if (activeMicroExpr) {
+      em.setValue(activeMicroExpr, 0);
+      activeMicroExpr = null;
+      microExprTimer = 0;
+    }
+    return;
+  }
   microExprTimer += delta;
 
   if (!activeMicroExpr) {
@@ -639,6 +696,13 @@ function updateMicroExpressions(delta: number) {
   }
 }
 
+function updateEmotions(delta: number) {
+  emotionLayer.update(delta, vrm?.expressionManager ?? null, {
+    paused: faceTrackingActive,
+    speaking: isAudioActive || proceduralLipSyncActive,
+  });
+}
+
 function updateBargeIn(delta: number) {
   if (bargeInTimer <= 0 || !vrm?.expressionManager) return;
   bargeInTimer -= delta;
@@ -661,7 +725,7 @@ function updateBargeIn(delta: number) {
 // 6. Interactive Screen Bounds Calculation
 // ─────────────────────────────────────────────────────────────────────────────
 
-function computeScreenBounds(): ScreenBoundsRect | null {
+export function computeScreenBounds(): ScreenBoundsRect | null {
   if (!vrm?.scene) return null;
   avatarRoot.updateMatrixWorld(true);
 
@@ -718,8 +782,13 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
+    !hasIncomingRms &&
+    !proceduralLipSyncActive &&
+    !rimState.isTransitioning() &&
+    !faceTrackingActive &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
+    (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
     facingCurrent === facingTarget;
 
   const throttleInterval = isEcoMode
@@ -778,7 +847,9 @@ function renderLoop(now: number) {
     updateEyeSaccades(delta);
     updateSpringLookAt(delta);
     updateMicroExpressions(delta);
+    updateEmotions(delta);
     updateBargeIn(delta);
+    rimState.update(vrm.expressionManager, delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
     const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
@@ -870,6 +941,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
           avatarRoot.remove(vrm.scene);
           vrm = null;
         }
+        emotionLayer.reset();
 
         VRMUtils.removeUnnecessaryVertices(gltf.scene);
         VRMUtils.combineSkeletons(gltf.scene);
@@ -909,7 +981,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
   });
 }
 
-function deepDispose(root: THREE.Object3D) {
+export function deepDispose(root: THREE.Object3D) {
   root.traverse((object) => {
     const obj = object as THREE.Object3D & {
       geometry?: { dispose: () => void };
@@ -948,6 +1020,8 @@ function disposeAll() {
     avatarRoot.remove(vrm.scene);
     vrm = null;
   }
+  emotionLayer.reset();
+  rimState.reset();
   if (contactShadowMesh) {
     avatarRoot.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
@@ -1105,6 +1179,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       break;
     }
 
+    case 'SET_FOOT_PLANT': {
+      (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = msg.enabled;
+      break;
+    }
+
     case 'SET_LOCOMOTION': {
       animation.setState(msg.state);
       if (typeof msg.motionWeight === 'number') {
@@ -1197,8 +1276,50 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'SET_EXPRESSION': {
-      if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue(msg.emotion, msg.intensity ?? 0.5);
+      emotionLayer.set(
+        msg.emotion,
+        msg.intensity,
+        msg.holdMs === undefined ? undefined : msg.holdMs / 1000
+      );
+      break;
+    }
+
+    case 'SET_RIM_STATE': {
+      rimState.setState(msg.state);
+      break;
+    }
+
+    case 'SET_SACCADES_ENABLED': {
+      saccadesEnabled = msg.enabled;
+      if (!msg.enabled) {
+        saccadeYaw = 0;
+        saccadePitch = 0;
+        saccadePhase = 'drift';
+        saccadeTimer = 0;
+      }
+      break;
+    }
+
+    case 'TRIGGER_SACCADE': {
+      saccadeTimer = 0;
+      nextSaccadeInterval = randomSaccadeInterval();
+      saccadePhase = 'jump';
+      saccadePhaseTimer = 0;
+      saccadeStartX = saccadeYaw;
+      saccadeStartY = saccadePitch;
+      if (msg.targetYaw !== undefined && msg.targetPitch !== undefined) {
+        saccadeTargetX = Math.max(
+          -MAX_SACCADE_AMPLITUDE_DEG,
+          Math.min(MAX_SACCADE_AMPLITUDE_DEG, msg.targetYaw)
+        );
+        saccadeTargetY = Math.max(
+          -MAX_SACCADE_AMPLITUDE_DEG,
+          Math.min(MAX_SACCADE_AMPLITUDE_DEG, msg.targetPitch)
+        );
+      } else {
+        const disp = randomSaccadeDisplacement(MAX_SACCADE_AMPLITUDE_DEG);
+        saccadeTargetX = disp.yaw;
+        saccadeTargetY = disp.pitch;
       }
       break;
     }
@@ -1270,6 +1391,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'START_LIP_SYNC': {
+      if (proceduralLipSyncActive) break;
       proceduralLipSyncActive = true;
       proceduralLipTime = 0;
       break;
@@ -1277,8 +1399,16 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
 
     case 'STOP_LIP_SYNC': {
       proceduralLipSyncActive = false;
+      proceduralLipTime = 0;
+      if (!hasIncomingRms) {
+        isAudioActive = false;
+      }
       if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue('aa', 0);
+        const em = vrm.expressionManager;
+        em.setValue('aa', 0);
+        em.setValue('ih', 0);
+        em.setValue('ou', 0);
+        em.setValue('ee', 0);
       }
       break;
     }
@@ -1287,6 +1417,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       proceduralLipSyncActive = false;
       timelineQueue.reset();
       hasIncomingRms = false;
+      isAudioActive = false;
       smoothedBandRMS.fill(0);
       bargeInTimer = BARGE_IN_DURATION_S;
       targetYaw = 0;
@@ -1301,13 +1432,9 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'TRIGGER_MOTION': {
-      if (!vrm?.expressionManager) break;
-      const em = vrm.expressionManager;
-      const options = ['happy', 'surprised', 'relaxed'];
-      const weights = [0.45, 0.3, 0.25];
-      const expr = weightedRandom(options, weights);
-      const peakIntensity = 0.4 + Math.random() * 0.4;
-      em.setValue(expr, peakIntensity);
+      // Phản ứng ngắn rồi tự tắt; không đè lên cảm xúc SET_EXPRESSION còn đang giữ.
+      const expr = weightedRandom(['happy', 'surprised', 'relaxed'], [0.45, 0.3, 0.25]);
+      emotionLayer.pulse(expr, 0.4 + Math.random() * 0.4, TRIGGER_MOTION_HOLD_S);
       break;
     }
 
@@ -1347,22 +1474,35 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     case 'AUDIO_RMS': {
       hasIncomingRms = true;
       for (let i = 0; i < 5 && i < msg.bands.length; i++) {
-        const rms = msg.bands[i];
-        const smooth = rms > smoothedBandRMS[i] ? 0.8 : 0.25;
-        smoothedBandRMS[i] = lerp(smoothedBandRMS[i], rms, smooth);
+        const raw = msg.bands[i];
+        smoothedBandRMS[i] = Number.isFinite(raw) ? Math.max(0, Math.min(raw, 1.0)) : 0;
+      }
+      break;
+    }
+
+    case 'STOP_AUDIO_LIP_SYNC': {
+      hasIncomingRms = false;
+      smoothedBandRMS.fill(0);
+      if (!proceduralLipSyncActive) {
+        isAudioActive = false;
+      }
+      if (vrm?.expressionManager) {
+        for (const expr of BAND_EXPRESSIONS) {
+          vrm.expressionManager.setValue(expr, 0);
+        }
       }
       break;
     }
 
     case 'FLUSH': {
+      // FLUSH chỉ xoá hàng đợi viseme và đưa 5 band khẩu hình về 0 — KHÔNG kích giật mình barge-in.
       timelineQueue.reset();
       hasIncomingRms = false;
       smoothedBandRMS.fill(0);
-      bargeInTimer = BARGE_IN_DURATION_S;
-      targetYaw = 0;
-      targetPitch = 0;
+      if (!proceduralLipSyncActive) {
+        isAudioActive = false;
+      }
       if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue('surprised', 0.45);
         for (const expr of BAND_EXPRESSIONS) {
           vrm.expressionManager.setValue(expr, 0);
         }

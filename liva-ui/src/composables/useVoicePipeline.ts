@@ -308,6 +308,13 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
   let audioContext: AudioContext | null = null;
   let processor: AudioWorkletNode | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
+  // N4 / QD-N4: trong Tauri, âm thanh mic & wake probe đi hoàn toàn qua Tauri IPC
+  // (`voice_mic_chunk` / `voice_wake_probe`). `wsRef` chỉ dùng cho khung nhị phân
+  // trong unit test ngoài Tauri (không bao giờ gửi khung nhị phân vào transportWrapper Tauri).
+  const isTauriRuntime = (): boolean =>
+    typeof window !== 'undefined' &&
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== undefined;
+
   let wsRef: WebSocket | null = null;
 
   let recognition: SpeechRecognitionInstance | null = null;
@@ -444,17 +451,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     const seqId = wakeProbeSeqId;
     wakeProbeSeqId = (wakeProbeSeqId + 1) >>> 0;
 
-    if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
-      (wsRef as unknown as { send: (data: unknown) => void }).send(
-        serializeVoiceFrame(
-          OP_WAKE_PROBE,
-          seqId,
-          new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength)
-        )
-      );
-    }
-
-    if (typeof window !== 'undefined' && (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) {
+    if (isTauriRuntime()) {
       import('@tauri-apps/api/core')
         .then(({ invoke }) => {
           return invoke<{ matched: boolean; score: number; transcript: string }>('voice_wake_probe', {
@@ -500,6 +497,15 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
           }
         })
         .catch(() => {});
+    } else if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
+      // Chỉ dùng cho unit test giả lập WebSocket ngoài Tauri; không bao giờ chạy trong Tauri (N4).
+      (wsRef as unknown as { send: (data: unknown) => void }).send(
+        serializeVoiceFrame(
+          OP_WAKE_PROBE,
+          seqId,
+          new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength)
+        )
+      );
     }
   };
 
@@ -628,7 +634,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
 
   async function startPipelineOnce(ws: unknown, generation: number) {
     wsRef = (ws as WebSocket) ?? null;
-    if (ws && typeof (ws as WebSocket).addEventListener === 'function') {
+    if (!isTauriRuntime() && ws && typeof (ws as WebSocket).addEventListener === 'function') {
       attachCoreListener(ws as WebSocket);
     }
     pipelineError.value = '';
@@ -750,17 +756,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
           const seqId = micSeqId;
           micSeqId = (micSeqId + 1) >>> 0;
 
-          if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
-            (wsRef as unknown as { send: (data: unknown) => void }).send(
-              serializeVoiceFrame(
-                OP_MIC_IN,
-                seqId,
-                new Uint8Array(inputData.buffer, inputData.byteOffset, inputData.byteLength)
-              )
-            );
-          }
-
-          if (typeof window !== 'undefined' && (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) {
+          if (isTauriRuntime()) {
             import('@tauri-apps/api/core')
               .then(({ invoke }) => {
                 invoke('voice_mic_chunk', {
@@ -769,6 +765,15 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
                 }).catch(() => {});
               })
               .catch(() => {});
+          } else if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
+            // Chỉ dùng cho unit test giả lập WebSocket ngoài Tauri; không bao giờ chạy trong Tauri (N4).
+            (wsRef as unknown as { send: (data: unknown) => void }).send(
+              serializeVoiceFrame(
+                OP_MIC_IN,
+                seqId,
+                new Uint8Array(inputData.buffer, inputData.byteOffset, inputData.byteLength)
+              )
+            );
           }
 
           if (rms >= SILENCE_THRESHOLD) {

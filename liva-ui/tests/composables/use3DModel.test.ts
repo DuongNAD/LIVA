@@ -1,6 +1,16 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { use3DModel } from '../../src/composables/use3DModel';
 import * as THREE from 'three';
+
+function createSeededRandom(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 const {
   loadMixamoAnimationSetMock,
@@ -149,8 +159,13 @@ vi.mock('@pixiv/three-vrm', () => ({
 describe('use3DModel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(Math, 'random').mockImplementation(createSeededRandom(0x3d012026));
     animationClips.clear();
     rendererInstances.length = 0;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   /** AnalyserNode giả — do useSpeakerPlayback sở hữu, engine chỉ đọc. */
@@ -189,6 +204,8 @@ describe('use3DModel', () => {
     model.startAudioDrivenLipSync(makeAnalyser() as any);
     model.stopAudioDrivenLipSync();
     model.triggerMotion('wave');
+    model.setExpression('sad');
+    model.setExpression('neutral');
   });
 
   // ── U24: engine ĐỌC analyser, không được sờ vào đồ thị âm thanh ───────────
@@ -1276,6 +1293,145 @@ describe('use3DModel', () => {
       const initialAa = expressions.get('aa') ?? 0;
       expect(initialAa).toBeGreaterThan(0.5);
 
+      model.dispose();
+    });
+  });
+
+  describe('M6 deterministic blink, micro-expression, and dispose branches', () => {
+    function setupRenderVRM() {
+      let rafCallback: FrameRequestCallback | null = null;
+      vi.spyOn(performance, 'now').mockReturnValue(1000);
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+        rafCallback = cb;
+        return 1;
+      });
+      vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.04);
+
+      const blinkHistory: number[] = [];
+      const happyHistory: number[] = [];
+      const setValueSpy = vi.fn((name: string, val: number) => {
+        if (name === 'blink') blinkHistory.push(val);
+        if (name === 'happy') happyHistory.push(val);
+      });
+      const scene = new THREE.Object3D();
+      const vrmInstance = {
+        scene,
+        humanoid: null,
+        expressionManager: {
+          setValue: setValueSpy,
+          getValue: vi.fn(() => 0),
+          update: vi.fn(),
+        },
+        lookAt: { applier: { lookAt: vi.fn(), applyYawPitch: vi.fn() } },
+        update: vi.fn(),
+      };
+      mockLoadGLTF.mockImplementation((_url, onLoad) => {
+        onLoad({ userData: { vrm: vrmInstance }, scene });
+      });
+
+      return {
+        blinkHistory,
+        happyHistory,
+        stepFrames: (count: number, simStart = 1000) => {
+          let now = simStart;
+          for (let i = 0; i < count; i += 1) {
+            now += 40;
+            rafCallback?.(now);
+          }
+          return now;
+        },
+      };
+    }
+
+    it('covers single-blink branch (Math.random >= 0.2) without double-blink', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0.9);
+      const { blinkHistory, stepFrames } = setupRenderVRM();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+
+      model.startRenderLoop();
+      // randomBlinkInterval() with Math.random=0.9 returns 8.03s -> 260 frames (10.4s)
+      stepFrames(260);
+      model.stopRenderLoop();
+
+      let zeroCountAfterPeak = 0;
+      let sawPeak = false;
+      for (const val of blinkHistory) {
+        if (val === 1) sawPeak = true;
+        if (sawPeak && val === 0) {
+          zeroCountAfterPeak += 1;
+          sawPeak = false;
+        }
+      }
+      expect(blinkHistory).toContain(1);
+      expect(blinkHistory).toContain(0);
+      expect(zeroCountAfterPeak).toBe(1);
+      model.dispose();
+    });
+
+    it('covers double-blink branch (Math.random < 0.2) triggering a second blink', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0.05);
+      const { blinkHistory, stepFrames } = setupRenderVRM();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+
+      model.startRenderLoop();
+      // randomBlinkInterval() = 2.2075s (next single blink would wait another ~2.21s -> ~4.66s total).
+      // Stepping 85 frames (3.40s) only finishes 2 blinks if pendingDoubleBlink re-triggers in 0.15s.
+      stepFrames(85);
+      model.stopRenderLoop();
+
+      let zeroAfterPeak = 0;
+      let sawPeak = false;
+      for (const val of blinkHistory) {
+        if (val === 1) sawPeak = true;
+        if (sawPeak && val === 0) {
+          zeroAfterPeak += 1;
+          sawPeak = false;
+        }
+      }
+      expect(zeroAfterPeak).toBeGreaterThanOrEqual(2);
+      model.dispose();
+    });
+
+    it('covers dispose() both mid-blink (isBlinking = true) and while idle', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
+      const { blinkHistory, stepFrames } = setupRenderVRM();
+
+      const modelA = use3DModel();
+      modelA.initRenderer(document.createElement('canvas'), 800, 600);
+      await modelA.loadModel('models/avatar.vrm');
+      modelA.startRenderLoop();
+      for (let i = 1; i <= 160 && blinkHistory.length === 0; i += 1) {
+        stepFrames(1, 1000 + i * 40);
+      }
+      expect(blinkHistory.length).toBeGreaterThan(0);
+      modelA.dispose();
+
+      const modelB = use3DModel();
+      modelB.dispose();
+    });
+
+    it('covers full updateMicroExpressions cycle (trigger, ramp, hold, fade out, reschedule)', async () => {
+      vi.spyOn(Math, 'random').mockReturnValue(0.1);
+      const { happyHistory, stepFrames } = setupRenderVRM();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+
+      model.startRenderLoop();
+      // nextMicroExprAt = 5.8s, ramp = 0.12s, hold = 0.6s, fade = 0.24s -> 220 frames (8.8s)
+      stepFrames(220);
+      model.stopRenderLoop();
+
+      expect(happyHistory.some((val) => val > 0)).toBe(true);
+      expect(happyHistory[happyHistory.length - 1]).toBe(0);
       model.dispose();
     });
   });

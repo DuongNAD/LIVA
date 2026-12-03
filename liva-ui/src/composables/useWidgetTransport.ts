@@ -20,6 +20,7 @@ export type VoiceIpcEvent =
       type: 'Speaker' | 'speaker';
       data: {
         turn_epoch?: number;
+        seq_id?: number;
         sample_rate?: number;
         samples: number[];
       };
@@ -54,7 +55,7 @@ export interface UseWidgetTransportOptions {
   onConnected: (transport: unknown) => void;
   onDisconnected: () => void;
   onJsonMessage: (data: GatewayMessage) => void;
-  onSpeakerBinary: (payload: Uint8Array, turnEpoch: number) => void;
+  onSpeakerBinary: (payload: Uint8Array, turnEpoch: number, seqId?: number) => void;
   onFlushBinary: (turnEpoch: number) => void;
   /** Timeline phoneme->viseme preceding audio playback */
   onVisemeBinary?: (payload: Uint8Array) => void;
@@ -311,10 +312,22 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
   const handleVoiceIpcEvent = (event: VoiceIpcEvent) => {
     const eventType = (event.type || '').toLowerCase();
     if (eventType === 'speaker') {
-      const data = event.data as { turn_epoch?: number; sample_rate?: number; samples?: number[] };
+      const data = event.data as {
+        turn_epoch?: number;
+        seq_id?: number;
+        sample_rate?: number;
+        samples?: number[];
+      };
       const samples = data.samples || [];
       const sampleCount = samples.length;
       const turnEpoch = data.turn_epoch ?? 0;
+      const seqId =
+        typeof data.seq_id === 'number' &&
+        Number.isInteger(data.seq_id) &&
+        data.seq_id >= 0 &&
+        data.seq_id <= 0xffffffff
+          ? data.seq_id
+          : undefined;
       const sampleRate = data.sample_rate ?? 24000;
 
       const buffer = new ArrayBuffer(8 + sampleCount * 4);
@@ -325,7 +338,7 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
       for (let i = 0; i < sampleCount; i++) {
         f32View[i] = samples[i];
       }
-      options.onSpeakerBinary(new Uint8Array(buffer), turnEpoch);
+      options.onSpeakerBinary(new Uint8Array(buffer), turnEpoch, seqId);
     } else if (eventType === 'viseme') {
       const data = event.data as { turn_epoch?: number; base_seq_id?: number; visemes?: unknown[] };
       if (options.onVisemeBinary) {
@@ -394,11 +407,16 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
         return;
       } catch (err) {
         logger.warn('[WidgetTransport]', 'Failed to subscribe to voice channel via IPC:', err);
+        // Fail-closed (N4 / QD-N4): trong Tauri không bao giờ rơi xuống WebSocket kể cả khi voice_subscribe lỗi.
+        options.engineStatus.value = 'error';
+        isConnecting = false;
+        return;
       }
     }
 
-    // Web / Test environment with WebSocket mock fallback (e.g. Vitest MockWebSocket)
-    if (typeof WebSocket !== 'undefined') {
+    // Chỉ dành cho môi trường unit test Vitest (MockWebSocket, MODE === 'test');
+    // bị loại khỏi bản build Vite và tuyệt đối không bao giờ chạy trong Tauri (N4 / QD-N4).
+    if (!isTauri && import.meta.env?.MODE === 'test' && typeof WebSocket !== 'undefined') {
       try {
         const wsUrl = `ws://127.0.0.1:0/ws`;
         const socket = new WebSocket(wsUrl);
@@ -429,10 +447,11 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
                       payloadSize === arrayBuffer.byteLength - VOICE_FRAME_HEADER_SIZE &&
                       payloadSize > 0
                     ) {
+                      const seqId = view.getUint32(1, true);
                       const payload = new Uint8Array(arrayBuffer, VOICE_FRAME_HEADER_SIZE, payloadSize);
                       const chunk = parseSpeakerPayload(payload);
                       if (!chunk) return;
-                      options.onSpeakerBinary(payload, chunk.turnEpoch);
+                      options.onSpeakerBinary(payload, chunk.turnEpoch, seqId);
                       return;
                     }
                   }

@@ -14,6 +14,19 @@ const bridgeMocks = {
   setInspecting: vi.fn(),
   setThinking: vi.fn(),
   setLocomotionState: vi.fn(),
+  // Thành phần bridge thêm sau D30 (D8 rim/eco, U33 locomotion trong worker).
+  // Thiếu chúng thì `VRMEngine.vue` ném "setRimState is not a function" lúc setup.
+  isWorkerActive: ref(false),
+  locomotionMoveTo: vi.fn(),
+  locomotionTeleport: vi.fn(),
+  locomotionJump: vi.fn(),
+  locomotionStop: vi.fn(),
+  locomotionSetWander: vi.fn(),
+  stepLocomotion: vi.fn(),
+  onLocomotionSnapshot: vi.fn(),
+  getLocomotionSnapshot: vi.fn(() => null),
+  setRimState: vi.fn(),
+  setEcoMode: vi.fn(),
   setDangleState: vi.fn(),
   playGesture: vi.fn(),
   getScreenBounds: vi.fn(() => ({ x: 10, y: 20, width: 100, height: 200 })),
@@ -306,8 +319,14 @@ describe("VRMEngine.vue — D30 branch coverage (paths, camera, drag/fling, resi
       | ((dt: number) => void)
       | undefined;
     expect(typeof frameLoop).toBe("function");
+    // Từ U33 locomotion đi theo bước cố định, nên quãng đi được trong một khung
+    // không còn tỉ lệ với dt: chạy khung tới khi avatar dừng (state "idle"),
+    // giới hạn 600 khung (60 s giả lập) để test không treo nếu không bao giờ tới.
     const stepLocomotion = () => {
-      for (let i = 0; i < 40; i++) frameLoop?.(0.1);
+      for (let i = 0; i < 600; i++) {
+        frameLoop?.(0.1);
+        if (vrmExposed.locomotionSnapshot().state === "idle") break;
+      }
     };
 
     bridgeMocks.triggerMotion.mockClear();

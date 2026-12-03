@@ -1,26 +1,103 @@
 //! Bộ đọc cây UIAutomation chỉ-đọc trên Windows (`IUIAutomation` / `CUIAutomation8`).
 //!
 //! - Khởi tạo COM trên chế độ MTA (`COINIT_MULTITHREADED`) với `SetConnectionTimeout(150 ms)`
-//!   (khi có `IUIAutomation2`) để không bao giờ treo nếu ứng dụng đích đóng băng.
+//!   và `SetTransactionTimeout(200 ms)` (khi có `IUIAutomation2`), cộng ngân sách thời gian
+//!   cứng (`UIA_CAPTURE_BUDGET_MS = 250 ms`) để không bao giờ treo khi ứng dụng đích đóng băng.
 //! - **Tuyệt đối không dùng bất kỳ global hook nào (`SetWindowsHookEx`, `WH_KEYBOARD_LL`)**
 //!   và **không chụp ảnh màn hình**.
-//! - Kiểm tra lớp 1 (`PrivacyPolicy::check_window_allowed`) **trước** khi gọi
-//!   `ElementFromHandle`, nên cửa sổ nhạy cảm (`1password.exe`, `"InPrivate"`, ...) có
-//!   `0` lời gọi UIA.
-//! - Giới hạn cứng mỗi lần duyệt: `MAX_UIA_DEPTH = 6`, `MAX_UIA_NODES = 128`.
+//! - **Fail-closed ở lớp 1 TRƯỚC COM/UIA:** từ chối nếu không mở được tiến trình, không đọc được
+//!   tên `.exe`, không kiểm tra được token, hoặc tiến trình đang chạy nâng quyền (`TokenElevation`),
+//!   cũng như mọi cửa sổ vi phạm `PrivacyPolicy::check_window_allowed`.
+//! - Giới hạn cứng mỗi lần duyệt: `MAX_UIA_DEPTH = 6`, `MAX_UIA_NODES = 128` node giữ lại,
+//!   **và** `MAX_VISITED_UIA_NODES = 256` tổng số node đã thăm (kể cả node không tên/offscreen).
 
 use super::policy::PrivacyPolicy;
 use super::{RawUiSnapshot, UiSnapshotProvider};
+use std::time::{Duration, Instant};
 
 pub const MAX_UIA_DEPTH: usize = 6;
 pub const MAX_UIA_NODES: usize = 128;
+pub const MAX_VISITED_UIA_NODES: usize = 256;
 pub const UIA_CONNECTION_TIMEOUT_MS: u32 = 150;
+pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 200;
+pub const UIA_CAPTURE_BUDGET_MS: u64 = 250;
+
+/// Bộ đếm ngân sách duyệt cây UIA (đếm **mọi** node đã thăm, giới hạn hàng đợi và thời gian).
+#[derive(Debug, Clone)]
+pub struct TraversalBudget {
+    max_depth: usize,
+    max_kept: usize,
+    max_visited: usize,
+    budget: Duration,
+    started_at: Instant,
+    visited: usize,
+    kept: usize,
+}
+
+impl TraversalBudget {
+    pub fn new(
+        max_depth: usize,
+        max_kept: usize,
+        max_visited: usize,
+        budget: Duration,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            max_depth,
+            max_kept,
+            max_visited: max_visited.max(max_kept),
+            budget,
+            started_at,
+            visited: 0,
+            kept: 0,
+        }
+    }
+
+    pub fn budget_exhausted(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= self.budget
+    }
+
+    /// Xin phép thăm node kế tiếp. Trả `false` nếu vượt trần node thăm, trần node giữ, hoặc hết giờ.
+    pub fn try_visit(&mut self, now: Instant) -> bool {
+        if self.kept >= self.max_kept
+            || self.visited >= self.max_visited
+            || self.budget_exhausted(now)
+        {
+            return false;
+        }
+        self.visited += 1;
+        true
+    }
+
+    /// Ghi nhận 1 node hợp lệ đã được giữ vào snapshot.
+    pub fn record_kept(&mut self) {
+        self.kept += 1;
+    }
+
+    /// Kiểm tra có được đẩy thêm con vào hàng đợi BFS hay không (giới hạn tổng `visited + queued`).
+    pub fn can_enqueue_child(&self, depth: usize, queued: usize, now: Instant) -> bool {
+        depth < self.max_depth
+            && self.kept < self.max_kept
+            && self.visited.saturating_add(queued) < self.max_visited
+            && !self.budget_exhausted(now)
+    }
+
+    pub fn visited(&self) -> usize {
+        self.visited
+    }
+
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+}
 
 /// Provider UIAutomation thật trên Windows (chỉ-đọc, không hook, không chụp ảnh).
 #[derive(Debug, Clone, Copy)]
 pub struct WinUiaSnapshotProvider {
     pub max_depth: usize,
     pub max_nodes: usize,
+    pub max_visited_nodes: usize,
+    pub capture_budget: Duration,
 }
 
 impl Default for WinUiaSnapshotProvider {
@@ -28,6 +105,8 @@ impl Default for WinUiaSnapshotProvider {
         Self {
             max_depth: MAX_UIA_DEPTH,
             max_nodes: MAX_UIA_NODES,
+            max_visited_nodes: MAX_VISITED_UIA_NODES,
+            capture_budget: Duration::from_millis(UIA_CAPTURE_BUDGET_MS),
         }
     }
 }
@@ -38,7 +117,14 @@ impl UiSnapshotProvider for WinUiaSnapshotProvider {
         policy: &PrivacyPolicy,
         self_pid: u32,
     ) -> Result<Option<RawUiSnapshot>, String> {
-        capture_foreground_impl(policy, self_pid, self.max_depth, self.max_nodes)
+        capture_foreground_impl(
+            policy,
+            self_pid,
+            self.max_depth,
+            self.max_nodes,
+            self.max_visited_nodes,
+            self.capture_budget,
+        )
     }
 }
 
@@ -48,8 +134,48 @@ fn capture_foreground_impl(
     _self_pid: u32,
     _max_depth: usize,
     _max_nodes: usize,
+    _max_visited_nodes: usize,
+    _capture_budget: Duration,
 ) -> Result<Option<RawUiSnapshot>, String> {
     Err("Windows UIAutomation chỉ hỗ trợ trên hệ điều hành Windows".to_string())
+}
+
+/// Kiểm tra một tiến trình Windows có đang chạy nâng quyền (elevated / Administrator) hay không.
+/// **Fail-closed:** nếu không mở được token hoặc không đọc được `TokenElevation`, trả `true` (chặn).
+#[cfg(windows)]
+pub fn is_process_handle_elevated_or_inaccessible(
+    process_handle: windows::Win32::Foundation::HANDLE,
+) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    let mut token = HANDLE::default();
+    // SAFETY: chỉ đọc token bằng quyền tối thiểu TOKEN_QUERY trên handle tiến trình hợp lệ.
+    if unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut token) }.is_err() {
+        return true;
+    }
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned_len,
+        )
+    };
+    let _ = unsafe { CloseHandle(token) };
+
+    match ok {
+        Ok(()) => elevation.TokenIsElevated != 0,
+        Err(_) => true,
+    }
 }
 
 #[cfg(windows)]
@@ -58,6 +184,8 @@ fn capture_foreground_impl(
     self_pid: u32,
     max_depth: usize,
     max_nodes: usize,
+    max_visited_nodes: usize,
+    capture_budget: Duration,
 ) -> Result<Option<RawUiSnapshot>, String> {
     use super::UiElementNode;
     use std::collections::VecDeque;
@@ -88,6 +216,8 @@ fn capture_foreground_impl(
         }
     }
 
+    let started_at = Instant::now();
+
     // 1. Lấy cửa sổ hiện hành & metadata tiến trình (không cần COM, rẻ < 0.1 ms).
     // SAFETY: lời gọi Win32 thuần chỉ-đọc trên HWND hiện hành.
     let hwnd: HWND = unsafe { GetForegroundWindow() };
@@ -99,6 +229,9 @@ fn capture_foreground_impl(
     // SAFETY: con trỏ `pid` hợp lệ trên stack.
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return Ok(None);
     }
 
     let window_title = {
@@ -113,32 +246,39 @@ fn capture_foreground_impl(
         }
     };
 
-    let process_name = if pid != 0 {
-        // SAFETY: chỉ xin quyền PROCESS_QUERY_LIMITED_INFORMATION để đọc tên ảnh .exe.
-        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-            Ok(handle) => {
-                let mut buf = vec![0u16; 512];
-                let mut size = buf.len() as u32;
-                let ok = unsafe {
-                    QueryFullProcessImageNameW(
-                        handle,
-                        PROCESS_NAME_WIN32,
-                        PWSTR(buf.as_mut_ptr()),
-                        &mut size,
-                    )
-                };
-                let _ = unsafe { CloseHandle(handle) };
-                if ok.is_ok() {
-                    let full = String::from_utf16_lossy(&buf[..size as usize]);
-                    super::policy::normalize_process_basename(&full)
-                } else {
-                    String::new()
-                }
-            }
-            Err(_) => String::new(),
+    // Fail-closed: nếu không mở được tiến trình (vd. tiến trình nâng quyền / PPL), không đọc được
+    // tên .exe, hoặc tiến trình đang elevated thì bỏ qua ngay, không chạm COM/UIA.
+    let process_name = {
+        // SAFETY: chỉ xin quyền tối thiểu PROCESS_QUERY_LIMITED_INFORMATION.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return Ok(None);
+        };
+        let elevated = is_process_handle_elevated_or_inaccessible(handle);
+        if elevated {
+            let _ = unsafe { CloseHandle(handle) };
+            return Ok(None);
         }
-    } else {
-        String::new()
+        let mut buf = vec![0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+        };
+        let _ = unsafe { CloseHandle(handle) };
+        if ok.is_err() || size == 0 {
+            return Ok(None);
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        let base = super::policy::normalize_process_basename(&full);
+        if base.is_empty() {
+            return Ok(None);
+        }
+        base
     };
 
     // 2. Hàng rào lớp 1 TRƯỚC khi khởi tạo UIA: cửa sổ nhạy cảm có 0 lời gọi COM/UIA.
@@ -149,7 +289,7 @@ fn capture_foreground_impl(
         return Ok(None);
     }
 
-    // 3. Khởi tạo COM MTA + IUIAutomation với timeout 150 ms.
+    // 3. Khởi tạo COM MTA + IUIAutomation với timeout kết nối + giao dịch.
     // SAFETY: quản lý vòng đời COM bằng ComGuard RAII.
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let should_uninit = if hr.is_ok() {
@@ -167,8 +307,9 @@ fn capture_foreground_impl(
             .map_err(|e| format!("CoCreateInstance(CUIAutomation) thất bại: {e}"))?;
 
     if let Ok(auto2) = automation.cast::<IUIAutomation2>() {
-        // SAFETY: đặt timeout kết nối 150 ms để chống treo khi app đích không phản hồi.
+        // SAFETY: đặt timeout kết nối + giao dịch để chống treo khi app đích không phản hồi.
         let _ = unsafe { auto2.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS) };
+        let _ = unsafe { auto2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS) };
     }
 
     // SAFETY: lấy phần tử gốc của cửa sổ hiện hành; nếu cửa sổ vừa đóng thì trả Ok(None).
@@ -179,13 +320,20 @@ fn capture_foreground_impl(
     let walker: IUIAutomationTreeWalker = unsafe { automation.ControlViewWalker() }
         .map_err(|e| format!("ControlViewWalker thất bại: {e}"))?;
 
-    // 4. Duyệt BFS giới hạn (max_depth, max_nodes), tuyệt đối bỏ qua is_password & is_offscreen.
+    // 4. Duyệt BFS có trần cứng cho MỌI node đã thăm, số node giữ lại, và ngân sách thời gian.
+    let mut budget = TraversalBudget::new(
+        max_depth,
+        max_nodes,
+        max_visited_nodes,
+        capture_budget,
+        started_at,
+    );
     let mut nodes: Vec<UiElementNode> = Vec::new();
     let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
     queue.push_back((root, 0));
 
     while let Some((elem, depth)) = queue.pop_front() {
-        if nodes.len() >= max_nodes {
+        if !budget.try_visit(Instant::now()) {
             break;
         }
         // SAFETY: các getter Current* đều chỉ-đọc trên đối tượng COM hợp lệ.
@@ -222,16 +370,18 @@ fn capture_foreground_impl(
             };
             if !candidate.name.trim().is_empty() && !super::policy::is_sensitive_node(&candidate) {
                 nodes.push(candidate);
+                budget.record_kept();
             }
         }
 
-        if depth < max_depth && nodes.len() < max_nodes {
+        if budget.can_enqueue_child(depth, queue.len(), Instant::now()) {
             if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&elem) } {
-                let mut siblings_seen = 0usize;
                 loop {
+                    if !budget.can_enqueue_child(depth, queue.len(), Instant::now()) {
+                        break;
+                    }
                     queue.push_back((child.clone(), depth + 1));
-                    siblings_seen += 1;
-                    if siblings_seen >= max_nodes {
+                    if !budget.can_enqueue_child(depth, queue.len(), Instant::now()) {
                         break;
                     }
                     match unsafe { walker.GetNextSiblingElement(&child) } {

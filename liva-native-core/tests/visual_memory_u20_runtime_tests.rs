@@ -1,10 +1,12 @@
-//! Kiểm thử tích hợp runtime U20 PR 2/3: cổng đồng ý fail-closed, chặn đua TOCTOU
-//! khi thu hồi giữa chu kỳ, tạm dừng game mode, purge byte-level khi `consent:revoke`,
-//! và ranh giới phân quyền IPC cho `consent:stats` / `consent:purge`.
+//! Kiểm thử tích hợp runtime U20 PR 2/3: cổng đồng ý fail-closed (kể cả tệp chỉ-đọc),
+//! vị trí tệp cố định theo `paths::data_dir()`, chặn đua TOCTOU khi thu hồi giữa chu kỳ,
+//! tạm dừng game mode, dọn TTL khi khởi động/nhàn rỗi, phát `CaptureStateEvent`,
+//! purge byte-level khi `consent:revoke`, và ranh giới phân quyền IPC.
 
 use liva_native_core::authorization::{CommandPrincipal, authorize_command};
 use liva_native_core::consent::{
-    self, ObservationConsent, grant_at, is_capture_active_for, revoke_at, save_to,
+    self, ConsentRuntimeState, ObservationConsent, grant_at_with_runtime,
+    is_capture_active_for_with_runtime, revoke_at_with_runtime, save_to,
 };
 use liva_native_core::crypto::EncryptionEngine;
 use liva_native_core::db::DatabasePool;
@@ -12,7 +14,7 @@ use liva_native_core::visual_memory::collector::{CollectorConfig, TickOutcome, V
 use liva_native_core::visual_memory::policy::PrivacyPolicy;
 use liva_native_core::visual_memory::store::{insert_observation, list_recent_observations, stats};
 use liva_native_core::visual_memory::{
-    MockUiSnapshotProvider, RawUiSnapshot, UiElementNode, UiSnapshotProvider,
+    DEFAULT_TTL_SECS, MockUiSnapshotProvider, RawUiSnapshot, UiElementNode, UiSnapshotProvider,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,19 +43,52 @@ fn temp_consent_path(label: &str) -> PathBuf {
     ))
 }
 
+fn build_test_app_state(
+    pool: DatabasePool,
+    crypto: EncryptionEngine,
+) -> Arc<liva_native_core::AppState> {
+    Arc::new(liva_native_core::AppState {
+        db: pool,
+        crypto,
+        stt: tokio::sync::Mutex::new(liva_native_core::stt::SttManager::new("models/missing")),
+        tts: tokio::sync::Mutex::new(None),
+        tts_player: liva_native_core::tts::audio::TtsAudioPlayer::new(None),
+        llm: liva_native_core::AppState::mock_llm(),
+        vad: tokio::sync::Mutex::new(None),
+        denoiser: tokio::sync::Mutex::new(None),
+        turn_shadow: tokio::sync::Mutex::new(None),
+        aec: tokio::sync::Mutex::new(None),
+        mcp_server: Arc::new(liva_native_core::mcp::server::NativeMcpServer::new(
+            "test_vault",
+        )),
+        vision: tokio::sync::Mutex::new(liva_native_core::vision::VisionManager::new(
+            Arc::new(liva_native_core::vision::capture::MockScreenCapturer::new(
+                64,
+                64,
+                liva_native_core::vision::capture::PixelFormat::Rgba,
+            )),
+            liva_native_core::vision::VisionConfig::default(),
+        )),
+        embedder: liva_native_core::AppState::empty_embedder(),
+        active_recall: Arc::new(liva_native_core::active_recall::ActiveRecallManager::new()),
+        cua: liva_native_core::AppState::mock_cua(),
+    })
+}
+
 #[test]
 fn u20_runtime_fail_closed_when_consent_missing_or_corrupt() {
     let pool = DatabasePool::new_in_memory().expect("db");
     let crypto = EncryptionEngine::new("u20-runtime-fail-closed-key-32ch");
     let consent_path = temp_consent_path("missing");
     let _ = std::fs::remove_file(&consent_path);
+    let runtime = Arc::new(ConsentRuntimeState::new());
 
     let cfg = CollectorConfig {
         consent_path: consent_path.clone(),
         self_pid: 999_999,
         ..Default::default()
     };
-    let mut collector = VisualCollector::with_global_flags(cfg.clone(), false);
+    let mut collector = VisualCollector::with_runtime(cfg, Arc::clone(&runtime));
     let provider = MockUiSnapshotProvider::new(vec![sample_snapshot(
         4001,
         "notes.md - VS Code",
@@ -100,14 +135,16 @@ fn u20_runtime_pauses_cleanly_in_game_mode_with_zero_uia_calls() {
     let pool = DatabasePool::new_in_memory().expect("db");
     let crypto = EncryptionEngine::new("u20-runtime-game-mode-key-32char");
     let consent_path = temp_consent_path("gamemode");
-    grant_at(&consent_path).unwrap();
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    let mut rx = runtime.subscribe_capture_state();
+    grant_at_with_runtime(&consent_path, &runtime).unwrap();
 
     let cfg = CollectorConfig {
         consent_path: consent_path.clone(),
         self_pid: 999_999,
         ..Default::default()
     };
-    let mut collector = VisualCollector::with_global_flags(cfg, false);
+    let mut collector = VisualCollector::with_runtime(cfg, Arc::clone(&runtime));
     let provider = MockUiSnapshotProvider::new(vec![sample_snapshot(
         4002,
         "docs.rs",
@@ -125,6 +162,13 @@ fn u20_runtime_pauses_cleanly_in_game_mode_with_zero_uia_calls() {
     );
     assert_eq!(stats(&pool.writer.get().unwrap()).unwrap().rows, 0);
 
+    let ev = rx
+        .try_recv()
+        .expect("phải phát sự kiện chuyển sang game_mode");
+    assert!(ev.granted);
+    assert!(!ev.active);
+    assert_eq!(ev.paused_reason.as_deref(), Some("game_mode"));
+
     let _ = std::fs::remove_file(&consent_path);
 }
 
@@ -133,7 +177,9 @@ fn u20_runtime_grant_capture_throttle_dedup_and_active_flag_truthfulness() {
     let pool = DatabasePool::new_in_memory().expect("db");
     let crypto = EncryptionEngine::new("u20-runtime-grant-active-key-32c");
     let consent_path = temp_consent_path("lifecycle");
-    grant_at(&consent_path).unwrap();
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    let mut rx = runtime.subscribe_capture_state();
+    grant_at_with_runtime(&consent_path, &runtime).unwrap();
 
     let cfg = CollectorConfig {
         consent_path: consent_path.clone(),
@@ -141,8 +187,8 @@ fn u20_runtime_grant_capture_throttle_dedup_and_active_flag_truthfulness() {
         self_pid: 999_999,
         ..Default::default()
     };
-    // Dùng cờ toàn cục để xác minh `is_capture_active_for` chuyển true → false trung thực.
-    let mut collector = VisualCollector::new(cfg);
+    // Dùng ConsentRuntimeState cách ly theo từng test để chạy song song hoàn toàn tất định.
+    let mut collector = VisualCollector::with_runtime(cfg, Arc::clone(&runtime));
     let provider = MockUiSnapshotProvider::new(vec![
         sample_snapshot(
             5001,
@@ -162,12 +208,16 @@ fn u20_runtime_grant_capture_throttle_dedup_and_active_flag_truthfulness() {
         sample_snapshot(5002, "Cargo.toml - VS Code", "[package] name = \"liva\""),
     ]);
 
-    // Lượt 1 (t=1000): ghi thành công, cờ active == true.
+    // Lượt 1 (t=1000): ghi thành công, cờ active == true và phát sự kiện CaptureStateEvent.
     let r1 = collector
         .tick_once(&provider, &pool, &crypto, false, 1_700_001_000)
         .unwrap();
     assert!(matches!(r1, TickOutcome::Inserted { .. }));
-    assert!(is_capture_active_for(&consent_path));
+    assert!(is_capture_active_for_with_runtime(&consent_path, &runtime));
+    let ev_on = rx.try_recv().expect("phải phát sự kiện active=true");
+    assert!(ev_on.granted);
+    assert!(ev_on.active);
+    assert_eq!(ev_on.paused_reason, None);
 
     // Lượt 2 (t=1005 < +15s, cùng cửa sổ): bị throttle, không ghi thêm.
     let r2 = collector
@@ -191,18 +241,25 @@ fn u20_runtime_grant_capture_throttle_dedup_and_active_flag_truthfulness() {
     let rows = list_recent_observations(&conn, &crypto, 10).unwrap();
     assert_eq!(rows.len(), 2);
 
-    // Thu hồi đồng ý -> cờ active hạ về false ngay lập tức.
-    revoke_at(&consent_path).unwrap();
+    // Thu hồi đồng ý -> cờ active hạ về false ngay lập tức và phát sự kiện tắt.
+    let rev = revoke_at_with_runtime(&consent_path, &runtime);
+    assert!(rev.disk_persisted);
     assert!(
-        !is_capture_active_for(&consent_path),
-        "revoke_at phải đưa is_capture_active_for về false tức thì"
+        !is_capture_active_for_with_runtime(&consent_path, &runtime),
+        "revoke_at_with_runtime phải đưa cờ active về false tức thì"
     );
+    let ev_off = rx
+        .try_recv()
+        .expect("phải phát sự kiện active=false khi revoke");
+    assert!(!ev_off.granted);
+    assert!(!ev_off.active);
 
     let _ = std::fs::remove_file(&consent_path);
 }
 
 struct RevokingMidFlightProvider {
     consent_path: PathBuf,
+    runtime: Arc<ConsentRuntimeState>,
     calls: AtomicUsize,
 }
 
@@ -214,7 +271,7 @@ impl UiSnapshotProvider for RevokingMidFlightProvider {
     ) -> Result<Option<RawUiSnapshot>, String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         // Mô phỏng người dùng bấm `consent:revoke` ngay trong lúc UIA đang duyệt cây.
-        revoke_at(&self.consent_path)?;
+        let _ = revoke_at_with_runtime(&self.consent_path, &self.runtime);
         Ok(Some(sample_snapshot(
             6001,
             "secret-draft.md",
@@ -228,16 +285,18 @@ fn u20_runtime_toctou_revoke_mid_flight_aborts_db_write() {
     let pool = DatabasePool::new_in_memory().expect("db");
     let crypto = EncryptionEngine::new("u20-runtime-toctou-key-32chars!!");
     let consent_path = temp_consent_path("toctou");
-    grant_at(&consent_path).unwrap();
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    grant_at_with_runtime(&consent_path, &runtime).unwrap();
 
     let cfg = CollectorConfig {
         consent_path: consent_path.clone(),
         self_pid: 999_999,
         ..Default::default()
     };
-    let mut collector = VisualCollector::with_global_flags(cfg, false);
+    let mut collector = VisualCollector::with_runtime(cfg, Arc::clone(&runtime));
     let provider = RevokingMidFlightProvider {
         consent_path: consent_path.clone(),
+        runtime: Arc::clone(&runtime),
         calls: AtomicUsize::new(0),
     };
 
@@ -253,6 +312,154 @@ fn u20_runtime_toctou_revoke_mid_flight_aborts_db_write() {
     );
 
     let _ = std::fs::remove_file(&consent_path);
+}
+
+#[tokio::test]
+async fn u20_runtime_readonly_consent_revoke_is_fail_closed_and_still_purges() {
+    let pool = DatabasePool::new_in_memory().expect("db");
+    let crypto = EncryptionEngine::new("u20-runtime-readonly-revoke-key!");
+    let consent_path = temp_consent_path("readonly_revoke");
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    grant_at_with_runtime(&consent_path, &runtime).unwrap();
+
+    // Chèn sẵn 1 bản ghi trong DB trước khi khoá tệp consent thành chỉ-đọc.
+    let policy = PrivacyPolicy::default();
+    let snap = sample_snapshot(
+        6101,
+        "readonly.md",
+        "Bản ghi phải bị xoá sạch ngay cả khi tệp consent chỉ-đọc",
+    );
+    let liva_native_core::visual_memory::policy::PolicyDecision::Allowed(obs) =
+        policy.evaluate_and_sanitize(&snap, 999_999)
+    else {
+        unreachable!();
+    };
+    {
+        let conn = pool.writer.get().unwrap();
+        insert_observation(&conn, &crypto, &obs, 1_700_002_500).unwrap();
+    }
+
+    // Đặt tệp consent sang chỉ-đọc để mô phỏng lỗi ghi đĩa khi revoke.
+    let mut perms = std::fs::metadata(&consent_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&consent_path, perms).unwrap();
+
+    let state = build_test_app_state(pool, crypto.clone());
+    let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
+        &state,
+        consent_path.clone(),
+        Arc::clone(&runtime),
+    )
+    .await
+    .expect("revoke vẫn phải hoàn tất purge dù ghi đĩa lỗi");
+
+    assert_eq!(rev["granted"].as_bool(), Some(false));
+    assert_eq!(rev["active"].as_bool(), Some(false));
+    assert_eq!(rev["purgedRows"].as_i64(), Some(1));
+    assert_eq!(rev["diskPersisted"].as_bool(), Some(false));
+    assert!(rev["diskWarning"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        stats(&state.db.writer.get().unwrap()).unwrap().rows,
+        0,
+        "DB phải được purge sạch bất kể kết quả ghi consent.json"
+    );
+
+    // Tick kế tiếp của collector phải bị chặn tuyệt đối (0 lời gọi UIA, 0 ghi DB) dù tệp đĩa vẫn ghi true.
+    let cfg = CollectorConfig {
+        consent_path: consent_path.clone(),
+        self_pid: 999_999,
+        ..Default::default()
+    };
+    let mut collector = VisualCollector::with_runtime(cfg, Arc::clone(&runtime));
+    let provider = MockUiSnapshotProvider::new(vec![sample_snapshot(
+        6102,
+        "after-revoke.md",
+        "Không được ghi sau khi đã revoke trong RAM",
+    )]);
+    let next_out = collector
+        .tick_once(&provider, &state.db, &crypto, false, 1_700_002_600)
+        .unwrap();
+    assert_eq!(next_out, TickOutcome::ConsentDenied);
+    assert_eq!(provider.call_count(), 0);
+    assert_eq!(stats(&state.db.writer.get().unwrap()).unwrap().rows, 0);
+
+    // Gỡ cờ chỉ-đọc và dọn tệp tạm.
+    let mut rw_perms = std::fs::metadata(&consent_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw_perms.set_readonly(false);
+    let _ = std::fs::set_permissions(&consent_path, rw_perms);
+    let _ = std::fs::remove_file(&consent_path);
+}
+
+#[test]
+fn u20_runtime_consent_path_uses_only_paths_data_dir() {
+    let path = consent::consent_file_path();
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("consent.json")
+    );
+
+    // Khoá chống hồi quy: `consent_file_path` tuyệt đối không được dò thư mục cha `..` hay `../..`.
+    let src = include_str!("../src/consent.rs");
+    let fn_start = src
+        .find("pub fn consent_file_path()")
+        .expect("phải có consent_file_path");
+    let fn_len = src[fn_start..]
+        .find('}')
+        .expect("consent_file_path phải có thân hàm hợp lệ");
+    let fn_body = &src[fn_start..=fn_start + fn_len];
+    assert!(fn_body.contains("paths::data_dir()"));
+    assert!(!fn_body.contains(".."));
+}
+
+#[test]
+fn u20_runtime_startup_and_idle_ttl_prune_without_new_inserts() {
+    let pool = DatabasePool::new_in_memory().expect("db");
+    let crypto = EncryptionEngine::new("u20-runtime-idle-ttl-prune-key!!");
+    let consent_path = temp_consent_path("idle_prune");
+    let _ = std::fs::remove_file(&consent_path);
+    let runtime = Arc::new(ConsentRuntimeState::new());
+
+    // Chèn 1 bản ghi cũ đã quá hạn TTL trong khi consent đang TẮT.
+    let policy = PrivacyPolicy::default();
+    let snap = sample_snapshot(6201, "old-note.md", "Bản ghi cũ phải tự xoá khi quá TTL");
+    let liva_native_core::visual_memory::policy::PolicyDecision::Allowed(obs) =
+        policy.evaluate_and_sanitize(&snap, 999_999)
+    else {
+        unreachable!();
+    };
+    let old_ts = 1_700_000_000;
+    {
+        let conn = pool.writer.get().unwrap();
+        insert_observation(&conn, &crypto, &obs, old_ts).unwrap();
+    }
+    assert_eq!(stats(&pool.writer.get().unwrap()).unwrap().rows, 1);
+
+    let cfg = CollectorConfig {
+        consent_path: consent_path.clone(),
+        self_pid: 999_999,
+        ..Default::default()
+    };
+    let mut collector = VisualCollector::with_runtime(cfg, Arc::clone(&runtime));
+    let provider = MockUiSnapshotProvider::new(vec![]);
+
+    // Dù chưa có consent và không hề chèn thêm dòng nào, tick bảo trì định kỳ vẫn dọn sạch bản ghi quá TTL.
+    let out = collector
+        .tick_once(
+            &provider,
+            &pool,
+            &crypto,
+            false,
+            old_ts + DEFAULT_TTL_SECS + 10,
+        )
+        .unwrap();
+    assert_eq!(out, TickOutcome::ConsentDenied);
+    assert_eq!(provider.call_count(), 0);
+    assert_eq!(
+        stats(&pool.writer.get().unwrap()).unwrap().rows,
+        0,
+        "bản ghi quá TTL phải được dọn sạch kể cả khi collector đang tắt hoặc nhàn rỗi"
+    );
 }
 
 #[test]
@@ -301,32 +508,7 @@ async fn u20_runtime_ipc_stats_and_purge_roundtrip() {
         insert_observation(&conn, &crypto, &obs, 1_700_003_000).unwrap();
     }
 
-    let state = Arc::new(liva_native_core::AppState {
-        db: pool,
-        crypto,
-        stt: tokio::sync::Mutex::new(liva_native_core::stt::SttManager::new("models/missing")),
-        tts: tokio::sync::Mutex::new(None),
-        tts_player: liva_native_core::tts::audio::TtsAudioPlayer::new(None),
-        llm: liva_native_core::AppState::mock_llm(),
-        vad: tokio::sync::Mutex::new(None),
-        denoiser: tokio::sync::Mutex::new(None),
-        turn_shadow: tokio::sync::Mutex::new(None),
-        aec: tokio::sync::Mutex::new(None),
-        mcp_server: Arc::new(liva_native_core::mcp::server::NativeMcpServer::new(
-            "test_vault",
-        )),
-        vision: tokio::sync::Mutex::new(liva_native_core::vision::VisionManager::new(
-            Arc::new(liva_native_core::vision::capture::MockScreenCapturer::new(
-                64,
-                64,
-                liva_native_core::vision::capture::PixelFormat::Rgba,
-            )),
-            liva_native_core::vision::VisionConfig::default(),
-        )),
-        embedder: liva_native_core::AppState::empty_embedder(),
-        active_recall: Arc::new(liva_native_core::active_recall::ActiveRecallManager::new()),
-        cua: liva_native_core::AppState::mock_cua(),
-    });
+    let state = build_test_app_state(pool, crypto);
 
     // Đọc stats qua IPC: thấy 1 dòng và byte > 0.
     let st = liva_native_core::handle_command_as(
@@ -369,20 +551,26 @@ async fn u20_runtime_ipc_stats_and_purge_roundtrip() {
     assert_eq!(st_after["rows"].as_i64(), Some(0));
     assert_eq!(st_after["totalBytes"].as_i64(), Some(0));
 
-    // Chèn lại 1 bản ghi rồi kiểm đường `revoke_and_purge_at` (cùng hàm của `consent:revoke`):
+    // Chèn lại 1 bản ghi rồi kiểm đường `revoke_and_purge_at_with_runtime`:
     // vừa hạ consent trên file tạm vừa xoá sạch DB và trả `purgedRows == 1`.
     {
         let conn = state.db.writer.get().unwrap();
         insert_observation(&conn, &state.crypto, &obs, 1_700_003_100).unwrap();
     }
     let tmp_consent = temp_consent_path("ipc_revoke");
-    grant_at(&tmp_consent).unwrap();
-    let rev = liva_native_core::commands::consent::revoke_and_purge_at(&state, tmp_consent.clone())
-        .await
-        .expect("revoke_and_purge_at");
+    let runtime = Arc::new(ConsentRuntimeState::new());
+    grant_at_with_runtime(&tmp_consent, &runtime).unwrap();
+    let rev = liva_native_core::commands::consent::revoke_and_purge_at_with_runtime(
+        &state,
+        tmp_consent.clone(),
+        Arc::clone(&runtime),
+    )
+    .await
+    .expect("revoke_and_purge_at_with_runtime");
     assert_eq!(rev["granted"].as_bool(), Some(false));
     assert_eq!(rev["active"].as_bool(), Some(false));
     assert_eq!(rev["purgedRows"].as_i64(), Some(1));
+    assert_eq!(rev["diskPersisted"].as_bool(), Some(true));
     assert!(!consent::load_from(&tmp_consent).is_capture_allowed());
     assert_eq!(stats(&state.db.writer.get().unwrap()).unwrap().rows, 0);
     let _ = std::fs::remove_file(&tmp_consent);

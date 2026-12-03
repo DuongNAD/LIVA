@@ -718,6 +718,90 @@ pub fn should_broadcast_consent_changed(command: &str) -> bool {
     )
 }
 
+/// Lệnh `consent:grant` trong vỏ desktop bắt buộc đi qua hộp thoại xác nhận gốc của hệ điều hành
+/// để không thể bật quan sát thụ động chỉ bằng một lời gọi JS trong WebView.
+pub fn requires_native_grant_confirmation(command: &str) -> bool {
+    command == "consent:grant"
+}
+
+/// Chuyển [`liva_native_core::consent::CaptureStateEvent`] thành payload JSON phát qua sự kiện
+/// Tauri `consent:changed` tới cả cửa sổ `widget` và `dashboard`.
+pub fn capture_state_event_to_json(
+    ev: &liva_native_core::consent::CaptureStateEvent,
+) -> serde_json::Value {
+    serde_json::json!({
+        "granted": ev.granted,
+        "active": ev.active,
+        "pausedReason": ev.paused_reason,
+    })
+}
+
+/// Hiển thị hộp thoại xác nhận gốc (OS dialog) trước khi ghi `consent:grant`.
+async fn confirm_observation_grant_native(app: &tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(
+            "Cho phép Lyra đọc cấu trúc chữ UI cục bộ qua Windows UIAutomation \
+             (tên cửa sổ, tiến trình, văn bản hiển thị)?\n\n\
+             • Không chụp ảnh màn hình, không cài hook bàn phím.\n\
+             • Tự chặn trình quản lý mật khẩu, cửa sổ ẩn danh/ngân hàng và ô mật khẩu.\n\
+             • Dữ liệu được mã hoá AES-256-GCM cục bộ, tự tạm dừng khi chơi game.\n\
+             • Bạn có thể thu hồi và xoá sạch ở mức byte bất cứ lúc nào bằng 1 cú nhấp.",
+        )
+        .title("Lyra — Xác nhận bật quan sát thụ động")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Cho phép quan sát".to_string(),
+            "Huỷ".to_string(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    rx.await
+        .map_err(|_| "Hộp thoại xác nhận bị đóng bất thường".to_string())
+}
+
+/// Chuyển tiếp mọi thay đổi trạng thái ghi thực tế (`active` / `pausedReason`) từ vòng
+/// collector U20 ra sự kiện Tauri `consent:changed` cho mọi cửa sổ (`widget` + `dashboard`).
+///
+/// Phải đăng ký `subscribe_capture_state()` TRƯỚC khi `spawn_background_services` khởi chạy
+/// collector để không bao giờ bỏ lỡ chuyển đổi `active: false -> true` ở tick đầu tiên.
+fn spawn_consent_state_forwarder(handle: tauri::AppHandle) {
+    let mut rx = liva_native_core::consent::subscribe_capture_state();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let payload = capture_state_event_to_json(&ev);
+                    if let Err(err) = handle.emit(CONSENT_CHANGED_EVENT, &payload) {
+                        tracing::warn!("Không phát được sự kiện {CONSENT_CHANGED_EVENT}: {err}");
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "Kênh {CONSENT_CHANGED_EVENT} trễ {skipped} sự kiện — phát lại ảnh chụp trạng thái hiện tại"
+                    );
+                    let state = liva_native_core::consent::load();
+                    let ev = liva_native_core::consent::CaptureStateEvent {
+                        granted: state.granted,
+                        active: liva_native_core::consent::is_capture_active(),
+                        paused_reason: if state.granted
+                            && liva_native_core::consent::is_paused_game_mode()
+                        {
+                            Some("game_mode".to_string())
+                        } else {
+                            None
+                        },
+                    };
+                    let _ = handle.emit(CONSENT_CHANGED_EVENT, &capture_state_event_to_json(&ev));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
@@ -730,6 +814,12 @@ async fn native_ipc_call(
         return dispatch_voice_ack_playing(window.label(), &payload, &coordinator_state).await;
     }
     let principal = authorize_tauri_principal(window.label(), &command)?;
+    if requires_native_grant_confirmation(&command) {
+        let confirmed = confirm_observation_grant_native(window.app_handle()).await?;
+        if !confirmed {
+            return Err("Người dùng đã huỷ bật quan sát thụ động".to_string());
+        }
+    }
     let res = handle_command_as(principal, state.0.clone(), &command, payload, None, None).await?;
     if should_broadcast_consent_changed(&command) {
         let _ = window.app_handle().emit(CONSENT_CHANGED_EVENT, &res);
@@ -928,6 +1018,9 @@ pub fn run() {
             // Guard phải sống hết closure: mọi `tokio::spawn` bên dưới đều cần
             // nó, kể cả các dịch vụ thêm về sau.
             let _rt_guard = tauri::async_runtime::handle().inner().enter();
+            // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed TRƯỚC khi spawn collector
+            // để widget/dashboard luôn nhận tức thời chuyển đổi active/paused ngay từ tick đầu.
+            spawn_consent_state_forwarder(handle.clone());
             let _services = liva_native_core::boot::spawn_background_services(
                 services_state,
                 liva_native_core::boot::ServiceOptions {
@@ -1288,5 +1381,64 @@ mod h2_migration_tests {
                 "{cmd} không được phát consent:changed"
             );
         }
+    }
+
+    #[test]
+    fn consent_grant_bat_buoc_xac_nhan_native_va_tuan_tu_hoa_capture_state() {
+        assert!(super::requires_native_grant_confirmation("consent:grant"));
+        for cmd in [
+            "consent:get",
+            "consent:revoke",
+            "consent:stats",
+            "consent:purge",
+            "ping",
+        ] {
+            assert!(
+                !super::requires_native_grant_confirmation(cmd),
+                "{cmd} không được bật hộp thoại grant"
+            );
+        }
+
+        let active_ev = liva_native_core::consent::CaptureStateEvent {
+            granted: true,
+            active: true,
+            paused_reason: None,
+        };
+        assert_eq!(
+            super::capture_state_event_to_json(&active_ev),
+            serde_json::json!({
+                "granted": true,
+                "active": true,
+                "pausedReason": null,
+            })
+        );
+
+        let paused_ev = liva_native_core::consent::CaptureStateEvent {
+            granted: true,
+            active: false,
+            paused_reason: Some("game_mode".to_string()),
+        };
+        assert_eq!(
+            super::capture_state_event_to_json(&paused_ev),
+            serde_json::json!({
+                "granted": true,
+                "active": false,
+                "pausedReason": "game_mode",
+            })
+        );
+
+        // Xác minh tích hợp live: bật cờ trên ConsentRuntimeState phát đúng sự kiện cho forwarder.
+        let rt = liva_native_core::consent::ConsentRuntimeState::new();
+        let mut rx = rt.subscribe_capture_state();
+        rt.update_capture_flags(true, true, false);
+        let received = rx.try_recv().expect("phải nhận sự kiện active=true");
+        assert_eq!(
+            super::capture_state_event_to_json(&received),
+            serde_json::json!({
+                "granted": true,
+                "active": true,
+                "pausedReason": null,
+            })
+        );
     }
 }

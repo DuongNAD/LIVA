@@ -1199,9 +1199,9 @@ onMounted(() => {
     }
   };
 
-  // 3. Đồng bộ chỉ báo "Đang ghi" U20 (fail-closed) và nghe sự kiện consent:changed.
+  // 3. Đăng ký nghe consent:changed TRƯỚC rồi mới hỏi consent:get để không bỏ lỡ
+  // chuyển đổi active: false -> true của collector trong lúc widget vừa mount.
   if (platform?.platformName === 'tauri') {
-    void syncWidgetConsentStatus();
     import('@tauri-apps/api/event')
       .then(({ listen }) =>
         listen('consent:changed', (ev: { payload: unknown }) => {
@@ -1218,9 +1218,13 @@ onMounted(() => {
           return;
         }
         consentChangedUnlisten = unlisten;
+        void syncWidgetConsentStatus();
       })
       .catch((err) => {
         logger.warn('[Widget] Failed to listen consent:changed:', err);
+        if (!widgetUnmounted) {
+          void syncWidgetConsentStatus();
+        }
       });
   }
 });

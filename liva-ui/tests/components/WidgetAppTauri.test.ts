@@ -98,21 +98,29 @@ vi.mock('../../src/composables/useVoicePipeline', () => ({
   }),
 }));
 
+const speakerMock = vi.hoisted(() => ({
+  stop: vi.fn(),
+  flush: vi.fn(),
+  close: vi.fn(),
+  unblock: vi.fn(),
+  isBlocked: vi.fn(() => false),
+  isPlaying: vi.fn(() => false),
+  hasActiveSources: vi.fn(() => false),
+  setMasterVolume: vi.fn(),
+  enqueueSpeakerPayload: vi.fn(),
+  enqueueEncodedAudio: vi.fn().mockResolvedValue(undefined),
+  getContext: vi.fn(() => ({ currentTime: 0 })),
+  getAnalyser: vi.fn(() => null),
+  lastOptions: null as {
+    onChunkEnded?: (meta: { turnEpoch: number; seqId: number }) => void;
+  } | null,
+}));
+
 vi.mock('../../src/composables/useSpeakerPlayback', () => ({
-  useSpeakerPlayback: () => ({
-    stop: vi.fn(),
-    flush: vi.fn(),
-    close: vi.fn(),
-    unblock: vi.fn(),
-    isBlocked: vi.fn(() => false),
-    isPlaying: vi.fn(() => false),
-    hasActiveSources: vi.fn(() => false),
-    setMasterVolume: vi.fn(),
-    enqueueSpeakerPayload: vi.fn(),
-    enqueueEncodedAudio: vi.fn().mockResolvedValue(undefined),
-    getContext: vi.fn(() => ({ currentTime: 0 })),
-    getAnalyser: vi.fn(() => null),
-  }),
+  useSpeakerPlayback: (options?: { onChunkEnded?: (meta: { turnEpoch: number; seqId: number }) => void }) => {
+    speakerMock.lastOptions = options ?? null;
+    return speakerMock;
+  },
 }));
 
 vi.mock('../../src/composables/use3DModel', () => ({
@@ -194,6 +202,7 @@ interface StreamCall {
 /** Kết quả `native_ipc_call` theo tên lệnh lõi; `Error` thì `invoke` bị từ chối bằng chuỗi lỗi như Rust. */
 let ipcResults: Record<string, unknown>;
 let streamCalls: StreamCall[];
+let voiceChannel: { onmessage: ((msg: unknown) => void) | null } | null = null;
 let wrapper: VueWrapper | null = null;
 
 const nativeCommands = () =>
@@ -280,6 +289,10 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     tauri.unlisteners.clear();
 
     tauri.invoke.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'voice_subscribe' && args.channel) {
+        voiceChannel = args.channel as { onmessage: ((msg: unknown) => void) | null };
+        return Promise.resolve(null);
+      }
       if (cmd === 'native_ipc_call') {
         const result = ipcResults[args.command as string];
         if (result instanceof Error) return Promise.reject(result.message);
@@ -312,6 +325,7 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
   afterEach(() => {
     wrapper?.unmount();
     wrapper = null;
+    voiceChannel = null;
     // `createVoiceChannel` gắn một `__TAURI_INTERNALS__` giả khi thiếu.
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
@@ -487,5 +501,45 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('N23c: nhận Speaker kèm seq_id truyền tới speaker và gửi native_ipc_call voice:ack_playing khi chunk phát hết', async () => {
+    await mountTauriWidget();
+    expect(voiceChannel).not.toBeNull();
+
+    voiceChannel!.onmessage?.({
+      type: 'Speaker',
+      data: { turn_epoch: 3, seq_id: 12, sample_rate: 24000, samples: [0.25, -0.25] },
+    });
+    expect(speakerMock.enqueueSpeakerPayload).toHaveBeenCalledTimes(1);
+    expect(speakerMock.enqueueSpeakerPayload.mock.calls[0][1]).toEqual({ seqId: 12 });
+
+    speakerMock.lastOptions?.onChunkEnded?.({ turnEpoch: 3, seqId: 12 });
+    await vi.waitFor(() =>
+      expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 12 }])
+    );
+  });
+
+  it('N23c: vắng seq_id trên Speaker (lõi cũ) thì không gắn meta seqId và không gửi ack; lỗi IPC không làm sập widget', async () => {
+    ipcResults['voice:ack_playing'] = new Error('ack failed');
+    await mountTauriWidget();
+    expect(voiceChannel).not.toBeNull();
+
+    // Thiếu seq_id -> meta là undefined
+    voiceChannel!.onmessage?.({
+      type: 'Speaker',
+      data: { turn_epoch: 3, sample_rate: 24000, samples: [0.1] },
+    });
+    expect(speakerMock.enqueueSpeakerPayload).toHaveBeenCalledTimes(1);
+    expect(speakerMock.enqueueSpeakerPayload.mock.calls[0][1]).toBeUndefined();
+    expect(nativeCallArgs('voice:ack_playing')).toHaveLength(0);
+
+    // Lỗi từ voice:ack_playing được bắt bằng .catch() không ném unhandled rejection
+    expect(() =>
+      speakerMock.lastOptions?.onChunkEnded?.({ turnEpoch: 3, seqId: 99 })
+    ).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 99 }]);
   });
 });

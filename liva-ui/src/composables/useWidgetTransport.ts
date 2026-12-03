@@ -20,6 +20,7 @@ export type VoiceIpcEvent =
       type: 'Speaker' | 'speaker';
       data: {
         turn_epoch?: number;
+        seq_id?: number;
         sample_rate?: number;
         samples: number[];
       };
@@ -54,7 +55,7 @@ export interface UseWidgetTransportOptions {
   onConnected: (transport: unknown) => void;
   onDisconnected: () => void;
   onJsonMessage: (data: GatewayMessage) => void;
-  onSpeakerBinary: (payload: Uint8Array, turnEpoch: number) => void;
+  onSpeakerBinary: (payload: Uint8Array, turnEpoch: number, seqId?: number) => void;
   onFlushBinary: (turnEpoch: number) => void;
   /** Timeline phoneme->viseme preceding audio playback */
   onVisemeBinary?: (payload: Uint8Array) => void;
@@ -311,10 +312,22 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
   const handleVoiceIpcEvent = (event: VoiceIpcEvent) => {
     const eventType = (event.type || '').toLowerCase();
     if (eventType === 'speaker') {
-      const data = event.data as { turn_epoch?: number; sample_rate?: number; samples?: number[] };
+      const data = event.data as {
+        turn_epoch?: number;
+        seq_id?: number;
+        sample_rate?: number;
+        samples?: number[];
+      };
       const samples = data.samples || [];
       const sampleCount = samples.length;
       const turnEpoch = data.turn_epoch ?? 0;
+      const seqId =
+        typeof data.seq_id === 'number' &&
+        Number.isInteger(data.seq_id) &&
+        data.seq_id >= 0 &&
+        data.seq_id <= 0xffffffff
+          ? data.seq_id
+          : undefined;
       const sampleRate = data.sample_rate ?? 24000;
 
       const buffer = new ArrayBuffer(8 + sampleCount * 4);
@@ -325,7 +338,7 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
       for (let i = 0; i < sampleCount; i++) {
         f32View[i] = samples[i];
       }
-      options.onSpeakerBinary(new Uint8Array(buffer), turnEpoch);
+      options.onSpeakerBinary(new Uint8Array(buffer), turnEpoch, seqId);
     } else if (eventType === 'viseme') {
       const data = event.data as { turn_epoch?: number; base_seq_id?: number; visemes?: unknown[] };
       if (options.onVisemeBinary) {
@@ -434,10 +447,11 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
                       payloadSize === arrayBuffer.byteLength - VOICE_FRAME_HEADER_SIZE &&
                       payloadSize > 0
                     ) {
+                      const seqId = view.getUint32(1, true);
                       const payload = new Uint8Array(arrayBuffer, VOICE_FRAME_HEADER_SIZE, payloadSize);
                       const chunk = parseSpeakerPayload(payload);
                       if (!chunk) return;
-                      options.onSpeakerBinary(payload, chunk.turnEpoch);
+                      options.onSpeakerBinary(payload, chunk.turnEpoch, seqId);
                       return;
                     }
                   }

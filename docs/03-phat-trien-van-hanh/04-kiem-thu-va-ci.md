@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-12-03
-commit: 352edfa6
+commit: 42db9c27
 status: living
 covers:
   - .github/workflows/test.yml
@@ -31,7 +31,7 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:146-148`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:150-152`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
@@ -78,13 +78,13 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Test giao diện + độ phủ | `npm run test:coverage -w liva-ui` | Có |
 | ESLint | `cd liva-ui; npx eslint . --max-warnings 0 --no-warn-ignored` | Có |
 | Bộ gom độ trễ lượt thoại | `npm run test:voice-turn` | Có |
-| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:49-50`) | Có |
+| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51-52`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
 | Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--json`; chạy `scripts/e2e-live-models.mjs`) | **Không** (chạy tay, cần model thật) |
 | Unit test của script `e2e-live-models.mjs` | `npm run test:e2e-live-models` (chạy `node --test scripts/e2e-live-models.test.mjs`, không cần model/binary) | **Không** |
 | Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
-| Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:40`) | Có |
+| Trích dẫn mã nguồn | `node scripts/docs-citations.mjs --max-unchecked=207` (= `npm run docs:cite`, `package.json:42`) | Có |
 
 `npm run docs:check` (script `docs:check` trong `package.json` gốc) chạy thêm các test Node của script tài liệu nhưng gọi `docs-check.mjs` **không** có `--strict-stale`, nên kết quả có thể xanh trong khi CI đỏ. Muốn tái hiện CI thì dùng đúng lệnh trong bảng.
 
@@ -122,9 +122,18 @@ Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng
 4. **Đóng gói runtime VC++ app-local (`QD-VCRT`, phương án A):** `node scripts/stage-vc-runtime.mjs` (`scripts/stage-vc-runtime.mjs#timThuMucRedist`, `scripts/stage-vc-runtime.mjs#danDung`) dò thư mục redist chính thức mới nhất của Visual Studio / VS Build Tools (`VCToolsRedistDir` → `vswhere.exe` → đường dẫn mặc định, bỏ qua `debug_nonredist` và `onecore`) và chép 4 DLL retail x64 (`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) vào `liva-desktop/src-tauri/vc-runtime/`, rồi kiểm lại bằng `--verify-staged`. Trong `liva-desktop/src-tauri/tauri.conf.json`, `"vc-runtime": "./"` đặt 4 DLL cạnh `liva-desktop.exe`; `liva-desktop/src-tauri/build.rs#main` tạo sẵn thư mục rỗng và `.gitignore` loại trừ nó để `cargo check --workspace` trên hệ điều hành khác không lỗi và không commit nhầm DLL của Microsoft.
 5. `npx tauri build` trong `liva-desktop`.
 6. Từ R6-1 (`fac346da`) và C2 (`60c2fbcb`): kiểm tra `target/release/nsis/x64/installer.nsi` đã đóng đúng 4 DLL VC++ vào thư mục gốc `$INSTDIR` (`File /a "/oname=<dll>"`, không phụ thuộc `target/release/$dll` do lỗi `OUT_DIR` 4 tầng của `tauri-build` 2.6.3 trên Cargo 1.100), rồi `node scripts/check-dll-deps.mjs` đọc bảng import PE của `target/release/liva-native-core.exe`, `target/release/liva-desktop.exe` và chính 4 DLL trong `liva-desktop/src-tauri/vc-runtime/` (quét đệ quy cả DLL nằm cạnh chúng) và so với `scripts/dll-allowlist.json`; DLL ngoài danh sách thì bước đỏ. Nhóm `vc-runtime-dong-kem` cho phép đúng 4 DLL retail bộ cài đóng kèm (bản debug `*d.dll` và `webview2loader.dll` vẫn bị chặn); `directml.dll` nằm trong nhóm `windows-he-thong` vì `ort-sys` / ONNX Runtime `ms@1.23.2` chỉ kéo tĩnh ký hiệu `DMLCreateDevice1` (LIVA chạy CPU EP), đã có sẵn trong `System32\DirectML.dll` từ DirectML 1.1.0 trên Windows 10 bản 2004 (Build 19041) trở lên. Chỉ thấy phụ thuộc load-time, không thấy DLL nạp bằng `LoadLibrary`. Theo `QD-VCRT-STATIC`, `liva-desktop/src-tauri/build.rs#main` đặt `static_vc_runtime(false)` để giữ CRT động đồng nhất (tránh mặc định `true` từ `tauri-build` 2.7.6 / `tauri-utils` 2.10.4), và mọi lần nâng `tauri-build` hay `tauri-utils` phải chạy `scripts/check-dll-deps.mjs` trên cả bản debug lẫn bản release.
+   - **Bằng chứng CI xanh & quyết định N36 phần (3)–(4) (C23, 02/12/2026):** Run `46639136875` của `release.yml` (`workflow_dispatch`, commit `e599a22e`, `01/12/2026`, `conclusion: success`) kiểm `check-dll-deps.mjs` xanh 100%: `target/release/liva-native-core.exe` cần **38 DLL** (`38/38 [ok]`), `target/release/liva-desktop.exe` cần **39 DLL** (`39/39 [ok]`), 4 DLL VC++ đóng kèm (`msvcp140.dll` 14, `msvcp140_1.dll` 15, `vcruntime140.dll` 6, `vcruntime140_1.dll` 7) đều `[ok]`, 0 DLL ngoài danh sách. Quyết định chính thức từ danh sách thật: (a) **VC++ Redistributable (`vc_redist.x64.exe`) — không yêu cầu người dùng cài thêm**, vì bộ cài đóng kèm app-local 4 DLL retail x64 cạnh `liva-desktop.exe` (`QD-VCRT` phương án A), đã kiểm thực nghiệm trên Windows Sandbox sạch `VC++ ABSENT` cả bản CPU lẫn CUDA (C3b, PR `#51`); (b) **`onnxruntime.dll` — không phải đóng gói**, vì `ort`/`ort-sys` liên kết tĩnh vào hai binary (bỏ `copy-dylibs` ở `8780714a`) và bảng import PE có 0 phụ thuộc `onnxruntime.dll`; (c) riêng bản CUDA (C3/C3b) import tĩnh `nvcuda.dll` (11 ký hiệu Driver API, không delay-load) cùng 3 DLL CUDA 12.8 đóng kèm (`cublas64_12.dll`, `cublasLt64_12.dll`, `cudart64_12.dll`), nên bản phát hành tách riêng bộ cài CPU và CUDA.
 7. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
 Nguồn: `.github/workflows/release.yml:38-145`.
+
+**Kiểm tra bắt buộc delay-load `nvcuda.dll` cho bản CUDA (C36b, PR `#103` / `58723b3b`, `QD-C36`):**
+
+- **Đọc tách bảng `IMPORT` và `DELAY_IMPORT`:** `scripts/check-dll-deps.mjs#docImportPEChiTiet` đọc riêng thư mục PE `1` (`IMPORT`, nạp tĩnh lúc khởi động) và thư mục PE `13` (`DELAY_IMPORT`, nạp trễ khi gọi lần đầu), rồi `scripts/check-dll-deps.mjs#quetPhuThuoc` giữ cờ `regular` / `delay` tách biệt cho từng DLL (gồm cả các DLL nằm cạnh binary được quét đệ quy).
+- **Danh sách chỉ cho phép delay-load & điều kiện trượt:** hằng `scripts/check-dll-deps.mjs#CHI_CHO_DELAY_LOAD` hiện chứa `nvcuda.dll` (thuộc nhóm `driver-nvidia` trong `scripts/dll-allowlist.json`). `scripts/check-dll-deps.mjs#main` thoát mã **`1` (FAIL)** khi gặp bất kỳ DLL nào ngoài allowlist (`[LẠ]`), **hoặc** khi một DLL thuộc `CHI_CHO_DELAY_LOAD` xuất hiện trong bảng `IMPORT` tĩnh (`regular === true`, in nhãn `[PHẢI DELAY-LOAD]`, kể cả khi tên DLL có trong allowlist). Khi `nvcuda.dll` chỉ nằm trong `DELAY_IMPORT`, script in `[ok, delay-load]` và thoát `0`.
+- **Vì sao cần delay-load (`QD-C36`):** `nvcuda.dll` đi kèm driver NVIDIA, không có sẵn trên Windows hay trong bộ cài. Nếu `nvcuda.dll` nằm trong bảng `IMPORT` tĩnh, trình nạp PE trên máy không có driver NVIDIA sẽ chấm dứt tiến trình với lỗi `0xC0000135` (`STATUS_DLL_NOT_FOUND`) trước khi vào `main()`; chuyển sang delay-load cho phép binary khởi động tới `main()`, phát hiện không có thiết bị CUDA và tự lùi về chạy CPU sạch.
+- **Hai `build.rs` gắn cờ có điều kiện:** cả `liva-native-core/build.rs#main` và `liva-desktop/src-tauri/build.rs#main` đều chỉ phát `cargo:rustc-link-lib=delayimp` và `cargo:rustc-link-arg=/DELAYLOAD:nvcuda.dll` khi **đồng thời** `CARGO_CFG_TARGET_ENV == "msvc"` và có biến môi trường `CARGO_FEATURE_CUDA` (kèm `cargo:rerun-if-env-changed=CARGO_FEATURE_CUDA`), không tác động tới bản CPU hay Linux/macOS.
+- **Giới hạn phạm vi CI & bằng chứng thực nghiệm:** job Windows của `test.yml` và `release.yml` build bản **không bật feature `cuda`** (bước 2 ở trên), nên CI không chạy nhánh `/DELAYLOAD:nvcuda.dll` trên binary CUDA thật (chỉ chạy bộ unit test PE tổng hợp `scripts/check-dll-deps.test.mjs` qua `npm run test:installer`). Bằng chứng kiểm chứng trên binary CUDA thật và Windows Sandbox sạch không có `nvcuda.dll` nằm ở PR `#103` (`58723b3b`) và báo cáo C36b (`test_runs/liva-case_C36b_report.md` trên hub).
 
 ## 5. Hiện trạng đo được
 

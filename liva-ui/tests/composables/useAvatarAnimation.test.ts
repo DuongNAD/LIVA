@@ -275,6 +275,35 @@ describe("useAvatarAnimation", () => {
     expect(nodes.get("leftUpperLeg")!.rotation.x).toBeCloseTo(angle, 2);
   });
 
+  it("clip điều khiển cả cổ tay; không có clip thì cổ tay đứng yên", () => {
+    // Thiếu cổ tay, bàn tay giữ góc T-pose khi clip gập khuỷu: chạy trông như tay gãy.
+    const angle = 0.9;
+    const half = angle / 2;
+    const clipAnim = useAvatarAnimation();
+    const withClip = makeVRM();
+    clipAnim.registerClip("run", {
+      name: "mixamo-run",
+      duration: 1,
+      tracks: {
+        leftHand: {
+          times: [0, 1],
+          values: [0, 0, Math.sin(half), Math.cos(half), 0, 0, Math.sin(half), Math.cos(half)],
+        },
+      },
+    });
+    clipAnim.setState("run");
+    advance(clipAnim, withClip.vrm, 1);
+    expect(withClip.nodes.get("leftHand")!.rotation.z).toBeCloseTo(angle, 2);
+
+    const procedural = useAvatarAnimation();
+    const without = makeVRM();
+    procedural.setState("run");
+    advance(procedural, without.vrm, 1);
+    const calls = without.getNormalizedBoneNode.mock.calls.map((call: unknown[]) => call[0]);
+    expect(calls).not.toContain("leftHand");
+    expect(calls).not.toContain("rightHand");
+  });
+
   it("dùng clip wave đã retarget thay cho cử chỉ công thức khi có sẵn", () => {
     const anim = useAvatarAnimation();
     const { vrm, nodes } = makeVRM();
@@ -583,8 +612,8 @@ describe("useAvatarAnimation", () => {
     const allowed: ControlledBone[] = [
       "leftUpperLeg", "leftLowerLeg", "leftFoot",
       "rightUpperLeg", "rightLowerLeg", "rightFoot",
-      "leftUpperArm", "leftLowerArm",
-      "rightUpperArm", "rightLowerArm",
+      "leftUpperArm", "leftLowerArm", "leftHand",
+      "rightUpperArm", "rightLowerArm", "rightHand",
       "hips",
     ];
     for (const call of getNormalizedBoneNode.mock.calls) {
@@ -962,6 +991,131 @@ describe("useAvatarAnimation", () => {
       // Đối chứng âm: tắt blendspace khiến clip run (lệch pha 180° + reset stateTime về 0)
       // lệch pha nghiêm trọng khỏi chu kỳ bước thực tế (chân cắt kéo, > 5× U33)
       expect(legacy.maxPhaseAngleError).toBeGreaterThan(0.4);
+    });
+  });
+
+  describe("U32 / D16 — retarget thân trên (spine/chest/upperChest/shoulder) và hipsPosition", () => {
+    it("clip điều khiển chuỗi spine/chest/upperChest/shoulder và bật isUpperBodyDrivenByClip; không có clip thì giữ yên", () => {
+      const angle = 0.42;
+      const half = angle / 2;
+      const anim = useAvatarAnimation();
+      const { vrm, nodes } = makeVRM();
+
+      // Khi chưa có clip (chế độ thủ tục): không đụng thân trên và cờ = false
+      anim.setState("walk");
+      advance(anim, vrm, 0.5);
+      expect(anim.isUpperBodyDrivenByClip()).toBe(false);
+      expect(nodes.has("spine")).toBe(false);
+      expect(nodes.has("leftShoulder")).toBe(false);
+
+      // Đăng ký clip có spine/chest/upperChest/leftShoulder/rightShoulder
+      anim.registerClip("walk", {
+        name: "mixamo-walk",
+        duration: 1,
+        tracks: {
+          spine: { times: [0, 1], values: [Math.sin(half), 0, 0, Math.cos(half), Math.sin(half), 0, 0, Math.cos(half)] },
+          chest: { times: [0, 1], values: [0, Math.sin(half), 0, Math.cos(half), 0, Math.sin(half), 0, Math.cos(half)] },
+          upperChest: { times: [0, 1], values: [0, 0, Math.sin(half), Math.cos(half), 0, 0, Math.sin(half), Math.cos(half)] },
+          leftShoulder: { times: [0, 1], values: [0, 0, Math.sin(half), Math.cos(half), 0, 0, Math.sin(half), Math.cos(half)] },
+          rightShoulder: { times: [0, 1], values: [0, 0, -Math.sin(half), Math.cos(half), 0, 0, -Math.sin(half), Math.cos(half)] },
+        },
+      });
+      advance(anim, vrm, 0.5);
+
+      expect(anim.isUpperBodyDrivenByClip()).toBe(true);
+      expect(nodes.get("spine")!.rotation.x).toBeCloseTo(angle, 2);
+      expect(nodes.get("chest")!.rotation.y).toBeCloseTo(angle, 2);
+      expect(nodes.get("upperChest")!.rotation.z).toBeCloseTo(angle, 2);
+      expect(nodes.get("leftShoulder")!.rotation.z).toBeCloseTo(angle, 2);
+      expect(nodes.get("rightShoulder")!.rotation.z).toBeCloseTo(-angle, 2);
+
+      // Chuyển sang dangle (không có clip) và hết crossfade -> cờ trả về false
+      anim.setState("dangle");
+      advance(anim, vrm, 0.5);
+      expect(anim.isUpperBodyDrivenByClip()).toBe(false);
+
+      // Reset trả cờ về false
+      anim.setState("walk");
+      advance(anim, vrm, 0.5);
+      expect(anim.isUpperBodyDrivenByClip()).toBe(true);
+      anim.reset();
+      expect(anim.isUpperBodyDrivenByClip()).toBe(false);
+    });
+
+    it("áp hipsPosition của clip lên rest position và bảo toàn khi applyFootPlant chạy ở walk/idle", () => {
+      const scene = new THREE.Group();
+      const hips = new THREE.Object3D();
+      hips.position.set(0, 1.0, 0);
+      const leftFoot = new THREE.Object3D();
+      const rightFoot = new THREE.Object3D();
+      leftFoot.position.set(-0.1, -1.0, 0);
+      rightFoot.position.set(0.1, -0.92, 0);
+      scene.add(hips);
+      hips.add(leftFoot, rightFoot);
+      const nodes = { hips, leftFoot, rightFoot };
+      const vrm = {
+        scene,
+        humanoid: {
+          normalizedRestPose: { hips: { position: [0, 1.0, 0] } },
+          getNormalizedBoneNode: (bone: keyof typeof nodes) => nodes[bone] ?? null,
+        },
+      } as never;
+
+      const anim = useAvatarAnimation();
+      anim.registerClip("idle", {
+        name: "idle-hips",
+        duration: 1,
+        tracks: { hips: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+        hipsPosition: { times: [0, 1], values: [0.04, -0.02, 0.01, 0.04, -0.02, 0.01] },
+      });
+      anim.registerClip("walk", {
+        name: "walk-hips",
+        duration: 1,
+        tracks: { leftFoot: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+        hipsPosition: { times: [0, 1], values: [0.03, -0.05, 0.02, 0.03, -0.05, 0.02] },
+      });
+
+      // Idle: hipsPosition không bị applyFootPlant xoá về rest (0, 1.0, 0)
+      anim.update(vrm, 1 / 60);
+      expect(hips.position.x).toBeCloseTo(0.04, 4);
+      expect(hips.position.y).toBeCloseTo(0.98, 4);
+      expect(hips.position.z).toBeCloseTo(0.01, 4);
+
+      // Walk với FootPlantIK bật: baseHipsPos = rest + walk offset vẫn được giữ nguyên trên X/Z
+      anim.setState("walk");
+      advance(anim, vrm, 0.5);
+      expect(hips.position.x).toBeCloseTo(0.03, 4);
+      expect(hips.position.z).toBeCloseTo(0.02, 4);
+      expect(hips.position.y).toBeLessThan(0.99);
+    });
+
+    it("bỏ trục Y của hipsPosition khi state === 'jump' để tránh nhảy đúp với parabol locomotion", () => {
+      const scene = new THREE.Group();
+      const hips = new THREE.Object3D();
+      hips.position.set(0, 1.0, 0);
+      scene.add(hips);
+      const vrm = {
+        scene,
+        humanoid: {
+          normalizedRestPose: { hips: { position: [0, 1.0, 0] } },
+          getNormalizedBoneNode: (bone: string) => (bone === "hips" ? hips : null),
+        },
+      } as never;
+
+      const anim = useAvatarAnimation();
+      anim.registerClip("jump", {
+        name: "jump-hips",
+        duration: 1,
+        tracks: { hips: { times: [0, 1], values: [0, 0, 0, 1, 0, 0, 0, 1] } },
+        hipsPosition: { times: [0, 1], values: [0.02, 0.55, -0.03, 0.02, 0.55, -0.03] },
+      });
+
+      anim.setState("jump");
+      advance(anim, vrm, 0.5); // qua hết crossfade
+
+      expect(hips.position.x).toBeCloseTo(0.02, 4);
+      expect(hips.position.y).toBeCloseTo(1.0, 5); // trục Y bị bỏ hoàn toàn
+      expect(hips.position.z).toBeCloseTo(-0.03, 4);
     });
   });
 });

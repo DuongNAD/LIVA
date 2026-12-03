@@ -62,6 +62,7 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: AvatarDemoteLevel }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
@@ -371,6 +372,93 @@ export function getRenderPixelRatio(
   return Math.min(baseDpr, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
 }
 
+interface GlobalFlagChannel {
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createGlobalFlagChannel(propName: string): GlobalFlagChannel {
+  const subscribers = new Set<() => void>();
+  let rawValue: unknown = undefined;
+  let explicitlySet = false;
+
+  const getter = (): unknown => rawValue;
+  const setter = (next: unknown): void => {
+    rawValue = next;
+    explicitlySet = true;
+    for (const notify of subscribers) {
+      notify();
+    }
+  };
+
+  const install = (): void => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, propName);
+    if (desc?.get === getter) return;
+    if (desc && !desc.configurable) return;
+    explicitlySet = desc !== undefined;
+    rawValue = (globalThis as unknown as Record<string, unknown>)[propName];
+    Object.defineProperty(globalThis, propName, {
+      configurable: true,
+      enumerable: true,
+      get: getter,
+      set: setter,
+    });
+  };
+
+  const uninstall = (): void => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, propName);
+    if (desc?.get !== getter) return;
+    if (explicitlySet) {
+      Object.defineProperty(globalThis, propName, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: rawValue,
+      });
+    } else {
+      delete (globalThis as unknown as Record<string, unknown>)[propName];
+    }
+  };
+
+  return {
+    subscribe: (listener: () => void) => {
+      install();
+      subscribers.add(listener);
+      return () => {
+        subscribers.delete(listener);
+        if (subscribers.size === 0) {
+          uninstall();
+        }
+      };
+    },
+  };
+}
+
+const VALID_DEMOTE_LEVELS = new Set<AvatarDemoteLevel>(['normal', 'eco', 'freeze', 'preempted']);
+
+const footPlantGlobalChannel = createGlobalFlagChannel('LIVA_FOOT_PLANT');
+const ecoModeGlobalChannel = createGlobalFlagChannel('LIVA_ECO_MODE');
+const demoteLevelGlobalChannel = createGlobalFlagChannel('LIVA_AVATAR_DEMOTE_LEVEL');
+
+/** Đọc cờ runtime `globalThis.LIVA_FOOT_PLANT` (mặc định BẬT khi `undefined`). */
+export function readFootPlantFlag(): boolean {
+  return (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT !== false;
+}
+
+/**
+ * Đọc trạng thái ECO và mức hạ cấp VRAM từ đúng hai cờ toàn cục mà `WidgetApp.vue`
+ * cập nhật (`LIVA_ECO_MODE` và `LIVA_AVATAR_DEMOTE_LEVEL`).
+ */
+export function readEcoModeState(): { eco: boolean; demoteLevel: AvatarDemoteLevel } {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const rawLevel = g.LIVA_AVATAR_DEMOTE_LEVEL;
+  const demoteLevel: AvatarDemoteLevel =
+    typeof rawLevel === 'string' && VALID_DEMOTE_LEVELS.has(rawLevel as AvatarDemoteLevel)
+      ? (rawLevel as AvatarDemoteLevel)
+      : 'normal';
+  const eco = g.LIVA_ECO_MODE === true || demoteLevel !== 'normal';
+  return { eco, demoteLevel };
+}
+
 // ═══════════════════════════════════════════════════════
 //  Bridge Options & Return Type
 // ═══════════════════════════════════════════════════════
@@ -414,6 +502,7 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   lookAt: (yaw: number, pitch: number) => void;
   setVisibility: (visible: boolean) => void;
   setRimState: (state: AvatarRimState) => void;
+  setFootPlantEnabled: (enabled: boolean) => void;
   setEcoMode: (eco: boolean, demoteLevel?: AvatarDemoteLevel) => void;
   stepLocomotion: (stepDistance: number, speed: number, airborne: boolean, fixedDelta: number) => void;
   locomotionMoveTo: (x: number, y: number, opts?: MoveOptions) => void;
@@ -503,6 +592,101 @@ export function useAvatarWorkerBridge(
   let localFrameUpdate: ((delta: number) => void) | null = null;
   let bridgeRafId: number | null = null;
   let lastBridgeTime = 0;
+
+  // Đồng bộ cờ runtime `globalThis.LIVA_FOOT_PLANT` sang worker
+  let lastSentFootPlant = true;
+  let detachFootPlantFlag: (() => void) | null = null;
+
+  function syncFootPlant(enabled: boolean): void {
+    if (!isWorkerActive.value || enabled === lastSentFootPlant) return;
+    lastSentFootPlant = enabled;
+    postToWorker({ type: 'SET_FOOT_PLANT', enabled });
+  }
+
+  function syncFootPlantFromGlobal(): void {
+    syncFootPlant(readFootPlantFlag());
+  }
+
+  function attachFootPlantSync(): void {
+    detachFootPlantSync();
+    const rawInitial = (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT;
+    const initialEnabled = rawInitial !== false;
+    lastSentFootPlant = initialEnabled;
+    detachFootPlantFlag = footPlantGlobalChannel.subscribe(syncFootPlantFromGlobal);
+    // Đẩy ngay khi cờ đã được đặt tường minh trước lúc khởi tạo worker;
+    // khi `undefined`, worker mặc định BẬT sẵn nên không gửi gói thừa.
+    if (rawInitial !== undefined) {
+      postToWorker({ type: 'SET_FOOT_PLANT', enabled: initialEnabled });
+    }
+  }
+
+  function detachFootPlantSync(): void {
+    if (detachFootPlantFlag) {
+      detachFootPlantFlag();
+      detachFootPlantFlag = null;
+    }
+  }
+
+  // Đồng bộ cờ runtime `globalThis.LIVA_ECO_MODE` + `globalThis.LIVA_AVATAR_DEMOTE_LEVEL` sang worker
+  let lastSentEco = false;
+  let lastSentDemoteLevel: AvatarDemoteLevel = 'normal';
+  let lastObservedGlobalEco = false;
+  let lastObservedGlobalDemoteLevel: AvatarDemoteLevel = 'normal';
+  let detachEcoModeFlag: (() => void) | null = null;
+  let detachDemoteLevelFlag: (() => void) | null = null;
+
+  function syncEcoMode(eco: boolean, demoteLevel: AvatarDemoteLevel): void {
+    if (!isWorkerActive.value || (eco === lastSentEco && demoteLevel === lastSentDemoteLevel)) {
+      return;
+    }
+    lastSentEco = eco;
+    lastSentDemoteLevel = demoteLevel;
+    postToWorker({ type: 'SET_ECO_MODE', eco, demoteLevel });
+  }
+
+  function syncEcoModeFromGlobal(): void {
+    const next = readEcoModeState();
+    if (next.eco === lastObservedGlobalEco && next.demoteLevel === lastObservedGlobalDemoteLevel) {
+      return;
+    }
+    lastObservedGlobalEco = next.eco;
+    lastObservedGlobalDemoteLevel = next.demoteLevel;
+    syncEcoMode(next.eco, next.demoteLevel);
+  }
+
+  function attachEcoModeSync(): void {
+    detachEcoModeSync();
+    const g = globalThis as unknown as Record<string, unknown>;
+    const hasExplicitInitial =
+      g.LIVA_ECO_MODE !== undefined || g.LIVA_AVATAR_DEMOTE_LEVEL !== undefined;
+    const initial = readEcoModeState();
+    lastSentEco = initial.eco;
+    lastSentDemoteLevel = initial.demoteLevel;
+    lastObservedGlobalEco = initial.eco;
+    lastObservedGlobalDemoteLevel = initial.demoteLevel;
+    detachEcoModeFlag = ecoModeGlobalChannel.subscribe(syncEcoModeFromGlobal);
+    detachDemoteLevelFlag = demoteLevelGlobalChannel.subscribe(syncEcoModeFromGlobal);
+    // Đẩy ngay nếu governor đã hạ cấp hoặc bật ECO trước lúc khởi tạo worker;
+    // khi cả hai còn `undefined`, worker mặc định `eco: false, demoteLevel: 'normal'`.
+    if (hasExplicitInitial) {
+      postToWorker({
+        type: 'SET_ECO_MODE',
+        eco: initial.eco,
+        demoteLevel: initial.demoteLevel,
+      });
+    }
+  }
+
+  function detachEcoModeSync(): void {
+    if (detachEcoModeFlag) {
+      detachEcoModeFlag();
+      detachEcoModeFlag = null;
+    }
+    if (detachDemoteLevelFlag) {
+      detachDemoteLevelFlag();
+      detachDemoteLevelFlag = null;
+    }
+  }
 
   // Real-time Audio RMS Analysis Loop
   let audioAnalyserNode: AnalyserNode | null = null;
@@ -708,6 +892,8 @@ export function useAvatarWorkerBridge(
     bridgeRafId = requestAnimationFrame(bridgeLoop);
     const delta = lastBridgeTime > 0 ? Math.min((now - lastBridgeTime) / 1000, 0.1) : 0.016;
     lastBridgeTime = now;
+    syncFootPlantFromGlobal();
+    syncEcoModeFromGlobal();
     localFrameUpdate(delta);
   }
 
@@ -781,11 +967,21 @@ export function useAvatarWorkerBridge(
       );
 
       attachVisibilityListener();
+      attachFootPlantSync();
+      attachEcoModeSync();
 
       if (currentRimState !== 'idle') {
         postToWorker({ type: 'SET_RIM_STATE', state: currentRimState });
       }
-      if (currentEcoMode || currentDemoteLevel !== undefined) {
+      if (
+        (currentEcoMode || currentDemoteLevel !== undefined) &&
+        (currentEcoMode !== lastSentEco ||
+          (currentDemoteLevel !== undefined && currentDemoteLevel !== lastSentDemoteLevel))
+      ) {
+        lastSentEco = currentEcoMode;
+        if (currentDemoteLevel !== undefined) {
+          lastSentDemoteLevel = currentDemoteLevel;
+        }
         postToWorker(
           currentDemoteLevel !== undefined
             ? { type: 'SET_ECO_MODE', eco: currentEcoMode, demoteLevel: currentDemoteLevel }
@@ -1247,12 +1443,21 @@ export function useAvatarWorkerBridge(
     }
   }
 
+  function setFootPlantEnabled(enabled: boolean): void {
+    (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = enabled;
+    syncFootPlant(enabled);
+  }
+
   function setEcoMode(eco: boolean, demoteLevel?: AvatarDemoteLevel): void {
     currentEcoMode = eco;
     if (demoteLevel !== undefined) {
       currentDemoteLevel = demoteLevel;
     }
     if (isWorkerActive.value) {
+      lastSentEco = eco;
+      if (demoteLevel !== undefined) {
+        lastSentDemoteLevel = demoteLevel;
+      }
       postToWorker(
         demoteLevel !== undefined
           ? { type: 'SET_ECO_MODE', eco, demoteLevel }
@@ -1263,6 +1468,8 @@ export function useAvatarWorkerBridge(
 
   function dispose(): void {
     detachVisibilityListener();
+    detachFootPlantSync();
+    detachEcoModeSync();
     if (bridgeRafId !== null) {
       cancelAnimationFrame(bridgeRafId);
       bridgeRafId = null;
@@ -1390,6 +1597,7 @@ export function useAvatarWorkerBridge(
     resetVisemes,
     setVisibility,
     setRimState,
+    setFootPlantEnabled,
     setEcoMode,
     dispose,
   };

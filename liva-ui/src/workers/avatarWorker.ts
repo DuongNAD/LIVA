@@ -69,6 +69,7 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted' }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
@@ -387,7 +388,15 @@ export function applyScreenPosition() {
 // 4. Procedural & Blendshape States
 // ─────────────────────────────────────────────────────────────────────────────
 
-const UPPER_BODY_BONES = ['spine', 'chest', 'neck', 'head'] as const;
+const UPPER_BODY_BONES = [
+  'spine',
+  'chest',
+  'upperChest',
+  'leftShoulder',
+  'rightShoulder',
+  'neck',
+  'head',
+] as const;
 
 // Blink
 let autoBlinkEnabled = true;
@@ -471,6 +480,13 @@ function resetUpperBodyRestPose(vrmInstance: VRM) {
   }
 }
 
+function isUpperBodyDrivenByClip(): boolean {
+  return (
+    typeof animation.isUpperBodyDrivenByClip === 'function' &&
+    animation.isUpperBodyDrivenByClip()
+  );
+}
+
 function updateLocomotionUpperBody(vrmInstance: VRM) {
   const humanoid = vrmInstance.humanoid;
   if (!humanoid) return;
@@ -483,12 +499,13 @@ function updateLocomotionUpperBody(vrmInstance: VRM) {
   const stridePhase = animation.getStridePhase();
   const currentState = animation.getState();
   const isRunning = currentState === 'run';
+  const clipDrivesUpperBody = isUpperBodyDrivenByClip();
 
   const spine = humanoid.getNormalizedBoneNode('spine');
   if (spine) {
     if (dangleActive) {
       spine.rotation.x += 0.16;
-    } else {
+    } else if (!clipDrivesUpperBody) {
       spine.rotation.y += -Math.sin(stridePhase) * 0.08 * motionWeight;
       spine.rotation.x += (isRunning ? 0.2 : 0.06) * motionWeight;
     }
@@ -512,10 +529,12 @@ function updateIdle(delta: number) {
   const safeDelta = Number.isFinite(delta) && delta > 0 ? delta : 0;
   idleTime += safeDelta;
 
-  const spine = vrm.humanoid?.getNormalizedBoneNode('spine');
-  if (spine) {
-    const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
-    spine.rotation.x += breathCycle;
+  if (!isUpperBodyDrivenByClip()) {
+    const spine = vrm.humanoid?.getNormalizedBoneNode('spine');
+    if (spine) {
+      const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
+      spine.rotation.x += breathCycle;
+    }
   }
 
   if (!faceTrackingActive) {
@@ -853,9 +872,9 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
-    !rimState.isTransitioning() &&
     !hasIncomingRms &&
     !proceduralLipSyncActive &&
+    !rimState.isTransitioning() &&
     !faceTrackingActive &&
     (!workerLocomotionActive || workerLocomotion.snapshot().state === 'idle') &&
     animation.getState() === 'idle' &&
@@ -914,16 +933,16 @@ function renderLoop(now: number) {
 
   // ── Unified 6-Step Humanoid Pose Execution Order ──
   if (vrm) {
-    // Step 1: Base pose evaluation (locomotion / clip + FootPlantIK)
-    animation.update(vrm, delta);
-
-    // Step 2: Rest pose reset (spine, chest, neck, head)
+    // Step 1: Rest pose reset (spine, chest, upperChest, shoulders, neck, head) before clip evaluation
     resetUpperBodyRestPose(vrm);
 
-    // Step 3: Locomotion upper-body procedural layer (motionWeight > 0)
+    // Step 2: Base pose evaluation (retargeted clip + procedural fallback + FootPlantIK)
+    animation.update(vrm, delta);
+
+    // Step 3: Locomotion upper-body procedural layer (motionWeight > 0; clip wins on spine)
     updateLocomotionUpperBody(vrm);
 
-    // Step 4: Idle procedural layer (breathing sine + OpenSimplex noise sway)
+    // Step 4: Idle procedural layer (procedural spine breathing only when not clip-driven + head sway)
     updateIdle(delta);
 
     // Step 5: Facial blend shapes, eye saccades, spring look-at, micro-expressions, lip-sync
@@ -1267,6 +1286,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     case 'SET_ECO_MODE': {
       isEcoMode = msg.eco;
       if (msg.demoteLevel) demoteLevel = msg.demoteLevel;
+      break;
+    }
+
+    case 'SET_FOOT_PLANT': {
+      (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = msg.enabled;
       break;
     }
 

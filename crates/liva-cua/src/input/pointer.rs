@@ -448,6 +448,8 @@ pub fn background_pointer_click(
     screen_y: i32,
     button: MouseButton,
 ) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd as usize as u64)?;
+    crate::security::ensure_screen_point_not_self_owned(screen_x, screen_y)?;
     let _guard = NoActivateGuard::new(target_hwnd)?;
 
     match button {

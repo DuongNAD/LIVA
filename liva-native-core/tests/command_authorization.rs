@@ -81,12 +81,17 @@ fn widget_duoc_hoi_thoai_nhung_khong_duoc_quan_tri() {
         "message:confirm",
         "message:cancel",
         "telemetry:summary",
+        "consent:get",
+        "consent:revoke",
     ] {
         duoc(CommandPrincipal::TauriWidget, command);
     }
 
     for command in [
         "update_config",
+        "consent:grant",
+        "consent:stats",
+        "consent:purge",
         "get_memory_data",
         "delete_memory_fact",
         "memory:delete_subject",

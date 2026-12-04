@@ -1,9 +1,9 @@
 use crate::AppState;
 use crate::agent::graph::SpokenTracker;
-use crate::webrtc::frame::{OP_FLUSH, VoiceFrame, speaker_frames};
+use crate::webrtc::frame::{OP_FLUSH, VoiceFrame, speaker_frame_samples, speaker_frames};
 use crate::webrtc::session::{SessionAec, VoiceSessionAudio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -100,6 +100,7 @@ pub struct VoiceOutbound {
     speaker_tx: mpsc::Sender<VoiceFrame>,
     control_tx: mpsc::Sender<VoiceFrame>,
     text_event_tx: Option<mpsc::Sender<String>>,
+    speaker_backpressure_timeout: Option<Duration>,
 }
 
 impl VoiceOutbound {
@@ -108,6 +109,7 @@ impl VoiceOutbound {
             speaker_tx,
             control_tx,
             text_event_tx: None,
+            speaker_backpressure_timeout: None,
         }
     }
 
@@ -116,7 +118,13 @@ impl VoiceOutbound {
         self
     }
 
-    /// Fail fast on backpressure and check cancellation around the enqueue side effect.
+    /// Bật chờ có hạn khi hàng đợi loa đầy (dùng cho Cốc đọc chậm qua LAN).
+    pub fn with_speaker_backpressure_timeout(mut self, timeout: Duration) -> Self {
+        self.speaker_backpressure_timeout = Some(timeout);
+        self
+    }
+
+    /// Fail fast on backpressure (or wait boundedly when configured) and check cancellation around the enqueue side effect.
     fn blocking_send_speaker_if_current(
         &self,
         active_session_id: &std::sync::atomic::AtomicU64,
@@ -126,12 +134,37 @@ impl VoiceOutbound {
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
             return Err("Session cancelled before speaker enqueue".to_string());
         }
-        let permit = self.speaker_tx.try_reserve().map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => {
-                "Speaker output queue full; aborting real-time turn".to_string()
+        let permit = match self.speaker_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err("Speaker output channel closed".to_string());
             }
-            mpsc::error::TrySendError::Closed(_) => "Speaker output channel closed".to_string(),
-        })?;
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let Some(max_wait) = self.speaker_backpressure_timeout else {
+                    return Err("Speaker output queue full; aborting real-time turn".to_string());
+                };
+                let deadline = Instant::now() + max_wait;
+                loop {
+                    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                        return Err("Session cancelled while waiting for speaker queue".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(
+                            "Speaker output queue full (backpressure timeout); aborting turn"
+                                .to_string(),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    match self.speaker_tx.try_reserve() {
+                        Ok(permit) => break permit,
+                        Err(mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Err("Speaker output channel closed".to_string());
+                        }
+                    }
+                }
+            }
+        };
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
             return Err("Session cancelled before speaker enqueue".to_string());
         }
@@ -196,15 +229,62 @@ pub enum PipelineEvent {
     },
 }
 
+#[cfg(any(test, feature = "test-voice-hooks"))]
+#[derive(Clone, Debug)]
+pub struct TestTtsAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub phonemes: Option<String>,
+}
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestSttHook = Arc<dyn Fn(&[f32]) -> Result<Option<String>, String> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestLlmHook = Arc<dyn Fn(&str) -> Result<Vec<String>, String> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestTtsHook = Arc<dyn Fn(&str) -> Result<TestTtsAudio, String> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestAckHook = Arc<dyn Fn(u32, u32, bool, Option<String>) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+#[derive(Clone, Default)]
+pub struct TestVoiceHooks {
+    pub vad: Option<crate::webrtc::session::TestVadHook>,
+    pub stt: Option<TestSttHook>,
+    pub llm: Option<TestLlmHook>,
+    pub tts: Option<TestTtsHook>,
+    pub on_ack_playing: Option<TestAckHook>,
+    pub tts_chunk_delay: Option<std::time::Duration>,
+}
+
 #[derive(Clone)]
 pub struct WebRTCPipelineHandle {
     pub event_tx: mpsc::Sender<PipelineEvent>,
     pub state_rx: watch::Receiver<PipelineState>,
+    state_events_tx: tokio::sync::broadcast::Sender<PipelineState>,
+    active_session_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WebRTCPipelineHandle {
     pub fn state(&self) -> PipelineState {
         *self.state_rx.borrow()
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<PipelineState> {
+        self.state_rx.clone()
+    }
+
+    /// Đăng ký nhận tuần tự từng chuyển trạng thái (không gộp như `watch`, tránh mất `TtsSpeaking` khi câu ngắn).
+    pub fn subscribe_state_transitions(&self) -> tokio::sync::broadcast::Receiver<PipelineState> {
+        self.state_events_tx.subscribe()
+    }
+
+    pub fn current_turn_epoch(&self) -> u32 {
+        self.active_session_id
+            .load(std::sync::atomic::Ordering::SeqCst) as u32
     }
 
     pub fn on_vad_start(&self) -> Result<(), String> {
@@ -284,11 +364,13 @@ pub struct WebRTCActor {
     event_rx: mpsc::Receiver<PipelineEvent>,
     event_tx: mpsc::Sender<PipelineEvent>,
     state_tx: watch::Sender<PipelineState>,
+    state_events_tx: tokio::sync::broadcast::Sender<PipelineState>,
 
     // Background task handles
     stt_handle: Option<JoinHandle<()>>,
     llm_handle: Option<JoinHandle<()>>,
     tts_handle: Option<JoinHandle<()>>,
+    aec_pacer_handle: Option<JoinHandle<()>>,
 
     state_shared: Arc<AppState>,
     outgoing: VoiceOutbound,
@@ -321,6 +403,8 @@ pub struct WebRTCActor {
     /// Tác vụ canh việc đồ thị của lượt bị huỷ chạy nốt móc phục hồi (ghi tin
     /// "đã nghe" vào checkpoint). Lượt sau đợi nó trước khi đọc checkpoint.
     draining_llm: Option<JoinHandle<()>>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_hooks: Option<TestVoiceHooks>,
 }
 
 /// STT đồng bộ cho đoạn ngắn (R5-2): mẫu → bản chép.
@@ -334,6 +418,293 @@ const AHEAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(40
 /// người dùng đã nghe >= 1 mệnh đề; ack đến trễ sau khi huỷ bị bỏ nên kết quả
 /// có xu hướng báo thiếu (an toàn) so với thực tế.
 const LLM_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Number of initial 100ms frames injected synchronously at turn start/resume
+/// (2 frames = 200 ms = 3,200 samples @ 16 kHz — 10× below the 32,000 burst cap).
+/// Keeping one extra 100ms frame of lead cushion absorbs Windows' 15.625 ms timer
+/// granularity so `process_capture` (consuming 32 ms chunks) never underruns
+/// `render_queue`, which would otherwise permanently shift AEC3 delay out of lock.
+const AEC_PACER_LEAD_FRAMES: usize = 2;
+
+/// Acoustic room-delay tail after the last frame's nominal playout end before
+/// resetting AEC/VAD to `Idle`, covering typical 30–100 ms speaker-to-mic delay.
+const AEC_PLAYOUT_TAIL: Duration = Duration::from_millis(120);
+
+enum AecPacerItem {
+    Frame {
+        samples: Vec<f32>,
+        sample_rate: u32,
+        due: Instant,
+    },
+    PlayoutDone {
+        until: Instant,
+        event_tx: mpsc::Sender<PipelineEvent>,
+    },
+}
+
+/// Per-turn far-end render pacer feeding [`crate::webrtc::aec::SelfEchoCanceller::push_render`]
+/// in 1:1 lockstep with emitted `OP_SPEAKER_OUT` frames at real-time playback cadence.
+///
+/// Hook-point rationale (C31b):
+/// - **Pre-loop whole-clause burst (old):** pushing an entire 1.5–4 s TTS clause at once
+///   overflows `MAX_RENDER_QUEUE_SAMPLES` (2.0 s), drops the head of currently playing audio,
+///   desynchronizes AEC3 delay tracking (causing self-barge-in on real speaker echo), and
+///   keeps unplayed future audio queued during barge-in.
+/// - **`OP_ACK_PLAYING`-driven:** ack arrives *after* the client finishes playing a frame
+///   (non-causal for AEC3, which needs reference before/at playout) and headless/Body-Link
+///   clients without ack wiring would feed zero reference.
+/// - **Send-time per-frame pacing (chosen):** The initial lead cushion (`AEC_PACER_LEAD_FRAMES`
+///   = 2 × 100 ms frames) is pushed synchronously as frames emit so AEC3 has far-end reference
+///   before playout starts without underrunning under OS timer jitter, while subsequent frames
+///   (and queued next clauses) pace on a turn-scoped async task at each frame's exact duration
+///   (`samples / sample_rate`). This keeps TTS synthesis of clause `k+1` unblocked, never
+///   holds `session_aec.lock()` across `blocking_send_speaker_if_current`, defers
+///   `PipelineEvent::TtsCompleted` (and its `aec.reset()`) until playout finishes so speaker
+///   audio still playing after fast synthesis never causes self-barge-in, and drops all
+///   unplayed frames immediately when `active_session_id` advances on `OP_FLUSH`.
+struct AecRenderPacerTx {
+    session_aec: SessionAec,
+    active_session_id: Arc<std::sync::atomic::AtomicU64>,
+    session_id: u64,
+    lead_remaining: usize,
+    next_due: Option<Instant>,
+    playout_end: Option<Instant>,
+    pace_override: Option<Duration>,
+    /// Turn-scoped unbounded FIFO so long TTS utterances (> 51.2 s) never drop
+    /// far-end AEC reference frames; all queued items are freed immediately on
+    /// turn completion or `cancel_active_operations()` abort.
+    tx: Option<mpsc::UnboundedSender<AecPacerItem>>,
+}
+
+impl AecRenderPacerTx {
+    fn spawn(
+        session_aec: SessionAec,
+        active_session_id: Arc<std::sync::atomic::AtomicU64>,
+        session_id: u64,
+        pace_override: Option<Duration>,
+    ) -> (Self, Option<JoinHandle<()>>) {
+        let has_aec = session_aec
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        if !has_aec {
+            return (
+                Self {
+                    session_aec,
+                    active_session_id,
+                    session_id,
+                    lead_remaining: AEC_PACER_LEAD_FRAMES,
+                    next_due: None,
+                    playout_end: None,
+                    pace_override,
+                    tx: None,
+                },
+                None,
+            );
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<AecPacerItem>();
+        let aec_bg = Arc::clone(&session_aec);
+        let active_bg = Arc::clone(&active_session_id);
+        let handle = tokio::spawn(async move {
+            run_aec_render_pacer(rx, aec_bg, active_bg, session_id).await;
+        });
+        (
+            Self {
+                session_aec,
+                active_session_id,
+                session_id,
+                lead_remaining: AEC_PACER_LEAD_FRAMES,
+                next_due: None,
+                playout_end: None,
+                pace_override,
+                tx: Some(tx),
+            },
+            Some(handle),
+        )
+    }
+
+    fn frame_duration(&self, sample_count: usize, sample_rate: u32) -> Duration {
+        if let Some(d) = self.pace_override {
+            return d;
+        }
+        let nanos =
+            (sample_count as u128).saturating_mul(1_000_000_000) / u128::from(sample_rate.max(1));
+        Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
+    }
+
+    /// Push one emitted speaker frame's PCM into the AEC render reference timeline.
+    fn enqueue_frame(&mut self, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+        let Some(ref tx) = self.tx else {
+            return Ok(());
+        };
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let dur = self.frame_duration(samples.len(), sample_rate);
+        let now = Instant::now();
+        if self.next_due.is_some_and(|due| now >= due) {
+            // Previous clause finished playing and speaker idled: restart lead cushion
+            // cleanly from `now` without mini-bursting stale deadlines.
+            self.lead_remaining = AEC_PACER_LEAD_FRAMES;
+            self.next_due = None;
+        }
+        let base_end = self.playout_end.map_or(now, |end| end.max(now));
+        self.playout_end = Some(base_end + dur);
+
+        if self.lead_remaining > 0 {
+            push_aec_render_if_current(
+                &self.session_aec,
+                &self.active_session_id,
+                self.session_id,
+                samples,
+                sample_rate,
+            )?;
+            self.lead_remaining -= 1;
+            if self.next_due.is_none() {
+                // Frame 0 sets the pacing cadence: Frame 1 fills the 1-frame lead
+                // cushion immediately while Frame 2 schedules at `t0 + frame_dur`.
+                self.next_due = Some(now + dur);
+            }
+        } else {
+            let due = self.next_due.unwrap_or(now);
+            self.next_due = Some(due + dur);
+            if tx
+                .send(AecPacerItem::Frame {
+                    samples: samples.to_vec(),
+                    sample_rate,
+                    due,
+                })
+                .is_err()
+            {
+                warn!(
+                    turn_epoch = self.session_id,
+                    "AEC render pacer closed; dropping far-end frame"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand `PipelineEvent::TtsCompleted` delivery to the pacer task so `TtsSpeaking`
+    /// and the AEC render queue remain intact until nominal speaker playout completes.
+    /// Returns `true` if the pacer accepted responsibility; `false` if the caller
+    /// should emit `TtsCompleted` immediately (e.g. AEC disabled or empty utterance).
+    fn finish_with_completion_event(self, event_tx: mpsc::Sender<PipelineEvent>) -> bool {
+        let (Some(tx), Some(playout_end)) = (self.tx, self.playout_end) else {
+            return false;
+        };
+        let tail = if self.pace_override.is_some() {
+            Duration::ZERO
+        } else {
+            AEC_PLAYOUT_TAIL
+        };
+        tx.send(AecPacerItem::PlayoutDone {
+            until: playout_end + tail,
+            event_tx,
+        })
+        .is_ok()
+    }
+}
+
+fn push_aec_render_if_current(
+    session_aec: &SessionAec,
+    active_session_id: &std::sync::atomic::AtomicU64,
+    session_id: u64,
+    samples: &[f32],
+    sample_rate: u32,
+) -> Result<(), String> {
+    let mut aec_guard = session_aec
+        .lock()
+        .map_err(|_| "WebSocket AEC mutex poisoned".to_string())?;
+    if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+        return Ok(());
+    }
+    if let Some(ref mut aec) = *aec_guard {
+        aec.push_render(samples, sample_rate);
+    }
+    Ok(())
+}
+
+async fn run_aec_render_pacer(
+    mut rx: mpsc::UnboundedReceiver<AecPacerItem>,
+    session_aec: SessionAec,
+    active_session_id: Arc<std::sync::atomic::AtomicU64>,
+    session_id: u64,
+) {
+    while let Some(item) = rx.recv().await {
+        if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+            break;
+        }
+        match item {
+            AecPacerItem::Frame {
+                samples,
+                sample_rate,
+                due,
+            } => {
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    tokio::time::sleep(wait).await;
+                }
+                let Ok(mut guard) = session_aec.lock() else {
+                    break;
+                };
+                if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                    break;
+                }
+                if let Some(ref mut aec) = *guard {
+                    aec.push_render(&samples, sample_rate);
+                }
+            }
+            AecPacerItem::PlayoutDone { until, event_tx } => {
+                if let Some(wait) = until.checked_duration_since(Instant::now()) {
+                    tokio::time::sleep(wait).await;
+                }
+                if active_session_id.load(std::sync::atomic::Ordering::SeqCst) == session_id {
+                    let _ = event_tx
+                        .send(PipelineEvent::TtsCompleted {
+                            session_id,
+                            result: Ok(()),
+                        })
+                        .await;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Emit `OP_SPEAKER_OUT` frames for one synthesized clause and feed each 100ms
+/// frame's PCM into the AEC render pacer in lockstep order.
+// Reason: internal hot-path helper shared between the TTS worker closure and unit tests;
+// passing distinct mutable borrows (`seq_id`, `ms_first_frame`, `aec_pacer`) directly avoids
+// borrow-checker conflicts with sibling closures (`run_tts`) and extra wrapper structs.
+#[allow(clippy::too_many_arguments)]
+fn emit_speaker_clause_frames(
+    session_id: u64,
+    sample_rate: u32,
+    audio_samples: &[f32],
+    seq_id: &mut u32,
+    outgoing: &VoiceOutbound,
+    active_session_id: &std::sync::atomic::AtomicU64,
+    ms_first_frame: &mut TurnMilestone,
+    aec_pacer: &mut AecRenderPacerTx,
+) -> Result<(), String> {
+    if audio_samples.is_empty() {
+        return Ok(());
+    }
+    let chunk_samples = speaker_frame_samples(sample_rate);
+    let frames = speaker_frames(session_id as u32, sample_rate, audio_samples);
+    for (mut frame, pcm_chunk) in frames.into_iter().zip(audio_samples.chunks(chunk_samples)) {
+        frame.seq_id = *seq_id;
+        *seq_id = seq_id.wrapping_add(1);
+        outgoing.blocking_send_speaker_if_current(active_session_id, session_id, frame)?;
+        // TTFA — con số người dùng cảm nhận: frame PCM đầu tiên ra
+        // loa. Cố ý đặt ở đây chứ không ở lệnh gửi OP_VISME phía
+        // trên: timeline viseme đi trước audio và không phát ra tiếng.
+        ms_first_frame.fire("first_speaker_frame");
+        aec_pacer.enqueue_frame(pcm_chunk, sample_rate)?;
+    }
+    Ok(())
+}
 
 /// Ghi mệnh đề vừa gửi các gói `[first_seq, next_seq)` vào `tracker` (N23b),
 /// `seq_id` cuối là `next_seq - 1`; không gửi gói nào thì `None`. Gọi SAU khi
@@ -362,23 +733,29 @@ impl WebRTCActor {
     ) -> (WebRTCPipelineHandle, Self) {
         let (event_tx, event_rx) = mpsc::channel(128);
         let (state_tx, state_rx) = watch::channel(PipelineState::Idle);
+        let (state_events_tx, _) = tokio::sync::broadcast::channel(64);
+        let active_session_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let handle = WebRTCPipelineHandle {
             event_tx: event_tx.clone(),
             state_rx,
+            state_events_tx: state_events_tx.clone(),
+            active_session_id: Arc::clone(&active_session_id),
         };
 
         let actor = Self {
             state: PipelineState::Idle,
             session_id: 0,
             conversation_id,
-            active_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            active_session_id,
             event_rx,
             event_tx,
             state_tx,
+            state_events_tx,
             stt_handle: None,
             llm_handle: None,
             tts_handle: None,
+            aec_pacer_handle: None,
             state_shared,
             outgoing,
             session_aec,
@@ -392,6 +769,8 @@ impl WebRTCActor {
             stop_stt: None,
             tracker: SpokenTracker::new(),
             draining_llm: None,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_hooks: None,
         };
 
         (handle, actor)
@@ -434,6 +813,13 @@ impl WebRTCActor {
     /// state reset on session/turn completion.
     pub fn with_voice_session(mut self, voice_session: VoiceSessionAudio) -> Self {
         self.voice_session = Some(voice_session);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub fn with_test_hooks(mut self, hooks: TestVoiceHooks) -> Self {
+        self.test_hooks = Some(hooks);
         self
     }
 
@@ -481,8 +867,23 @@ impl WebRTCActor {
                     self.reset_turn_dsp();
                 }
                 PipelineEvent::AckPlaying { turn_epoch, seq_id } => {
-                    if turn_epoch == self.session_id as u32 {
+                    let accepted = turn_epoch == self.session_id as u32;
+                    if accepted {
                         self.tracker.mark_played(seq_id);
+                    }
+                    #[cfg(any(test, feature = "test-voice-hooks"))]
+                    if let Some(cb) = self
+                        .test_hooks
+                        .as_ref()
+                        .and_then(|h| h.on_ack_playing.as_ref())
+                    {
+                        let heard = self.tracker.heard_reply().and_then(|hr| {
+                            hr.message
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        });
+                        cb(turn_epoch, seq_id, accepted, heard);
                     }
                 }
                 PipelineEvent::SttCompleted { session_id, result } => {
@@ -510,6 +911,7 @@ impl WebRTCActor {
         let old = self.state;
         self.state = new_state;
         let _ = self.state_tx.send(new_state);
+        let _ = self.state_events_tx.send(new_state);
         info!("🔄 [State Transition] {:?} ➡️ {:?}", old, new_state);
     }
 
@@ -738,11 +1140,17 @@ impl WebRTCActor {
         let state_shared = Arc::clone(&self.state_shared);
         let event_tx = self.event_tx.clone();
         let active_session_id_stt = Arc::clone(&self.active_session_id);
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_stt = self.test_hooks.as_ref().and_then(|h| h.stt.clone());
 
         let handle = tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("STT cancelled before start".to_string());
+                }
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                if let Some(hook) = test_stt {
+                    return hook(&audio_data);
                 }
                 let mut manager = state_shared.stt.blocking_lock();
                 if active_session_id_stt.load(std::sync::atomic::Ordering::SeqCst) != session_id {
@@ -936,11 +1344,36 @@ impl WebRTCActor {
         let state_llm = Arc::clone(&state_clone);
         let event_tx_llm = event_tx.clone();
         let active_session_id_llm_task = Arc::clone(&active_session_id_llm);
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_llm = self.test_hooks.as_ref().and_then(|h| h.llm.clone());
         let llm_handle = tokio::spawn(async move {
             // Đợi đồ thị của lượt bị huỷ ghi xong tin "đã nghe" để lượt này
             // đọc checkpoint đã có nó.
             if let Some(d) = draining {
                 let _ = d.await;
+            }
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            if let Some(hook) = test_llm {
+                let result = match hook(&text) {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            if active_session_id_llm_task.load(std::sync::atomic::Ordering::SeqCst)
+                                != session_id
+                            {
+                                break;
+                            }
+                            if !chunk.is_empty() && llm_chunk_tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = event_tx_llm
+                    .send(PipelineEvent::LlmCompleted { session_id, result })
+                    .await;
+                return;
             }
             let checkpointer = Arc::new(crate::agent::memory::SqliteCheckpointer::new(
                 Arc::new(state_llm.db.clone()),
@@ -1009,17 +1442,33 @@ impl WebRTCActor {
         turn_origin: Option<(u64, Instant)>,
         tracker: SpokenTracker,
     ) {
-        // Spawn TTS Task
+        // Spawn TTS Task + turn-scoped AEC render pacer.
         let state_tts = Arc::clone(&self.state_shared);
         let event_tx_tts = self.event_tx.clone();
         let outgoing = self.outgoing.clone();
         let active_session_id_tts = Arc::clone(&self.active_session_id);
-        let session_aec = Arc::clone(&self.session_aec);
+        let (mut aec_pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&self.session_aec),
+            Arc::clone(&self.active_session_id),
+            session_id,
+            None,
+        );
+        if let Some(old) = self.aec_pacer_handle.take() {
+            old.abort();
+        }
+        self.aec_pacer_handle = pacer_handle;
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_tts = self.test_hooks.as_ref().and_then(|h| h.tts.clone());
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let test_tts_delay = self.test_hooks.as_ref().and_then(|h| h.tts_chunk_delay);
         let tts_handle = tokio::task::spawn_blocking(move || {
             let mut chunker = crate::tts::TtsChunker::new();
             let mut avatar_speech_filter = crate::tts::AvatarSpeechFilter::default();
             let mut seq_id = 0u32;
             let mut is_speaking = false;
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            let lipsync_phonemes = lipsync_phoneme_enabled() || test_tts.is_some();
+            #[cfg(not(any(test, feature = "test-voice-hooks")))]
             let lipsync_phonemes = lipsync_phoneme_enabled();
             // Hai mốc phát muộn của lượt. Mỗi cái MỘT biến riêng: chúng bị hai
             // closure khác nhau mượn `&mut` (`run_tts` dùng first_token,
@@ -1032,17 +1481,75 @@ impl WebRTCActor {
                 if active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("Session cancelled".to_string());
                 }
-                let plan = {
-                    let tts_opt = state_tts.tts.blocking_lock();
-                    let tts_mgr = tts_opt.as_ref().ok_or("TTS manager not initialized")?;
-                    tts_mgr.synthesis_plan(chunk)
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                let synthesized = if let Some(ref hook) = test_tts {
+                    if let Some(delay) = test_tts_delay {
+                        let step = std::time::Duration::from_millis(5);
+                        let mut elapsed = std::time::Duration::ZERO;
+                        while elapsed < delay {
+                            if active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst)
+                                != session_id
+                            {
+                                return Err("Session cancelled".to_string());
+                            }
+                            let d = step.min(delay.saturating_sub(elapsed));
+                            std::thread::sleep(d);
+                            elapsed += d;
+                        }
+                    }
+                    let audio = hook(chunk)?;
+                    (
+                        audio.samples,
+                        audio.sample_rate,
+                        audio.phonemes,
+                        "test_hook".to_string(),
+                        0usize,
+                    )
+                } else {
+                    let plan = {
+                        let tts_opt = state_tts.tts.blocking_lock();
+                        let tts_mgr = tts_opt.as_ref().ok_or("TTS manager not initialized")?;
+                        tts_mgr.synthesis_plan(chunk)
+                    };
+                    let Some(plan) = plan else {
+                        return Ok(());
+                    };
+                    let outcome = plan.synthesize(|| {
+                        active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst)
+                            != session_id
+                    })?;
+                    (
+                        outcome.samples,
+                        outcome.sample_rate,
+                        outcome.phonemes,
+                        outcome.backend.as_str().to_string(),
+                        outcome.fallback_count,
+                    )
                 };
-                let Some(plan) = plan else {
-                    return Ok(());
+                #[cfg(not(any(test, feature = "test-voice-hooks")))]
+                let synthesized = {
+                    let plan = {
+                        let tts_opt = state_tts.tts.blocking_lock();
+                        let tts_mgr = tts_opt.as_ref().ok_or("TTS manager not initialized")?;
+                        tts_mgr.synthesis_plan(chunk)
+                    };
+                    let Some(plan) = plan else {
+                        return Ok(());
+                    };
+                    let outcome = plan.synthesize(|| {
+                        active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst)
+                            != session_id
+                    })?;
+                    (
+                        outcome.samples,
+                        outcome.sample_rate,
+                        outcome.phonemes,
+                        outcome.backend.as_str().to_string(),
+                        outcome.fallback_count,
+                    )
                 };
-                let outcome = plan.synthesize(|| {
-                    active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst) != session_id
-                })?;
+                let (audio_samples, sample_rate, phonemes, backend_name, fallback_count) =
+                    synthesized;
 
                 if active_session_id_tts.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     return Err("Session cancelled post-inference".to_string());
@@ -1052,10 +1559,9 @@ impl WebRTCActor {
                 // cùng mẩu (cùng kênh FIFO ⇒ client nhận timeline trước khi có
                 // audio để áp). Kokoro fallback không có phoneme tin cậy → không
                 // phát, client tự rơi về đường RMS cũ.
-                if lipsync_phonemes && let Some(ref phonemes) = outcome.phonemes {
-                    let duration_ms = (outcome.samples.len() as f64
-                        / f64::from(outcome.sample_rate)
-                        * 1000.0) as u64;
+                if lipsync_phonemes && let Some(ref phonemes) = phonemes {
+                    let duration_ms =
+                        (audio_samples.len() as f64 / f64::from(sample_rate) * 1000.0) as u64;
                     let cues = crate::tts::viseme::build_viseme_timeline(phonemes, duration_ms);
                     if !cues.is_empty() {
                         let payload = serde_json::json!({
@@ -1080,26 +1586,13 @@ impl WebRTCActor {
                     }
                 }
 
-                let audio_samples = outcome.samples;
-                let sample_rate = outcome.sample_rate;
                 info!(
                     turn_epoch = session_id,
-                    backend = outcome.backend.as_str(),
-                    fallback_count = outcome.fallback_count,
+                    backend = backend_name.as_str(),
+                    fallback_count,
                     sample_rate,
                     "TTS clause synthesized for voice stream"
                 );
-
-                // Feed the AEC (default on for Windows, off elsewhere; see
-                // `DEFAULT_AEC_ENABLED` in session.rs) the same audio we're
-                // about to play, so it can cancel LIVA's own voice back out
-                // of the mic during barge-in — see webrtc::aec module docs.
-                let mut aec_guard = session_aec
-                    .lock()
-                    .map_err(|_| "WebSocket AEC mutex poisoned".to_string())?;
-                if let Some(ref mut aec) = *aec_guard {
-                    aec.push_render(&audio_samples, sample_rate);
-                }
 
                 if !is_speaking {
                     is_speaking = true;
@@ -1107,20 +1600,21 @@ impl WebRTCActor {
                 }
 
                 // OP_SPEAKER_OUT payload: [turn_epoch u32 LE][sample_rate u32 LE][f32 LE PCM…]
+                // Feed the AEC (default on for Windows, off elsewhere; see
+                // `DEFAULT_AEC_ENABLED` in session.rs) per emitted 100ms frame via
+                // `aec_pacer` at playback cadence rather than burst-pushing the entire
+                // clause up front (C31b) — see `AecRenderPacerTx` rationale above.
                 let first_seq = seq_id;
-                for mut frame in speaker_frames(session_id as u32, sample_rate, &audio_samples) {
-                    frame.seq_id = seq_id;
-                    seq_id = seq_id.wrapping_add(1);
-                    outgoing.blocking_send_speaker_if_current(
-                        &active_session_id_tts,
-                        session_id,
-                        frame,
-                    )?;
-                    // TTFA — con số người dùng cảm nhận: frame PCM đầu tiên ra
-                    // loa. Cố ý đặt ở đây chứ không ở lệnh gửi OP_VISME phía
-                    // trên: timeline viseme đi trước audio và không phát ra tiếng.
-                    ms_first_frame.fire("first_speaker_frame");
-                }
+                emit_speaker_clause_frames(
+                    session_id,
+                    sample_rate,
+                    &audio_samples,
+                    &mut seq_id,
+                    &outgoing,
+                    &active_session_id_tts,
+                    &mut ms_first_frame,
+                    &mut aec_pacer,
+                )?;
                 // Gửi hết gói của mệnh đề rồi mới ghi (N23b).
                 record_sent_clause(&tracker, chunk, first_seq, seq_id);
                 Ok(())
@@ -1155,7 +1649,10 @@ impl WebRTCActor {
             };
 
             let result = run_tts();
-            let _ = event_tx_tts.blocking_send(PipelineEvent::TtsCompleted { session_id, result });
+            if !(result.is_ok() && aec_pacer.finish_with_completion_event(event_tx_tts.clone())) {
+                let _ =
+                    event_tx_tts.blocking_send(PipelineEvent::TtsCompleted { session_id, result });
+            }
         });
         self.tts_handle = Some(tts_handle);
     }
@@ -1229,6 +1726,14 @@ impl WebRTCActor {
         if let Some(h) = self.tts_handle.take() {
             h.abort();
         }
+        if let Some(h) = self.aec_pacer_handle.take() {
+            h.abort();
+        }
+        if let Ok(mut guard) = self.session_aec.lock()
+            && let Some(ref mut aec) = *guard
+        {
+            aec.clear_render();
+        }
 
         self.state_shared.tts_player.stop().await;
 
@@ -1244,6 +1749,8 @@ impl WebRTCActor {
 
 impl Drop for WebRTCActor {
     fn drop(&mut self) {
+        self.active_session_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.reset_turn_dsp();
         if let Some(h) = self.stt_handle.take() {
             h.abort();
@@ -1252,6 +1759,9 @@ impl Drop for WebRTCActor {
             h.abort();
         }
         if let Some(h) = self.tts_handle.take() {
+            h.abort();
+        }
+        if let Some(h) = self.aec_pacer_handle.take() {
             h.abort();
         }
     }
@@ -1350,7 +1860,13 @@ mod outbound_tests {
     fn cau_tra_loi_truc_tiep_duoc_xep_vao_actor_tts() {
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (_state_tx, state_rx) = watch::channel(PipelineState::Idle);
-        let handle = WebRTCPipelineHandle { event_tx, state_rx };
+        let (state_events_tx, _) = tokio::sync::broadcast::channel(8);
+        let handle = WebRTCPipelineHandle {
+            event_tx,
+            state_rx,
+            state_events_tx,
+            active_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
 
         handle
             .speak_text("Bạn muốn nhắn bằng Messenger hay Telegram?".to_string())
@@ -1462,5 +1978,501 @@ mod outbound_tests {
 
         assert!(result.is_err());
         assert!(speaker_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speaker_backpressure_waits_for_slow_consumer_and_cancels_on_epoch_change() {
+        // 1. Khi bật `with_speaker_backpressure_timeout`, bên gửi chờ consumer rút hàng đợi thay vì bỏ gói.
+        let (speaker_tx, mut speaker_rx) = mpsc::channel(1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        speaker_tx.try_send(frame(OP_SPEAKER_OUT)).unwrap();
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx)
+            .with_speaker_backpressure_timeout(Duration::from_secs(2));
+        let active_epoch = Arc::new(AtomicU64::new(7));
+        let epoch_sender = Arc::clone(&active_epoch);
+
+        let send = tokio::task::spawn_blocking(move || {
+            outbound.blocking_send_speaker_if_current(&epoch_sender, 7, frame(OP_SPEAKER_OUT))
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let first = speaker_rx.recv().await.expect("first queued frame");
+        assert_eq!(first.op_code, OP_SPEAKER_OUT);
+        let send_res = tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .expect("send completes after queue drains")
+            .unwrap();
+        assert!(send_res.is_ok(), "unexpected error: {send_res:?}");
+        let second = speaker_rx.recv().await.expect("backpressured second frame");
+        assert_eq!(second.op_code, OP_SPEAKER_OUT);
+
+        // 2. Khi epoch tăng trong lúc đang chờ backpressure -> thoát ngay với Err.
+        let (speaker_tx2, _speaker_rx2) = mpsc::channel(1);
+        let (control_tx2, _control_rx2) = mpsc::channel(1);
+        speaker_tx2.try_send(frame(OP_SPEAKER_OUT)).unwrap();
+        let outbound2 = VoiceOutbound::new(speaker_tx2, control_tx2)
+            .with_speaker_backpressure_timeout(Duration::from_secs(5));
+        let epoch2 = Arc::new(AtomicU64::new(10));
+        let epoch2_sender = Arc::clone(&epoch2);
+
+        let cancel_send = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let res = outbound2.blocking_send_speaker_if_current(
+                &epoch2_sender,
+                10,
+                frame(OP_SPEAKER_OUT),
+            );
+            (res, started.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        epoch2.store(11, std::sync::atomic::Ordering::SeqCst);
+        let (res2, elapsed) = tokio::time::timeout(Duration::from_secs(2), cancel_send)
+            .await
+            .expect("cancelled send must not wait for 5s timeout")
+            .unwrap();
+        assert!(res2.is_err());
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+    }
+}
+
+#[cfg(test)]
+mod aec_render_pacing_tests {
+    use super::*;
+    use crate::webrtc::aec::SelfEchoCanceller;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    /// C31b: `emit_speaker_clause_frames` must inject frame 0 immediately and pace
+    /// frames 1..N-1 in strict FIFO order without bursting the whole clause into AEC.
+    ///
+    /// Negative Control (NC): restoring the pre-C31b whole-clause `aec.push_render(&audio_samples, sr)`
+    /// before the frame loop causes `immediate_len` to jump to `MAX_RENDER_QUEUE_SAMPLES` (32,000)
+    /// and drops frame 0 (marker `0.10`), immediately failing both assertions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_render_paces_per_frame_in_order_without_clause_burst() {
+        const SR: u32 = 16_000;
+        const FRAME_LEN: usize = 1_600; // 100ms @ 16kHz
+        const NUM_FRAMES: usize = 25; // 2.5s = 40,000 samples (> 32,000 burst cap)
+
+        // Distinct amplitude marker per frame: frame k has value (k + 1) * 0.02
+        let mut clause = Vec::with_capacity(NUM_FRAMES * FRAME_LEN);
+        for k in 0..NUM_FRAMES {
+            clause.extend(std::iter::repeat_n((k as f32 + 1.0) * 0.02, FRAME_LEN));
+        }
+
+        let (speaker_tx, mut speaker_rx) = mpsc::channel(64);
+        let (control_tx, _control_rx) = mpsc::channel(8);
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+        let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
+        let active_epoch = Arc::new(AtomicU64::new(3));
+        let mut seq_id = 0u32;
+        let mut ms_first_frame = TurnMilestone::at_turn(3, Instant::now());
+
+        // Use 20ms pacing interval in unit test so 25 frames complete deterministically in ~0.5s.
+        let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&session_aec),
+            Arc::clone(&active_epoch),
+            3,
+            Some(Duration::from_millis(20)),
+        );
+
+        emit_speaker_clause_frames(
+            3,
+            SR,
+            &clause,
+            &mut seq_id,
+            &outbound,
+            &active_epoch,
+            &mut ms_first_frame,
+            &mut pacer,
+        )
+        .expect("clause emit must succeed");
+
+        assert_eq!(
+            seq_id, NUM_FRAMES as u32,
+            "all 25 speaker frames must be emitted"
+        );
+        for expected_seq in 0..NUM_FRAMES as u32 {
+            let f = speaker_rx.try_recv().expect("speaker frame queued");
+            assert_eq!(f.seq_id, expected_seq);
+        }
+
+        // Immediately after emitting all 25 speaker frames, AEC must only hold the bounded
+        // initial lead cushion (`AEC_PACER_LEAD_FRAMES` = 2 frames = 3,200 samples),
+        // NOT a 32,000-sample burst overflow.
+        let lead_samples = {
+            let mut g = session_aec.lock().unwrap();
+            let aec = g.as_mut().unwrap();
+            assert_eq!(
+                aec.render_queue_len(),
+                FRAME_LEN * AEC_PACER_LEAD_FRAMES,
+                "only the bounded {AEC_PACER_LEAD_FRAMES}-frame lead cushion may be queued synchronously; whole-clause burst detected"
+            );
+            aec.drain_render_for_test()
+        };
+        assert!(
+            (lead_samples[0] - 0.02).abs() < 1e-4,
+            "frame 0 marker must be preserved intact (not dropped by burst overflow), got {}",
+            lead_samples[0]
+        );
+        assert!(
+            (lead_samples[FRAME_LEN] - 0.04).abs() < 1e-4,
+            "frame 1 marker must follow frame 0 in FIFO order, got {}",
+            lead_samples[FRAME_LEN]
+        );
+
+        // Drop sender so pacer finishes after delivering remaining 23 frames, and collect all frames in order.
+        drop(pacer);
+        let mut observed_markers: Vec<f32> =
+            lead_samples.chunks_exact(FRAME_LEN).map(|c| c[0]).collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observed_markers.len() < NUM_FRAMES && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let drained = {
+                let mut g = session_aec.lock().unwrap();
+                g.as_mut().unwrap().drain_render_for_test()
+            };
+            for chunk in drained.chunks_exact(FRAME_LEN) {
+                observed_markers.push(chunk[0]);
+            }
+        }
+        if let Some(h) = pacer_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+
+        assert_eq!(
+            observed_markers.len(),
+            NUM_FRAMES,
+            "all 25 frames must be delivered to AEC render in paced order"
+        );
+        for (k, &marker) in observed_markers.iter().enumerate() {
+            let expected = (k as f32 + 1.0) * 0.02;
+            assert!(
+                (marker - expected).abs() < 1e-4,
+                "frame {k} out of order: expected {expected}, got {marker}"
+            );
+        }
+    }
+
+    fn build_minimal_test_app_state() -> Arc<AppState> {
+        let db = crate::db::DatabasePool::new_in_memory().expect("in-memory database");
+        let stt_manager = crate::stt::SttManager::new("non-existent-model");
+        let mock_capturer = Arc::new(crate::vision::capture::MockScreenCapturer::new(
+            64,
+            64,
+            crate::vision::capture::PixelFormat::Rgba,
+        ));
+        Arc::new(AppState {
+            db,
+            crypto: crate::crypto::EncryptionEngine::new("00000000000000000000000000000000"),
+            stt: tokio::sync::Mutex::new(stt_manager),
+            tts: tokio::sync::Mutex::new(None),
+            tts_player: crate::tts::audio::TtsAudioPlayer::new(None),
+            llm: AppState::mock_llm(),
+            vad: tokio::sync::Mutex::new(None),
+            denoiser: tokio::sync::Mutex::new(None),
+            turn_shadow: tokio::sync::Mutex::new(None),
+            aec: tokio::sync::Mutex::new(None),
+            mcp_server: Arc::new(crate::mcp::server::NativeMcpServer::new("test_vault")),
+            embedder: AppState::empty_embedder(),
+            vision: tokio::sync::Mutex::new(crate::vision::VisionManager::new(
+                mock_capturer,
+                crate::vision::VisionConfig::default(),
+            )),
+            active_recall: Arc::new(crate::active_recall::ActiveRecallManager::new()),
+            cua: AppState::mock_cua(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_utterance_over_51s_drops_zero_aec_render_frames() {
+        const SR: u32 = 16_000;
+        const FRAME_LEN: usize = 1_600; // 100ms @ 16kHz
+        const NUM_FRAMES: usize = 600; // 60.0s > old 512-frame (51.2s) cap
+
+        let (speaker_tx, mut speaker_rx) = mpsc::channel(NUM_FRAMES + 16);
+        let (control_tx, _control_rx) = mpsc::channel(8);
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+        let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
+        let active_epoch = Arc::new(AtomicU64::new(4));
+        let mut seq_id = 0u32;
+        let mut ms_first_frame = TurnMilestone::none();
+
+        // 2 ms pacing keeps all ~598 frames simultaneously buffered in the pacer channel
+        // (> old 512-frame cap) while letting the drain loop consume well below AEC's 32k cap.
+        let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&session_aec),
+            Arc::clone(&active_epoch),
+            4,
+            Some(Duration::from_millis(2)),
+        );
+
+        // Emit 600 frames across 6 clauses (100 frames = 10s each) faster than real time.
+        for clause_idx in 0..6usize {
+            let mut clause = Vec::with_capacity(100 * FRAME_LEN);
+            for local_k in 0..100usize {
+                let global_k = clause_idx * 100 + local_k;
+                let marker = ((global_k as f32) + 1.0) / 1000.0;
+                clause.extend(std::iter::repeat_n(marker, FRAME_LEN));
+            }
+            emit_speaker_clause_frames(
+                4,
+                SR,
+                &clause,
+                &mut seq_id,
+                &outbound,
+                &active_epoch,
+                &mut ms_first_frame,
+                &mut pacer,
+            )
+            .expect("long clause emit must succeed");
+        }
+        drop(pacer);
+
+        assert_eq!(seq_id, NUM_FRAMES as u32);
+        while speaker_rx.try_recv().is_ok() {}
+
+        let mut observed_markers = Vec::with_capacity(NUM_FRAMES);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observed_markers.len() < NUM_FRAMES && Instant::now() < deadline {
+            let drained = {
+                let mut g = session_aec.lock().unwrap();
+                g.as_mut().unwrap().drain_render_for_test()
+            };
+            if drained.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            for chunk in drained.chunks_exact(FRAME_LEN) {
+                observed_markers.push(chunk[0]);
+            }
+        }
+        if let Some(h) = pacer_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+
+        assert_eq!(
+            observed_markers.len(),
+            NUM_FRAMES,
+            "all 600 frames (60.0s > 51.2s) must reach AEC render with zero dropped frames"
+        );
+        for (k, &marker) in observed_markers.iter().enumerate() {
+            let expected = ((k as f32) + 1.0) / 1000.0;
+            assert!(
+                (marker - expected).abs() < 1e-4,
+                "frame {k} mismatch: expected {expected}, got {marker}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_epoch_stops_pacer_and_drops_future_render_frames() {
+        const SR: u32 = 24_000; // VieNeu TTS rate
+        const FRAME_24K: usize = 2_400; // 100ms @ 24kHz
+        let clause = vec![0.3f32; FRAME_24K * 10]; // 1.0s
+
+        let (speaker_tx, _speaker_rx) = mpsc::channel(32);
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+        let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
+        let (_handle, mut actor) = WebRTCActor::new(
+            build_minimal_test_app_state(),
+            outbound.clone(),
+            "c31b-cancel-test".to_string(),
+            Arc::clone(&session_aec),
+        );
+        let turn_epoch = actor.session_id;
+        let mut seq_id = 0u32;
+        let mut ms_first_frame = TurnMilestone::none();
+
+        let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&session_aec),
+            Arc::clone(&actor.active_session_id),
+            turn_epoch,
+            Some(Duration::from_millis(25)),
+        );
+        actor.aec_pacer_handle = pacer_handle;
+
+        emit_speaker_clause_frames(
+            turn_epoch,
+            SR,
+            &clause,
+            &mut seq_id,
+            &outbound,
+            &actor.active_session_id,
+            &mut ms_first_frame,
+            &mut pacer,
+        )
+        .expect("clause emit succeeds");
+
+        // Precondition: lead cushion is queued in AEC and pacer handle is active on the actor.
+        assert!(
+            session_aec
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .render_queue_len()
+                > 0,
+            "lead frames must be queued in AEC before cancellation"
+        );
+        assert!(
+            actor.aec_pacer_handle.is_some(),
+            "pacer handle must be tracked on WebRTCActor before cancellation"
+        );
+
+        // Call the REAL production barge-in cancellation path.
+        // NC: removing `aec.clear_render()` fails the immediate length == 0 assertion;
+        // removing `aec_pacer_handle.take().abort()` fails `aec_pacer_handle.is_none()` and pacer stop.
+        let new_epoch = actor.cancel_active_operations().await;
+        assert_eq!(new_epoch, turn_epoch + 1);
+        assert!(
+            actor.aec_pacer_handle.is_none(),
+            "cancel_active_operations must take and abort aec_pacer_handle"
+        );
+        let flush = control_rx
+            .try_recv()
+            .expect("cancel_active_operations must emit OP_FLUSH");
+        assert_eq!(flush.op_code, OP_FLUSH);
+
+        let len_immediately_after_cancel = session_aec
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .render_queue_len();
+        assert_eq!(
+            len_immediately_after_cancel, 0,
+            "cancel_active_operations must clear queued AEC render samples immediately"
+        );
+
+        // Wait > 4 pacing intervals; zero unplayed future frames may leak into AEC.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let len_after_wait = session_aec
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .render_queue_len();
+        assert_eq!(
+            len_after_wait, 0,
+            "no future render frames may leak into AEC after cancel_active_operations"
+        );
+        assert!(
+            pacer.tx.as_ref().is_some_and(|tx| tx.is_closed()),
+            "aborted pacer task must close its receiver channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_speaker_rejection_pushes_zero_render_samples() {
+        let (speaker_tx, _speaker_rx) = mpsc::channel(16);
+        let (control_tx, _control_rx) = mpsc::channel(4);
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+        let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
+        let active_epoch = Arc::new(AtomicU64::new(9));
+        let mut seq_id = 0u32;
+        let mut ms_first_frame = TurnMilestone::none();
+
+        let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&session_aec),
+            Arc::clone(&active_epoch),
+            8, // stale vs active=9
+            Some(Duration::from_millis(20)),
+        );
+
+        let err = emit_speaker_clause_frames(
+            8,
+            16_000,
+            &vec![0.2f32; 3_200],
+            &mut seq_id,
+            &outbound,
+            &active_epoch,
+            &mut ms_first_frame,
+            &mut pacer,
+        );
+        assert!(err.is_err(), "stale epoch must be rejected before enqueue");
+        if let Some(h) = pacer_handle {
+            h.abort();
+        }
+        assert_eq!(
+            session_aec
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .render_queue_len(),
+            0,
+            "rejected speaker frame must not push render audio to AEC"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pacer_defers_tts_completed_until_speaker_playout_finishes() {
+        const SR: u32 = 16_000;
+        const FRAME_LEN: usize = 1_600;
+        const NUM_FRAMES: usize = 8; // 8 * 25ms = 200ms nominal playout
+
+        let clause = vec![0.25f32; FRAME_LEN * NUM_FRAMES];
+        let (speaker_tx, _speaker_rx) = mpsc::channel(16);
+        let (control_tx, _control_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let outbound = VoiceOutbound::new(speaker_tx, control_tx);
+        let session_aec: SessionAec = Arc::new(Mutex::new(Some(SelfEchoCanceller::new())));
+        let active_epoch = Arc::new(AtomicU64::new(11));
+        let mut seq_id = 0u32;
+        let mut ms_first_frame = TurnMilestone::none();
+
+        let (mut pacer, pacer_handle) = AecRenderPacerTx::spawn(
+            Arc::clone(&session_aec),
+            Arc::clone(&active_epoch),
+            11,
+            Some(Duration::from_millis(25)),
+        );
+
+        let t0 = Instant::now();
+        emit_speaker_clause_frames(
+            11,
+            SR,
+            &clause,
+            &mut seq_id,
+            &outbound,
+            &active_epoch,
+            &mut ms_first_frame,
+            &mut pacer,
+        )
+        .expect("emit succeeds");
+
+        let handed_off =
+            tokio::task::spawn_blocking(move || pacer.finish_with_completion_event(event_tx))
+                .await
+                .unwrap();
+        assert!(handed_off, "active AEC pacer must defer TtsCompleted");
+
+        // Immediately after synthesis completes, TtsCompleted must NOT have fired yet
+        // (otherwise handle_tts_completed would wipe aec.reset() while audio still plays).
+        assert!(
+            event_rx.try_recv().is_err(),
+            "TtsCompleted must not fire before paced playout finishes"
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("TtsCompleted must eventually arrive")
+            .expect("event channel open");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(150),
+            "TtsCompleted fired too early ({:?}) before playout finished",
+            t0.elapsed()
+        );
+        assert!(matches!(
+            ev,
+            PipelineEvent::TtsCompleted {
+                session_id: 11,
+                result: Ok(())
+            }
+        ));
+        if let Some(h) = pacer_handle {
+            let _ = h.await;
+        }
     }
 }

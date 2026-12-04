@@ -28,7 +28,7 @@
  * này từng hiện `0 %` trong khi máy đang tải nặng thì nó đã tự phá giá trị duy
  * nhất của chính mình.
  */
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useGateway } from "../composables/useGateway";
 
 const gateway = useGateway();
@@ -88,11 +88,19 @@ onUnmounted(() => {
 });
 
 // Chỉ hiện khi đã nhận được ít nhất một đáp ứng — tránh nháy một dải toàn `--`
-// lúc khởi động, dễ bị đọc nhầm thành "đo hỏng".
-const hienThi = computed(() => {
-  if (os.value !== undefined) daNhanSo.value = true;
-  return daNhanSo.value;
-});
+// lúc khởi động, dễ bị đọc nhầm thành "đo hỏng". Chốt cờ trong `watch` thay vì
+// sửa `ref` bên trong `computed` để giữ `computed` thuần khiết (vue/no-side-effects-in-computed-properties).
+watch(
+  os,
+  (giaTriMoi) => {
+    if (giaTriMoi !== undefined) {
+      daNhanSo.value = true;
+    }
+  },
+  { immediate: true },
+);
+
+const hienThi = computed(() => daNhanSo.value || os.value !== undefined);
 </script>
 
 <template>

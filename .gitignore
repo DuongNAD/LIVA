@@ -149,7 +149,6 @@ liva-native-core/target_challenger_4_2/
 unsloth_compiled_cache/
 static/report.html
 data/ast_graph.json
-liva-voice/workspace/integ_test_output/
 tests/dump.html
 tests/screenshot.png
 

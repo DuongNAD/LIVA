@@ -40,7 +40,9 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{Dispatch, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::AppState;
 use crate::crypto::EncryptionEngine;
+use crate::cup::audio::{CtrlFrame, CupAudioSession, CupSessionWriter, VoiceRouteController};
 use crate::cup::store::{CupTrustStore, PairedDeviceEntry};
 
 const MAX_READ_BUFFER_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES + 4096;
@@ -98,6 +100,22 @@ pub struct CupConfig {
     pub max_reconnects_per_device_window: usize,
     pub device_reconnect_window: Duration,
     pub heartbeat_interval_ms: u64,
+}
+
+/// Tuỳ chọn mở rộng khi khởi chạy [`CupServer`] (nối `AppState` để định tuyến thoại B6b).
+#[derive(Default)]
+pub struct CupServerOptions {
+    pub app_state: Option<Arc<AppState>>,
+    pub voice_route: Option<Arc<VoiceRouteController>>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub test_voice_hooks: Option<crate::webrtc::pipeline::TestVoiceHooks>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub test_mic_delay: Option<Duration>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub test_default_aec_on: bool,
 }
 
 impl CupConfig {
@@ -556,6 +574,7 @@ struct ActiveSessionHandle {
     session_id: u64,
     device_id: String,
     device_name: String,
+    has_aec: Option<bool>,
     disconnect_tx: watch::Sender<Option<(ErrorCode, &'static str)>>,
     abort_handle: tokio::task::AbortHandle,
 }
@@ -743,6 +762,15 @@ struct ServerShared {
     shutdown_tx: watch::Sender<bool>,
     #[cfg(test)]
     save_hook: Mutex<Option<SaveHook>>,
+    app_state: Option<Arc<AppState>>,
+    voice_route: Arc<VoiceRouteController>,
+    dropped_mic_chunks: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_voice_hooks: Option<crate::webrtc::pipeline::TestVoiceHooks>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_mic_delay: Option<Duration>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_default_aec_on: bool,
 }
 
 /// Handle điều khiển vòng đời/ghép đôi/trạng thái cho thực thể máy chủ Cốc đang chạy.
@@ -766,6 +794,19 @@ impl fmt::Debug for CupHandle {
 impl CupHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.shared.local_addr
+    }
+
+    pub fn voice_route_controller(&self) -> Arc<VoiceRouteController> {
+        Arc::clone(&self.shared.voice_route)
+    }
+
+    pub fn active_session_has_aec(&self) -> Option<bool> {
+        let active = self.shared.active_session.lock().expect("active mutex");
+        active.as_ref().and_then(|s| s.has_aec)
+    }
+
+    pub fn dropped_mic_chunks(&self) -> u64 {
+        self.shared.dropped_mic_chunks.load(Ordering::Relaxed)
     }
 
     pub fn server_fingerprint(&self) -> CertFingerprint {
@@ -1066,6 +1107,15 @@ pub struct CupServer {
 impl CupServer {
     /// Khởi động máy chủ Body Link v1 TLS 1.3 trên [`CupConfig::bind_addr`].
     pub async fn start(cfg: CupConfig, crypto: EncryptionEngine) -> Result<Self, String> {
+        Self::start_with_options(cfg, crypto, CupServerOptions::default()).await
+    }
+
+    /// Khởi động máy chủ Body Link v1 TLS 1.3 kèm [`CupServerOptions`] (nối `AppState` B6b).
+    pub async fn start_with_options(
+        cfg: CupConfig,
+        crypto: EncryptionEngine,
+        options: CupServerOptions,
+    ) -> Result<Self, String> {
         if cfg.max_concurrent_connections == 0 {
             return Err("max_concurrent_connections phải >= 1".to_string());
         }
@@ -1093,6 +1143,9 @@ impl CupServer {
             .map_err(|e| format!("không lấy được local_addr Body Link: {e}"))?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let voice_route = options
+            .voice_route
+            .unwrap_or_else(VoiceRouteController::global_arc);
         let shared = Arc::new(ServerShared {
             conn_semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_connections)),
             per_ip_connections: Mutex::new(HashMap::new()),
@@ -1119,6 +1172,15 @@ impl CupServer {
             next_session_id: AtomicU64::new(1),
             listener_alive: AtomicBool::new(true),
             shutdown_tx,
+            app_state: options.app_state,
+            voice_route,
+            dropped_mic_chunks: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_voice_hooks: options.test_voice_hooks,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_mic_delay: options.test_mic_delay,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_default_aec_on: options.test_default_aec_on,
         });
 
         let dispatch = tracing::dispatcher::get_default(|d| d.clone());
@@ -1458,6 +1520,7 @@ async fn handle_tls_connection(
                 .await;
                 return Ok(());
             }
+            let hello_capabilities = hello.capabilities;
             let (abort_tx, abort_rx) = oneshot::channel();
             let dispatch = tracing::dispatcher::get_default(|d| d.clone());
             let sess_shared = Arc::clone(&shared);
@@ -1473,6 +1536,7 @@ async fn handle_tls_connection(
                     out_seq,
                     peer_addr,
                     verified,
+                    hello_capabilities,
                     seq_id,
                     sess_shared,
                     abort_handle,
@@ -1872,13 +1936,14 @@ fn result_device_id(id: &str) -> &str {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
+async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut reader: tokio::io::ReadHalf<S>,
     mut writer: WriteHalf<S>,
     mut read_buf: BytesMut,
     mut out_seq: u32,
     peer_addr: SocketAddr,
     peer: VerifiedCupPeer,
+    hello_capabilities: Vec<String>,
     hello_seq_id: u32,
     shared: Arc<ServerShared>,
     abort_handle: tokio::task::AbortHandle,
@@ -1915,6 +1980,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                 session_id,
                 device_id: peer.device_id.clone(),
                 device_name: peer.device_name.clone(),
+                has_aec: None,
                 disconnect_tx,
                 abort_handle,
             });
@@ -1964,18 +2030,29 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
 
     info!(%peer_addr, device_id = %peer.device_id, session_id, "cốc đã kết nối Body Link");
 
+    let route_lease = shared.app_state.as_ref().map(|_| {
+        shared
+            .voice_route
+            .acquire_cup(peer.device_id.clone(), session_id)
+    });
+
     let write_timeout = shared.config.session_write_timeout;
+    let mut capabilities = vec![
+        "presence_v1".to_string(),
+        "pairing_v1".to_string(),
+        "heartbeat_v1".to_string(),
+    ];
+    if shared.app_state.is_some() {
+        capabilities.push("audio_s16le".to_string());
+        capabilities.push("viseme_v1".to_string());
+    }
     let hello_ack = BodyLinkMessage::HelloAck(HelloAck {
         protocol_major: PROTOCOL_VERSION_MAJOR,
         protocol_minor: PROTOCOL_VERSION_MINOR,
         server_id: "liva-native-core".to_string(),
         heartbeat_interval_ms: shared.config.heartbeat_interval_ms,
         max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
-        capabilities: vec![
-            "presence_v1".to_string(),
-            "pairing_v1".to_string(),
-            "heartbeat_v1".to_string(),
-        ],
+        capabilities,
     });
     if write_message_with_timeout(&mut writer, &mut out_seq, &hello_ack, write_timeout)
         .await
@@ -2001,20 +2078,74 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     }
 
+    let writer_handle =
+        CupSessionWriter::spawn(writer, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
+    let ctrl_tx = writer_handle.ctrl_tx.clone();
+    let media_tx = writer_handle.media_tx.clone();
+    let flush_signal = Arc::clone(&writer_handle.flush_signal);
+    let mut writer_dead = writer_handle.dead_rx.clone();
+
+    let mut audio_session = match (shared.app_state.as_ref(), route_lease) {
+        (Some(app_state), Some(lease)) => {
+            let sess = CupAudioSession::start(
+                Arc::clone(app_state),
+                peer.device_id.clone(),
+                session_id,
+                &hello_capabilities,
+                lease,
+                ctrl_tx.clone(),
+                media_tx,
+                flush_signal,
+                Arc::clone(&shared.dropped_mic_chunks),
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                shared.test_voice_hooks.clone(),
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                shared.test_mic_delay,
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                shared.test_default_aec_on,
+            )
+            .await;
+            let aec_flag = sess.has_aec();
+            let mut active = shared.active_session.lock().expect("active mutex");
+            if let Some(curr) = active.as_mut()
+                && curr.session_id == session_id
+            {
+                curr.has_aec = Some(aec_flag);
+            }
+            Some(sess)
+        }
+        _ => None,
+    };
+
+    enum CloseAction {
+        Shutdown,
+        CloseWithError {
+            code: ErrorCode,
+            message: String,
+            ref_seq_id: Option<u32>,
+        },
+        WriterDead,
+    }
+
     let mut shutdown_rx = shared.shutdown_tx.subscribe();
     let mut disconnect_open = true;
     let idle_timeout = shared.config.effective_idle_timeout();
     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
-    loop {
+    let close_action = loop {
         if *shutdown_rx.borrow() {
-            let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, writer.shutdown()).await;
-            break;
+            break CloseAction::Shutdown;
+        }
+        if *writer_dead.borrow() {
+            break CloseAction::WriterDead;
         }
         let disconnect_reason = *disconnect_rx.borrow();
         if let Some((code, msg)) = disconnect_reason {
-            send_error_and_close(&mut writer, &mut out_seq, code, msg, None).await;
-            break;
+            break CloseAction::CloseWithError {
+                code,
+                message: msg.to_string(),
+                ref_seq_id: None,
+            };
         }
 
         tokio::select! {
@@ -2024,8 +2155,11 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(()) => {
                         let reason = *disconnect_rx.borrow();
                         if let Some((code, msg)) = reason {
-                            send_error_and_close(&mut writer, &mut out_seq, code, msg, None).await;
-                            break;
+                            break CloseAction::CloseWithError {
+                                code,
+                                message: msg.to_string(),
+                                ref_seq_id: None,
+                            };
                         }
                     }
                     Err(_) => {
@@ -2035,8 +2169,13 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
             }
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, writer.shutdown()).await;
-                    break;
+                    break CloseAction::Shutdown;
+                }
+            }
+            changed = writer_dead.changed() => {
+                if changed.is_err() || *writer_dead.borrow() {
+                    warn!(device_id = %peer.device_id, session_id, "luồng ghi Body Link đã dừng");
+                    break CloseAction::WriterDead;
                 }
             }
             _ = tokio::time::sleep_until(idle_deadline) => {
@@ -2046,15 +2185,11 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                     idle_ms = idle_timeout.as_millis() as u64,
                     "phiên Body Link quá hạn không có hoạt động (idle timeout N3)"
                 );
-                send_error_and_close(
-                    &mut writer,
-                    &mut out_seq,
-                    ErrorCode::ErrHeartbeatTimeout,
-                    "phiên Body Link quá hạn không có hoạt động (heartbeat idle timeout)",
-                    None,
-                )
-                .await;
-                break;
+                break CloseAction::CloseWithError {
+                    code: ErrorCode::ErrHeartbeatTimeout,
+                    message: "phiên Body Link quá hạn không có hoạt động (heartbeat idle timeout)".to_string(),
+                    ref_seq_id: None,
+                };
             }
             frame_res = read_envelope(&mut reader, &mut read_buf) => {
                 match frame_res {
@@ -2062,9 +2197,11 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                         idle_deadline = tokio::time::Instant::now() + idle_timeout;
                         match env.message {
                             BodyLinkMessage::Ping(hb) => {
-                                if write_message_with_timeout(&mut writer, &mut out_seq, &BodyLinkMessage::Pong(hb), write_timeout).await.is_err() {
-                                    warn!(device_id = %peer.device_id, session_id, "quá hạn hoặc lỗi ghi PONG Body Link");
-                                    break;
+                                if let Err(err) = ctrl_tx.try_send(CtrlFrame::Pong(hb)) {
+                                    warn!(device_id = %peer.device_id, session_id, "hàng đợi điều khiển đầy/đóng khi ghi PONG: {err}");
+                                    if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
+                                        break CloseAction::WriterDead;
+                                    }
                                 }
                             }
                             BodyLinkMessage::Pong(_) => {}
@@ -2077,29 +2214,39 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                                     timestamp_ms,
                                 });
                             }
-                            BodyLinkMessage::MicIn(_)
-                            | BodyLinkMessage::AckPlaying(_)
-                            | BodyLinkMessage::McpMessage(_) => {
-                                // B6a giữ kết nối ổn định; định tuyến âm thanh là phạm vi B6b.
+                            BodyLinkMessage::MicIn(mic) => {
+                                if let Some(ref mut audio) = audio_session {
+                                    audio.on_mic_in(env.seq_id, mic);
+                                }
+                            }
+                            BodyLinkMessage::AckPlaying(ack) => {
+                                if let Some(ref audio) = audio_session {
+                                    audio.on_ack_playing(ack);
+                                }
+                            }
+                            BodyLinkMessage::Flush(flush) => {
+                                if let Some(ref audio) = audio_session {
+                                    audio.on_client_flush(flush);
+                                }
+                            }
+                            BodyLinkMessage::McpMessage(_) => {
+                                // M26 (B7) sẽ nối tuyến MCP qua Body Link.
                             }
                             BodyLinkMessage::Hello(_)
                             | BodyLinkMessage::PairStart(_)
                             | BodyLinkMessage::PairConfirm(_) => {
-                                send_error_and_close(
-                                    &mut writer,
-                                    &mut out_seq,
-                                    ErrorCode::ErrInvalidFrame,
-                                    "khung handshake/ghép đôi không hợp lệ trong phiên đã xác thực",
-                                    Some(env.seq_id),
-                                ).await;
-                                break;
+                                break CloseAction::CloseWithError {
+                                    code: ErrorCode::ErrInvalidFrame,
+                                    message: "khung handshake/ghép đôi không hợp lệ trong phiên đã xác thực".to_string(),
+                                    ref_seq_id: Some(env.seq_id),
+                                };
                             }
                             other => {
                                 warn!(frame_type = ?other.frame_type(), "bỏ qua khung ngoài chiều từ cốc");
                             }
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => break CloseAction::Shutdown,
                     Err(e) => {
                         if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
                             warn!(
@@ -2109,19 +2256,32 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
                                 "lỗi đọc khung trong phiên Body Link: {e}"
                             );
                         }
-                        send_error_and_close(
-                            &mut writer,
-                            &mut out_seq,
-                            ErrorCode::ErrInvalidFrame,
-                            "khung Body Link không hợp lệ hoặc vượt giới hạn cho phép",
-                            None,
-                        )
-                        .await;
-                        break;
+                        break CloseAction::CloseWithError {
+                            code: ErrorCode::ErrInvalidFrame,
+                            message: "khung Body Link không hợp lệ hoặc vượt giới hạn cho phép"
+                                .to_string(),
+                            ref_seq_id: None,
+                        };
                     }
                 }
             }
         }
+    };
+
+    // Nhả tuyến thoại & dừng VoiceCoordinator trước khi xả gói đóng socket.
+    drop(audio_session.take());
+    match close_action {
+        CloseAction::Shutdown => writer_handle.shutdown().await,
+        CloseAction::CloseWithError {
+            code,
+            message,
+            ref_seq_id,
+        } => {
+            writer_handle
+                .close_with_error(code, &message, ref_seq_id)
+                .await;
+        }
+        CloseAction::WriterDead => drop(writer_handle),
     }
 
     drop(_cleanup_guard);
@@ -2129,7 +2289,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn write_message_with_timeout<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_message_with_timeout<W: AsyncWrite + Unpin>(
     writer: &mut W,
     seq_id: &mut u32,
     msg: &BodyLinkMessage,
@@ -2146,7 +2306,7 @@ async fn write_message_with_timeout<W: AsyncWrite + Unpin>(
         })?
 }
 
-async fn write_message<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     seq_id: &mut u32,
     msg: &BodyLinkMessage,
@@ -2243,6 +2403,15 @@ mod tests {
             next_session_id: AtomicU64::new(1),
             listener_alive: AtomicBool::new(true),
             shutdown_tx,
+            app_state: None,
+            voice_route: Arc::new(VoiceRouteController::new()),
+            dropped_mic_chunks: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_voice_hooks: None,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_mic_delay: None,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_default_aec_on: false,
         })
     }
 
@@ -2265,6 +2434,7 @@ mod tests {
                 0,
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                 peer,
+                Vec::new(),
                 1,
                 shared,
                 abort_handle,
@@ -2797,6 +2967,7 @@ mod tests {
             session_id: 99,
             device_id: "cup-r3".to_string(),
             device_name: "R3 Cup".to_string(),
+            has_aec: None,
             disconnect_tx,
             abort_handle: join.abort_handle(),
         };

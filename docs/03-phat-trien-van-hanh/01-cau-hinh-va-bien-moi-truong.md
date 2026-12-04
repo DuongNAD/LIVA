@@ -154,7 +154,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VIENEU_MODEL_DIR` | `models/vieneu` | Thư mục model VieNeu | `liva-native-core/src/tts/mod.rs#vieneu_model_dir` |
 | `LIVA_VIENEU_THREADS` | `4` | Luồng ONNX của VieNeu | `liva-native-core/src/tts/vieneu/mod.rs#VieNeuVoice::load` |
 | `LIVA_VIENEU_SEED` | (không đặt) | Seed cố định để tái lập kết quả | `liva-native-core/src/tts/vieneu/mod.rs#VieNeuVoice::load` |
-| `LIVA_ESPEAK_PATH` | tìm trong `PATH`, rồi thư mục cài mặc định trên Windows | Đường dẫn `espeak-ng` cho G2P | `liva-native-core/src/tts/espeak.rs:191`, `liva-native-core/src/preflight.rs#thu_thap` |
+| `LIVA_ESPEAK_PATH` | tìm trong `PATH`, rồi thư mục cài mặc định trên Windows | Đường dẫn `espeak-ng` cho G2P | `liva-native-core/src/tts/espeak.rs#resolve_espeak`, `liva-native-core/src/preflight.rs#thu_thap` |
 | `LIVA_ESPEAK_TIMEOUT_SECS` | `10` | Timeout gọi `espeak-ng` một lần | `liva-native-core/src/tts/espeak.rs#espeak_ipa_oneshot` |
 | `LIVA_ESPEAK_DAEMON_TIMEOUT_MS` | `1500` | Timeout của tiến trình `espeak-ng` chạy thường trực | `liva-native-core/src/tts/espeak.rs#EspeakDaemon::phonemize` |
 | `LIVA_LIPSYNC` | tắt | Chỉ giá trị `phoneme` mới bật khẩu hình theo âm vị | `liva-native-core/src/tts/viseme.rs#lipsync_enabled_from`, `liva-native-core/src/webrtc/pipeline.rs#lipsync_phoneme_enabled` |
@@ -182,7 +182,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VAD_ZCR_MIN` / `LIVA_VAD_ZCR_MAX` | `0.01` / `0.50` | Khoảng tỉ lệ qua điểm không | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_DENOISE_ENABLED` | `true` | Khử ồn GTCRN trước VAD/STT; thiếu file model thì chạy không khử ồn | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_DENOISE_MODEL_PATH` | `models/gtcrn_simple.onnx` | Model GTCRN | `liva-native-core/src/webrtc/denoise.rs#resolve_model_path` |
-| `LIVA_TURN_GATE_ENABLED` | giá trị của `LIVA_TURN_SHADOW_ENABLED` | Bật bộ phân loại Smart Turn: ở bước thăm dò im lặng, xác suất kết thúc lượt > 0.92 thì cắt lượt sớm không chờ VAD (`liva-native-core/src/webrtc/voice_coordinator.rs:328-385`) | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
+| `LIVA_TURN_GATE_ENABLED` | giá trị của `LIVA_TURN_SHADOW_ENABLED` | Bật bộ phân loại Smart Turn: ở bước thăm dò im lặng, xác suất kết thúc lượt > 0.92 thì cắt lượt sớm không chờ VAD (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ingest_mic_chunk`) | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_TURN_SHADOW_ENABLED` | `true` | Tên cũ của biến trên; chỉ có tác dụng khi có file model | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_TURN_MODEL_PATH` | `models/smart_turn_v3.2_cpu.onnx` | Model Smart Turn | `liva-native-core/src/webrtc/turn_shadow.rs#resolve_model_path` |
 | `LIVA_TURN_EXTEND_ENABLED` | `false` | R5-3 (`cf9c5299`): bật thì khi lần hỏi Smart Turn gần nhất trả `p < 0.50` và VAD báo hết tiếng nói, bộ đệm giữ lượt thêm tối đa `TURN_EXTEND_MAX_MS` = 3000 ms (nói tiếp thì gộp vào cùng lượt, hết hạn thì chốt). Nhận `1`/`true`/`yes`/`on` và `0`/`false`/`no`/`off`. Tắt mặc định vì chưa đo trên giọng thật: câu tiếng Việt đã xong bị coi là chưa xong sẽ chờ tới trần thay vì 448 ms. Chỉ có tác dụng khi Smart Turn chạy | `liva-native-core/src/webrtc/turn_taking.rs#turn_extend_enabled` |
@@ -196,11 +196,11 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai | `liva-native-core/src/wake.rs#WakeGate::from_env` |
+| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai (nếu thiếu file classifier cục bộ thì cả `trained_model` và `hybrid` tự lùi về `asr_prefix` kèm `WARN` nêu tên file thiếu) | `liva-native-core/src/wake.rs#WakeGate::from_env` |
 | `LIVA_WAKE_PHRASES` | `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` | Câu gọi (CSV, so khớp theo ranh giới từ) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES` |
 | `LIVA_WAKE_WINDOW_SECS` | `45` | Thời gian giữ trạng thái thức sau câu gọi | `liva-native-core/src/wake.rs#WakeGate::from_env` |
-| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD` |
-| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
+| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier mặc định (phải đặt tay `0.85` khi chọn opt-in C28c `wake_lyra_best_medium.onnx`, mã không tự đổi ngưỡng; C28c đo `0,00 FPPH` tiếng Việt và `1,00 FPPH` nhạc nền `musan_music`) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD`, `liva-native-core/src/wake.rs#OPT_IN_LYRA_MEDIUM_THRESHOLD` |
+| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier; có thể chọn opt-in C28c `models/wake_lyra_best_medium.onnx` (chỉ dùng cục bộ, `url: null`, kèm đặt tay `LIVA_WAKE_THRESHOLD=0.85`; nhạc nền `1,00 FPPH` vẫn trên đích `0,50` nên chưa đặt làm mặc định) | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector_from`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
 | `LIVA_WAKE_MELSPEC_PATH` | `wakeword_melspec.onnx` trong `models/` | Model mel-spectrogram dùng chung | `liva-native-core/src/wake_model.rs#MelspectrogramModel::new` |
 | `LIVA_WAKE_EMBEDDING_PATH` | `wakeword_embedding.onnx` trong `models/` | Model embedding dùng chung | `liva-native-core/src/wake_model.rs#EmbeddingModel::new` |
 
@@ -237,8 +237,8 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 | `LIVA_PROACTIVE_TICK_SECS` | `600` | Khoảng giữa hai tick, giây; nhỏ hơn 10 thì lấy 10, không phải số nguyên thì ghi cảnh báo và dùng mặc định. Tick đầu đến sau một khoảng, không chạy ngay lúc khởi động | `liva-native-core/src/proactive.rs#ProactiveConfig::from_values` |
 | `LIVA_PROACTIVE_MAX_PER_HOUR` | `6` | Số tick chạy thật tối đa trong 60 phút; `0` là không tick nào. Tick bị governor bỏ vì tải vượt ngưỡng không tốn ngân sách | `liva-native-core/src/proactive.rs#TickBudget::check` |
 | `LIVA_PROACTIVE_MAX_PER_DAY` | `48` | Số tick chạy thật tối đa trong 24 giờ | `liva-native-core/src/proactive.rs#TickBudget::check` |
-| `LIVA_TELEGRAM_DOWNLOAD_TIMEOUT_SECS` | `30` | Timeout tải file voice từ Telegram | `liva-native-core/src/telegram.rs:415` |
-| `LIVA_TELEGRAM_FFMPEG_TIMEOUT_SECS` | `30` | Timeout chuyển mã bằng `ffmpeg` | `liva-native-core/src/telegram.rs:462` |
+| `LIVA_TELEGRAM_DOWNLOAD_TIMEOUT_SECS` | `30` | Timeout tải file voice từ Telegram | `liva-native-core/src/telegram.rs#process_voice_message` |
+| `LIVA_TELEGRAM_FFMPEG_TIMEOUT_SECS` | `30` | Timeout chuyển mã bằng `ffmpeg` | `liva-native-core/src/telegram.rs#process_voice_message` |
 | `LIVA_MESSENGER_CDP_PORT` | `9222` | **[MỘT PHẦN]** Cổng CDP của trình duyệt Messenger; chỉ có khi build với feature `messenger` | `liva-native-core/src/integrations/messenger.rs#cong` |
 | `LIVA_MESSENGER_TIMEOUT_MS` | `15000` | Timeout thao tác Messenger (feature `messenger`) | `liva-native-core/src/integrations/messenger.rs#han_cho` |
 

@@ -13,6 +13,8 @@ struct NativeCoreState(Arc<AppState>);
 #[derive(Clone)]
 pub struct VoiceCoordinatorState(pub Arc<tokio::sync::Mutex<Option<Arc<VoiceCoordinator>>>>);
 
+static VOICE_ROUTE_WATCHER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+
 /// [Phase 5.1] LIVA Tauri Host — Multi-Window Desktop Shell (Optimized)
 /// =========================================================
 /// Architecture: Tauri (Rust) → WebView (liva-ui Vue.js)
@@ -569,6 +571,23 @@ fn authorize_tauri_principal(
     Ok(principal)
 }
 
+fn route_changed_event(route: &liva_native_core::cup::ActiveVoiceRoute) -> VoiceIpcEvent {
+    let payload = match route {
+        liva_native_core::cup::ActiveVoiceRoute::Desktop => serde_json::json!({
+            "active": "desktop",
+            "device_id": serde_json::Value::Null,
+        }),
+        liva_native_core::cup::ActiveVoiceRoute::Cup { device_id, .. } => serde_json::json!({
+            "active": "cup",
+            "device_id": device_id,
+        }),
+    };
+    VoiceIpcEvent::TextEvent {
+        event: "voice:route_changed".to_string(),
+        payload,
+    }
+}
+
 #[tauri::command]
 async fn voice_subscribe(
     window: tauri::Window,
@@ -593,11 +612,38 @@ async fn voice_subscribe(
             new_coord
         }
     };
+    let forward_channel = channel.clone();
     coordinator.subscribe(Arc::new(move |evt| {
-        if let Err(err) = channel.send(evt) {
+        if let Err(err) = forward_channel.send(evt) {
             tracing::debug!("Voice IPC channel send skipped (receiver closed or dropped): {err}");
         }
     }));
+
+    let mut route_rx = liva_native_core::cup::subscribe_voice_route();
+    let route_coord = coordinator.clone();
+    let watcher_handle = tauri::async_runtime::spawn(async move {
+        let initial = route_rx.borrow_and_update().clone();
+        if matches!(initial, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+            let _ = route_coord.interrupt();
+            if channel.send(route_changed_event(&initial)).is_err() {
+                return;
+            }
+        }
+        while route_rx.changed().await.is_ok() {
+            let current = route_rx.borrow().clone();
+            if matches!(current, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+                let _ = route_coord.interrupt();
+            }
+            if channel.send(route_changed_event(&current)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Ok(mut watcher_guard) = VOICE_ROUTE_WATCHER.lock() {
+        if let Some(prev) = watcher_guard.replace(watcher_handle) {
+            prev.abort();
+        }
+    }
     Ok(())
 }
 
@@ -610,6 +656,9 @@ async fn voice_mic_chunk(
 ) -> Result<(), String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gửi audio chunk".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(());
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -627,6 +676,15 @@ async fn voice_wake_probe(
 ) -> Result<WakeProbeResponse, String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gọi wake probe".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(WakeProbeResponse {
+            matched: false,
+            score: None,
+            transcript: String::new(),
+            tier: "cup_route_active".to_string(),
+            seq_id,
+        });
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -650,15 +708,247 @@ async fn voice_interrupt(
     coordinator.interrupt()
 }
 
+/// Tên lệnh IPC đặc biệt được `native_ipc_call` chặn và chuyển thẳng tới
+/// [`VoiceCoordinator::ack_playing`] mà không cần đăng ký thêm lệnh Tauri mới (N23c).
+pub const VOICE_ACK_PLAYING_COMMAND: &str = "voice:ack_playing";
+
+/// Phân tích và kiểm quyền yêu cầu `voice:ack_playing` gửi qua `native_ipc_call`.
+///
+/// Chỉ cửa sổ `widget` được phép gọi; `payload` phải là JSON object chứa `turn_epoch`
+/// và `seq_id` dạng số nguyên không âm nằm trong phạm vi `u32`.
+pub fn parse_voice_ack_playing_request(
+    window_label: &str,
+    payload: &serde_json::Value,
+) -> Result<(u32, u32), String> {
+    if window_label != "widget" {
+        return Err("Chỉ cửa sổ widget được gọi voice:ack_playing".to_string());
+    }
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| "Payload voice:ack_playing phải là JSON object".to_string())?;
+    let parse_u32_field = |name: &str| -> Result<u32, String> {
+        let val = obj
+            .get(name)
+            .ok_or_else(|| format!("Payload voice:ack_playing thiếu trường '{name}'"))?;
+        let raw = val.as_u64().ok_or_else(|| {
+            format!(
+                "Trường '{name}' của voice:ack_playing phải là số nguyên không âm trong phạm vi u32"
+            )
+        })?;
+        u32::try_from(raw).map_err(|_| {
+            format!("Trường '{name}' của voice:ack_playing vượt quá giới hạn u32 ({raw})")
+        })
+    };
+    let turn_epoch = parse_u32_field("turn_epoch")?;
+    let seq_id = parse_u32_field("seq_id")?;
+    Ok((turn_epoch, seq_id))
+}
+
+/// Xử lý `voice:ack_playing` trong vỏ desktop: kiểm tra cửa sổ/payload rồi chuyển
+/// thẳng tới [`VoiceCoordinator::ack_playing`], không đi qua `handle_command_as`.
+pub async fn dispatch_voice_ack_playing(
+    window_label: &str,
+    payload: &serde_json::Value,
+    coordinator_state: &VoiceCoordinatorState,
+) -> Result<serde_json::Value, String> {
+    let (turn_epoch, seq_id) = parse_voice_ack_playing_request(window_label, payload)?;
+    let guard = coordinator_state.0.lock().await;
+    let coordinator = guard
+        .as_ref()
+        .ok_or_else(|| "VoiceCoordinator chưa sẵn sàng".to_string())?;
+    coordinator.ack_playing(turn_epoch, seq_id)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "turn_epoch": turn_epoch,
+        "seq_id": seq_id,
+    }))
+}
+
+/// Tên sự kiện Tauri phát tới mọi cửa sổ (widget + dashboard) khi trạng thái
+/// đồng ý quan sát thụ động U20 thay đổi (`consent:grant`, `consent:revoke`, `consent:purge`).
+pub const CONSENT_CHANGED_EVENT: &str = "consent:changed";
+
+/// Chỉ phát thêm sự kiện thống kê/xoá sau IPC cho lệnh `consent:revoke` và `consent:purge`.
+/// Mọi chuyển đổi `{ granted, active, pausedReason }` đều đi qua kênh FIFO duy nhất
+/// (`spawn_consent_state_forwarder`) để tránh đua giữa phản hồi `consent:grant` (`active: false`)
+/// và sự kiện `active: true` từ collector nền.
+pub fn should_broadcast_consent_changed(command: &str) -> bool {
+    matches!(command, "consent:revoke" | "consent:purge")
+}
+
+/// Tạo payload phát bổ sung sau IPC cho thống kê xoá/cảnh báo đĩa (tuyệt đối không mang
+/// `granted`/`active` để không bao giờ ghi đè trạng thái mới hơn từ kênh FIFO của collector).
+pub fn post_ipc_consent_broadcast_payload(
+    command: &str,
+    res: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    match command {
+        "consent:purge" => Some(res.clone()),
+        "consent:revoke" => Some(serde_json::json!({
+            "purgedRows": res.get("purgedRows").cloned().unwrap_or(serde_json::Value::Null),
+            "walTruncated": res.get("walTruncated").cloned().unwrap_or(serde_json::Value::Null),
+            "diskPersisted": res.get("diskPersisted").cloned().unwrap_or(serde_json::Value::Null),
+            "diskWarning": res.get("diskWarning").cloned().unwrap_or(serde_json::Value::Null),
+        })),
+        _ => None,
+    }
+}
+
+/// Lệnh `consent:grant` trong vỏ desktop bắt buộc đi qua hộp thoại xác nhận gốc của hệ điều hành
+/// để không thể bật quan sát thụ động chỉ bằng một lời gọi JS trong WebView.
+pub fn requires_native_grant_confirmation(command: &str) -> bool {
+    command == "consent:grant"
+}
+
+/// Mọi lệnh miền `consent:*` không phải lệnh stream và bị chặn trên `native_ipc_call_stream`
+/// để không có đường vòng nào gọi được `consent:grant` mà bỏ qua hộp thoại xác nhận gốc.
+pub fn validate_stream_command(command: &str) -> Result<(), String> {
+    if command.starts_with("consent:") {
+        return Err(format!(
+            "Lệnh '{command}' không hỗ trợ qua đường stream; hãy dùng native_ipc_call"
+        ));
+    }
+    Ok(())
+}
+
+/// Chuyển [`liva_native_core::consent::CaptureStateEvent`] thành payload JSON phát qua sự kiện
+/// Tauri `consent:changed` tới cả cửa sổ `widget` và `dashboard`.
+pub fn capture_state_event_to_json(
+    ev: &liva_native_core::consent::CaptureStateEvent,
+) -> serde_json::Value {
+    serde_json::json!({
+        "granted": ev.granted,
+        "active": ev.active,
+        "pausedReason": ev.paused_reason,
+        "diskWarning": ev.disk_warning,
+    })
+}
+
+/// Hiển thị hộp thoại xác nhận gốc (OS dialog) trước khi ghi `consent:grant`.
+async fn confirm_observation_grant_native(app: &tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(
+            "Cho phép Lyra đọc cấu trúc chữ UI cục bộ qua Windows UIAutomation \
+             (tên cửa sổ, tiến trình, văn bản hiển thị)?\n\n\
+             • Không chụp ảnh màn hình, không cài hook bàn phím.\n\
+             • Tự chặn trình quản lý mật khẩu, cửa sổ ẩn danh/ngân hàng và ô mật khẩu.\n\
+             • Dữ liệu được mã hoá AES-256-GCM cục bộ, tự tạm dừng khi chơi game.\n\
+             • Bạn có thể thu hồi và xoá sạch ở mức byte bất cứ lúc nào bằng 1 cú nhấp.",
+        )
+        .title("Lyra — Xác nhận bật quan sát thụ động")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Cho phép quan sát".to_string(),
+            "Huỷ".to_string(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    rx.await
+        .map_err(|_| "Hộp thoại xác nhận bị đóng bất thường".to_string())
+}
+
+/// Helper dùng chung kiểm quyền cửa sổ và ép hộp thoại xác nhận gốc cho `consent:grant`.
+async fn authorize_and_confirm_tauri_ipc(
+    window: &tauri::Window,
+    command: &str,
+) -> Result<CommandPrincipal, String> {
+    let principal = authorize_tauri_principal(window.label(), command)?;
+    if requires_native_grant_confirmation(command) {
+        let confirmed = confirm_observation_grant_native(window.app_handle()).await?;
+        if !confirmed {
+            return Err("Người dùng đã huỷ bật quan sát thụ động".to_string());
+        }
+    }
+    Ok(principal)
+}
+
+fn emit_post_ipc_consent_update(app: &tauri::AppHandle, command: &str, res: &serde_json::Value) {
+    if let Some(payload) = post_ipc_consent_broadcast_payload(command, res) {
+        let _ = app.emit(CONSENT_CHANGED_EVENT, &payload);
+    }
+}
+
+/// Chuyển tiếp có thể kiểm thử mọi [`liva_native_core::consent::CaptureStateEvent`] từ một
+/// `ConsentRuntimeState` ra hàm phát `emit_fn` theo đúng thứ tự FIFO (kèm khôi phục khi `Lagged`).
+pub fn spawn_consent_state_forwarder_with<F>(
+    runtime: Arc<liva_native_core::consent::ConsentRuntimeState>,
+    consent_path: std::path::PathBuf,
+    emit_fn: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
+{
+    let mut rx = runtime.subscribe_capture_state();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "Kênh {CONSENT_CHANGED_EVENT} trễ {skipped} sự kiện — phát lại ảnh chụp trạng thái hiện tại"
+                    );
+                    let state =
+                        liva_native_core::consent::load_effective_from(&consent_path, &runtime);
+                    let ev = liva_native_core::consent::CaptureStateEvent {
+                        granted: state.granted,
+                        active: liva_native_core::consent::is_capture_active_for_with_runtime(
+                            &consent_path,
+                            &runtime,
+                        ),
+                        paused_reason: if state.granted && runtime.is_paused_game_mode() {
+                            Some("game_mode".to_string())
+                        } else {
+                            None
+                        },
+                        disk_warning: liva_native_core::consent::pending_disk_warning(
+                            &consent_path,
+                        ),
+                    };
+                    emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+/// Chuyển tiếp mọi thay đổi trạng thái ghi thực tế (`active` / `pausedReason` / `diskWarning`)
+/// từ vòng collector U20 ra sự kiện Tauri `consent:changed` cho mọi cửa sổ (`widget` + `dashboard`).
+///
+/// Phải đăng ký `subscribe_capture_state()` TRƯỚC khi `spawn_background_services` khởi chạy
+/// collector để không bao giờ bỏ lỡ chuyển đổi `active: false -> true` ở tick đầu tiên.
+fn spawn_consent_state_forwarder(handle: tauri::AppHandle) {
+    drop(spawn_consent_state_forwarder_with(
+        liva_native_core::consent::global_runtime(),
+        liva_native_core::consent::consent_file_path(),
+        move |event, payload| {
+            if let Err(err) = handle.emit(event, &payload) {
+                tracing::warn!("Không phát được sự kiện {event}: {err}");
+            }
+        },
+    ));
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
     state: tauri::State<'_, NativeCoreState>,
+    coordinator_state: tauri::State<'_, VoiceCoordinatorState>,
     command: String,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let principal = authorize_tauri_principal(window.label(), &command)?;
-    handle_command_as(principal, state.0.clone(), &command, payload, None, None).await
+    if command == VOICE_ACK_PLAYING_COMMAND {
+        return dispatch_voice_ack_playing(window.label(), &payload, &coordinator_state).await;
+    }
+    let principal = authorize_and_confirm_tauri_ipc(&window, &command).await?;
+    let res = handle_command_as(principal, state.0.clone(), &command, payload, None, None).await?;
+    emit_post_ipc_consent_update(window.app_handle(), &command, &res);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -669,6 +959,7 @@ async fn native_ipc_call_stream(
     payload: serde_json::Value,
     req_id: String,
 ) -> Result<serde_json::Value, String> {
+    validate_stream_command(&command)?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(100);
     let principal = authorize_tauri_principal(window.label(), &command)?;
 
@@ -852,6 +1143,9 @@ pub fn run() {
             // Guard phải sống hết closure: mọi `tokio::spawn` bên dưới đều cần
             // nó, kể cả các dịch vụ thêm về sau.
             let _rt_guard = tauri::async_runtime::handle().inner().enter();
+            // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed TRƯỚC khi spawn collector
+            // để widget/dashboard luôn nhận tức thời chuyển đổi active/paused ngay từ tick đầu.
+            spawn_consent_state_forwarder(handle.clone());
             let _services = liva_native_core::boot::spawn_background_services(
                 services_state,
                 liva_native_core::boot::ServiceOptions {
@@ -1181,6 +1475,31 @@ mod h2_migration_tests {
     }
 
     #[test]
+    fn route_changed_event_dinh_dang_dung_cho_desktop_va_cup() {
+        let cup_evt = super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Cup {
+            device_id: "cup-1".to_string(),
+            session_id: 7,
+        });
+        assert_eq!(
+            cup_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "cup", "device_id": "cup-1" }),
+            }
+        );
+
+        let desktop_evt =
+            super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Desktop);
+        assert_eq!(
+            desktop_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "desktop", "device_id": serde_json::Value::Null }),
+            }
+        );
+    }
+
+    #[test]
     fn vault_commands_deu_goi_authorize_vault_window() {
         let source = include_str!("lib.rs");
         for handler in [
@@ -1196,5 +1515,210 @@ mod h2_migration_tests {
                 "handler {handler} missing Rust-side Dashboard window guard"
             );
         }
+    }
+
+    #[test]
+    fn consent_changed_broadcast_chi_phat_bo_sung_cho_revoke_va_purge_khong_de_grant() {
+        for cmd in ["consent:revoke", "consent:purge"] {
+            assert!(
+                super::should_broadcast_consent_changed(cmd),
+                "{cmd} phải phát cập nhật thống kê consent:changed"
+            );
+        }
+        for cmd in [
+            "consent:grant",
+            "consent:get",
+            "consent:stats",
+            "get_config",
+            "ping",
+        ] {
+            assert!(
+                !super::should_broadcast_consent_changed(cmd),
+                "{cmd} không được phát đè trạng thái active ngoài kênh FIFO"
+            );
+        }
+
+        // `consent:grant` không phát payload bổ sung (tránh đua `active: false` đè `active: true`).
+        assert_eq!(
+            super::post_ipc_consent_broadcast_payload(
+                "consent:grant",
+                &serde_json::json!({ "granted": true, "active": false })
+            ),
+            None
+        );
+        // `consent:revoke` chỉ phát thống kê xoá + cảnh báo đĩa (không mang `granted`/`active`).
+        let rev_payload = super::post_ipc_consent_broadcast_payload(
+            "consent:revoke",
+            &serde_json::json!({
+                "granted": false,
+                "active": false,
+                "purgedRows": 5,
+                "walTruncated": true,
+                "diskPersisted": false,
+                "diskWarning": "chỉ-đọc"
+            }),
+        )
+        .expect("revoke phải trả payload thống kê");
+        assert!(rev_payload.get("active").is_none());
+        assert!(rev_payload.get("granted").is_none());
+        assert_eq!(rev_payload["purgedRows"].as_i64(), Some(5));
+        assert_eq!(rev_payload["diskWarning"].as_str(), Some("chỉ-đọc"));
+    }
+
+    #[test]
+    fn consent_grant_bat_buoc_xac_nhan_native_va_bi_chan_tren_stream() {
+        assert!(super::requires_native_grant_confirmation("consent:grant"));
+        for cmd in [
+            "consent:get",
+            "consent:revoke",
+            "consent:stats",
+            "consent:purge",
+            "ping",
+        ] {
+            assert!(
+                !super::requires_native_grant_confirmation(cmd),
+                "{cmd} không được bật hộp thoại grant"
+            );
+        }
+
+        // Đường `native_ipc_call_stream` phải chặn mọi lệnh `consent:*` (đóng đường vòng bỏ qua dialog).
+        for cmd in [
+            "consent:grant",
+            "consent:revoke",
+            "consent:get",
+            "consent:stats",
+            "consent:purge",
+        ] {
+            assert!(
+                super::validate_stream_command(cmd).is_err(),
+                "đường stream phải từ chối {cmd}"
+            );
+        }
+        assert!(super::validate_stream_command("chat:completion").is_ok());
+        assert!(super::validate_stream_command("task_plan_chat").is_ok());
+
+        // Khoá nối dây thật trong `lib.rs` (NC c1 + chặn đường vòng stream):
+        let src = include_str!("lib.rs");
+        let setup_start = src.find(".setup(move |app|").expect("phải có .setup");
+        let setup_slice = &src[setup_start..];
+        let fwd_pos = setup_slice
+            .find("spawn_consent_state_forwarder(")
+            .expect(".setup phải khởi động spawn_consent_state_forwarder");
+        let bg_pos = setup_slice
+            .find("spawn_background_services(")
+            .expect(".setup phải khởi động spawn_background_services");
+        assert!(
+            fwd_pos < bg_pos,
+            "spawn_consent_state_forwarder phải chạy TRƯỚC spawn_background_services"
+        );
+
+        let stream_start = src
+            .find("async fn native_ipc_call_stream(")
+            .expect("phải có native_ipc_call_stream");
+        let stream_slice = &src[stream_start..];
+        let val_pos = stream_slice
+            .find("validate_stream_command(&command)?;")
+            .expect("native_ipc_call_stream phải gọi validate_stream_command");
+        let stream_core_pos = stream_slice
+            .find("handle_command_as(")
+            .expect("native_ipc_call_stream phải gọi handle_command_as");
+        assert!(
+            val_pos < stream_core_pos,
+            "validate_stream_command phải chạy TRƯỚC handle_command_as trong native_ipc_call_stream"
+        );
+
+        let call_start = src
+            .find("async fn native_ipc_call(")
+            .expect("phải có native_ipc_call");
+        let call_slice = &src[call_start..];
+        let auth_confirm_pos = call_slice
+            .find("authorize_and_confirm_tauri_ipc(")
+            .expect("native_ipc_call phải gọi authorize_and_confirm_tauri_ipc");
+        let call_core_pos = call_slice
+            .find("handle_command_as(")
+            .expect("native_ipc_call phải gọi handle_command_as");
+        assert!(
+            auth_confirm_pos < call_core_pos,
+            "authorize_and_confirm_tauri_ipc phải chạy TRƯỚC handle_command_as"
+        );
+    }
+
+    #[tokio::test]
+    async fn consent_state_forwarder_phat_tuan_tu_grant_active_game_mode_va_revoke_khong_bi_race() {
+        let rt = std::sync::Arc::new(liva_native_core::consent::ConsentRuntimeState::new());
+        let tmp_consent = std::env::temp_dir().join(format!(
+            "liva_desktop_fwd_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, serde_json::Value)>();
+        let fwd = super::spawn_consent_state_forwarder_with(
+            std::sync::Arc::clone(&rt),
+            tmp_consent.clone(),
+            move |event, payload| {
+                let _ = tx.send((event, payload));
+            },
+        );
+
+        // 1. Grant -> phát (granted:true, active:false) trên kênh FIFO.
+        liva_native_core::consent::grant_at_with_runtime(&tmp_consent, &rt).unwrap();
+        // 2. Collector bật active -> phát (granted:true, active:true) SAU grant, không thể bị đè ngược.
+        rt.update_capture_flags(true, true, false);
+        // 3. Game mode -> phát (granted:true, active:false, pausedReason:"game_mode").
+        rt.update_capture_flags(true, false, true);
+        // 4. Revoke -> phát (granted:false, active:false).
+        let _ = liva_native_core::consent::revoke_at_with_runtime(&tmp_consent, &rt);
+
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("forwarder phải đẩy đủ 4 sự kiện đúng hạn")
+                .expect("kênh forwarder không được đóng sớm");
+            events.push(item);
+        }
+        fwd.abort();
+        let _ = std::fs::remove_file(&tmp_consent);
+
+        assert_eq!(events[0].0, super::CONSENT_CHANGED_EVENT);
+        assert_eq!(
+            events[0].1,
+            serde_json::json!({
+                "granted": true,
+                "active": false,
+                "pausedReason": null,
+                "diskWarning": null,
+            })
+        );
+        assert_eq!(
+            events[1].1,
+            serde_json::json!({
+                "granted": true,
+                "active": true,
+                "pausedReason": null,
+                "diskWarning": null,
+            })
+        );
+        assert_eq!(
+            events[2].1,
+            serde_json::json!({
+                "granted": true,
+                "active": false,
+                "pausedReason": "game_mode",
+                "diskWarning": null,
+            })
+        );
+        assert_eq!(
+            events[3].1,
+            serde_json::json!({
+                "granted": false,
+                "active": false,
+                "pausedReason": null,
+                "diskWarning": null,
+            })
+        );
     }
 }

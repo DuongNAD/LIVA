@@ -22,6 +22,7 @@ const {
   animationGetMotionWeightMock,
   animationGetStridePhaseMock,
   animationGetThinkingWeightMock,
+  animationIsUpperBodyDrivenByClipMock,
   animationClips,
   rendererInstances,
 } = vi.hoisted(() => ({
@@ -34,8 +35,13 @@ const {
   animationGetMotionWeightMock: vi.fn(() => 0),
   animationGetStridePhaseMock: vi.fn(() => 0),
   animationGetThinkingWeightMock: vi.fn(() => 0),
+  animationIsUpperBodyDrivenByClipMock: vi.fn(() => false),
   animationClips: new Set<string>(),
-  rendererInstances: [] as Array<{ setPixelRatio: ReturnType<typeof vi.fn> }>,
+  rendererInstances: [] as Array<{
+    setPixelRatio: ReturnType<typeof vi.fn>;
+    render: ReturnType<typeof vi.fn>;
+    params?: Record<string, unknown>;
+  }>,
 }));
 
 vi.mock('../../src/composables/mixamoClipLoader', () => ({
@@ -72,6 +78,7 @@ vi.mock('../../src/composables/useAvatarAnimation', () => ({
     update: animationUpdateMock,
     registerClip: (state: string) => animationClips.add(state),
     hasClip: (state: string) => animationClips.has(state),
+    isUpperBodyDrivenByClip: animationIsUpperBodyDrivenByClipMock,
     debugPose: vi.fn(() => ({})),
     reset: vi.fn(),
   }),
@@ -90,8 +97,10 @@ vi.mock('three', async (importOriginal) => {
     forceContextLoss = vi.fn();
     domElement = document.createElement('canvas');
     outputColorSpace = '';
+    params?: Record<string, unknown>;
 
-    constructor() {
+    constructor(params?: Record<string, unknown>) {
+      this.params = params;
       rendererInstances.push(this);
     }
   }
@@ -159,6 +168,12 @@ vi.mock('@pixiv/three-vrm', () => ({
 describe('use3DModel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    animationUpdateMock.mockReset();
+    animationGetStateMock.mockReturnValue('idle');
+    animationGetMotionWeightMock.mockReturnValue(0);
+    animationGetStridePhaseMock.mockReturnValue(0);
+    animationGetThinkingWeightMock.mockReturnValue(0);
+    animationIsUpperBodyDrivenByClipMock.mockReturnValue(false);
     vi.spyOn(Math, 'random').mockImplementation(createSeededRandom(0x3d012026));
     animationClips.clear();
     rendererInstances.length = 0;
@@ -1019,22 +1034,20 @@ describe('use3DModel', () => {
       model.dispose();
     });
 
-    it("khởi tạo contact shadow mesh dưới chân avatar và giải phóng sạch sẽ khi dispose", () => {
+    it("khởi tạo contact shadow mesh trên mặt đất và giải phóng sạch sẽ khi dispose", () => {
       const model = use3DModel();
       model.initRenderer(document.createElement('canvas'), 800, 600);
 
-      // Tìm mesh đổ bóng trong scene hierarchy của avatarRoot
-      const avatarRoot = model.scene.children.find((c) => c instanceof THREE.Group);
-      expect(avatarRoot).toBeDefined();
-
-      const shadowMesh = avatarRoot?.children.find(
-        (c) => c instanceof THREE.Mesh && c.position.y === 0.002
+      // Bóng gắn thẳng vào scene (world) để luôn nằm ngang, không nghiêng theo banking của avatarRoot
+      const shadowMesh = model.scene.children.find(
+        (c): c is THREE.Mesh => c instanceof THREE.Mesh && c.name === 'contactShadow',
       );
       expect(shadowMesh).toBeDefined();
+      expect(shadowMesh?.rotation.x).toBeCloseTo(-Math.PI / 2, 6);
 
       model.dispose();
-      const shadowAfterDispose = avatarRoot?.children.find(
-        (c) => c instanceof THREE.Mesh && c.position.y === 0.002
+      const shadowAfterDispose = model.scene.children.find(
+        (c): c is THREE.Mesh => c instanceof THREE.Mesh && c.name === 'contactShadow',
       );
       expect(shadowAfterDispose).toBeUndefined();
     });
@@ -1433,6 +1446,228 @@ describe('use3DModel', () => {
       expect(happyHistory.some((val) => val > 0)).toBe(true);
       expect(happyHistory[happyHistory.length - 1]).toBe(0);
       model.dispose();
+    });
+  });
+
+  describe('U32: thứ tự resetUpperBodyRestPose trước animation.update và quyền sở hữu thân trên', () => {
+    function setupUpperBodyVrm() {
+      const scene = new THREE.Object3D();
+      const boneNames = [
+        'spine',
+        'chest',
+        'upperChest',
+        'leftShoulder',
+        'rightShoulder',
+        'neck',
+        'head',
+      ] as const;
+      const bones = new Map<string, THREE.Object3D>();
+      for (const name of boneNames) {
+        bones.set(name, new THREE.Object3D());
+      }
+
+      const vrmInstance = {
+        scene,
+        humanoid: {
+          getNormalizedBoneNode: (name: string) => bones.get(name) ?? null,
+        },
+        expressionManager: { setValue: vi.fn(), getValue: vi.fn(() => 0), update: vi.fn() },
+        lookAt: { applier: { lookAt: vi.fn(), applyYawPitch: vi.fn() } },
+        update: vi.fn(),
+      };
+
+      mockLoadGLTF.mockImplementation((_url, onLoad) => {
+        onLoad({ userData: { vrm: vrmInstance }, scene });
+      });
+
+      return { boneNames, bones, vrmInstance };
+    }
+
+    it('bảo toàn góc thân trên từ clip, tắt thở thủ tục trên spine và xoá sạch xương clip-only khi quay về thủ tục', async () => {
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.1);
+      const { boneNames, bones } = setupUpperBodyVrm();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+
+      // Đặt góc bẩn cho toàn bộ 7 xương thân trên để chứng minh Step 1 xoá sạch trước Step 2
+      for (const name of boneNames) {
+        bones.get(name)!.rotation.set(0.9, -0.7, 0.5);
+      }
+
+      let sawCleanReset = false;
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(true);
+      animationGetThinkingWeightMock.mockReturnValue(1);
+      animationUpdateMock.mockImplementation(() => {
+        sawCleanReset = boneNames.every((name) => {
+          const r = bones.get(name)!.rotation;
+          return r.x === 0 && r.y === 0 && r.z === 0;
+        });
+        bones.get('spine')!.rotation.set(0.15, -0.06, 0.02);
+        bones.get('chest')!.rotation.set(0.09, 0.04, -0.01);
+        bones.get('upperChest')!.rotation.set(0.06, -0.03, 0.01);
+        bones.get('leftShoulder')!.rotation.set(0.01, 0.07, -0.14);
+        bones.get('rightShoulder')!.rotation.set(0.01, -0.07, 0.14);
+      });
+
+      // Chạy 1 frame với dt = 0.1s (idleTime = 0.1s -> +0.001251 rad nếu thở thủ tục còn chạy)
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      expect(sawCleanReset).toBe(true);
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(0.15, 6);
+      expect(bones.get('spine')!.rotation.y).toBeCloseTo(-0.06, 6);
+      expect(bones.get('spine')!.rotation.z).toBeCloseTo(0.02, 6);
+      expect(bones.get('chest')!.rotation.x).toBeCloseTo(0.09, 6);
+      expect(bones.get('upperChest')!.rotation.x).toBeCloseTo(0.06, 6);
+      expect(bones.get('leftShoulder')!.rotation.z).toBeCloseTo(-0.14, 6);
+      expect(bones.get('rightShoulder')!.rotation.z).toBeCloseTo(0.14, 6);
+      // Head vẫn nghiêng theo thinkingWeight (+0.10 rad)
+      expect(bones.get('head')!.rotation.z).toBeCloseTo(0.1, 6);
+
+      // Chuyển sang fallback thủ tục: upperChest / shoulders về (0,0,0), spine thở lại bình thường
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.016);
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(false);
+      animationGetThinkingWeightMock.mockReturnValue(0);
+      animationUpdateMock.mockImplementation(() => {});
+
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      expect(bones.get('chest')!.rotation.x).toBe(0);
+      expect(bones.get('upperChest')!.rotation.x).toBe(0);
+      expect(bones.get('leftShoulder')!.rotation.z).toBe(0);
+      expect(bones.get('rightShoulder')!.rotation.z).toBe(0);
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(Math.sin(0.116 * Math.PI * 0.5) * 0.008, 6);
+      expect(bones.get('spine')!.rotation.y).toBe(0);
+
+      model.dispose();
+    });
+
+    it('clip thắng trên spine khi walk/run nhưng vẫn cân bằng head; dangle vẫn chạy dù motionWeight = 0', async () => {
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.1);
+      const { bones } = setupUpperBodyVrm();
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      await model.loadModel('models/avatar.vrm');
+      model.setFaceTrackingActive(true);
+
+      animationGetStateMock.mockReturnValue('run');
+      animationGetMotionWeightMock.mockReturnValue(1);
+      animationGetStridePhaseMock.mockReturnValue(Math.PI / 2);
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(true);
+      animationUpdateMock.mockImplementation(() => {
+        bones.get('spine')!.rotation.set(0.18, 0.04, 0);
+      });
+
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      // Không bị cộng đôi +0.20 run lean / -0.08 yaw / +0.001251 thở
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(0.18, 6);
+      expect(bones.get('spine')!.rotation.y).toBeCloseTo(0.04, 6);
+      // Head vẫn bù -spine.x * 0.6 và cân bằng yaw
+      expect(bones.get('head')!.rotation.x).toBeCloseTo(-0.18 * 0.6, 6);
+      expect(bones.get('head')!.rotation.y).toBeCloseTo(Math.sin(Math.PI / 4) * 0.03, 6);
+
+      // Dangle với motionWeight = 0 vẫn áp góc uốn lưng +0.16 và chúc đầu -0.12
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.016);
+      animationIsUpperBodyDrivenByClipMock.mockReturnValue(false);
+      animationUpdateMock.mockImplementation(() => {});
+      model.setDangleState(true, 0);
+      animationGetMotionWeightMock.mockReturnValue(0);
+
+      model.startRenderLoop();
+      model.stopRenderLoop();
+
+      expect(bones.get('spine')!.rotation.x).toBeCloseTo(0.16 + Math.sin(0.116 * Math.PI * 0.5) * 0.008, 6);
+      expect(bones.get('head')!.rotation.x).toBeCloseTo(-0.12, 6);
+
+      model.dispose();
+    });
+  });
+
+  describe('D44: hồ sơ hiển thị pi trên đường fallback use3DModel', () => {
+    it('áp trần scale 0.75, tắt antialias/contactShadow, kẹp ≤ 30 FPS khi đang nói và 1 bước vật lý', async () => {
+      const { PI_AVATAR_RENDER_PROFILE } = await import('../../src/cup/cupRenderProfile');
+
+      const rafQueue: Array<(t: number) => void> = [];
+      const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+      vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.04);
+
+      const mockVrmLocal = {
+        scene: new THREE.Group(),
+        humanoid: { getNormalizedBoneNode: () => null },
+        expressionManager: { setValue: vi.fn(), getValue: vi.fn(() => 0) },
+        lookAt: { applier: { applyYawPitch: vi.fn() } },
+        update: vi.fn(),
+      };
+      mockLoadGLTF.mockImplementation((_url: string, onLoad: (gltf: unknown) => void) => {
+        onLoad({ scene: mockVrmLocal.scene, userData: { vrm: mockVrmLocal } });
+      });
+
+      const piModel = use3DModel(PI_AVATAR_RENDER_PROFILE);
+      piModel.initRenderer(document.createElement('canvas'), 1080, 2400);
+      const piRenderer = rendererInstances.at(-1)!;
+      expect(piRenderer.params?.antialias).toBe(false);
+      expect(piRenderer.setPixelRatio).toHaveBeenCalledWith(0.75);
+
+      await piModel.loadModel('models/avatar.vrm');
+      piModel.startLipSync();
+      piModel.startRenderLoop();
+
+      // Khung tiếp theo sau mốc performance.now() của startRenderLoop() với delta = 0.04s -> maxPhysicsSubsteps = 1
+      let nowMs = performance.now() + 100;
+      mockVrmLocal.update.mockClear();
+      const firstCb = rafQueue.shift();
+      firstCb?.(nowMs);
+      expect(mockVrmLocal.update).toHaveBeenCalledTimes(1);
+
+      const rendersBefore = piRenderer.render.mock.calls.length;
+      for (let i = 0; i < 120; i++) {
+        nowMs += 1000 / 120;
+        const cb = rafQueue.shift();
+        cb?.(nowMs);
+      }
+      const piRenders = piRenderer.render.mock.calls.length - rendersBefore;
+      expect(piRenders).toBeGreaterThanOrEqual(25);
+      expect(piRenders).toBeLessThanOrEqual(30);
+
+      piModel.stopRenderLoop();
+      piModel.dispose();
+
+      // Mặc định desktop không truyền renderProfile -> giữ antialias = true và chạy đủ 120 FPS khi đang nói
+      rafQueue.length = 0;
+      const desktopModel = use3DModel();
+      desktopModel.initRenderer(document.createElement('canvas'), 1080, 2400);
+      const desktopRenderer = rendererInstances.at(-1)!;
+      expect(desktopRenderer.params?.antialias).toBe(true);
+
+      await desktopModel.loadModel('models/avatar.vrm');
+      desktopModel.startLipSync();
+      desktopModel.startRenderLoop();
+
+      nowMs = performance.now() + 100;
+      mockVrmLocal.update.mockClear();
+      rafQueue.shift()?.(nowMs);
+      expect(mockVrmLocal.update).toHaveBeenCalledTimes(2);
+
+      const desktopBefore = desktopRenderer.render.mock.calls.length;
+      for (let i = 0; i < 120; i++) {
+        nowMs += 1000 / 120;
+        rafQueue.shift()?.(nowMs);
+      }
+      expect(desktopRenderer.render.mock.calls.length - desktopBefore).toBe(120);
+
+      desktopModel.stopRenderLoop();
+      desktopModel.dispose();
+      rafSpy.mockRestore();
     });
   });
 });

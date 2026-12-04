@@ -624,9 +624,9 @@ pub fn spawn_background_services(
     //     Khi `LIVA_CUP_ENABLE` không đặt hoặc false: 0 socket, 0 task nền.
     //     Khi bật mà chưa đặt `LIVA_CUP_BIND`, mặc định bind `127.0.0.1:9443`.
     if let Some(addr) = crate::cup::configured_bind_addr() {
-        let crypto = state.crypto.clone();
+        let cup_state = state.clone();
         tasks.push(tokio::spawn(async move {
-            crate::cup::serve_global_until_cancelled(addr, crypto).await;
+            crate::cup::serve_global_with_app_state_until_cancelled(addr, cup_state).await;
         }));
     }
 
@@ -737,6 +737,13 @@ pub fn spawn_background_services(
             }
         }));
     }
+
+    // 9b. Bộ thu thập bộ nhớ thị giác chỉ-chữ U20 (fail-closed mặc định tắt).
+    //     Khi chưa có `data/consent.json` với `granted: true`, tác vụ ngủ im và
+    //     thực hiện 0 lời gọi UIA, 0 ghi DB, `consent::is_capture_active() == false`.
+    tasks.push(crate::visual_memory::collector::spawn_background_collector(
+        state.clone(),
+    ));
 
     // 8. Governor ưu tiên CPU: hạ tiến trình xuống BELOW_NORMAL khi có game.
     //

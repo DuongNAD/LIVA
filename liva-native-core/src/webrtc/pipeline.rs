@@ -250,6 +250,12 @@ pub type TestTtsHook = Arc<dyn Fn(&str) -> Result<TestTtsAudio, String> + Send +
 pub type TestAckHook = Arc<dyn Fn(u32, u32, bool, Option<String>) + Send + Sync>;
 
 #[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestWakeFactory = Arc<dyn Fn() -> crate::wake::WakeGate + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestWakeHitHook = Arc<dyn Fn(&str, f32) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
 #[derive(Clone, Default)]
 pub struct TestVoiceHooks {
     pub vad: Option<crate::webrtc::session::TestVadHook>,
@@ -258,6 +264,8 @@ pub struct TestVoiceHooks {
     pub tts: Option<TestTtsHook>,
     pub on_ack_playing: Option<TestAckHook>,
     pub tts_chunk_delay: Option<std::time::Duration>,
+    pub wake_gate_factory: Option<TestWakeFactory>,
+    pub on_wake_detected: Option<TestWakeHitHook>,
 }
 
 #[derive(Clone)]

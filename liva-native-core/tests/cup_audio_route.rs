@@ -204,6 +204,7 @@ async fn cup_audio_full_turn_viseme_before_speaker_and_ack_playing_core_seq_id()
                 .push((epoch, seq_id, accepted, heard));
         })),
         tts_chunk_delay: None,
+        ..Default::default()
     };
 
     let (srv, handle, route) = start_cup_server(&dir, app_state, Some(hooks), None, false).await;
@@ -415,6 +416,7 @@ async fn cup_flush_client_and_barge_in_stop_turn_without_stale_speaker_leak() {
         })),
         on_ack_playing: None,
         tts_chunk_delay: Some(Duration::from_millis(45)),
+        ..Default::default()
     };
 
     let (srv, handle, _route) = start_cup_server(&dir, app_state, Some(hooks), None, false).await;
@@ -575,6 +577,7 @@ async fn cup_hardware_aec_isolated_per_session_and_presence_is_state_only() {
         })),
         on_ack_playing: None,
         tts_chunk_delay: None,
+        ..Default::default()
     };
 
     // test_default_aec_on=true giả lập môi trường desktop có AEC3 mặc định.
@@ -815,6 +818,7 @@ async fn cup_audio_slow_reader_long_sentence_preserves_all_speaker_frames_and_he
                 .push((epoch, seq_id, accepted, heard));
         })),
         tts_chunk_delay: None,
+        ..Default::default()
     };
 
     let (srv, handle, _route) = start_cup_server(&dir, app_state, Some(hooks), None, false).await;
@@ -952,6 +956,7 @@ async fn cup_audio_tts_backpressure_does_not_block_process_mic_or_barge_in() {
         })),
         on_ack_playing: None,
         tts_chunk_delay: None,
+        ..Default::default()
     };
 
     // Giữ `_media_rx` sống nhưng KHÔNG rút để ép `tts_handle` rơi vào backpressure thật.
@@ -1017,4 +1022,475 @@ async fn cup_audio_tts_backpressure_does_not_block_process_mic_or_barge_in() {
         assert!(Instant::now() < wait_flush, "timeout waiting on_flush");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Đọc tệp WAV 16 kHz mono 16-bit PCM thành mẫu `i16` để phát thẳng vào khung `MIC_IN` Body Link.
+fn read_wav_16k_mono_i16(path: &std::path::Path) -> Result<Vec<i16>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("không đọc được {}: {e}", path.display()))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(format!("không phải tệp WAV hợp lệ: {}", path.display()));
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+    let mut bits = 0u16;
+    let mut pcm: Option<Vec<i16>> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(sz).min(bytes.len());
+        if id == b"fmt " && body_end - body_start >= 16 {
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate =
+                u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().unwrap());
+            bits = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+        } else if id == b"data" {
+            let mut out = Vec::with_capacity((body_end - body_start) / 2);
+            for c in bytes[body_start..body_end].chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]));
+            }
+            pcm = Some(out);
+        }
+        pos = body_start + sz + (sz % 2);
+    }
+    if sample_rate != 16_000 || channels != 1 || bits != 16 {
+        return Err(format!(
+            "WAV {} cần 16kHz/1ch/16bit, nhận {}Hz/{}ch/{}bit",
+            path.display(),
+            sample_rate,
+            channels,
+            bits
+        ));
+    }
+    pcm.ok_or_else(|| format!("WAV {} thiếu chunk data", path.display()))
+}
+
+/// VAD năng lượng đơn giản theo RMS để bám sát đoạn lời nói trong tệp WAV thật ở bài test K9.
+fn build_energy_vad_hook() -> Arc<dyn Fn(&[f32]) -> Vec<(VadEvent, f32)> + Send + Sync> {
+    let in_speech = Arc::new(AtomicBool::new(false));
+    let silent_chunks = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |samples: &[f32]| {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        if rms >= 0.015 {
+            silent_chunks.store(0, Ordering::SeqCst);
+            if !in_speech.swap(true, Ordering::SeqCst) {
+                vec![(VadEvent::SpeechStart, 0.98)]
+            } else {
+                Vec::new()
+            }
+        } else if in_speech.load(Ordering::SeqCst) {
+            let n = silent_chunks.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 6 {
+                in_speech.store(false, Ordering::SeqCst);
+                silent_chunks.store(0, Ordering::SeqCst);
+                vec![(VadEvent::SpeechEnd, 0.98)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+/// Phát một chuỗi PCM 16 kHz qua khung `MIC_IN` (1024 mẫu = 64 ms mỗi khung) kèm im lặng dẫn/đuôi
+/// để bộ đệm vòng 2,5 s của openWakeWord và bộ phát hiện hết câu của VAD hoạt động đúng như mic Cốc thật.
+async fn stream_cup_wav_over_mic_in(
+    client: &mut SimClient,
+    wav_samples: &[i16],
+    leading_silence_samples: usize,
+    trailing_silence_samples: usize,
+) -> (Instant, Instant) {
+    let mut full =
+        Vec::with_capacity(leading_silence_samples + wav_samples.len() + trailing_silence_samples);
+    full.resize(leading_silence_samples, 0i16);
+    full.extend_from_slice(wav_samples);
+    full.resize(full.len() + trailing_silence_samples, 0i16);
+
+    let stream_started = Instant::now();
+    let mut speech_sent_at = stream_started;
+    let mut ts_ms = 1_000u64;
+    let speech_end_idx = leading_silence_samples + wav_samples.len();
+    let mut sent_samples = 0usize;
+    let mut marked_speech_end = false;
+
+    for chunk in full.chunks(1024) {
+        client
+            .send(&BodyLinkMessage::MicIn(MicIn {
+                timestamp_ms: ts_ms,
+                samples: chunk.to_vec(),
+            }))
+            .await
+            .expect("send MIC_IN wav chunk");
+        sent_samples += chunk.len();
+        if !marked_speech_end && sent_samples >= speech_end_idx {
+            speech_sent_at = Instant::now();
+            marked_speech_end = true;
+        }
+        ts_ms += (chunk.len() as u64 * 1000) / 16_000;
+        // Nhường nhịp nhẹ để `mic_worker` xử lý tuần tự mà không tràn kênh `MIC_CHANNEL_CAPACITY = 64`.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    (stream_started, speech_sent_at)
+}
+
+/// Thu toàn bộ khung `SPEAKER_OUT` tới trong khoảng `window`; trả số gói loa nhận được.
+async fn collect_speaker_frames(client: &mut SimClient, window: Duration) -> usize {
+    let deadline = Instant::now() + window;
+    let mut speaker_frames = 0usize;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match client
+            .recv_timeout(remaining.min(Duration::from_millis(120)))
+            .await
+        {
+            Ok(env) => match env.message {
+                BodyLinkMessage::SpeakerOut(_) => speaker_frames += 1,
+                BodyLinkMessage::State(s) if speaker_frames > 0 && s.state == BrainState::Idle => {
+                    break;
+                }
+                _ => {}
+            },
+            Err(_) if speaker_frames > 0 => break,
+            Err(_) => continue,
+        }
+    }
+    speaker_frames
+}
+
+/// K9 (chạy ở mọi nơi, kể cả CI không có weights): chứng minh đường âm thanh Cốc (`MIC_IN` qua TLS 1.3)
+/// đi qua `WakeGate` — câu thường không đánh thức (không gọi LLM/loa), câu có "Lyra" mở cổng và trả `SPEAKER_OUT`.
+#[tokio::test]
+async fn cup_audio_wake_gate_asr_prefix_blocks_normal_speech_and_wakes_on_lyra_over_body_link() {
+    use liva_native_core::wake::{WakeGate, WakeMode};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_state = minimal_app_state();
+    let stt_turn = Arc::new(AtomicUsize::new(0));
+    let stt_turn_cb = Arc::clone(&stt_turn);
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_cb = Arc::clone(&llm_calls);
+
+    let hooks = TestVoiceHooks {
+        vad: Some(build_amplitude_vad_hook()),
+        stt: Some(Arc::new(move |_| {
+            let n = stt_turn_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(Some("hôm nay trời đẹp quá bạn nhỉ".to_string()))
+            } else {
+                Ok(Some("Lyra ơi mở đèn phòng giúp mình".to_string()))
+            }
+        })),
+        llm: Some(Arc::new(move |_| {
+            llm_calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(vec!["Mình đã bật đèn cho bạn rồi nhé.".to_string()])
+        })),
+        tts: Some(Arc::new(|_| {
+            Ok(TestTtsAudio {
+                samples: vec![0.25; 3_600],
+                sample_rate: 24_000,
+                phonemes: Some("maoi".to_string()),
+            })
+        })),
+        wake_gate_factory: Some(Arc::new(|| {
+            WakeGate::from_explicit_config(WakeMode::AsrPrefix, "", 45, "", 0.58)
+        })),
+        ..Default::default()
+    };
+
+    let (srv, handle, _route) = start_cup_server(&dir, app_state, Some(hooks), None, false).await;
+    let (mut client, _ack) = pair_and_connect(
+        &handle,
+        "cup-k9-asr",
+        "Cup K9 ASR Wake",
+        vec![
+            "audio_s16le".to_string(),
+            "viseme_v1".to_string(),
+            "hardware_aec".to_string(),
+        ],
+    )
+    .await;
+    let _initial_state = client
+        .recv_timeout(Duration::from_secs(3))
+        .await
+        .expect("initial STATE");
+
+    // Lượt 1: câu thường (không có từ đánh thức "Lyra") -> KHÔNG đánh thức, không gọi LLM/loa.
+    client.send(&marker_mic_in(100, 20_000)).await.unwrap();
+    client.send(&marker_mic_in(164, 10_000)).await.unwrap();
+    client.send(&marker_mic_in(228, 0)).await.unwrap();
+    let spk_normal = collect_speaker_frames(&mut client, Duration::from_millis(500)).await;
+    assert_eq!(
+        spk_normal, 0,
+        "câu thường không được phát SPEAKER_OUT khi đang ngủ"
+    );
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        0,
+        "câu thường không được gọi LLM"
+    );
+    assert_eq!(
+        stt_turn.load(Ordering::SeqCst),
+        1,
+        "WakeGate tầng STT phải đã chấm câu thường"
+    );
+
+    // Lượt 2: câu gọi "Lyra" -> đánh thức cổng, chạy LLM + TTS và gửi SPEAKER_OUT về Cốc.
+    client.send(&marker_mic_in(1000, 20_000)).await.unwrap();
+    client.send(&marker_mic_in(1064, 10_000)).await.unwrap();
+    client.send(&marker_mic_in(1128, 0)).await.unwrap();
+    let spk_wake = collect_speaker_frames(&mut client, Duration::from_secs(3)).await;
+    assert!(
+        spk_wake > 0,
+        "câu gọi Lyra phải đánh thức và trả SPEAKER_OUT về Cốc"
+    );
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        1,
+        "câu gọi Lyra phải gọi LLM đúng 1 lần"
+    );
+
+    drop(client);
+    srv.shutdown().await;
+}
+
+/// K9 (`CUP-WAKE-PATH`): kiểm thử đầu-cuối đường âm thanh Cốc (`SimClient` TLS 1.3 `MIC_IN` →
+/// `CupServer` → `VoiceCoordinator` → `WakeGate` với model `c28c` `wake_lyra_best_medium.onnx` bật opt-in).
+///
+/// Tự bỏ qua sạch trên máy/CI không có file model `c28c` cục bộ (không phân phối công khai theo `QD-C28C`).
+/// Khi có đủ model và WAV thật:
+/// - Pass 1: WAV câu thường ở ngưỡng 0,85 → KHÔNG đánh thức (ghi max score);
+/// - Pass 2: WAV "Lyra" ở ngưỡng 0,85 → ĐÁNH THỨC (ghi điểm số + độ trễ, nhận `SPEAKER_OUT`);
+/// - Pass 3 (NC bắt buộc): đổi ngưỡng lên 1,0 với chính WAV "Lyra" → KHÔNG đánh thức.
+#[tokio::test]
+async fn cup_audio_wake_path_c28c_opt_in_lyra_vs_normal_and_nc_threshold_1_0() {
+    use liva_native_core::wake::{OPT_IN_LYRA_MEDIUM_THRESHOLD, WakeGate, WakeMode};
+    use liva_native_core::wake_model::TrainedWakeDetector;
+
+    let find_first = |env_var: &str, candidates: &[&str]| -> Option<std::path::PathBuf> {
+        if let Ok(v) = std::env::var(env_var) {
+            let p = std::path::PathBuf::from(v.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for c in candidates {
+            let p = std::path::PathBuf::from(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    };
+
+    let Some(model_path) = find_first(
+        "LIVA_K9_WAKE_MODEL",
+        &[
+            "models/wake_lyra_best_medium.onnx",
+            "../models/wake_lyra_best_medium.onnx",
+        ],
+    ) else {
+        eprintln!(
+            "[K9 SKIP] thiếu model opt-in c28c (đặt LIVA_K9_WAKE_MODEL tới wake_lyra_best_medium.onnx)"
+        );
+        return;
+    };
+    let Some(pos_wav_path) = find_first("LIVA_K9_POS_WAV", &[]) else {
+        eprintln!("[K9 SKIP] thiếu WAV dương tính 'Lyra' (đặt LIVA_K9_POS_WAV)");
+        return;
+    };
+    let Some(neg_wav_path) = find_first("LIVA_K9_NEG_WAV", &[]) else {
+        eprintln!("[K9 SKIP] thiếu WAV âm tính câu thường (đặt LIVA_K9_NEG_WAV)");
+        return;
+    };
+
+    let pos_i16 = read_wav_16k_mono_i16(&pos_wav_path).expect("đọc WAV dương tính");
+    let neg_i16 = read_wav_16k_mono_i16(&neg_wav_path).expect("đọc WAV âm tính");
+
+    // Xác nhận không đổi mặc định: khi không truyền env wake thì ngưỡng gốc vẫn là 0,58 (không tự bật c28c).
+    let default_gate = WakeGate::from_explicit_config(WakeMode::Off, "", 45, "", 0.58);
+    assert!(!default_gate.is_trained_detector_loaded());
+    assert!((default_gate.model_threshold() - 0.58).abs() < 1e-6);
+
+    // Đo điểm max ngoại tuyến trên cùng dòng đệm vòng cho WAV câu thường và WAV "Lyra" để ghi rõ điểm số.
+    let measure_streaming_max_score = |samples_i16: &[i16]| -> f32 {
+        let mut det = TrainedWakeDetector::new(&[&model_path], OPT_IN_LYRA_MEDIUM_THRESHOLD)
+            .expect("nạp TrainedWakeDetector c28c để chấm điểm");
+        let mut full = vec![0.0f32; 24_000];
+        full.extend(samples_i16.iter().map(|&s| f32::from(s) / 32768.0));
+        full.extend(std::iter::repeat_n(0.0f32, 16_000));
+        let mut max_score = 0.0f32;
+        for chunk in full.chunks(1024) {
+            if let Ok(Some(scores)) = det.push_scores(chunk) {
+                for s in scores.values() {
+                    if *s > max_score {
+                        max_score = *s;
+                    }
+                }
+            }
+        }
+        max_score
+    };
+    let neg_max_score = measure_streaming_max_score(&neg_i16);
+    let pos_max_score = measure_streaming_max_score(&pos_i16);
+
+    // Hàm chạy 1 phiên Cốc TLS 1.3 hoàn chỉnh với ngưỡng tuỳ chọn, trả (danh sách hit, llm_calls, speaker_frames, mốc đầu/cuối speech).
+    let run_cup_wake_trial = |device_id: &'static str, wav: &[i16], threshold: f32| {
+        let model_str = model_path.to_string_lossy().into_owned();
+        let wav_owned = wav.to_vec();
+        async move {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let app_state = minimal_app_state();
+            let llm_calls = Arc::new(AtomicUsize::new(0));
+            let llm_calls_cb = Arc::clone(&llm_calls);
+            let wake_hits: Arc<Mutex<Vec<(String, f32, Instant)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let wake_hits_cb = Arc::clone(&wake_hits);
+
+            let hooks = TestVoiceHooks {
+                vad: Some(build_energy_vad_hook()),
+                stt: Some(Arc::new(|_| Ok(Some("hey lyra".to_string())))),
+                llm: Some(Arc::new(move |_| {
+                    llm_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["Dạ, Lyra nghe đây ạ.".to_string()])
+                })),
+                tts: Some(Arc::new(|_| {
+                    Ok(TestTtsAudio {
+                        samples: vec![0.25; 3_600],
+                        sample_rate: 24_000,
+                        phonemes: Some("maoi".to_string()),
+                    })
+                })),
+                wake_gate_factory: Some(Arc::new(move || {
+                    let g = WakeGate::from_explicit_config(
+                        WakeMode::TrainedModel,
+                        "",
+                        45,
+                        &model_str,
+                        threshold,
+                    );
+                    assert!(
+                        g.is_trained_detector_loaded(),
+                        "model c28c phải nạp thật vào WakeGate (không được lùi sang AsrPrefix)"
+                    );
+                    g
+                })),
+                on_wake_detected: Some(Arc::new(move |name, score| {
+                    wake_hits_cb.lock().expect("wake_hits").push((
+                        name.to_string(),
+                        score,
+                        Instant::now(),
+                    ));
+                })),
+                ..Default::default()
+            };
+
+            let (srv, handle, _route) =
+                start_cup_server(&dir, app_state, Some(hooks), None, false).await;
+            let (mut client, _ack) = pair_and_connect(
+                &handle,
+                device_id,
+                "Cup K9 c28c",
+                vec![
+                    "audio_s16le".to_string(),
+                    "viseme_v1".to_string(),
+                    "hardware_aec".to_string(),
+                ],
+            )
+            .await;
+            let _initial_state = client
+                .recv_timeout(Duration::from_secs(3))
+                .await
+                .expect("initial STATE");
+
+            let (t_stream_start, t_speech_sent) =
+                stream_cup_wav_over_mic_in(&mut client, &wav_owned, 24_000, 16_000).await;
+            let speaker_frames = collect_speaker_frames(&mut client, Duration::from_secs(2)).await;
+
+            drop(client);
+            srv.shutdown().await;
+
+            let hits = wake_hits.lock().expect("wake_hits").clone();
+            (
+                hits,
+                llm_calls.load(Ordering::SeqCst),
+                speaker_frames,
+                t_stream_start,
+                t_speech_sent,
+            )
+        }
+    };
+
+    // Pass 1: WAV câu thường ở ngưỡng opt-in 0,85 → KHÔNG được đánh thức.
+    let (neg_hits, neg_llm, neg_spk, _, _) =
+        run_cup_wake_trial("cup-k9-neg", &neg_i16, OPT_IN_LYRA_MEDIUM_THRESHOLD).await;
+    println!(
+        "[K9 NEG] wav={} threshold={:.2} offline_max_score={:.4} hits={} llm_calls={} speaker_frames={}",
+        neg_wav_path.display(),
+        OPT_IN_LYRA_MEDIUM_THRESHOLD,
+        neg_max_score,
+        neg_hits.len(),
+        neg_llm,
+        neg_spk
+    );
+    assert!(
+        neg_hits.is_empty(),
+        "WAV câu thường không được kích hoạt từ đánh thức qua Cốc: {neg_hits:?}"
+    );
+    assert_eq!(neg_llm, 0, "WAV câu thường không được gọi LLM");
+    assert_eq!(neg_spk, 0, "WAV câu thường không được trả SPEAKER_OUT");
+
+    // Pass 2: WAV "Lyra" ở ngưỡng opt-in 0,85 → PHẢI đánh thức và trả SPEAKER_OUT.
+    let (pos_hits, pos_llm, pos_spk, t_pos_start, t_pos_speech_end) =
+        run_cup_wake_trial("cup-k9-pos", &pos_i16, OPT_IN_LYRA_MEDIUM_THRESHOLD).await;
+    assert!(
+        !pos_hits.is_empty(),
+        "WAV 'Lyra' phải đánh thức qua đường MIC_IN của Cốc (offline_max_score={pos_max_score:.4})"
+    );
+    let (ref hit_name, hit_score, hit_at) = pos_hits[0];
+    let latency_from_stream_ms =
+        hit_at.saturating_duration_since(t_pos_start).as_secs_f64() * 1000.0;
+    let delta_vs_speech_end_ms = if hit_at >= t_pos_speech_end {
+        hit_at.duration_since(t_pos_speech_end).as_secs_f64() * 1000.0
+    } else {
+        -(t_pos_speech_end.duration_since(hit_at).as_secs_f64() * 1000.0)
+    };
+    println!(
+        "[K9 POS] wav={} threshold={:.2} detector={} hit_score={:.4} offline_max_score={:.4} hits={} llm_calls={} speaker_frames={} detect_from_stream_ms={:.1} detect_vs_speech_end_ms={:.1}",
+        pos_wav_path.display(),
+        OPT_IN_LYRA_MEDIUM_THRESHOLD,
+        hit_name,
+        hit_score,
+        pos_max_score,
+        pos_hits.len(),
+        pos_llm,
+        pos_spk,
+        latency_from_stream_ms,
+        delta_vs_speech_end_ms
+    );
+    assert!(hit_score > OPT_IN_LYRA_MEDIUM_THRESHOLD);
+    assert_eq!(pos_llm, 1, "WAV 'Lyra' phải kích đúng 1 lượt LLM qua Cốc");
+    assert!(pos_spk > 0, "WAV 'Lyra' phải nhận được SPEAKER_OUT từ Cốc");
+
+    // Pass 3 (NC bắt buộc): đổi ngưỡng lên 1,0 với chính WAV "Lyra" → KHÔNG được đánh thức.
+    let (nc_hits, nc_llm, nc_spk, _, _) = run_cup_wake_trial("cup-k9-nc", &pos_i16, 1.0).await;
+    println!(
+        "[K9 NC] wav={} threshold=1.00 hits={} llm_calls={} speaker_frames={}",
+        pos_wav_path.display(),
+        nc_hits.len(),
+        nc_llm,
+        nc_spk
+    );
+    assert!(
+        nc_hits.is_empty(),
+        "NC: ở ngưỡng 1,0 thì WAV 'Lyra' không được phép đánh thức: {nc_hits:?}"
+    );
+    assert_eq!(nc_llm, 0, "NC: ở ngưỡng 1,0 không được gọi LLM");
+    assert_eq!(nc_spk, 0, "NC: ở ngưỡng 1,0 không được trả SPEAKER_OUT");
 }

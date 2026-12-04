@@ -15,7 +15,7 @@
 //! - `LIVA_WAKE_PHRASES`      = CSV, default catches "liva" + common STT mis-hearings
 //! - `LIVA_WAKE_WINDOW_SECS`  = seconds the gate stays open (default 45)
 //! - `LIVA_WAKE_MODEL_PATHS`  = CSV of classifier .onnx paths (trained_model/hybrid)
-//! - `LIVA_WAKE_THRESHOLD`    = per-classifier confidence cutoff (default 0.58; 0.80 for opt-in `wake_lyra_best_medium.onnx`)
+//! - `LIVA_WAKE_THRESHOLD`    = per-classifier confidence cutoff (default 0.58; set 0.85 manually for opt-in `wake_lyra_best_medium.onnx`)
 //!
 //! ## Hybrid (recommended for bilingual vi+en)
 //! `hybrid` combines both tiers with OR logic: the trained classifier scans
@@ -28,6 +28,7 @@
 //! contain "liva".
 
 use crate::wake_model::TrainedWakeDetector;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -66,12 +67,14 @@ pub struct WakeGate {
 const DEFAULT_PROBE_MODEL: &str = "wake_liva_en_v3.onnx";
 const DEFAULT_WAKE_THRESHOLD: f32 = 0.58;
 
-/// Classifier tuỳ chọn (opt-in qua `LIVA_WAKE_MODEL_PATHS`, khuyến nghị `LIVA_WAKE_THRESHOLD=0.80`):
-/// artifact C28 (`Hey Lyra` medium, đặc trưng ACAV100M `CC-BY-NC-SA`, `url: null`, chỉ dùng cục bộ
-/// không phân phối công khai theo QD-C17). KHÔNG bật làm mặc định vì C30 đo được 23,96 FPPH trên
-/// nhạc nền `musan_music` ở ngưỡng 0,80 (chờ C28c huấn luyện lại với hard-negative nhạc nền).
+/// Classifier tuỳ chọn (opt-in qua `LIVA_WAKE_MODEL_PATHS`; người dùng phải tự đặt
+/// `LIVA_WAKE_THRESHOLD=0.85`, mã không tự đổi ngưỡng từ mặc định 0,58):
+/// artifact C28c (`Hey Lyra` medium bổ sung hard-negative nhạc MUSAN, đặc trưng ACAV100M
+/// `CC-BY-NC-SA`, `url: null`, chỉ dùng cục bộ không phân phối công khai theo QD-C17/QD-C28C).
+/// KHÔNG bật làm mặc định vì nhạc nền `musan_music` vẫn đo được 1,00 FPPH ở 0,85 (trên đích 0,50;
+/// tiếng Việt 0,00 FPPH trên 4,889 h).
 pub const OPT_IN_LYRA_MEDIUM_MODEL: &str = "wake_lyra_best_medium.onnx";
-pub const OPT_IN_LYRA_MEDIUM_THRESHOLD: f32 = 0.80;
+pub const OPT_IN_LYRA_MEDIUM_THRESHOLD: f32 = 0.85;
 /// Cụm đánh thức mặc định (C16, từ kết quả thực nghiệm C12): gồm tên hiển thị Lyra,
 /// các cách Parakeet-TDT-0.6B-v3 thường chép lệch trên giọng bản ngữ (`hey lira`,
 /// `hai lyra`, `hey laira`, `laira`, `lire`), cụm hai từ tiếng Việt (`lyra oi`,
@@ -82,25 +85,9 @@ const DEFAULT_WAKE_PHRASES: &str =
 
 /// Minimum target audio samples for one-shot clip evaluation in `score_clip`.
 /// openWakeWord requires at least 16 embeddings (196 mel frames = 31,360 samples = 1.96s).
-/// Short clips are padded with leading silence up to at least 40,000 samples (2.5s @ 16kHz).
+/// Clips shorter than 2.5s (40,000 samples @ 16kHz) are padded with leading silence
+/// up to 40,000 samples to match the native streaming ring buffer duration.
 pub const WAKE_PAD_TARGET_SAMPLES: usize = 40_000;
-
-/// Fixed leading silence (1.5s = 24,000 samples @ 16 kHz) unconditionally prepended in
-/// [`prepare_score_clip_audio`] / [`WakeGate::score_clip`]. openWakeWord right-aligns wake
-/// words at the end of its 16-embedding (1.96s) window; without this leading silence, clips
-/// >= 2.5s that begin with `"Hey Lyra, <command>"` at t=0 miss the first window (C28 §5).
-pub const WAKE_LEAD_SILENCE_SAMPLES: usize = 24_000;
-
-/// Build the 16 kHz PCM buffer passed to `TrainedWakeDetector::predict_raw` for one-shot
-/// clip scoring. Always prepends at least [`WAKE_LEAD_SILENCE_SAMPLES`] (1.5s) of silence,
-/// and extends leading silence further when needed so total length is at least
-/// [`WAKE_PAD_TARGET_SAMPLES`] (2.5s).
-pub fn prepare_score_clip_audio(audio: &[f32]) -> Vec<f32> {
-    let lead = WAKE_LEAD_SILENCE_SAMPLES.max(WAKE_PAD_TARGET_SAMPLES.saturating_sub(audio.len()));
-    let mut padded = vec![0.0f32; lead + audio.len()];
-    padded[lead..].copy_from_slice(audio);
-    padded
-}
 
 enum DetectorLoadOutcome {
     Loaded(TrainedWakeDetector),
@@ -187,7 +174,7 @@ impl WakeGate {
                     (WakeMode::AsrPrefix, None, true)
                 }
                 DetectorLoadOutcome::LoadError { target, reason } => {
-                    tracing::warn!(
+                    tracing::error!(
                         "LIVA_WAKE_MODE={:?} không nạp được classifier '{}' ({}) — tự lùi về asr_prefix (STT)",
                         requested_mode,
                         target,
@@ -214,7 +201,7 @@ impl WakeGate {
         }
     }
 
-    /// Ngưỡng confidence của classifier (`LIVA_WAKE_THRESHOLD`, mặc định 0,58; 0,80 khi opt-in `wake_lyra_best_medium.onnx`).
+    /// Ngưỡng confidence của classifier (`LIVA_WAKE_THRESHOLD`, mặc định 0,58; đặt tay 0,85 khi opt-in `wake_lyra_best_medium.onnx`).
     pub fn model_threshold(&self) -> f32 {
         self.model_threshold
     }
@@ -311,7 +298,7 @@ impl WakeGate {
                 None
             }
             DetectorLoadOutcome::LoadError { target, reason } => {
-                tracing::warn!(
+                tracing::error!(
                     "Không nạp được wake classifier '{}' ({}) — cổng đánh thức của widget chỉ còn dựa vào STT (asr_prefix)",
                     target,
                     reason
@@ -362,12 +349,19 @@ impl WakeGate {
         }
         let detector = self.trained_detector.as_mut()?;
 
-        // Luôn đệm ít nhất 1,5s (24.000 mẫu @ 16kHz) im lặng ở đầu clip (và nâng
-        // tổng độ dài lên tối thiểu 2,5s = 40.000 mẫu cho clip ngắn) để khớp vòng
-        // đệm streaming của openWakeWord. Nếu không đệm đầu cho clip >= 2,5s mở đầu
-        // bằng "Hey Lyra, <lệnh>" tại t=0, cửa sổ 16-embedding (1,96s) căn phải sẽ
-        // trượt qua từ đánh thức (C28 §5: recall tụt từ 9/9 xuống 2/9).
-        let audio_eval = prepare_score_clip_audio(audio);
+        // Đệm silence đầu clip nếu audio ngắn hơn 2,5s (40.000 mẫu @ 16kHz).
+        // openWakeWord yêu cầu tối thiểu 16 embeddings (196 mel frames = 31.360 mẫu = 1,96s).
+        // Nếu audio ngắn hơn mức này mà không đệm, `predict_raw` trả về empty HashMap,
+        // khiến `score_clip` trả về `None` (gây ngộ nhận log "không nạp được").
+        // Dùng `Cow` để đảm bảo zero-allocation / zero-reallocation khi audio >= 40.000 mẫu.
+        let audio_eval: Cow<[f32]> = if audio.len() < WAKE_PAD_TARGET_SAMPLES {
+            let missing = WAKE_PAD_TARGET_SAMPLES - audio.len();
+            let mut padded = vec![0.0f32; WAKE_PAD_TARGET_SAMPLES];
+            padded[missing..].copy_from_slice(audio);
+            Cow::Owned(padded)
+        } else {
+            Cow::Borrowed(audio)
+        };
 
         match detector.predict_raw(&audio_eval) {
             // Trả điểm CAO NHẤT bất kể ngưỡng; nơi gọi tự so với
@@ -742,46 +736,77 @@ mod tests {
         assert_eq!(DEFAULT_PROBE_MODEL, "wake_liva_en_v3.onnx");
         assert!((DEFAULT_WAKE_THRESHOLD - 0.58).abs() < f32::EPSILON);
         assert_eq!(OPT_IN_LYRA_MEDIUM_MODEL, "wake_lyra_best_medium.onnx");
-        assert!((OPT_IN_LYRA_MEDIUM_THRESHOLD - 0.80).abs() < f32::EPSILON);
+        assert!((OPT_IN_LYRA_MEDIUM_THRESHOLD - 0.85).abs() < f32::EPSILON);
         assert_eq!(
             crate::artifact_trust::embedded_file_hash("models/wake_lyra_best_medium.onnx")
                 .expect("manifest must pin opt-in wake_lyra_best_medium.onnx sha256"),
-            "71a758973c84d6a7c1b032f6677fc10d900075394ace9df0e599440117757f21"
+            "c0c702cdd057d29db934a81c6778961c311d690e0c494aa7772b9c322cb38f9b"
         );
     }
 
     #[test]
-    fn prepare_score_clip_audio_always_prepends_leading_silence_including_long_clips() {
-        // 1. Short clip (0.5s = 8,000 samples): padded up to WAKE_PAD_TARGET_SAMPLES (40,000)
-        let short = vec![0.25f32; 8_000];
-        let padded_short = prepare_score_clip_audio(&short);
-        assert_eq!(padded_short.len(), WAKE_PAD_TARGET_SAMPLES);
-        assert!(padded_short[..32_000].iter().all(|&s| s == 0.0));
-        assert!(
-            padded_short[32_000..]
-                .iter()
-                .all(|&s| (s - 0.25).abs() < f32::EPSILON)
-        );
+    fn load_error_logs_error_and_downgrades_to_asr_prefix() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
 
-        // 2. Clip >= 2.5s (3.0s = 48,000 samples) starting with audio at t=0:
-        //    MUST STILL receive fixed 1.5s (WAKE_LEAD_SILENCE_SAMPLES = 24,000) leading silence
-        //    so openWakeWord's right-aligned 16-embedding window catches "Hey Lyra, <cmd>" at t=0.
-        let mut long_clip = vec![0.0f32; 48_000];
-        for (i, slot) in long_clip.iter_mut().enumerate().take(16_000) {
-            *slot = ((i as f32) * 0.01).sin();
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        let padded_long = prepare_score_clip_audio(&long_clip);
-        assert_eq!(
-            padded_long.len(),
-            WAKE_LEAD_SILENCE_SAMPLES + long_clip.len()
-        );
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "liva_wake_hash_err_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tampered_default = dir.join(DEFAULT_PROBE_MODEL);
+        std::fs::write(&tampered_default, b"tampered-not-valid-v3-model")
+            .expect("write tampered model");
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let g = WakeGate::from_config(
+                WakeMode::TrainedModel,
+                DEFAULT_WAKE_PHRASES,
+                45,
+                "",
+                DEFAULT_WAKE_THRESHOLD,
+                &tampered_default,
+            );
+            assert_eq!(g.mode(), WakeMode::AsrPrefix);
+            assert!(g.detector_is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(
-            padded_long[..WAKE_LEAD_SILENCE_SAMPLES]
-                .iter()
-                .all(|&s| s == 0.0),
-            "clip >= 2.5s must receive 1.5s leading silence"
+            logs.contains("ERROR") && logs.contains(DEFAULT_PROBE_MODEL),
+            "hash mismatch / ORT load failure must log ERROR naming the classifier; got:\n{logs}"
         );
-        assert_eq!(&padded_long[WAKE_LEAD_SILENCE_SAMPLES..], &long_clip[..]);
     }
 
     #[test]
@@ -881,7 +906,6 @@ mod tests {
         ] {
             let p = PathBuf::from(candidate_dir);
             for model_name in [
-                "wake_lyra_best_medium.onnx",
                 "wake_liva_en_v3.onnx",
                 "hey_livekit.onnx",
                 "wake_liva_en_v2.onnx",
@@ -951,7 +975,7 @@ mod tests {
             "Clip 40.000 mẫu (2.5s) phải đánh giá thành công"
         );
 
-        // 5. Clip dài 3.0s (48.000 mẫu) vẫn được đệm đầu 1,5s cố định qua prepare_score_clip_audio
+        // 5. Clip dài 3.0s (48.000 mẫu) mượn slice trực tiếp (zero-reallocation)
         let clip_3_0s = vec![0.005f32; 48_000];
         let res_3_0s = gate.score_clip(&clip_3_0s);
         assert!(

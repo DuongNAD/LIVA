@@ -1442,6 +1442,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         CupSessionWriter::spawn(writer, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
     let ctrl_tx = writer_handle.ctrl_tx.clone();
     let media_tx = writer_handle.media_tx.clone();
+    let flush_signal = Arc::clone(&writer_handle.flush_signal);
     let mut writer_dead = writer_handle.dead_rx.clone();
 
     let mut audio_session = match (shared.app_state.as_ref(), route_lease) {
@@ -1454,6 +1455,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                 lease,
                 ctrl_tx.clone(),
                 media_tx,
+                flush_signal,
                 Arc::clone(&shared.dropped_mic_chunks),
                 #[cfg(any(test, feature = "test-voice-hooks"))]
                 shared.test_voice_hooks.clone(),

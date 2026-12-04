@@ -707,6 +707,71 @@ describe('useVoicePipeline — Composable State & Lifecycle', () => {
     });
   });
 
+  describe('Ranh giới Tauri IPC (N4 — không gửi khung nhị phân vào wsRef)', () => {
+    it('trong Tauri chỉ gọi invoke voice_mic_chunk / voice_wake_probe, không gọi wsRef.send hay addEventListener', async () => {
+      vi.useRealTimers();
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      const invokeMock = vi.fn().mockResolvedValue({ matched: false, score: 0.1, transcript: '' });
+      vi.doMock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+
+      try {
+        const mockStream = {
+          getTracks: vi.fn().mockReturnValue([{ stop: vi.fn() }]),
+        };
+        mockGetUserMedia.mockResolvedValue(mockStream);
+
+        const { state, startPipeline, stopPipeline } = useVoicePipeline();
+        // Ép dựng worker mới trong phạm vi test Tauri này (worker là singleton cấp module)
+        await stopPipeline();
+        mockWorkers.length = 0;
+        mockAudioWorkletNodes.length = 0;
+
+        const tauriWrapperLike = {
+          readyState: 1,
+          send: vi.fn(),
+          addEventListener: vi.fn(),
+        } as unknown as WebSocket;
+
+        await startPipeline(tauriWrapperLike);
+
+        expect(tauriWrapperLike.addEventListener).not.toHaveBeenCalled();
+
+        // 1. Wake probe từ worker (`type: 'candidate'`) -> chỉ gọi invoke('voice_wake_probe'), không gọi wsRef.send(Uint8Array)
+        const wakeWorker = mockWorkers[0];
+        const sampleUtterance = new Float32Array(256).fill(0.15);
+        wakeWorker.onmessage?.({
+          data: { type: 'candidate', audio: sampleUtterance.buffer },
+        } as MessageEvent);
+
+        await vi.waitFor(() =>
+          expect(invokeMock).toHaveBeenCalledWith(
+            'voice_wake_probe',
+            expect.objectContaining({ seqId: expect.any(Number) })
+          )
+        );
+        expect(tauriWrapperLike.send).not.toHaveBeenCalled();
+
+        // 2. ACTIVE mic chunk -> chỉ gọi invoke('voice_mic_chunk'), không gọi wsRef.send(Uint8Array)
+        state.value = 'ACTIVE';
+        const processor = mockAudioWorkletNodes[0];
+        processor.port.onmessage?.({ data: sampleUtterance } as MessageEvent<Float32Array>);
+
+        await vi.waitFor(() =>
+          expect(invokeMock).toHaveBeenCalledWith(
+            'voice_mic_chunk',
+            expect.objectContaining({ seqId: expect.any(Number) })
+          )
+        );
+        expect(tauriWrapperLike.send).not.toHaveBeenCalled();
+
+        await stopPipeline();
+      } finally {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+        vi.doUnmock('@tauri-apps/api/core');
+      }
+    });
+  });
+
   describe('D22 — Chuyển tuyến mic sang cốc và trả về desktop (DESKTOP-MIC-ROUTE)', () => {
     beforeEach(() => {
       mockGetUserMedia.mockReset();

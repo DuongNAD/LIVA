@@ -41,7 +41,6 @@ LIVA operates exclusively on a 100% Rust Native Multi-Crate Workspace. The Tauri
 | **Audio Duplex** | WebRTC AudioWorklet capture (16 kHz / 32 ms hop), Sonora AEC3, native TTS (`tts::kokoro`, `tts::vieneu`, `piper`) |
 | **Desktop UI** | Vue 3, TypeScript, Vite, Three.js 3D avatar rendering via Web Worker `OffscreenCanvas` |
 | **Knowledge Base** | Local Obsidian Vault (`teamwork_projects/obsidian_llm_wiki`) with local TypeScript MCP server |
-| **Offline Tooling** | `liva-voice/` Python utility strictly for offline custom voice cloning dataset training |
 
 ## Architectural Invariants & Bans
 

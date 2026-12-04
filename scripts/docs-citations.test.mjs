@@ -173,3 +173,22 @@ test('citation checker bỏ qua đúng snapshot FREEZE từ document inventory',
   assert.equal(report.docs, soTaiLieuSong, `phải quét đúng ${soTaiLieuSong} tài liệu sống`)
   assert.deepEqual(report.frozenDocsSkipped, [], 'không còn tài liệu FREEZE nào rải rác ngoài docs/99-luu-tru/')
 })
+
+test('file còn trong git index nhưng đã bị xoá trên đĩa phải báo file-khong-ton-tai thay vì sập TypeError', () => {
+  const relTracked = 'scripts/check-dll-deps.test.mjs'
+  const absTracked = path.join(REPO, relTracked)
+  const backup = `${absTracked}.m29-bak-${process.pid}`
+  assert.ok(fs.existsSync(absTracked), `thiếu fixture git-tracked ${relTracked}`)
+
+  fs.renameSync(absTracked, backup)
+  try {
+    const ket = doVoiTaiLieu(`File đã xoá trên đĩa: \`${relTracked}:1\``)
+    assert.equal(ket.length, 1, 'phải báo 1 lỗi thay vì ném TypeError khi docFile trả null')
+    assert.equal(ket[0].loai, 'file-khong-ton-tai')
+    assert.equal(ket[0].target, relTracked)
+  } finally {
+    if (fs.existsSync(backup)) {
+      fs.renameSync(backup, absTracked)
+    }
+  }
+})

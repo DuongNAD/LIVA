@@ -774,3 +774,247 @@ async fn cup_unpair_kicks_session_and_restores_desktop_route() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn cup_audio_slow_reader_long_sentence_preserves_all_speaker_frames_and_heard_reply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_state = minimal_app_state();
+
+    let ack_log: Arc<Mutex<Vec<(u32, u32, bool, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let ack_log_cb = Arc::clone(&ack_log);
+
+    // 6 mệnh đề × 60 gói (144 000 mẫu @ 24 kHz = 6 s/mệnh đề) = 360 gói SPEAKER_OUT,
+    // lớn hơn tổng sức chứa media_tx (128) + cup_event_tx (32) + speaker_tx (128) = 288 gói.
+    let hooks = TestVoiceHooks {
+        vad: Some(build_amplitude_vad_hook()),
+        stt: Some(Arc::new(|_| {
+            Ok(Some("kể một câu chuyện dài giúp mình".to_string()))
+        })),
+        llm: Some(Arc::new(|_| {
+            Ok(vec![
+                "Câu một. ".to_string(),
+                "Câu hai. ".to_string(),
+                "Câu ba. ".to_string(),
+                "Câu bốn. ".to_string(),
+                "Câu năm. ".to_string(),
+                "Câu sáu.".to_string(),
+            ])
+        })),
+        tts: Some(Arc::new(|_| {
+            Ok(TestTtsAudio {
+                samples: vec![0.15; 144_000],
+                sample_rate: 24_000,
+                phonemes: Some("a".to_string()),
+            })
+        })),
+        on_ack_playing: Some(Arc::new(move |epoch, seq_id, accepted, heard| {
+            ack_log_cb
+                .lock()
+                .expect("ack log")
+                .push((epoch, seq_id, accepted, heard));
+        })),
+        tts_chunk_delay: None,
+    };
+
+    let (srv, handle, _route) = start_cup_server(&dir, app_state, Some(hooks), None, false).await;
+    let (mut client, _ack) = pair_and_connect(
+        &handle,
+        "cup-slow-reader",
+        "Cup Slow Reader",
+        vec![
+            "audio_s16le".to_string(),
+            "viseme_v1".to_string(),
+            "hardware_aec".to_string(),
+        ],
+    )
+    .await;
+
+    let initial_state = client
+        .recv_timeout(Duration::from_secs(3))
+        .await
+        .expect("initial STATE");
+    assert!(matches!(
+        initial_state.message,
+        BodyLinkMessage::State(ref s) if s.state == BrainState::Idle
+    ));
+
+    client
+        .send(&marker_mic_in(100, 20_000))
+        .await
+        .expect("mic start");
+    client
+        .send(&marker_mic_in(164, 10_000))
+        .await
+        .expect("mic speech");
+    client.send(&marker_mic_in(228, 0)).await.expect("mic end");
+
+    // `CtrlFrame::State(Idle)` có ưu tiên cao hơn `media_rx`, nên có thể tới trước khi
+    // toàn bộ 360 gói `SpeakerOut` xả hết — chờ đủ cả hai điều kiện (`saw_idle && len >= 360`).
+    let mut speaker_seqs: Vec<(u32, u32)> = Vec::new();
+    let mut paused_once = false;
+    let mut saw_idle = false;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if saw_idle && speaker_seqs.len() >= 360 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting 360 SPEAKER_OUT frames (received {} so far, saw_idle={saw_idle})",
+            speaker_seqs.len()
+        );
+        let env = client
+            .recv_timeout(Duration::from_secs(4))
+            .await
+            .expect("recv slow reader frame");
+        match env.message {
+            BodyLinkMessage::SpeakerOut(spk) => {
+                if !paused_once {
+                    paused_once = true;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } else if speaker_seqs.len().is_multiple_of(4) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                speaker_seqs.push((spk.turn_epoch, spk.chunk_seq));
+            }
+            BodyLinkMessage::State(s) if s.state == BrainState::Idle && paused_once => {
+                saw_idle = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        speaker_seqs.len(),
+        360,
+        "không được mất bất kỳ gói SPEAKER_OUT nào khi cốc đọc chậm"
+    );
+    let turn_epoch = speaker_seqs[0].0;
+    for (expected_seq, &(epoch, seq)) in speaker_seqs.iter().enumerate() {
+        assert_eq!(epoch, turn_epoch);
+        assert_eq!(seq, expected_seq as u32);
+    }
+
+    let last_seq = speaker_seqs.last().unwrap().1;
+    client
+        .send(&BodyLinkMessage::AckPlaying(AckPlaying {
+            turn_epoch,
+            played_seq_id: last_seq,
+        }))
+        .await
+        .expect("send ack_playing for full 360 chunks");
+
+    let wait_ack = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !ack_log.lock().expect("ack").is_empty() {
+            break;
+        }
+        assert!(Instant::now() < wait_ack, "timeout waiting on_ack_playing");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let acks = ack_log.lock().expect("ack");
+    assert_eq!(acks[0].0, turn_epoch);
+    assert_eq!(acks[0].1, last_seq);
+    assert!(acks[0].2, "ack cuối cùng phải accepted == true");
+    let heard = acks[0].3.as_deref().unwrap_or("");
+    assert!(
+        heard.contains("Câu sáu"),
+        "phần đã nghe phải đủ tới mệnh đề cuối: {heard:?}"
+    );
+
+    drop(acks);
+    drop(client);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_audio_tts_backpressure_does_not_block_process_mic_or_barge_in() {
+    use liva_native_core::VoiceCoordinator;
+    use liva_native_core::webrtc::voice_coordinator::{VoiceAsyncMediaSink, VoiceIpcEvent};
+    use tokio::sync::mpsc;
+
+    let app_state = minimal_app_state();
+    let hooks = TestVoiceHooks {
+        vad: Some(build_amplitude_vad_hook()),
+        stt: Some(Arc::new(|_| Ok(Some("đọc câu dài giúp mình".to_string())))),
+        llm: Some(Arc::new(|_| {
+            Ok(vec!["Câu dài làm đầy toàn bộ hàng đợi loa.".to_string()])
+        })),
+        tts: Some(Arc::new(|_| {
+            // 480 000 mẫu @ 24 kHz = 200 gói SPEAKER_OUT (> speaker_tx 128 + media_tx 1).
+            Ok(TestTtsAudio {
+                samples: vec![0.2; 480_000],
+                sample_rate: 24_000,
+                phonemes: None,
+            })
+        })),
+        on_ack_playing: None,
+        tts_chunk_delay: None,
+    };
+
+    // Giữ `_media_rx` sống nhưng KHÔNG rút để ép `tts_handle` rơi vào backpressure thật.
+    let (media_tx, _media_rx) = mpsc::channel::<VoiceIpcEvent>(1);
+    let flush_count = Arc::new(AtomicUsize::new(0));
+    let flush_cb_count = Arc::clone(&flush_count);
+    let sink = VoiceAsyncMediaSink {
+        media_tx: media_tx.clone(),
+        on_flush: Arc::new(move |_seq_id| {
+            flush_cb_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    };
+
+    let coordinator = VoiceCoordinator::with_async_media_sink_and_test_hooks(
+        app_state,
+        "cup-b1-bp".to_string(),
+        VoiceSessionOptions::cup(true),
+        sink,
+        hooks,
+    )
+    .await;
+
+    // Kích một lượt nói để TTS chạy và nạp đầy hoàn toàn media_tx (1) + speaker_tx (128).
+    coordinator
+        .ingest_mic_chunk(1, vec![0.6; 1024])
+        .await
+        .expect("mic start");
+    coordinator
+        .ingest_mic_chunk(2, vec![0.3; 1024])
+        .await
+        .expect("mic speech");
+    coordinator
+        .ingest_mic_chunk(3, vec![0.0; 1024])
+        .await
+        .expect("mic end");
+
+    let wait_bp = Instant::now() + Duration::from_secs(3);
+    while media_tx.capacity() > 0 {
+        assert!(
+            Instant::now() < wait_bp,
+            "timeout waiting media_tx to saturate"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Chờ thêm để speaker_tx (128 chỗ) đầy và tts_handle bước hẳn vào vòng chờ backpressure.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // B1: process_mic lấy `session_aec.lock()` KHÔNG được bị chặn trong lúc TTS đang chờ backpressure.
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        coordinator.ingest_mic_chunk(99, vec![0.0; 512]),
+    )
+    .await
+    .expect("process_mic bị khoá AEC chặn khi TTS đang chờ backpressure (B1)")
+    .expect("ingest_mic_chunk succeeds");
+
+    // Nói chen (barge-in) phải phát `FLUSH` tức thì dù TTS đang kẹt trong backpressure.
+    coordinator
+        .interrupt()
+        .expect("interrupt during backpressure");
+    let wait_flush = Instant::now() + Duration::from_millis(500);
+    while flush_count.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < wait_flush, "timeout waiting on_flush");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

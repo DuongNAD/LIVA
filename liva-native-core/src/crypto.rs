@@ -128,6 +128,22 @@ impl EncryptionEngine {
         hex::encode(&digest.finalize()[..16])
     }
 
+    /// Tính mã băm BLAKE3 có khoá (keyed MAC, 64 ký tự hex) từ passphrase với tách
+    /// miền (`domain`) và ghép các phần có tiền tố độ dài. Dùng cho khử trùng lặp
+    /// có bảo mật (kẻ không có khoá không thể dò/đối chiếu nội dung đoán trước).
+    pub fn keyed_blake3_hex(&self, domain: &str, parts: &[&[u8]]) -> String {
+        let hk = Hkdf::<Sha256>::new(Some(b"liva-keyed-blake3-v1"), &self.passphrase);
+        let mut key = [0u8; 32];
+        hk.expand(domain.as_bytes(), &mut key)
+            .expect("HKDF-expand 32 byte cho keyed BLAKE3 không thể fail");
+        let mut hasher = blake3::Hasher::new_keyed(&key);
+        for part in parts {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
     /// Dẫn xuất khoá 32 byte từ passphrase + salt qua HKDF-SHA256. Không bao
     /// giờ fail với salt/ikm hợp lệ (HKDF-expand chỉ fail khi độ dài ra > 255*32).
     fn derive_key(&self, salt: &[u8]) -> [u8; 32] {

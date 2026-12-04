@@ -130,10 +130,16 @@ const speakerMock = vi.hoisted(() => ({
   enqueueEncodedAudio: vi.fn().mockResolvedValue(undefined),
   getContext: vi.fn(() => ({ currentTime: 0 })),
   getAnalyser: vi.fn(() => null),
+  lastOptions: null as {
+    onChunkEnded?: (meta: { turnEpoch: number; seqId: number }) => void;
+  } | null,
 }));
 
 vi.mock('../../src/composables/useSpeakerPlayback', () => ({
-  useSpeakerPlayback: () => speakerMock,
+  useSpeakerPlayback: (options?: { onChunkEnded?: (meta: { turnEpoch: number; seqId: number }) => void }) => {
+    speakerMock.lastOptions = options ?? null;
+    return speakerMock;
+  },
 }));
 
 vi.mock('../../src/composables/use3DModel', () => ({
@@ -215,7 +221,7 @@ interface StreamCall {
 /** Kết quả `native_ipc_call` theo tên lệnh lõi; `Error` thì `invoke` bị từ chối bằng chuỗi lỗi như Rust. */
 let ipcResults: Record<string, unknown>;
 let streamCalls: StreamCall[];
-let voiceChannel: { onmessage: ((message: unknown) => void) | null } | null = null;
+let voiceChannel: { onmessage: ((msg: unknown) => void) | null } | null = null;
 let wrapper: VueWrapper | null = null;
 
 const nativeCommands = () =>
@@ -303,8 +309,8 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     tauri.unlisteners.clear();
 
     tauri.invoke.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
-      if (cmd === 'voice_subscribe') {
-        voiceChannel = (args.channel as { onmessage: ((message: unknown) => void) | null }) ?? null;
+      if (cmd === 'voice_subscribe' && args.channel) {
+        voiceChannel = args.channel as { onmessage: ((msg: unknown) => void) | null };
         return Promise.resolve(null);
       }
       if (cmd === 'native_ipc_call') {
@@ -339,6 +345,7 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
   afterEach(() => {
     wrapper?.unmount();
     wrapper = null;
+    voiceChannel = null;
     // `createVoiceChannel` gắn một `__TAURI_INTERNALS__` giả khi thiếu.
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
@@ -469,6 +476,140 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     expect(vm.draftBusy).toBe(false);
     // Lỗi mạng thì bấm lại được: thẻ vẫn còn.
     expect(vm.pendingDraft?.draft_id).toBe('dr_old');
+  });
+
+  it('không bao giờ rơi xuống WebSocket trong Tauri kể cả khi voice_subscribe thất bại (N4)', async () => {
+    const wsSpy = vi.fn();
+    class NoWsInTauri {
+      constructor(url: string) {
+        wsSpy(url);
+      }
+    }
+    vi.stubGlobal('WebSocket', NoWsInTauri);
+
+    try {
+      // 1. Trường hợp bình thường: voice_subscribe thành công -> 0 lần mở WebSocket
+      const { w } = await mountTauriWidget();
+      expect(wsSpy).not.toHaveBeenCalled();
+      w.unmount();
+      wrapper = null;
+
+      // 2. Trường hợp voice_subscribe ném lỗi: phải dừng ở engineStatus = 'error', tuyệt đối không mở ws://127.0.0.1:0/ws
+      tauri.invoke.mockImplementationOnce(async (cmd: string) => {
+        if (cmd === 'voice_subscribe') {
+          throw new Error('voice channel unavailable');
+        }
+        return {};
+      });
+
+      const { useWidgetTransport } = await import('../../src/composables/useWidgetTransport');
+      const engineStatus = ref('idle');
+      const transport = useWidgetTransport({
+        platform: new TauriAdapter(),
+        engineStatus,
+        onConnected: vi.fn(),
+        onDisconnected: vi.fn(),
+        onJsonMessage: vi.fn(),
+        onSpeakerBinary: vi.fn(),
+        onFlushBinary: vi.fn(),
+      });
+
+      await transport.connectWebSocket();
+      expect(engineStatus.value).toBe('error');
+      expect(wsSpy).not.toHaveBeenCalled();
+      transport.closeTransport();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('N23c: nhận Speaker kèm seq_id truyền tới speaker và gửi native_ipc_call voice:ack_playing khi chunk phát hết', async () => {
+    await mountTauriWidget();
+    expect(voiceChannel).not.toBeNull();
+
+    voiceChannel!.onmessage?.({
+      type: 'Speaker',
+      data: { turn_epoch: 3, seq_id: 12, sample_rate: 24000, samples: [0.25, -0.25] },
+    });
+    expect(speakerMock.enqueueSpeakerPayload).toHaveBeenCalledTimes(1);
+    expect(speakerMock.enqueueSpeakerPayload.mock.calls[0][1]).toEqual({ seqId: 12 });
+
+    speakerMock.lastOptions?.onChunkEnded?.({ turnEpoch: 3, seqId: 12 });
+    await vi.waitFor(() =>
+      expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 12 }])
+    );
+  });
+
+  it('N23c: vắng seq_id trên Speaker (lõi cũ) thì không gắn meta seqId và không gửi ack; lỗi IPC không làm sập widget', async () => {
+    ipcResults['voice:ack_playing'] = new Error('ack failed');
+    await mountTauriWidget();
+    expect(voiceChannel).not.toBeNull();
+
+    // Thiếu seq_id -> meta là undefined
+    voiceChannel!.onmessage?.({
+      type: 'Speaker',
+      data: { turn_epoch: 3, sample_rate: 24000, samples: [0.1] },
+    });
+    expect(speakerMock.enqueueSpeakerPayload).toHaveBeenCalledTimes(1);
+    expect(speakerMock.enqueueSpeakerPayload.mock.calls[0][1]).toBeUndefined();
+    expect(nativeCallArgs('voice:ack_playing')).toHaveLength(0);
+
+    // Lỗi từ voice:ack_playing được bắt bằng .catch() không ném unhandled rejection
+    expect(() =>
+      speakerMock.lastOptions?.onChunkEnded?.({ turnEpoch: 3, seqId: 99 })
+    ).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 99 }]);
+  });
+
+  it('U20 PR 3: ẩn badge khi active=false, hiện "● Đang ghi" khi consent:changed active=true, 1 nhấp gửi consent:revoke và ẩn ngay', async () => {
+    ipcResults['consent:get'] = { granted: false, active: false, updatedAt: null, pausedReason: null };
+    ipcResults['consent:revoke'] = {
+      granted: false,
+      active: false,
+      updatedAt: 1700001000,
+      pausedReason: null,
+      purgedRows: 3,
+      walTruncated: true,
+    };
+
+    const { w } = await mountTauriWidget();
+    await vi.waitFor(() => expect(nativeCallArgs('consent:get')).toHaveLength(1));
+    await vi.waitFor(() => expect(tauri.listeners.has('consent:changed')).toBe(true));
+
+    // Mặc định fail-closed: không hiện badge
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    // Khi đang tạm dừng vì game mode (granted=true, active=false) -> KHÔNG hiện "Đang ghi"
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: false, pausedReason: 'game_mode' },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    // Khi collector thật sự ghi (granted=true, active=true) -> hiện badge không thể ẩn
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: true, pausedReason: null },
+    });
+    await nextTick();
+    const badge = w.find('[data-testid="u20-recording-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.text()).toContain('Đang ghi');
+
+    // Broadcast từ consent:purge ({ deletedRows, walTruncated }, không có active/granted)
+    // TUYỆT ĐỐI KHÔNG được ẩn đèn báo trong lúc collector vẫn đang ghi!
+    tauri.listeners.get('consent:changed')!({
+      payload: { deletedRows: 12, walTruncated: true },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(true);
+
+    // Nhấp 1 lần vào badge -> gửi consent:revoke và ẩn badge tức thì
+    await badge.trigger('click');
+    await vi.waitFor(() => expect(nativeCallArgs('consent:revoke')).toHaveLength(1));
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
   });
 
   it('D22 voice:route_changed qua Tauri Channel: chuyển sang cốc tắt mic desktop + hiện chỉ báo, rời cốc trả lại', async () => {

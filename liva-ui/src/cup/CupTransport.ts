@@ -36,7 +36,19 @@ const OUTBOUND_CONTROL_TYPES = new Set([
   'pair_cancel',
   'unpair',
   'reconnect',
+  'mcp_ui_response',
 ]);
+
+export const CUP_MCP_UI_ACTIONS = [
+  'set_expression',
+  'camera_notice',
+  'capture_frame',
+  'get_ui_status',
+] as const;
+
+export type CupMcpUiAction = (typeof CUP_MCP_UI_ACTIONS)[number];
+
+const CUP_MCP_UI_ACTION_SET: ReadonlySet<string> = new Set(CUP_MCP_UI_ACTIONS);
 
 const TOKEN_SAFE_SUBPROTOCOL_RE = /^[A-Za-z0-9._~-]+$/;
 
@@ -76,10 +88,29 @@ export interface CupControlErrorInbound {
   fatal?: boolean;
 }
 
+/** Lệnh uỷ quyền MCP từ `liva-cup-bridge` xuống `cup.html` (`QD-D21-CUP-MCP` Phương án C). */
+export interface CupControlMcpUiRequestInbound {
+  type: 'mcp_ui_request';
+  req_id: string;
+  action: CupMcpUiAction;
+  params?: Record<string, unknown>;
+}
+
 export type CupControlInbound =
   | CupControlStatusInbound
   | CupControlPairingResultInbound
-  | CupControlErrorInbound;
+  | CupControlErrorInbound
+  | CupControlMcpUiRequestInbound;
+
+/** Hồi âm uỷ quyền MCP từ `cup.html` gửi trả `liva-cup-bridge` (`QD-D21-CUP-MCP` Phương án C). */
+export interface CupControlMcpUiResponseOutbound {
+  type: 'mcp_ui_response';
+  req_id: string;
+  ok: boolean;
+  result?: Record<string, unknown>;
+  error?: string;
+  error_code?: string;
+}
 
 export type CupControlOutbound =
   | { type: 'get_status' }
@@ -87,7 +118,8 @@ export type CupControlOutbound =
   | { type: 'pair_submit'; host: string; port: number; code: string; server_fp?: string }
   | { type: 'pair_cancel' }
   | { type: 'unpair' }
-  | { type: 'reconnect' };
+  | { type: 'reconnect' }
+  | CupControlMcpUiResponseOutbound;
 
 export type Unsubscribe = () => void;
 
@@ -180,7 +212,7 @@ export function assertWebOutboundFrameAllowed(message: BodyLinkMessage): void {
   }
 }
 
-/** Kiểm tra thông điệp JSON điều khiển từ cầu nối khớp schema `QD-CUP-CLIENT`. */
+/** Kiểm tra thông điệp JSON điều khiển từ cầu nối khớp schema `QD-CUP-CLIENT` & `QD-D21-CUP-MCP`. */
 export function isCupControlInbound(value: unknown): value is CupControlInbound {
   if (!value || typeof value !== 'object') return false;
   const obj = value as Record<string, unknown>;
@@ -191,17 +223,36 @@ export function isCupControlInbound(value: unknown): value is CupControlInbound 
       return typeof obj.ok === 'boolean';
     case 'error':
       return typeof obj.code === 'string' && typeof obj.message === 'string';
+    case 'mcp_ui_request': {
+      const validReqId =
+        typeof obj.req_id === 'string' &&
+        obj.req_id.trim().length > 0 &&
+        obj.req_id.length <= 128;
+      const validAction = typeof obj.action === 'string' && CUP_MCP_UI_ACTION_SET.has(obj.action);
+      const validParams =
+        obj.params === undefined ||
+        (obj.params !== null && typeof obj.params === 'object' && !Array.isArray(obj.params));
+      return validReqId && validAction && validParams;
+    }
     default:
       return false;
   }
 }
 
-/** Kiểm tra thông điệp JSON điều khiển chiều web → cầu nối khớp schema `QD-CUP-CLIENT`. */
+/** Kiểm tra thông điệp JSON điều khiển chiều web → cầu nối khớp schema `QD-CUP-CLIENT` & `QD-D21-CUP-MCP`. */
 export function assertCupControlOutboundValid(message: CupControlOutbound): void {
   if (!message || typeof message !== 'object' || !OUTBOUND_CONTROL_TYPES.has(message.type)) {
     throw new Error(
       `Lệnh control '${String((message as { type?: unknown } | null)?.type)}' không hợp lệ`
     );
+  }
+  if (message.type === 'mcp_ui_response') {
+    if (typeof message.req_id !== 'string' || message.req_id.trim().length === 0) {
+      throw new Error('mcp_ui_response bắt buộc có req_id không rỗng');
+    }
+    if (typeof message.ok !== 'boolean') {
+      throw new Error('mcp_ui_response bắt buộc có trường ok kiểu boolean');
+    }
   }
 }
 

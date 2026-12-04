@@ -647,6 +647,28 @@ impl PresencePayload {
     }
 }
 
+/// `0x22 MIC_STATUS`: trạng thái tắt mic phần cứng từ Cốc báo về LIVA (chỉ 1 chiều Cốc → LIVA, M38).
+///
+/// Lõi chỉ hiển thị trạng thái này và không có bất kỳ lệnh nào điều khiển ngược mic của cốc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicStatusPayload {
+    pub mic_muted: bool,
+    /// Số thứ tự tăng đơn điệu (`>= 1`) để lõi loại bỏ bản tin cũ hoặc trùng lặp.
+    pub seq: u64,
+}
+
+impl MicStatusPayload {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        if self.seq == 0 {
+            return Err(CodecError::InvalidPayload {
+                frame_type: FrameType::MicStatus as u8,
+                reason: "seq trong MIC_STATUS phải >= 1".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// `0x30 MCP_MESSAGE`: một bản tin JSON-RPC 2.0 đơn (không dùng batch array ở v1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpMessage {
@@ -693,6 +715,7 @@ pub enum BodyLinkMessage {
     PairResult(PairResult),
     State(StatePayload),
     Presence(PresencePayload),
+    MicStatus(MicStatusPayload),
     McpMessage(McpMessage),
 }
 
@@ -741,6 +764,7 @@ impl BodyLinkMessage {
             Self::PairResult(_) => FrameType::PairResult,
             Self::State(_) => FrameType::State,
             Self::Presence(_) => FrameType::Presence,
+            Self::MicStatus(_) => FrameType::MicStatus,
             Self::McpMessage(_) => FrameType::McpMessage,
         }
     }
@@ -787,6 +811,10 @@ impl BodyLinkMessage {
             Self::Presence(m) => {
                 m.validate()?;
                 encode_json_payload(FrameType::Presence, m)?
+            }
+            Self::MicStatus(m) => {
+                m.validate()?;
+                encode_json_payload(FrameType::MicStatus, m)?
             }
             Self::McpMessage(m) => {
                 m.validate()?;
@@ -859,6 +887,11 @@ impl BodyLinkMessage {
                 let p: PresencePayload = decode_json_payload(FrameType::Presence, payload)?;
                 p.validate()?;
                 Ok(Self::Presence(p))
+            }
+            FrameType::MicStatus => {
+                let m: MicStatusPayload = decode_json_payload(FrameType::MicStatus, payload)?;
+                m.validate()?;
+                Ok(Self::MicStatus(m))
             }
             FrameType::McpMessage => {
                 let val: Value = decode_json_payload(FrameType::McpMessage, payload)?;

@@ -14,16 +14,17 @@ pub mod transport;
 
 pub use error::{CodecError, ErrorCode, PlatformError};
 pub use frame::{
-    ALPN_PROTOCOL, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LOCAL_BRIDGE_PORT, DEFAULT_PAIR_TTL_SECS,
-    DEFAULT_PORT, FrameType, HEADER_BYTES, MAX_MIC_IN_PAYLOAD_BYTES, MAX_PAIR_ATTEMPTS,
-    MAX_PAYLOAD_BYTES, MAX_SPEAKER_OUT_PAYLOAD_BYTES, PROTOCOL_VERSION_MAJOR,
+    ALPN_PROTOCOL, CAPABILITY_MIC_STATUS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LOCAL_BRIDGE_PORT,
+    DEFAULT_PAIR_TTL_SECS, DEFAULT_PORT, FrameType, HEADER_BYTES, MAX_MIC_IN_PAYLOAD_BYTES,
+    MAX_PAIR_ATTEMPTS, MAX_PAYLOAD_BYTES, MAX_SPEAKER_OUT_PAYLOAD_BYTES, PROTOCOL_VERSION_MAJOR,
     PROTOCOL_VERSION_MINOR, RawFrame,
 };
 pub use message::{
     AckPlaying, BodyLinkMessage, BrainState, Envelope, ErrorPayload, Flush, FlushReason,
-    HeartbeatPacket, Hello, HelloAck, McpMessage, MicIn, PairChallenge, PairConfirm, PairResult,
-    PairStart, PresencePayload, PresenceSource, PresenceState, SpeakerOut, StatePayload, Viseme,
-    VisemeCue, VisemeKind, decode_envelope, encode_envelope, pcm_f32_to_i16, pcm_i16_to_f32,
+    HeartbeatPacket, Hello, HelloAck, McpMessage, MicIn, MicStatusPayload, PairChallenge,
+    PairConfirm, PairResult, PairStart, PresencePayload, PresenceSource, PresenceState, SpeakerOut,
+    StatePayload, Viseme, VisemeCue, VisemeKind, decode_envelope, encode_envelope, pcm_f32_to_i16,
+    pcm_i16_to_f32,
 };
 pub use pairing::{
     ClientPairingSession, PairedCredentials, PairedDeviceRecord, PairingError, PairingWindow,
@@ -149,6 +150,10 @@ mod tests {
                 source: PresenceSource::Mmwave,
                 confidence: Some(0.92),
                 timestamp_ms: 1_764_590_402_500,
+            }),
+            BodyLinkMessage::MicStatus(MicStatusPayload {
+                mic_muted: true,
+                seq: 1,
             }),
             BodyLinkMessage::McpMessage(McpMessage {
                 payload: json!({
@@ -383,6 +388,40 @@ mod tests {
             timestamp_ms: 1,
         });
         assert!(bad_presence.to_raw(1).is_err());
+
+        // MIC_STATUS yêu cầu seq >= 1 và bỏ qua trường JSON lạ tương thích ngược (§3.3)
+        let bad_mic_status = BodyLinkMessage::MicStatus(MicStatusPayload {
+            mic_muted: true,
+            seq: 0,
+        });
+        assert!(matches!(
+            bad_mic_status.to_raw(1),
+            Err(CodecError::InvalidPayload {
+                frame_type: 0x22,
+                ..
+            })
+        ));
+
+        let extra_json = br#"{"mic_muted":true,"seq":42,"future_source":"gpio17"}"#;
+        let mut raw = raw_wire(
+            PROTOCOL_VERSION_MAJOR,
+            FrameType::MicStatus as u8,
+            0,
+            99,
+            extra_json.len() as u32,
+            extra_json,
+        );
+        let decoded = decode_envelope(&mut raw)
+            .expect("trường JSON lạ không bắt buộc phải được bỏ qua (§3.3)")
+            .expect("khung đầy đủ");
+        assert_eq!(decoded.seq_id, 99);
+        assert_eq!(
+            decoded.message,
+            BodyLinkMessage::MicStatus(MicStatusPayload {
+                mic_muted: true,
+                seq: 42,
+            })
+        );
     }
 
     #[test]

@@ -23,18 +23,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use liva_body_link::{
-    ALPN_PROTOCOL, BodyLinkMessage, BrainState, CertFingerprint, ClientCertPolicy,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_PAIR_TTL_SECS, DEFAULT_PORT, Envelope, ErrorCode,
-    ErrorPayload, HEADER_BYTES, Hello, HelloAck, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION_MAJOR,
-    PROTOCOL_VERSION_MINOR, PairStart, PairingWindow, PresencePayload, PresenceSource,
-    PresenceState, SelfSignedIdentity, ServerPairingSession, StatePayload, build_server_config,
-    ct_eq_32, decode_envelope, encode_envelope, extract_peer_fingerprint, format_pairing_qr_uri,
-    verify_auth_token,
+    ALPN_PROTOCOL, BodyLinkMessage, BrainState, CAPABILITY_MIC_STATUS, CertFingerprint,
+    ClientCertPolicy, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_PAIR_TTL_SECS, DEFAULT_PORT, Envelope,
+    ErrorCode, ErrorPayload, HEADER_BYTES, Hello, HelloAck, MAX_PAYLOAD_BYTES, MicStatusPayload,
+    PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, PairStart, PairingWindow, PresencePayload,
+    PresenceSource, PresenceState, SelfSignedIdentity, ServerPairingSession, StatePayload,
+    build_server_config, ct_eq_32, decode_envelope, encode_envelope, extract_peer_fingerprint,
+    format_pairing_qr_uri, verify_auth_token,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{Dispatch, info, warn};
@@ -190,6 +190,49 @@ pub struct PresenceSnapshot {
     pub timestamp_ms: u64,
 }
 
+/// Bộ theo dõi trạng thái tắt mic phần cứng trong một phiên Cốc (M38 `QD-BODYLINK-MUTED`).
+///
+/// - Khởi tạo ở trạng thái `None` ("không rõ", tuyệt đối KHÔNG giả định `Some(false)` là đang mở mic)
+///   để tương thích ngược với cầu nối đời cũ không gửi khung `0x22 MIC_STATUS`.
+/// - Chỉ chấp nhận bản tin có `seq >= 1` và `seq > last_seq`; mọi bản tin `seq` cũ hoặc trùng đều bị bỏ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MicMuteTracker {
+    mic_muted: Option<bool>,
+    last_seq: u64,
+}
+
+impl MicMuteTracker {
+    pub const fn new() -> Self {
+        Self {
+            mic_muted: None,
+            last_seq: 0,
+        }
+    }
+
+    pub const fn mic_muted(&self) -> Option<bool> {
+        self.mic_muted
+    }
+
+    pub const fn last_seq(&self) -> Option<u64> {
+        if self.last_seq == 0 {
+            None
+        } else {
+            Some(self.last_seq)
+        }
+    }
+
+    /// Áp dụng bản tin `MIC_STATUS (mic_muted, seq)`.
+    /// Trả `true` nếu được chấp nhận (`seq > last_seq`), `false` nếu bị bỏ (`seq == 0` hoặc `seq <= last_seq`).
+    pub fn apply(&mut self, mic_muted: bool, seq: u64) -> bool {
+        if seq == 0 || seq <= self.last_seq {
+            return false;
+        }
+        self.last_seq = seq;
+        self.mic_muted = Some(mic_muted);
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CupStatus {
@@ -203,6 +246,12 @@ pub struct CupStatus {
     pub pairing_open: bool,
     pub paired_devices: Vec<PairedDeviceSummary>,
     pub last_presence: Option<PresenceSnapshot>,
+    #[serde(default)]
+    pub mic_muted: Option<bool>,
+    #[serde(default)]
+    pub mic_mute_seq: Option<u64>,
+    #[serde(default)]
+    pub status_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<String>,
 }
@@ -221,6 +270,9 @@ impl CupStatus {
             pairing_open: false,
             paired_devices: Vec::new(),
             last_presence: None,
+            mic_muted: None,
+            mic_mute_seq: None,
+            status_seq: 0,
             startup_error: None,
         }
     }
@@ -238,6 +290,9 @@ impl CupStatus {
             pairing_open: false,
             paired_devices: Vec::new(),
             last_presence: None,
+            mic_muted: None,
+            mic_mute_seq: None,
+            status_seq: 0,
             startup_error: Some(error),
         }
     }
@@ -314,6 +369,7 @@ struct ActiveSessionHandle {
     device_id: String,
     device_name: String,
     has_aec: Option<bool>,
+    mic_mute: MicMuteTracker,
     disconnect_tx: watch::Sender<Option<(ErrorCode, &'static str)>>,
     abort_handle: tokio::task::AbortHandle,
 }
@@ -378,6 +434,7 @@ struct ListenerAliveGuard {
 impl Drop for ListenerAliveGuard {
     fn drop(&mut self) {
         self.shared.listener_alive.store(false, Ordering::SeqCst);
+        emit_status_snapshot(&self.shared);
     }
 }
 
@@ -388,15 +445,23 @@ struct SessionCleanupGuard {
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
-        let mut active = self
-            .shared
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(curr) = active.as_ref()
-            && curr.session_id == self.session_id
-        {
-            *active = None;
+        let cleared = {
+            let mut active = self
+                .shared
+                .active_session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(curr) = active.as_ref()
+                && curr.session_id == self.session_id
+            {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            emit_status_snapshot(&self.shared);
         }
     }
 }
@@ -478,7 +543,7 @@ struct PairedDevicesState {
     dirty: bool,
 }
 
-struct ServerShared {
+pub(crate) struct ServerShared {
     config: CupConfig,
     local_addr: SocketAddr,
     identity: SelfSignedIdentity,
@@ -488,6 +553,8 @@ struct ServerShared {
     active_session: Mutex<Option<ActiveSessionHandle>>,
     last_presence: Mutex<Option<PresenceSnapshot>>,
     next_session_id: AtomicU64,
+    status_seq: AtomicU64,
+    status_tx: broadcast::Sender<CupStatus>,
     listener_alive: AtomicBool,
     conn_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
@@ -520,7 +587,94 @@ impl fmt::Debug for CupHandle {
     }
 }
 
+fn build_status_snapshot(shared: &ServerShared) -> CupStatus {
+    let pairing_open = {
+        let pairing = shared
+            .pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pairing.is_open(Instant::now())
+    };
+    let (connected, active_device_id, active_device_name, mic_muted, mic_mute_seq) = {
+        let active = shared
+            .active_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match active.as_ref() {
+            Some(s) => (
+                true,
+                Some(s.device_id.clone()),
+                Some(s.device_name.clone()),
+                s.mic_mute.mic_muted(),
+                s.mic_mute.last_seq(),
+            ),
+            None => (false, None, None, None, None),
+        }
+    };
+    let mut paired_devices: Vec<PairedDeviceSummary> = {
+        let paired = shared
+            .paired_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        paired
+            .entries
+            .values()
+            .map(|entry| PairedDeviceSummary {
+                device_id: entry.record.device_id.clone(),
+                device_name: entry.record.device_name.clone(),
+                client_cert_fingerprint: liva_body_link::fingerprint_to_hex(
+                    &entry.record.client_cert_sha256,
+                ),
+                paired_at_ms: entry.paired_at_ms,
+            })
+            .collect()
+    };
+    paired_devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let last_presence = shared
+        .last_presence
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+
+    CupStatus {
+        enabled: true,
+        running: shared.listener_alive.load(Ordering::SeqCst) && !*shared.shutdown_tx.borrow(),
+        bind_addr: Some(shared.local_addr.to_string()),
+        server_fingerprint: Some(shared.identity.fingerprint_hex()),
+        connected,
+        active_device_id,
+        active_device_name,
+        pairing_open,
+        paired_devices,
+        last_presence,
+        mic_muted,
+        mic_mute_seq,
+        status_seq: shared.status_seq.load(Ordering::SeqCst),
+        startup_error: None,
+    }
+}
+
+fn emit_status_snapshot(shared: &ServerShared) {
+    let seq = super::next_cup_status_seq();
+    shared.status_seq.store(seq, Ordering::SeqCst);
+    let mut snapshot = build_status_snapshot(shared);
+    snapshot.status_seq = seq;
+    let _ = shared.status_tx.send(snapshot.clone());
+    if super::is_global_cup_server_ptr(shared as *const ServerShared) {
+        super::publish_global_cup_status(snapshot);
+    }
+}
+
 impl CupHandle {
+    pub(crate) fn server_ptr(&self) -> *const ServerShared {
+        Arc::as_ptr(&self.shared)
+    }
+
+    /// Đăng ký kênh broadcast FIFO nhận mọi cập nhật [`CupStatus`] từ thực thể máy chủ Cốc này (M38).
+    pub fn subscribe_status(&self) -> broadcast::Receiver<CupStatus> {
+        self.shared.status_tx.subscribe()
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.shared.local_addr
     }
@@ -547,54 +701,7 @@ impl CupHandle {
     }
 
     pub fn status(&self) -> CupStatus {
-        let pairing_open = {
-            let pairing = self.shared.pairing.lock().expect("pairing mutex");
-            pairing.is_open(Instant::now())
-        };
-        let (connected, active_device_id, active_device_name) = {
-            let active = self.shared.active_session.lock().expect("active mutex");
-            match active.as_ref() {
-                Some(s) => (true, Some(s.device_id.clone()), Some(s.device_name.clone())),
-                None => (false, None, None),
-            }
-        };
-        let mut paired_devices: Vec<PairedDeviceSummary> = {
-            let paired = self.shared.paired_devices.lock().expect("paired mutex");
-            paired
-                .entries
-                .values()
-                .map(|entry| PairedDeviceSummary {
-                    device_id: entry.record.device_id.clone(),
-                    device_name: entry.record.device_name.clone(),
-                    client_cert_fingerprint: liva_body_link::fingerprint_to_hex(
-                        &entry.record.client_cert_sha256,
-                    ),
-                    paired_at_ms: entry.paired_at_ms,
-                })
-                .collect()
-        };
-        paired_devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
-        let last_presence = self
-            .shared
-            .last_presence
-            .lock()
-            .expect("presence mutex")
-            .clone();
-
-        CupStatus {
-            enabled: true,
-            running: self.shared.listener_alive.load(Ordering::SeqCst)
-                && !*self.shared.shutdown_tx.borrow(),
-            bind_addr: Some(self.shared.local_addr.to_string()),
-            server_fingerprint: Some(self.shared.identity.fingerprint_hex()),
-            connected,
-            active_device_id,
-            active_device_name,
-            pairing_open,
-            paired_devices,
-            last_presence,
-            startup_error: None,
-        }
+        build_status_snapshot(&self.shared)
     }
 
     /// Mở cửa sổ ghép đôi SPAKE2 (TTL mặc định 120 s, chỉ 1 lần thử) và tạo mã 6 số + URI QR.
@@ -615,6 +722,7 @@ impl CupHandle {
             format_pairing_qr_uri(&host, self.shared.local_addr.port(), &fp, &code)
                 .map_err(|e| format!("không tạo được URI QR ghép đôi: {e}"))?,
         );
+        emit_status_snapshot(&self.shared);
         Ok(PairingTicket {
             code,
             qr_uri,
@@ -626,8 +734,14 @@ impl CupHandle {
 
     /// Đóng ngay cửa sổ ghép đôi đang mở.
     pub fn pair_cancel(&self) -> bool {
-        let mut pairing = self.shared.pairing.lock().expect("pairing mutex");
-        pairing.close()
+        let was_open = {
+            let mut pairing = self.shared.pairing.lock().expect("pairing mutex");
+            pairing.close()
+        };
+        if was_open {
+            emit_status_snapshot(&self.shared);
+        }
+        was_open
     }
 
     /// Gỡ ghép đôi thiết bị (`Some(id)` hoặc tất cả nếu `None`):
@@ -688,6 +802,7 @@ impl CupHandle {
             removed_count = removed_device_ids.len(),
             disconnected_active, "đã thực thi cup:unpair"
         );
+        emit_status_snapshot(&self.shared);
         Ok(UnpairOutcome {
             removed_device_ids,
             disconnected_active,
@@ -708,6 +823,7 @@ impl CupHandle {
                 "máy chủ LIVA Body Link đang tắt",
             );
         }
+        emit_status_snapshot(&self.shared);
     }
 }
 
@@ -822,6 +938,7 @@ impl CupServer {
             .map_err(|e| format!("không lấy được local_addr Body Link: {e}"))?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (status_tx, _) = broadcast::channel(64);
         let voice_route = options
             .voice_route
             .unwrap_or_else(VoiceRouteController::global_arc);
@@ -839,6 +956,8 @@ impl CupServer {
             active_session: Mutex::new(None),
             last_presence: Mutex::new(None),
             next_session_id: AtomicU64::new(1),
+            status_seq: AtomicU64::new(crate::cup::next_cup_status_seq()),
+            status_tx,
             listener_alive: AtomicBool::new(true),
             shutdown_tx,
             app_state: options.app_state,
@@ -1264,6 +1383,7 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
             .await?;
             let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, writer.shutdown()).await;
             info!(device_id = %result_device_id(&start.device_id), "ghép đôi SPAKE2 thành công");
+            emit_status_snapshot(shared);
             Ok(())
         }
         Err(liva_body_link::PairingError::ConfirmMismatch) => {
@@ -1341,6 +1461,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                 device_id: peer.device_id.clone(),
                 device_name: peer.device_name.clone(),
                 has_aec: None,
+                mic_mute: MicMuteTracker::new(),
                 disconnect_tx,
                 abort_handle,
             });
@@ -1389,6 +1510,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     }
 
     info!(%peer_addr, device_id = %peer.device_id, session_id, "cốc đã kết nối Body Link");
+    emit_status_snapshot(&shared);
 
     let route_lease = shared.app_state.as_ref().map(|_| {
         shared
@@ -1401,6 +1523,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         "presence_v1".to_string(),
         "pairing_v1".to_string(),
         "heartbeat_v1".to_string(),
+        CAPABILITY_MIC_STATUS.to_string(),
     ];
     if shared.app_state.is_some() {
         capabilities.push("audio_s16le".to_string());
@@ -1573,6 +1696,34 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                                     confidence,
                                     timestamp_ms,
                                 });
+                                emit_status_snapshot(&shared);
+                            }
+                            BodyLinkMessage::MicStatus(MicStatusPayload { mic_muted, seq }) => {
+                                // M38 (`QD-BODYLINK-MUTED`): lõi chỉ đọc & phát trạng thái tắt mic,
+                                // bỏ mọi bản tin có `seq` cũ hoặc trùng (`seq <= last_seq`).
+                                let accepted = {
+                                    let mut active = shared
+                                        .active_session
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    if let Some(curr) = active.as_mut()
+                                        && curr.session_id == session_id
+                                    {
+                                        curr.mic_mute.apply(mic_muted, seq)
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if accepted {
+                                    info!(
+                                        device_id = %peer.device_id,
+                                        session_id,
+                                        mic_muted,
+                                        seq,
+                                        "cập nhật trạng thái tắt mic phần cứng từ cốc"
+                                    );
+                                    emit_status_snapshot(&shared);
+                                }
                             }
                             BodyLinkMessage::MicIn(mic) => {
                                 if let Some(ref mut audio) = audio_session {
@@ -1729,6 +1880,7 @@ mod tests {
         let (store, identity, paired_devices) =
             CupTrustStore::load_or_init(cfg.trust_store_path.clone(), crypto).unwrap();
         let (shutdown_tx, _) = watch::channel(false);
+        let (status_tx, _) = broadcast::channel(64);
         Arc::new(ServerShared {
             config: cfg,
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443),
@@ -1742,6 +1894,8 @@ mod tests {
             active_session: Mutex::new(None),
             last_presence: Mutex::new(None),
             next_session_id: AtomicU64::new(1),
+            status_seq: AtomicU64::new(crate::cup::next_cup_status_seq()),
+            status_tx,
             listener_alive: AtomicBool::new(true),
             conn_semaphore: Arc::new(Semaphore::new(4)),
             shutdown_tx,
@@ -2310,6 +2464,7 @@ mod tests {
             device_id: "cup-r3".to_string(),
             device_name: "R3 Cup".to_string(),
             has_aec: None,
+            mic_mute: MicMuteTracker::new(),
             disconnect_tx,
             abort_handle: join.abort_handle(),
         };
@@ -2326,5 +2481,271 @@ mod tests {
 
         let res = join.await;
         assert!(res.is_err_and(|e| e.is_cancelled()));
+    }
+
+    #[test]
+    fn m38_mic_mute_tracker_drops_stale_and_duplicate_seq() {
+        let mut tracker = MicMuteTracker::new();
+        assert_eq!(tracker.mic_muted(), None);
+        assert_eq!(tracker.last_seq(), None);
+
+        // seq = 0 luôn bị từ chối và giữ nguyên trạng thái "không rõ" (None)
+        assert!(!tracker.apply(false, 0));
+        assert_eq!(tracker.mic_muted(), None);
+        assert_eq!(tracker.last_seq(), None);
+
+        // Bản tin mới hợp lệ seq = 5 -> được chấp nhận
+        assert!(tracker.apply(true, 5));
+        assert_eq!(tracker.mic_muted(), Some(true));
+        assert_eq!(tracker.last_seq(), Some(5));
+
+        // Bản tin cũ (seq = 3 < 5) tới sau phải bị bỏ, không được đè mic_muted về false
+        assert!(!tracker.apply(false, 3));
+        assert_eq!(tracker.mic_muted(), Some(true));
+        assert_eq!(tracker.last_seq(), Some(5));
+
+        // Bản tin trùng (seq = 5 == 5) cũng phải bị bỏ
+        assert!(!tracker.apply(false, 5));
+        assert_eq!(tracker.mic_muted(), Some(true));
+        assert_eq!(tracker.last_seq(), Some(5));
+
+        // Bản tin mới hơn (seq = 6 > 5) được chấp nhận
+        assert!(tracker.apply(false, 6));
+        assert_eq!(tracker.mic_muted(), Some(false));
+        assert_eq!(tracker.last_seq(), Some(6));
+    }
+
+    async fn read_next_duplex_envelope(
+        client: &mut tokio::io::DuplexStream,
+        buf: &mut BytesMut,
+    ) -> Envelope {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(env) = decode_envelope(buf).expect("decode duplex envelope") {
+                    return env;
+                }
+                let n = client.read_buf(buf).await.expect("read duplex");
+                assert!(n > 0, "duplex đóng trước khi nhận đủ khung");
+            }
+        })
+        .await
+        .expect("timeout đọc khung từ server duplex")
+    }
+
+    #[tokio::test]
+    async fn m38_old_bridge_without_mic_status_keeps_status_unknown_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let peer = VerifiedCupPeer {
+            device_id: "cup-old-bridge".to_string(),
+            device_name: "Old Bridge Cup".to_string(),
+            fp_cup: [0x11; 32],
+            token_sha256: [0x22; 32],
+        };
+        {
+            let mut paired = shared.paired_devices.lock().unwrap();
+            paired.entries.insert(
+                peer.device_id.clone(),
+                PairedDeviceEntry {
+                    record: liva_body_link::PairedDeviceRecord {
+                        device_id: peer.device_id.clone(),
+                        device_name: peer.device_name.clone(),
+                        client_cert_sha256: peer.fp_cup,
+                        token_sha256: peer.token_sha256,
+                    },
+                    paired_at_ms: 1,
+                },
+            );
+        }
+        let handle = CupHandle {
+            shared: Arc::clone(&shared),
+        };
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let sess_task = spawn_duplex_session(server_io, peer, Arc::clone(&shared), 41_101);
+
+        let mut buf = BytesMut::new();
+        let ack_env = read_next_duplex_envelope(&mut client_io, &mut buf).await;
+        match ack_env.message {
+            BodyLinkMessage::HelloAck(ack) => {
+                assert!(
+                    ack.capabilities.iter().any(|c| c == CAPABILITY_MIC_STATUS),
+                    "lõi mới phải quảng bá capability {CAPABILITY_MIC_STATUS}"
+                );
+            }
+            other => panic!("mong đợi HELLO_ACK, nhận {other:?}"),
+        }
+        let _state_env = read_next_duplex_envelope(&mut client_io, &mut buf).await;
+
+        // Cầu nối cũ chỉ gửi PING (không gửi 0x22 MIC_STATUS): phiên hoạt động bình thường,
+        // và mic_muted PHẢI là None ("không rõ"), tuyệt đối KHÔNG phải Some(false).
+        let ping_wire = encode_envelope(
+            1,
+            &BodyLinkMessage::Ping(HeartbeatPacket {
+                nonce: 77,
+                timestamp_ms: 1000,
+            }),
+        )
+        .unwrap();
+        client_io.write_all(&ping_wire).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let pong_env = read_next_duplex_envelope(&mut client_io, &mut buf).await;
+        assert!(matches!(
+            pong_env.message,
+            BodyLinkMessage::Pong(HeartbeatPacket { nonce: 77, .. })
+        ));
+
+        let st = handle.status();
+        assert!(st.connected);
+        assert_eq!(st.active_device_id.as_deref(), Some("cup-old-bridge"));
+        assert_eq!(
+            st.mic_muted, None,
+            "cầu nối cũ không gửi MIC_STATUS -> lõi phải báo None (không rõ), không được đoán false"
+        );
+        assert_eq!(st.mic_mute_seq, None);
+
+        drop(client_io);
+        sess_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn m38_new_bridge_mic_status_updates_emits_events_drops_stale_seq_and_resets_on_disconnect()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let peer = VerifiedCupPeer {
+            device_id: "cup-new-bridge".to_string(),
+            device_name: "New Bridge Cup".to_string(),
+            fp_cup: [0x33; 32],
+            token_sha256: [0x44; 32],
+        };
+        {
+            let mut paired = shared.paired_devices.lock().unwrap();
+            paired.entries.insert(
+                peer.device_id.clone(),
+                PairedDeviceEntry {
+                    record: liva_body_link::PairedDeviceRecord {
+                        device_id: peer.device_id.clone(),
+                        device_name: peer.device_name.clone(),
+                        client_cert_sha256: peer.fp_cup,
+                        token_sha256: peer.token_sha256,
+                    },
+                    paired_at_ms: 1,
+                },
+            );
+        }
+        let handle = CupHandle {
+            shared: Arc::clone(&shared),
+        };
+        let mut status_rx = handle.subscribe_status();
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let sess_task = spawn_duplex_session(server_io, peer, Arc::clone(&shared), 41_102);
+
+        let mut buf = BytesMut::new();
+        let _ack = read_next_duplex_envelope(&mut client_io, &mut buf).await;
+        let _state = read_next_duplex_envelope(&mut client_io, &mut buf).await;
+
+        // 1. Sự kiện kết nối đầu tiên: connected=true, mic_muted=None (chưa nhận MIC_STATUS)
+        let ev_conn = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ev_conn.connected);
+        assert_eq!(ev_conn.mic_muted, None);
+        assert_eq!(ev_conn.mic_mute_seq, None);
+
+        // 2. Gửi MIC_STATUS (mic_muted=true, seq=2) -> lõi cập nhật & phát sự kiện
+        let ms_2 = encode_envelope(
+            1,
+            &BodyLinkMessage::MicStatus(MicStatusPayload {
+                mic_muted: true,
+                seq: 2,
+            }),
+        )
+        .unwrap();
+        client_io.write_all(&ms_2).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let ev_muted = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_muted.mic_muted, Some(true));
+        assert_eq!(ev_muted.mic_mute_seq, Some(2));
+        assert!(ev_muted.status_seq > ev_conn.status_seq);
+
+        // 3. Gửi tin cũ seq=1 (mic_muted=false) & trùng seq=2 (mic_muted=false) -> PHẢI BỊ BỎ
+        for stale_seq in [1u64, 2u64] {
+            let stale = encode_envelope(
+                stale_seq as u32 + 10,
+                &BodyLinkMessage::MicStatus(MicStatusPayload {
+                    mic_muted: false,
+                    seq: stale_seq,
+                }),
+            )
+            .unwrap();
+            client_io.write_all(&stale).await.unwrap();
+        }
+        // Gửi kèm PING để đảm bảo vòng đọc phía server đã xử lý xong cả 2 gói cũ ở trên
+        let ping = encode_envelope(
+            20,
+            &BodyLinkMessage::Ping(HeartbeatPacket {
+                nonce: 88,
+                timestamp_ms: 2000,
+            }),
+        )
+        .unwrap();
+        client_io.write_all(&ping).await.unwrap();
+        client_io.flush().await.unwrap();
+        let pong = read_next_duplex_envelope(&mut client_io, &mut buf).await;
+        assert!(matches!(
+            pong.message,
+            BodyLinkMessage::Pong(HeartbeatPacket { nonce: 88, .. })
+        ));
+
+        let st_after_stale = handle.status();
+        assert_eq!(
+            st_after_stale.mic_muted,
+            Some(true),
+            "tin seq cũ/trùng tuyệt đối không được ghi đè trạng thái mic_muted=true"
+        );
+        assert_eq!(st_after_stale.mic_mute_seq, Some(2));
+        assert!(
+            status_rx.try_recv().is_err(),
+            "tin seq cũ bị bỏ không được phát sự kiện cup:status gây nhiễu"
+        );
+
+        // 4. Gửi khung 0x22 có thêm trường JSON lạ tương lai (đặc tả §3.3) với seq=3 -> chấp nhận, không ngắt kết nối
+        let future_payload = br#"{"mic_muted":false,"seq":3,"future_source":"gpio17"}"#;
+        let raw_future = liva_body_link::RawFrame::new(
+            liva_body_link::FrameType::MicStatus,
+            21,
+            bytes::Bytes::from_static(future_payload),
+        )
+        .encode()
+        .unwrap();
+        client_io.write_all(&raw_future).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let ev_unmuted = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_unmuted.mic_muted, Some(false));
+        assert_eq!(ev_unmuted.mic_mute_seq, Some(3));
+        assert!(ev_unmuted.status_seq > ev_muted.status_seq);
+
+        // 5. Ngắt kết nối -> trạng thái phải đặt lại connected=false, mic_muted=None, mic_mute_seq=None
+        drop(client_io);
+        sess_task.await.unwrap().unwrap();
+
+        let ev_disc = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ev_disc.connected);
+        assert_eq!(ev_disc.mic_muted, None);
+        assert_eq!(ev_disc.mic_mute_seq, None);
+        assert!(ev_disc.status_seq > ev_unmuted.status_seq);
     }
 }

@@ -16,9 +16,11 @@ pub mod store;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use liva_body_link::DEFAULT_PORT;
+use tokio::sync::broadcast;
 use tracing::{error, warn};
 
 use crate::AppState;
@@ -29,8 +31,8 @@ pub use audio::{
     is_cup_route_active, subscribe_voice_route,
 };
 pub use server::{
-    CupConfig, CupHandle, CupServer, CupServerOptions, CupStatus, PairedDeviceSummary,
-    PairingTicket, PresenceSnapshot, UnpairOutcome,
+    CupConfig, CupHandle, CupServer, CupServerOptions, CupStatus, MicMuteTracker,
+    PairedDeviceSummary, PairingTicket, PresenceSnapshot, UnpairOutcome,
 };
 pub use store::{CupTrustStore, PairedDeviceEntry};
 
@@ -44,9 +46,40 @@ pub const CUP_BIND_ENV: &str = "LIVA_CUP_BIND";
 pub const CUP_ADVERTISE_HOST_ENV: &str = "LIVA_CUP_ADVERTISE_HOST";
 
 static GLOBAL_CUP: OnceLock<RwLock<CupRuntimeSlot>> = OnceLock::new();
+static GLOBAL_CUP_STATUS_EVENTS: OnceLock<broadcast::Sender<CupStatus>> = OnceLock::new();
+static GLOBAL_CUP_STATUS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 tokio::task_local! {
     static SCOPED_CUP_SLOT: CupRuntimeSlot;
+}
+
+/// Cấp số thứ tự tăng đơn điệu toàn tiến trình cho mọi ảnh chụp [`CupStatus`] (chống đua RPC/event).
+pub(crate) fn next_cup_status_seq() -> u64 {
+    GLOBAL_CUP_STATUS_SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+fn global_status_events() -> &'static broadcast::Sender<CupStatus> {
+    GLOBAL_CUP_STATUS_EVENTS.get_or_init(|| {
+        let (tx, _) = broadcast::channel(64);
+        tx
+    })
+}
+
+/// Đăng ký kênh broadcast FIFO nhận mọi ảnh chụp [`CupStatus`] mới từ máy chủ Body Link toàn cục
+/// (dùng bởi vỏ Tauri `liva-desktop` để phát sự kiện `"cup:status"` cho Dashboard — M38).
+pub fn subscribe_cup_status() -> broadcast::Receiver<CupStatus> {
+    global_status_events().subscribe()
+}
+
+pub(crate) fn publish_global_cup_status(status: CupStatus) {
+    let _ = global_status_events().send(status);
+}
+
+pub(crate) fn is_global_cup_server_ptr(ptr: *const server::ServerShared) -> bool {
+    let guard = global_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    matches!(&*guard, CupRuntimeSlot::Running(active) if std::ptr::eq(active.server_ptr(), ptr))
 }
 
 /// Trạng thái khe chạy Body Link trong tiến trình hiện tại.
@@ -74,20 +107,32 @@ fn write_global_slot(slot: CupRuntimeSlot) {
 
 /// Cài hoặc thay thế handle toàn cục (dùng bởi `boot.rs` khi dịch vụ nền khởi động).
 pub fn install_global_handle(handle: Option<CupHandle>) {
+    let mut status = match &handle {
+        Some(h) => h.status(),
+        None => CupStatus::disabled(),
+    };
     write_global_slot(match handle {
         Some(h) => CupRuntimeSlot::Running(h),
         None => CupRuntimeSlot::Disabled,
     });
+    status.status_seq = next_cup_status_seq();
+    publish_global_cup_status(status);
 }
 
 /// Ghi nhận lỗi khởi động Body Link ở mức toàn cục để `cup:status` phản ánh đúng (`N14`).
 pub fn install_global_startup_error(bind_addr: SocketAddr, error: String) {
+    let mut status = CupStatus::failed_start(bind_addr, error.clone());
     write_global_slot(CupRuntimeSlot::Failed { bind_addr, error });
+    status.status_seq = next_cup_status_seq();
+    publish_global_cup_status(status);
 }
 
 /// Đưa slot toàn cục về `Disabled` (dùng khi dừng dịch vụ hoặc dọn dẹp test).
 pub fn reset_global_handle() {
     write_global_slot(CupRuntimeSlot::Disabled);
+    let mut status = CupStatus::disabled();
+    status.status_seq = next_cup_status_seq();
+    publish_global_cup_status(status);
 }
 
 /// Chạy future với một handle cô lập theo Tokio task (ưu tiên cao hơn `GLOBAL_CUP` để

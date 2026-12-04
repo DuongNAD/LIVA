@@ -12,22 +12,28 @@
 //! - Hỗ trợ cả handle toàn cục cho `boot.rs` lẫn handle cô lập theo task (`with_scoped_handle`)
 //!   để test song song không giẫm lên nhau.
 
+pub mod audio;
 pub mod server;
 pub mod store;
 pub mod win_net;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use liva_body_link::DEFAULT_PORT;
 use tracing::{error, warn};
 
+use crate::AppState;
 use crate::crypto::EncryptionEngine;
 
+pub use audio::{
+    ActiveVoiceRoute, VoiceRouteController, VoiceRouteLease, active_voice_route,
+    is_cup_route_active, subscribe_voice_route,
+};
 pub use server::{
-    CupConfig, CupHandle, CupServer, CupStatus, PairedDeviceSummary, PairingTicket,
-    PresenceSnapshot, UnpairOutcome,
+    CupConfig, CupHandle, CupServer, CupServerOptions, CupStatus, PairedDeviceSummary,
+    PairingTicket, PresenceSnapshot, UnpairOutcome,
 };
 pub use store::{CupTrustStore, PairedDeviceEntry};
 pub use win_net::{
@@ -259,8 +265,17 @@ impl Drop for GlobalCupGuard {
 
 /// Khởi chạy máy chủ Body Link toàn cục với cấu hình chỉ định (`serve_global_until_cancelled` uỷ quyền vào đây).
 pub async fn serve_global_with_config(cfg: CupConfig, crypto: EncryptionEngine) {
+    serve_global_with_options(cfg, crypto, CupServerOptions::default()).await;
+}
+
+/// Khởi chạy máy chủ Body Link toàn cục kèm [`CupServerOptions`].
+pub async fn serve_global_with_options(
+    cfg: CupConfig,
+    crypto: EncryptionEngine,
+    options: CupServerOptions,
+) {
     let bind_addr = cfg.bind_addr;
-    let _guard = match CupServer::start(cfg, crypto).await {
+    let _guard = match CupServer::start_with_options(cfg, crypto, options).await {
         Ok(srv) => {
             install_global_handle(Some(srv.handle()));
             GlobalCupGuard { _server: Some(srv) }
@@ -278,6 +293,23 @@ pub async fn serve_global_with_config(cfg: CupConfig, crypto: EncryptionEngine) 
 /// sạch `GLOBAL_CUP` + listener khi task bị `boot::stop_background_services` huỷ.
 pub async fn serve_global_until_cancelled(bind_addr: SocketAddr, crypto: EncryptionEngine) {
     serve_global_with_config(CupConfig::for_bind(bind_addr), crypto).await;
+}
+
+/// Khởi chạy máy chủ Body Link toàn cục gắn sẵn [`AppState`] để định tuyến thoại B6b.
+pub async fn serve_global_with_app_state_until_cancelled(
+    bind_addr: SocketAddr,
+    state: Arc<AppState>,
+) {
+    let crypto = state.crypto.clone();
+    serve_global_with_options(
+        CupConfig::for_bind(bind_addr),
+        crypto,
+        CupServerOptions {
+            app_state: Some(state),
+            ..CupServerOptions::default()
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]

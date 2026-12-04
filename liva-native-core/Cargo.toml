@@ -142,6 +142,9 @@ experimental = []
 messenger = ["dep:tokio-tungstenite"]
 cuda = ["llama-cpp-2/cuda"]
 vulkan = ["llama-cpp-2/vulkan"]
+# Chỉ dùng trong test tích hợp M23 (`cup_audio_route`) để gắn stub VAD/STT/LLM/TTS
+# không phụ thuộc model ONNX/GGUF; KHÔNG bao giờ bật trong build mặc định/release.
+test-voice-hooks = []
 
 [[bin]]
 name = "liva-native-core"
@@ -170,6 +173,11 @@ path = "src/bin/smart_turn_eval.rs"
 [[test]]
 name = "harness"
 path = "tests/harness.rs"
+
+[[test]]
+name = "cup_audio_route"
+path = "tests/cup_audio_route.rs"
+required-features = ["test-voice-hooks"]
 
 [dev-dependencies]
 liva-body-sim = { path = "../crates/liva-body-sim" }

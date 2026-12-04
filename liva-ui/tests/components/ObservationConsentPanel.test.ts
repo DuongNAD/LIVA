@@ -1,92 +1,142 @@
 /**
- * Cổng đồng ý quan sát thụ động (U20 bước 1) — phía giao diện.
- *
- * Vì sao có riêng file này: lõi đã kiểm 9/9 qua WebSocket thật, nhưng người
- * dùng không gõ WebSocket. Nghiệm thu U20 đòi cổng **hoạt động**, tức phải có
- * nút bấm được và nút đó phải gửi đúng lệnh. Đây là phần kiểm điều đó, và nó
- * chạy được trong CI (không cần model, không cần tiến trình sống).
+ * ObservationConsentPanel.test.ts — U20 PR 3/3 privacy panel unit tests.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { mount } from "@vue/test-utils";
-import { ref } from "vue";
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mount } from '@vue/test-utils';
+import { ref, nextTick } from 'vue';
+import type { ObservationConsentState } from '../../src/composables/useGateway';
 
-const observationConsent = ref({ granted: false, active: false, updatedAt: null as number | null });
-const sendMsg = vi.fn();
+const consentRef = ref<ObservationConsentState>({
+  granted: false,
+  active: false,
+  updatedAt: null,
+  pausedReason: null,
+  rows: 0,
+  totalBytes: 0,
+  lastPurgedRows: null,
+});
+const sendMsgSpy = vi.fn();
 
-const gatewayMock = {
-  observationConsent,
-  sendMsg,
-  isConnected: ref(true),
-};
-
-vi.mock("../../src/composables/useGateway", () => ({
-  useGateway: () => gatewayMock,
-}));
-
-vi.mock("../../src/composables/useI18n", () => ({
-  useI18n: () => ({
-    t: (key: string) => `translated_${key}`,
-    currentLang: ref("vi-VN"),
+vi.mock('../../src/composables/useGateway', () => ({
+  useGateway: () => ({
+    observationConsent: consentRef,
+    sendMsg: sendMsgSpy,
   }),
 }));
 
-import ObservationConsentPanel from "../../src/components/dashboard/ObservationConsentPanel.vue";
+vi.mock('../../src/composables/useI18n', () => ({
+  useI18n: () => ({
+    currentLang: ref('vi-VN'),
+  }),
+}));
 
-describe("ObservationConsentPanel — cổng đồng ý U20", () => {
+import ObservationConsentPanel from '../../src/components/dashboard/ObservationConsentPanel.vue';
+
+describe('ObservationConsentPanel.vue (U20 PR 3/3)', () => {
   beforeEach(() => {
-    sendMsg.mockClear();
-    observationConsent.value = { granted: false, active: false, updatedAt: null };
+    vi.clearAllMocks();
+    consentRef.value = {
+      granted: false,
+      active: false,
+      updatedAt: null,
+      pausedReason: null,
+      rows: 0,
+      totalBytes: 0,
+      lastPurgedRows: null,
+    };
   });
 
-  it("hỏi trạng thái thật khi mở, không giả định gì", () => {
-    mount(ObservationConsentPanel);
-    expect(sendMsg).toHaveBeenCalledWith("consent:get");
-  });
-
-  it("mặc định hiện ĐANG TẮT — fail-closed cả ở giao diện", () => {
+  it('mặc định fail-closed (ĐANG TẮT), gọi consent:stats lúc mount và khoá nút xoá khi 0 bản ghi', () => {
     const w = mount(ObservationConsentPanel);
-    expect(w.text()).toContain("ĐANG TẮT");
-    expect(w.text()).not.toContain("ĐÃ CHO PHÉP");
+    expect(sendMsgSpy).toHaveBeenCalledWith('consent:stats');
+    expect(w.get('[data-testid="u20-consent-status"]').text()).toContain('ĐANG TẮT');
+    expect(w.get('[data-testid="u20-live-indicator"]').text()).toContain('Không có gì đang được ghi');
+    expect(w.get('[data-testid="u20-purge-btn"]').attributes('disabled')).toBeDefined();
   });
 
-  it("nút bật gửi đúng lệnh consent:grant", async () => {
+  it('bấm Cho phép gửi consent:grant; khi active=true hiện Đang ghi, dung lượng thật và mở nút xoá lịch sử', async () => {
     const w = mount(ObservationConsentPanel);
-    sendMsg.mockClear();
-    await w.find("button").trigger("click");
-    expect(sendMsg).toHaveBeenCalledWith("consent:grant");
+    await w.get('[data-testid="u20-grant-btn"]').trigger('click');
+    expect(sendMsgSpy).toHaveBeenCalledWith('consent:grant');
+
+    consentRef.value = {
+      granted: true,
+      active: true,
+      updatedAt: 1700000000,
+      pausedReason: null,
+      rows: 42,
+      totalBytes: 81920,
+      lastPurgedRows: null,
+    };
+    await nextTick();
+
+    expect(w.get('[data-testid="u20-consent-status"]').text()).toContain('ĐÃ CHO PHÉP');
+    expect(w.get('[data-testid="u20-live-indicator"]').text()).toContain('Đang ghi');
+    expect(w.get('[data-testid="u20-storage-stats"]').text()).toContain('42');
+    expect(w.get('[data-testid="u20-storage-stats"]').text()).toContain('80.0 KB');
+    expect(w.get('[data-testid="u20-purge-btn"]').attributes('disabled')).toBeUndefined();
+
+    await w.get('[data-testid="u20-purge-btn"]').trigger('click');
+    expect(sendMsgSpy).toHaveBeenCalledWith('consent:purge');
+
+    consentRef.value = {
+      ...consentRef.value,
+      rows: 0,
+      totalBytes: 0,
+      lastPurgedRows: 42,
+    };
+    await nextTick();
+    expect(w.get('[data-testid="u20-purged-notice"]').text()).toContain('42');
   });
 
-  it("khi đã bật thì nút đổi thành thu hồi, gửi consent:revoke", async () => {
-    observationConsent.value = { granted: true, active: false, updatedAt: 1_700_000_000 };
+  it('hiện trạng thái tạm dừng khi pausedReason=game_mode và bấm Thu hồi gửi consent:revoke', async () => {
+    consentRef.value = {
+      granted: true,
+      active: false,
+      updatedAt: 1700000100,
+      pausedReason: 'game_mode',
+      rows: 5,
+      totalBytes: 4096,
+      lastPurgedRows: null,
+    };
     const w = mount(ObservationConsentPanel);
-    expect(w.text()).toContain("ĐÃ CHO PHÉP");
-    sendMsg.mockClear();
-    await w.find("button").trigger("click");
-    expect(sendMsg).toHaveBeenCalledWith("consent:revoke");
+    expect(w.get('[data-testid="u20-live-indicator"]').text()).toContain('Đang tạm dừng');
+    expect(w.get('[data-testid="u20-live-indicator"]').text()).not.toContain('Đang ghi');
+
+    await w.get('[data-testid="u20-revoke-btn"]').trigger('click');
+    expect(sendMsgSpy).toHaveBeenCalledWith('consent:revoke');
   });
 
-  /**
-   * Ranh giới quan trọng nhất của toàn bộ U20 bước 1: **đã cho phép ≠ đang ghi**.
-   * Chưa có collector nên dù bật cổng, giao diện vẫn phải nói rõ không có gì
-   * đang được ghi. Nhầm hai khái niệm này là cách nhanh nhất để một tính năng
-   * riêng tư mất lòng tin.
-   */
-  it("bật cổng KHÔNG được hiện 'đang ghi' khi chưa có collector", () => {
-    observationConsent.value = { granted: true, active: false, updatedAt: 1_700_000_000 };
+  it('không văng lỗi khi observationConsent thiếu trường thống kê (mock cũ / lõi cũ)', () => {
+    consentRef.value = {
+      granted: false,
+      active: false,
+      updatedAt: null,
+    } as unknown as ObservationConsentState;
     const w = mount(ObservationConsentPanel);
-    expect(w.text()).toContain("Không có gì đang được ghi");
-    expect(w.find(".dang-ghi.on").exists()).toBe(false);
+    expect(w.get('[data-testid="u20-storage-stats"]').text()).toContain('—');
+    expect(w.find('[data-testid="u20-purged-notice"]').exists()).toBe(false);
+    expect(w.find('[data-testid="u20-disk-warning"]').exists()).toBe(false);
+    expect((w.get('[data-testid="u20-purge-btn"]').element as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("nói rõ chức năng thu thập CHƯA tồn tại", () => {
+  it('hiển thị cảnh báo rõ ràng khi thu hồi không ghi đè được tệp consent trên đĩa (diskWarning)', async () => {
+    consentRef.value = {
+      granted: false,
+      active: false,
+      updatedAt: 1700000200,
+      pausedReason: null,
+      diskWarning: 'tệp consent.json đang ở chế độ chỉ-đọc',
+      rows: 0,
+      totalBytes: 0,
+      lastPurgedRows: 2,
+    };
     const w = mount(ObservationConsentPanel);
-    expect(w.text()).toContain("CHƯA tồn tại");
-  });
+    const warn = w.get('[data-testid="u20-disk-warning"]');
+    expect(warn.text()).toContain('tệp consent.json đang ở chế độ chỉ-đọc');
 
-  it("chỉ báo đỏ chỉ sáng khi lõi báo active", () => {
-    observationConsent.value = { granted: true, active: true, updatedAt: 1 };
-    const w = mount(ObservationConsentPanel);
-    expect(w.find(".dang-ghi.on").exists()).toBe(true);
-    expect(w.text()).toContain("Đang ghi");
+    consentRef.value = { ...consentRef.value, diskWarning: null };
+    await nextTick();
+    expect(w.find('[data-testid="u20-disk-warning"]').exists()).toBe(false);
   });
 });

@@ -73,7 +73,6 @@ LIVA's real-time duplex voice pipeline is implemented natively in Rust within `l
 - **Local Synthesis Engines**:
   - **`tts::vieneu` / `tts::kokoro`**: High-quality Vietnamese and bilingual neural synthesis running locally via ONNX Runtime / DirectML.
   - **`piper`**: Ultra-fast local fallback synthesis engine.
-  - **`liva-voice/`**: Isolated offline Python utility used strictly for custom voice cloning training datasets, not involved in runtime synthesis.
 
 ### 5. Multi-Stage Barge-In Protocol
 - **Stage 1 (Soft Ducking)**: When Silero VAD flags the start of user vocalization (`speech_start`), TTS playback volume ducks immediately to 20% while awaiting turn verification.

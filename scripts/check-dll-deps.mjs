@@ -13,6 +13,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const DANH_SACH_MAC_DINH = path.join(import.meta.dirname, 'dll-allowlist.json')
+// QD-C36: các DLL driver GPU không đi kèm Windows hay bộ cài. Nếu xuất hiện
+// trong bảng Import tĩnh (load-time), binary sẽ chết câm 0xC0000135 trước main()
+// trên máy không có driver NVIDIA; chúng BẮT BUỘC chỉ được nằm ở Delay Import.
+const CHI_CHO_DELAY_LOAD = new Set(['nvcuda.dll'])
 
 /** Đổi RVA sang offset trong file theo bảng section. */
 function rvaSangOffset(rva, sections) {
@@ -32,10 +36,10 @@ function docChuoi(buf, off) {
 }
 
 /**
- * Trả về mảng tên DLL trong bảng import (và delay-import) của một buffer PE.
- * Ném Error nếu không phải PE hợp lệ.
+ * Trả về chi tiết `{ regular, delay }` các tên DLL trong bảng import thường và
+ * bảng delay-import của một buffer PE. Ném Error nếu không phải PE hợp lệ.
  */
-export function docImportPE(buf) {
+export function docImportPEChiTiet(buf) {
   if (buf.length < 0x40 || buf.readUInt16LE(0) !== 0x5a4d) throw new Error('không phải PE: thiếu chữ ký MZ')
   const peOff = buf.readUInt32LE(0x3c)
   if (peOff + 24 > buf.length || buf.readUInt32LE(peOff) !== 0x00004550) {
@@ -64,7 +68,8 @@ export function docImportPE(buf) {
     })
   }
 
-  const ten = []
+  const regular = []
+  const delay = []
   const dir = (i) => (i < soDir ? { rva: buf.readUInt32LE(dirOff + i * 8), size: buf.readUInt32LE(dirOff + i * 8 + 4) } : { rva: 0, size: 0 })
 
   // Import thường: mỗi descriptor 20 byte, Name ở +12, kết thúc bằng descriptor toàn 0.
@@ -75,7 +80,7 @@ export function docImportPE(buf) {
     for (; o + 20 <= buf.length; o += 20) {
       const nameRva = buf.readUInt32LE(o + 12)
       if (nameRva === 0 && buf.readUInt32LE(o) === 0 && buf.readUInt32LE(o + 16) === 0) break
-      ten.push(docChuoi(buf, rvaSangOffset(nameRva, sections)))
+      regular.push(docChuoi(buf, rvaSangOffset(nameRva, sections)))
     }
   }
 
@@ -89,10 +94,19 @@ export function docImportPE(buf) {
       const nameRva = buf.readUInt32LE(o + 4)
       if (attr === 0 && nameRva === 0) break
       if ((attr & 1) === 0) throw new Error('delay-import kiểu cũ (địa chỉ VA, không phải RVA) không được hỗ trợ')
-      ten.push(docChuoi(buf, rvaSangOffset(nameRva, sections)))
+      delay.push(docChuoi(buf, rvaSangOffset(nameRva, sections)))
     }
   }
-  return ten
+  return { regular, delay }
+}
+
+/**
+ * Trả về mảng tên DLL trong bảng import (và delay-import) của một buffer PE.
+ * Ném Error nếu không phải PE hợp lệ.
+ */
+export function docImportPE(buf) {
+  const { regular, delay } = docImportPEChiTiet(buf)
+  return [...regular, ...delay]
 }
 
 export function napDanhSach(file = DANH_SACH_MAC_DINH) {
@@ -118,7 +132,7 @@ function timCanh(thuMuc, dll) {
 
 /**
  * Duyệt phụ thuộc của `file`, đệ quy với DLL nằm cạnh binary.
- * Trả về { dll: Map<tênThường, {ten, canh, tu:[]}>, la: [tên] }.
+ * Trả về { dll: Map<tênThường, {ten, canh, tu:[], regular:bool, delay:bool}>, la: [tên], chiDelayViPham: [tên] }.
  */
 export function quetPhuThuoc(file, ds) {
   const thuMuc = path.dirname(path.resolve(file))
@@ -129,16 +143,27 @@ export function quetPhuThuoc(file, ds) {
     const cur = hangDoi.shift()
     if (daDoc.has(cur.toLowerCase())) continue
     daDoc.add(cur.toLowerCase())
-    for (const t of docImportPE(fs.readFileSync(cur))) {
-      const k = t.toLowerCase()
-      const canh = timCanh(thuMuc, t)
-      if (!dll.has(k)) dll.set(k, { ten: t, canh: Boolean(canh), tu: [] })
-      dll.get(k).tu.push(path.basename(cur))
-      if (canh) hangDoi.push(canh)
+    const { regular, delay } = docImportPEChiTiet(fs.readFileSync(cur))
+    const ghi = (danhSach, laDelay) => {
+      for (const t of danhSach) {
+        const k = t.toLowerCase()
+        const canh = timCanh(thuMuc, t)
+        if (!dll.has(k)) dll.set(k, { ten: t, canh: Boolean(canh), tu: [], regular: false, delay: false })
+        const muc = dll.get(k)
+        muc.tu.push(path.basename(cur))
+        if (laDelay) muc.delay = true
+        else muc.regular = true
+        if (canh) hangDoi.push(canh)
+      }
     }
+    ghi(regular, false)
+    ghi(delay, true)
   }
   const la = [...dll.values()].filter((d) => !duocPhep(d.ten, ds)).map((d) => d.ten)
-  return { dll, la }
+  const chiDelayViPham = [...dll.values()]
+    .filter((d) => d.regular && CHI_CHO_DELAY_LOAD.has(d.ten.toLowerCase()))
+    .map((d) => d.ten)
+  return { dll, la, chiDelayViPham }
 }
 
 function main(argv) {
@@ -161,11 +186,19 @@ function main(argv) {
   }
   process.stdout.write(`check-dll-deps: ${file} cần ${kq.dll.size} DLL:\n`)
   for (const d of kq.dll.values()) {
-    const co = kq.la.includes(d.ten) ? 'LẠ' : 'ok'
-    process.stdout.write(`  [${co}] ${d.ten}${d.canh ? ' (cạnh binary)' : ''} <- ${[...new Set(d.tu)].join(', ')}\n`)
+    const la = kq.la.includes(d.ten)
+    const viPhamDelay = kq.chiDelayViPham.includes(d.ten)
+    const nhan = la ? 'LẠ' : viPhamDelay ? 'PHẢI DELAY-LOAD' : d.delay && !d.regular ? 'ok, delay-load' : 'ok'
+    process.stdout.write(`  [${nhan}] ${d.ten}${d.canh ? ' (cạnh binary)' : ''} <- ${[...new Set(d.tu)].join(', ')}\n`)
   }
   if (kq.la.length) {
     process.stderr.write(`check-dll-deps: DLL ngoài danh sách cho phép: ${kq.la.join(', ')}\n`)
+    return 1
+  }
+  if (kq.chiDelayViPham.length) {
+    process.stderr.write(
+      `check-dll-deps: DLL bắt buộc phải delay-load (/DELAYLOAD) nhưng đang nằm ở bảng Import tĩnh: ${kq.chiDelayViPham.join(', ')}\n`,
+    )
     return 1
   }
   return 0

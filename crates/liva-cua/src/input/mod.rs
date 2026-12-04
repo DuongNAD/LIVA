@@ -38,8 +38,10 @@ pub use pointer::*;
 pub use uipi::*;
 pub use win32_msg::*;
 
-/// Validates window presence, non-iconic state, and UIPI access.
+/// Validates window presence, non-self ownership, non-iconic state, and UIPI access.
 pub fn validate_window_and_uipi(target_hwnd: u64) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd)?;
+
     #[cfg(windows)]
     {
         let win_hwnd = target_hwnd as usize as HWND;
@@ -130,9 +132,11 @@ pub fn would_be_silently_dropped(
 /// Brings the target window to the foreground using AttachThreadInput to bypass focus stealing limits.
 #[cfg(windows)]
 pub fn force_foreground_attached(target: HWND) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target as usize as u64)?;
     unsafe {
         let fg = GetForegroundWindow();
         if fg == target {
+            crate::security::ensure_foreground_not_self_owned()?;
             return Ok(());
         }
 
@@ -166,6 +170,7 @@ pub fn force_foreground_attached(target: HWND) -> Result<(), CuaError> {
         }
 
         std::thread::sleep(Duration::from_millis(50));
+        crate::security::ensure_foreground_not_self_owned()?;
         Ok(())
     }
 }
@@ -188,6 +193,7 @@ impl InputActuator {
         delivery_mode: CuaDeliveryMode,
     ) -> Result<ActuationResult, CuaError> {
         let start = std::time::Instant::now();
+        crate::security::ensure_hwnd_not_self_owned(target_hwnd)?;
 
         #[cfg(windows)]
         {
@@ -221,6 +227,9 @@ impl InputActuator {
                             duration_ms: start.elapsed().as_millis() as u64,
                         });
                     }
+                    if let Err(err @ CuaError::PermissionDenied(_)) = res {
+                        return Err(err);
+                    }
 
                     // Tier 3: Deepest-child PostMessage fallback
                     post_click(win_hwnd, screen_x, screen_y, button)?;
@@ -233,6 +242,7 @@ impl InputActuator {
                 }
                 CuaDeliveryMode::Foreground => {
                     force_foreground_attached(win_hwnd)?;
+                    crate::security::ensure_screen_point_not_self_owned(screen_x, screen_y)?;
 
                     unsafe {
                         SetCursorPos(screen_x, screen_y);
@@ -305,6 +315,7 @@ impl InputActuator {
         delivery_mode: CuaDeliveryMode,
     ) -> Result<ActuationResult, CuaError> {
         let start = std::time::Instant::now();
+        crate::security::ensure_hwnd_not_self_owned(target_hwnd)?;
 
         #[cfg(windows)]
         {
@@ -380,6 +391,7 @@ impl InputActuator {
         cancel_token: Option<&CancellationToken>,
     ) -> Result<ActuationResult, CuaError> {
         let start = std::time::Instant::now();
+        crate::security::ensure_hwnd_not_self_owned(target_hwnd)?;
 
         #[cfg(windows)]
         {
@@ -417,12 +429,13 @@ impl InputActuator {
                 CuaDeliveryMode::Foreground => {
                     force_foreground_attached(win_hwnd)?;
                     for ch in text.chars() {
-                        // 1. Immediate cancellation check prior to keystroke emission
+                        // 1. Immediate cancellation & self-window focus check prior to keystroke emission
                         if let Some(token) = cancel_token {
                             if token.is_cancelled() {
                                 return Err(CuaError::EmergencyHalted);
                             }
                         }
+                        crate::security::ensure_foreground_not_self_owned()?;
 
                         let mut utf16_buf = [0u16; 2];
                         for &code_unit in ch.encode_utf16(&mut utf16_buf).iter() {

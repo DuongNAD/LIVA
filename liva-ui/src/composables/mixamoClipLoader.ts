@@ -4,12 +4,14 @@ import type { VRM } from "@pixiv/three-vrm";
 import {
   MixamoRetargeter,
   mixamoBoneToVrm,
+  type HipsPositionBinding,
   type QuaternionTuple,
   type RetargetBinding,
   type RetargetedClip,
   type SourceAnimationClip,
 } from "./mixamoRetarget";
 import type { AvatarClipState, ControlledBone } from "./useAvatarAnimation";
+import { isVrmaPath, loadVrmaClip } from "./vrmaClipLoader";
 
 export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>> = {
   idle: "/animations/mixamo/idle.fbx",
@@ -21,6 +23,7 @@ export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>>
 };
 
 const toTuple = (value: THREE.Quaternion): QuaternionTuple => [value.x, value.y, value.z, value.w];
+const NORMALIZED_REST: QuaternionTuple = [0, 0, 0, 1];
 
 export function retargetMixamoClip(
   sourceRoot: THREE.Object3D,
@@ -28,7 +31,6 @@ export function retargetMixamoClip(
   targetVrm: VRM,
 ): RetargetedClip {
   sourceRoot.updateMatrixWorld(true);
-  targetVrm.scene.updateMatrixWorld(true);
 
   const sourceNodes = new Map<ControlledBone, THREE.Object3D>();
   sourceRoot.traverse((node) => {
@@ -36,22 +38,53 @@ export function retargetMixamoClip(
     if (bone && !sourceNodes.has(bone)) sourceNodes.set(bone, node);
   });
 
+  // Target rest = identity. A normalized humanoid bone (three-vrm) has an identity rest rotation, relative
+  // to the VRM root, by definition. Reading the live nodes instead took whatever pose they held when the
+  // clips loaded: the avatar worker is already playing the procedural idle by then, so the clip's arm-down
+  // was added on top of an arm that was already down (upper arm at 141 deg instead of 75), and a turned
+  // `avatarRoot` leaked in as well. Arms went through the torso and the sleeves smeared into flat slabs, on
+  // every model.
   const bindings: RetargetBinding[] = [];
   for (const [bone, sourceNode] of sourceNodes) {
-    const targetNode = targetVrm.humanoid.getNormalizedBoneNode(bone);
-    if (!targetNode) continue;
+    if (!targetVrm.humanoid.getNormalizedBoneNode(bone)) continue;
     const sourceWorld = sourceNode.getWorldQuaternion(new THREE.Quaternion());
-    const targetWorld = targetNode.getWorldQuaternion(new THREE.Quaternion());
     bindings.push({
       bone,
       sourceRestLocal: toTuple(sourceNode.quaternion),
       sourceRestWorld: toTuple(sourceWorld),
-      targetRestLocal: toTuple(targetNode.quaternion),
-      targetRestWorld: toTuple(targetWorld),
+      targetRestLocal: NORMALIZED_REST,
+      targetRestWorld: NORMALIZED_REST,
     });
   }
 
-  const clip = new MixamoRetargeter(bindings).retargetClip(sourceClip);
+  let hipsPositionBinding: HipsPositionBinding | undefined;
+  const sourceHips = sourceNodes.get("hips");
+  const targetHips = targetVrm.humanoid.getNormalizedBoneNode("hips");
+  if (sourceHips && targetHips) {
+    const humanoidWithRest = targetVrm.humanoid as unknown as {
+      normalizedRestPose?: { hips?: { position?: readonly number[] } };
+    };
+    const restPoseY = humanoidWithRest.normalizedRestPose?.hips?.position?.[1];
+    const targetHipsRestY = typeof restPoseY === "number" && Number.isFinite(restPoseY)
+      ? restPoseY
+      : targetHips.position.y;
+    const sourceHipsRestY = sourceHips.position.y;
+    if (
+      Number.isFinite(sourceHipsRestY) &&
+      sourceHipsRestY > 1e-4 &&
+      Number.isFinite(targetHipsRestY) &&
+      targetHipsRestY > 1e-4
+    ) {
+      const metaVersion = (targetVrm as unknown as { meta?: { metaVersion?: string } }).meta?.metaVersion;
+      hipsPositionBinding = {
+        sourceRestPosition: [sourceHips.position.x, sourceHips.position.y, sourceHips.position.z],
+        scale: targetHipsRestY / sourceHipsRestY,
+        xzSign: metaVersion === "0" ? -1 : 1,
+      };
+    }
+  }
+
+  const clip = new MixamoRetargeter(bindings, hipsPositionBinding).retargetClip(sourceClip);
   if (Object.keys(clip.tracks).length === 0) {
     throw new Error(`Mixamo clip "${sourceClip.name}" has no mapped humanoid quaternion tracks`);
   }
@@ -81,10 +114,15 @@ export function loadMixamoClip(path: string, targetVrm: VRM): Promise<Retargeted
   });
 }
 
+/** Nạp một clip animation theo phần mở rộng (`.vrma` dùng VRMA loader, còn lại dùng Mixamo FBX). */
+export function loadAvatarClip(path: string, targetVrm: VRM): Promise<RetargetedClip> {
+  return isVrmaPath(path) ? loadVrmaClip(path, targetVrm) : loadMixamoClip(path, targetVrm);
+}
+
 export async function loadMixamoAnimationSet(
   targetVrm: VRM,
   paths: Partial<Record<AvatarClipState, string>> = DEFAULT_MIXAMO_CLIP_PATHS,
-  loader: (path: string, vrm: VRM) => Promise<RetargetedClip> = loadMixamoClip,
+  loader: (path: string, vrm: VRM) => Promise<RetargetedClip> = loadAvatarClip,
 ): Promise<{
   clips: Partial<Record<AvatarClipState, RetargetedClip>>;
   failures: Partial<Record<AvatarClipState, string>>;

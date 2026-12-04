@@ -503,11 +503,53 @@ impl VoiceCoordinator {
     }
 
     /// Evaluate candidate utterance for wake-word activation (widget probe).
+    ///
+    /// C30b: chỉ chạy tầng 1 (ONNX classifier `score_clip`) khi `WakeGate::uses_model()`
+    /// là `true` (`WakeMode::TrainedModel | WakeMode::Hybrid`). Ở `WakeMode::AsrPrefix`
+    /// và `WakeMode::Off`, bỏ hẳn `score_clip` để vừa không cho classifier tự kích hoạt
+    /// vượt qua STT (nguyên nhân 21.96 FPPH trên nhạc nền đo ở C30), vừa tránh nạp lười
+    /// file `.onnx` và tốn CPU khi người dùng chọn chế độ chỉ dùng STT/tắt.
     pub async fn evaluate_wake_probe(
         &self,
         seq_id: u32,
         samples: Vec<f32>,
     ) -> Result<WakeProbeResponse, String> {
+        let state_probe = self.state.clone();
+        Self::evaluate_wake_probe_with(
+            &self.wake_gate,
+            |evt| self.emit_event(evt),
+            seq_id,
+            samples,
+            |gate, audio| gate.score_clip(audio),
+            move |audio_for_stt| async move {
+                let transcript = tokio::task::spawn_blocking(move || {
+                    let mut stt = state_probe.stt.blocking_lock();
+                    stt.transcribe_for_wake(&audio_for_stt)
+                })
+                .await;
+
+                match transcript {
+                    Ok(Ok(Some(text))) => Some(text),
+                    _ => None,
+                }
+            },
+        )
+        .await
+    }
+
+    async fn evaluate_wake_probe_with<FScore, FStt, FutStt>(
+        wake_gate: &Arc<Mutex<crate::wake::WakeGate>>,
+        emit: impl Fn(VoiceIpcEvent),
+        seq_id: u32,
+        samples: Vec<f32>,
+        mut score_clip: FScore,
+        transcribe: FStt,
+    ) -> Result<WakeProbeResponse, String>
+    where
+        FScore: FnMut(&mut crate::wake::WakeGate, &[f32]) -> Option<(String, f32)>,
+        FStt: FnOnce(Vec<f32>) -> FutStt,
+        FutStt: std::future::Future<Output = Option<String>>,
+    {
         const WAKE_PROBE_MIN_SECS: f32 = 0.3;
         const WAKE_PROBE_MAX_SECS: f32 = 4.0;
 
@@ -520,7 +562,7 @@ impl VoiceCoordinator {
                 tier: "length_rejected".to_string(),
                 seq_id,
             };
-            self.emit_event(VoiceIpcEvent::TextEvent {
+            emit(VoiceIpcEvent::TextEvent {
                 event: "wake_probe_rejected".to_string(),
                 payload: serde_json::json!({
                     "source": "widget_probe",
@@ -533,47 +575,41 @@ impl VoiceCoordinator {
             return Ok(resp);
         }
 
-        let (best_score, model_threshold, _detector_is_some) = {
-            let mut gate = self
-                .wake_gate
+        let (uses_model, best_score, model_threshold) = {
+            let mut gate = wake_gate
                 .lock()
                 .map_err(|_| "WakeGate lock poisoned".to_string())?;
-            (
-                gate.score_clip(&samples),
-                gate.model_threshold(),
-                gate.detector_is_some(),
-            )
+            let uses_model = gate.uses_model();
+            let best_score = if uses_model {
+                score_clip(&mut gate, &samples)
+            } else {
+                None
+            };
+            (uses_model, best_score, gate.model_threshold())
         };
 
-        let clip_score = best_score
-            .clone()
-            .filter(|(_, score)| score.is_finite() && *score > model_threshold);
+        let clip_score = if uses_model {
+            best_score
+                .clone()
+                .filter(|(_, score)| score.is_finite() && *score > model_threshold)
+        } else {
+            None
+        };
 
         let heard = if clip_score.is_some() {
             String::new()
         } else {
-            let state_probe = self.state.clone();
-            let audio_for_stt = samples.clone();
-            let transcript = tokio::task::spawn_blocking(move || {
-                let mut stt = state_probe.stt.blocking_lock();
-                stt.transcribe_for_wake(&audio_for_stt)
-            })
-            .await;
-
-            match transcript {
-                Ok(Ok(Some(text))) => text,
-                _ => String::new(),
-            }
+            transcribe(samples).await.unwrap_or_default()
         };
 
         let stt_matched = !heard.trim().is_empty()
-            && self
-                .wake_gate
+            && wake_gate
                 .lock()
                 .map(|g| g.matches_phrase(&heard))
                 .unwrap_or(false);
-        let matched = clip_score.is_some() || stt_matched;
-        let tier = if clip_score.is_some() {
+        let classifier_matched = uses_model && clip_score.is_some();
+        let matched = classifier_matched || stt_matched;
+        let tier = if classifier_matched {
             "classifier"
         } else {
             "stt"
@@ -594,7 +630,7 @@ impl VoiceCoordinator {
             seq_id,
         };
 
-        self.emit_event(VoiceIpcEvent::TextEvent {
+        emit(VoiceIpcEvent::TextEvent {
             event: if matched {
                 "wake_word_triggered".to_string()
             } else {
@@ -883,5 +919,167 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn wake_probe_asr_prefix_blocks_high_scoring_classifier_when_stt_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(Mutex::new(crate::wake::WakeGate::for_mode_for_test(
+            crate::wake::WakeMode::AsrPrefix,
+            0.58,
+        )));
+        let events = Arc::new(Mutex::new(Vec::<VoiceIpcEvent>::new()));
+        let events_sink = Arc::clone(&events);
+        let detector_calls = Arc::new(AtomicUsize::new(0));
+        let detector_calls_cb = Arc::clone(&detector_calls);
+        let stt_calls = Arc::new(AtomicUsize::new(0));
+        let stt_calls_cb = Arc::clone(&stt_calls);
+
+        let resp = VoiceCoordinator::evaluate_wake_probe_with(
+            &gate,
+            |evt| events_sink.lock().expect("events").push(evt),
+            7,
+            vec![0.01f32; 16_000],
+            move |_gate, _audio| {
+                detector_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some(("wake_fake".to_string(), 0.99))
+            },
+            move |_audio| async move {
+                stt_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some("Liên quan hệ".to_string())
+            },
+        )
+        .await
+        .expect("evaluate_wake_probe_with");
+
+        assert!(
+            !resp.matched,
+            "AsrPrefix phải trả matched=false khi STT không khớp dù detector giả trả 0.99"
+        );
+        assert_eq!(resp.tier, "stt");
+        assert_eq!(resp.score, None);
+        assert_eq!(resp.transcript, "Liên quan hệ");
+        assert_eq!(
+            detector_calls.load(Ordering::SeqCst),
+            0,
+            "AsrPrefix không được gọi score_clip"
+        );
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+        let evts = events.lock().expect("events");
+        assert!(matches!(
+            evts.as_slice(),
+            [VoiceIpcEvent::TextEvent { event, .. }] if event == "wake_probe_rejected"
+        ));
+    }
+
+    #[tokio::test]
+    async fn wake_probe_asr_prefix_matches_when_stt_confirms_without_classifier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(Mutex::new(crate::wake::WakeGate::for_mode_for_test(
+            crate::wake::WakeMode::AsrPrefix,
+            0.58,
+        )));
+        let detector_calls = Arc::new(AtomicUsize::new(0));
+        let detector_calls_cb = Arc::clone(&detector_calls);
+
+        let resp = VoiceCoordinator::evaluate_wake_probe_with(
+            &gate,
+            |_| {},
+            8,
+            vec![0.01f32; 16_000],
+            move |_gate, _audio| {
+                detector_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some(("wake_fake".to_string(), 0.99))
+            },
+            |_audio| async move { Some("Hey Lyra mở đèn giúp tôi".to_string()) },
+        )
+        .await
+        .expect("evaluate_wake_probe_with");
+
+        assert!(resp.matched);
+        assert_eq!(resp.tier, "stt");
+        assert_eq!(resp.score, None);
+        assert_eq!(detector_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn wake_probe_off_blocks_high_scoring_classifier_when_stt_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(Mutex::new(crate::wake::WakeGate::for_mode_for_test(
+            crate::wake::WakeMode::Off,
+            0.58,
+        )));
+        let detector_calls = Arc::new(AtomicUsize::new(0));
+        let detector_calls_cb = Arc::clone(&detector_calls);
+
+        let resp = VoiceCoordinator::evaluate_wake_probe_with(
+            &gate,
+            |_| {},
+            9,
+            vec![0.01f32; 16_000],
+            move |_gate, _audio| {
+                detector_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some(("wake_fake".to_string(), 0.99))
+            },
+            |_audio| async move { Some("Nhạc nền không có từ đánh thức".to_string()) },
+        )
+        .await
+        .expect("evaluate_wake_probe_with");
+
+        assert!(!resp.matched);
+        assert_eq!(resp.tier, "stt");
+        assert_eq!(resp.score, None);
+        assert_eq!(detector_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn wake_probe_trained_model_and_hybrid_keep_classifier_short_circuit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for mode in [
+            crate::wake::WakeMode::TrainedModel,
+            crate::wake::WakeMode::Hybrid,
+        ] {
+            let gate = Arc::new(Mutex::new(crate::wake::WakeGate::for_mode_for_test(
+                mode, 0.58,
+            )));
+            let detector_calls = Arc::new(AtomicUsize::new(0));
+            let detector_calls_cb = Arc::clone(&detector_calls);
+            let stt_calls = Arc::new(AtomicUsize::new(0));
+            let stt_calls_cb = Arc::clone(&stt_calls);
+
+            let resp = VoiceCoordinator::evaluate_wake_probe_with(
+                &gate,
+                |_| {},
+                10,
+                vec![0.01f32; 16_000],
+                move |_gate, _audio| {
+                    detector_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    Some(("wake_fake".to_string(), 0.99))
+                },
+                move |_audio| async move {
+                    stt_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    Some("Liên quan hệ".to_string())
+                },
+            )
+            .await
+            .expect("evaluate_wake_probe_with");
+
+            assert!(
+                resp.matched,
+                "{mode:?} phải giữ matched=true khi detector vượt ngưỡng"
+            );
+            assert_eq!(resp.tier, "classifier");
+            assert_eq!(resp.score, Some(0.99));
+            assert_eq!(detector_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                stt_calls.load(Ordering::SeqCst),
+                0,
+                "{mode:?} phải giữ short-circuit không chạy STT khi classifier đã khớp"
+            );
+        }
     }
 }

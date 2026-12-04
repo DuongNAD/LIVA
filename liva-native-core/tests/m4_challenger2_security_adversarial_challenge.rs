@@ -607,6 +607,44 @@ fn test_m4_c2_visualize_invisible_chars_bidi_and_zero_width_detection() {
 // 4. EMERGENCY KILL SWITCH LATENCY SLA & DEFECT ANALYSIS (FEATURE F25)
 // ============================================================================
 
+/// Env var that explicitly opts into strict wall-clock performance assertions
+/// in debug builds (`LIVA_ENFORCE_PERF_ASSERTS=1`). In release builds
+/// (`!cfg!(debug_assertions)`), performance assertions always run.
+///
+/// Precedent: `d44cfd14` / C32 (`#79`) — preserve exact release latency SLA
+/// thresholds instead of loosening them while keeping functional correctness
+/// assertions active on every debug/CI run.
+const PERF_ASSERTS_ENV: &str = "LIVA_ENFORCE_PERF_ASSERTS";
+
+fn should_enforce_perf_asserts_from(debug_assertions: bool, env_val: Option<&str>) -> bool {
+    if !debug_assertions {
+        return true;
+    }
+    matches!(
+        env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn should_enforce_perf_asserts() -> bool {
+    let env_val = std::env::var(PERF_ASSERTS_ENV).ok();
+    should_enforce_perf_asserts_from(cfg!(debug_assertions), env_val.as_deref())
+}
+
+#[test]
+fn test_m4_c2_perf_assert_gate_enforces_in_release_or_env_override() {
+    assert!(should_enforce_perf_asserts_from(false, None));
+    assert!(should_enforce_perf_asserts_from(false, Some("0")));
+    assert!(!should_enforce_perf_asserts_from(true, None));
+    assert!(!should_enforce_perf_asserts_from(true, Some("")));
+    assert!(!should_enforce_perf_asserts_from(true, Some("0")));
+    assert!(!should_enforce_perf_asserts_from(true, Some("false")));
+    assert!(should_enforce_perf_asserts_from(true, Some("1")));
+    assert!(should_enforce_perf_asserts_from(true, Some("true")));
+    assert!(should_enforce_perf_asserts_from(true, Some("YES")));
+    assert!(should_enforce_perf_asserts_from(true, Some(" on ")));
+}
+
 #[test]
 fn test_m4_c2_atomic_epoch_check_latency_sla_under_5ns() {
     // Measure latency SLA for atomic epoch evaluation (< 5ns)
@@ -632,12 +670,22 @@ fn test_m4_c2_atomic_epoch_check_latency_sla_under_5ns() {
         elapsed
     );
 
-    // Guardrail: must execute in under 15ns per evaluation (typical: 1.5 - 4.5ns)
-    assert!(
-        nanos_per_op < 15.0,
-        "Atomic epoch check SLA exceeded: {nanos_per_op:.2} ns/op (must be < 15ns)"
-    );
+    // Functional correctness always runs (debug & release).
     assert_eq!(sum, 0);
+
+    // Guardrail: must execute in under 15ns per evaluation (typical: 1.5 - 4.5ns).
+    // Wall-clock SLA is enforced in release builds or when LIVA_ENFORCE_PERF_ASSERTS=1
+    // (precedent `d44cfd14` / C32 `#79`; unoptimized debug CI runners see >15ns under contention).
+    if should_enforce_perf_asserts() {
+        assert!(
+            nanos_per_op < 15.0,
+            "Atomic epoch check SLA exceeded: {nanos_per_op:.2} ns/op (must be < 15ns)"
+        );
+    } else {
+        println!(
+            "skipping debug wall-clock SLA assert (nanos_per_op={nanos_per_op:.2} ns/op); run --release or set {PERF_ASSERTS_ENV}=1 to enforce"
+        );
+    }
 }
 
 #[test]

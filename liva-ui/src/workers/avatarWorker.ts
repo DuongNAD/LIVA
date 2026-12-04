@@ -33,6 +33,15 @@ import {
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
+import {
+  useAvatarLocomotion,
+  type LocomotionSnapshot,
+} from '../composables/useAvatarLocomotion';
+import {
+  createFixedLocomotionStepper,
+  FIXED_STEP_SECONDS,
+} from '../composables/fixedLocomotionStep';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -60,12 +69,19 @@ export type AvatarWorkerInbound =
   | { type: 'RESIZE'; width: number; height: number; dpr: number }
   | { type: 'VISIBILITY_CHANGE'; visible: boolean }
   | { type: 'SET_ECO_MODE'; eco: boolean; demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted' }
+  | { type: 'SET_FOOT_PLANT'; enabled: boolean }
   | { type: 'SYNC_CLOCK'; clockOffset: number }
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_LOCOMOTION'; state: LocomotionState; motionWeight?: number }
+  | { type: 'LOCOMOTION_MOVE_TO'; x: number; y: number; run?: boolean }
+  | { type: 'LOCOMOTION_TELEPORT'; x: number; y: number }
+  | { type: 'LOCOMOTION_JUMP' }
+  | { type: 'LOCOMOTION_STOP' }
+  | { type: 'LOCOMOTION_SET_WANDER'; enabled: boolean }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
   | { type: 'SET_SCREEN_POSITION'; nx: number; ny: number }
   | { type: 'SET_SCALE'; scale: number }
@@ -82,6 +98,9 @@ export type AvatarWorkerInbound =
   | { type: 'PLAY_GESTURE'; name: 'wave' | 'nod' | 'shake' }
   | { type: 'SET_INSPECTING'; active: boolean }
   | { type: 'SET_EXPRESSION'; emotion: string; intensity?: number; holdMs?: number }
+  | { type: 'SET_RIM_STATE'; state: AvatarRimState }
+  | { type: 'SET_SACCADES_ENABLED'; enabled: boolean }
+  | { type: 'TRIGGER_SACCADE'; targetYaw?: number; targetPitch?: number }
   | { type: 'UPDATE_EXPRESSIONS'; expressions: FaceExpressions }
   | { type: 'SET_FACE_TRACKING_ACTIVE'; active: boolean }
   | { type: 'START_AUTO_BLINK' }
@@ -103,6 +122,17 @@ export type AvatarWorkerOutbound =
       failures: Partial<Record<AvatarClipState, string>>;
     }
   | { type: 'BOUNDS_UPDATED'; bounds: ScreenBoundsRect }
+  | {
+      type: 'SCREEN_POSITION';
+      x: number;
+      y: number;
+      state: LocomotionState;
+      facing: 1 | -1;
+      airborne: boolean;
+      speed: number;
+      motion: number;
+      stepDistance: number;
+    }
   | { type: 'FPS_METRICS'; currentFps: number; drawCalls: number; frameTimeMs: number }
   | { type: 'ERROR'; message: string; stack?: string };
 
@@ -233,6 +263,54 @@ let facingCurrent = 0;
 let dangleActive = false;
 let dangleVelocityX = 0;
 
+// U33: Worker-owned locomotion (mặc định tắt wander để CupApp.vue giữ đứng yên)
+const workerLocomotion = useAvatarLocomotion({
+  start: { x: avatarScreenX, y: avatarScreenY },
+});
+const locomotionStepper = createFixedLocomotionStepper((fixedDelta) => {
+  const snap = workerLocomotion.update(fixedDelta);
+  animation.updateLocomotionStep?.(snap.stepDistance, snap.speed, snap.airborne, fixedDelta);
+  return snap;
+}, workerLocomotion.snapshot());
+let workerLocomotionActive = false;
+let workerInspecting = false;
+const SCREEN_POS_EMIT_INTERVAL_MS = 40; // ~25 Hz khi đang di chuyển; 0 msg/s khi đứng yên
+let lastScreenPosEmitTime = 0;
+let lastEmittedScreenPos: { x: number; y: number; state: LocomotionState } | null = null;
+
+function emitScreenPosition(
+  snap: LocomotionSnapshot,
+  pos: { x: number; y: number },
+  nowMs: number,
+  force = false
+) {
+  const changed =
+    !lastEmittedScreenPos ||
+    lastEmittedScreenPos.state !== snap.state ||
+    Math.abs(lastEmittedScreenPos.x - pos.x) > 1e-4 ||
+    Math.abs(lastEmittedScreenPos.y - pos.y) > 1e-4;
+  if (!force && !changed) return;
+
+  const stateChanged = !lastEmittedScreenPos || lastEmittedScreenPos.state !== snap.state;
+  if (!force && !stateChanged && nowMs - lastScreenPosEmitTime < SCREEN_POS_EMIT_INTERVAL_MS) {
+    return;
+  }
+
+  lastScreenPosEmitTime = nowMs;
+  lastEmittedScreenPos = { x: pos.x, y: pos.y, state: snap.state };
+  workerScope.postMessage({
+    type: 'SCREEN_POSITION',
+    x: pos.x,
+    y: pos.y,
+    state: snap.state,
+    facing: snap.facing,
+    airborne: snap.airborne,
+    speed: snap.speed,
+    motion: snap.motion,
+    stepDistance: snap.stepDistance,
+  });
+}
+
 // Shading & Contact Shadow
 let contactShadowMesh: THREE.Mesh | null = null;
 let lightsInitialized = false;
@@ -310,7 +388,15 @@ export function applyScreenPosition() {
 // 4. Procedural & Blendshape States
 // ─────────────────────────────────────────────────────────────────────────────
 
-const UPPER_BODY_BONES = ['spine', 'chest', 'neck', 'head'] as const;
+const UPPER_BODY_BONES = [
+  'spine',
+  'chest',
+  'upperChest',
+  'leftShoulder',
+  'rightShoulder',
+  'neck',
+  'head',
+] as const;
 
 // Blink
 let autoBlinkEnabled = true;
@@ -321,7 +407,7 @@ let blinkProgress = 0;
 let pendingDoubleBlink = false;
 
 // Saccades
-const saccadesEnabled = true;
+let saccadesEnabled = true;
 let saccadeTimer = 0;
 let nextSaccadeInterval = randomSaccadeInterval();
 let saccadePhase: 'jump' | 'drift' = 'drift';
@@ -350,6 +436,8 @@ let microExprFading = false;
 // Cảm xúc do LLM (SET_EXPRESSION) hoặc phản ứng ngắn (TRIGGER_MOTION): lên, giữ, tự tắt.
 const emotionLayer = new EmotionLayer();
 const TRIGGER_MOTION_HOLD_S = 0.6;
+// Trạng thái viền sáng (rimListen / rimThink / rimSpeak) dùng lại logic từ useAvatarRimState.
+const rimState = useAvatarRimState();
 
 // Audio & Lip-sync
 let audioClockOffset = 0;
@@ -357,7 +445,6 @@ let isAudioActive = false;
 let bargeInTimer = 0;
 const BARGE_IN_DURATION_S = 0.35;
 const BAND_EXPRESSIONS: ReadonlyArray<string> = ['aa', 'oh', 'ee', 'ih', 'ou'];
-const BAND_SENSITIVITY: ReadonlyArray<number> = [1.2, 0.8, 0.6, 0.5, 0.4];
 const smoothedBandRMS = new Float32Array(5);
 let hasIncomingRms = false;
 let proceduralLipSyncActive = false;
@@ -393,6 +480,13 @@ function resetUpperBodyRestPose(vrmInstance: VRM) {
   }
 }
 
+function isUpperBodyDrivenByClip(): boolean {
+  return (
+    typeof animation.isUpperBodyDrivenByClip === 'function' &&
+    animation.isUpperBodyDrivenByClip()
+  );
+}
+
 function updateLocomotionUpperBody(vrmInstance: VRM) {
   const humanoid = vrmInstance.humanoid;
   if (!humanoid) return;
@@ -405,12 +499,13 @@ function updateLocomotionUpperBody(vrmInstance: VRM) {
   const stridePhase = animation.getStridePhase();
   const currentState = animation.getState();
   const isRunning = currentState === 'run';
+  const clipDrivesUpperBody = isUpperBodyDrivenByClip();
 
   const spine = humanoid.getNormalizedBoneNode('spine');
   if (spine) {
     if (dangleActive) {
       spine.rotation.x += 0.16;
-    } else {
+    } else if (!clipDrivesUpperBody) {
       spine.rotation.y += -Math.sin(stridePhase) * 0.08 * motionWeight;
       spine.rotation.x += (isRunning ? 0.2 : 0.06) * motionWeight;
     }
@@ -434,10 +529,12 @@ function updateIdle(delta: number) {
   const safeDelta = Number.isFinite(delta) && delta > 0 ? delta : 0;
   idleTime += safeDelta;
 
-  const spine = vrm.humanoid?.getNormalizedBoneNode('spine');
-  if (spine) {
-    const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
-    spine.rotation.x += breathCycle;
+  if (!isUpperBodyDrivenByClip()) {
+    const spine = vrm.humanoid?.getNormalizedBoneNode('spine');
+    if (spine) {
+      const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
+      spine.rotation.x += breathCycle;
+    }
   }
 
   if (!faceTrackingActive) {
@@ -578,7 +675,33 @@ function updateAudioLipSync(delta: number) {
   const currentAudioTime = epochNowSec + audioClockOffset;
   const phonemeViseme = timelineQueue.currentViseme(currentAudioTime);
 
-  if (phonemeViseme !== null) {
+  if (hasIncomingRms) {
+    isAudioActive = true;
+    const values: number[] = new Array(BAND_EXPRESSIONS.length);
+    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
+      // Bridge đã áp BAND_SENSITIVITY và bộ lọc attack/decay trước khi gửi AUDIO_RMS;
+      // không nhân BAND_SENSITIVITY lần thứ hai.
+      values[band] = Math.max(0, Math.min(smoothedBandRMS[band], 1.0));
+    }
+
+    if (phonemeViseme !== null) {
+      const matchedBand = BAND_EXPRESSIONS.indexOf(phonemeViseme);
+      for (let band = 0; band < values.length; band++) {
+        if (phonemeViseme === 'nil') {
+          // Âm môi/không phát — ép miệng gần khép bất kể năng lượng RMS (khớp use3DModel.ts).
+          values[band] *= 0.12;
+        } else if (band === matchedBand) {
+          values[band] = Math.min(values[band] * 1.35 + 0.25, 1.0);
+        } else {
+          values[band] *= 0.55;
+        }
+      }
+    }
+
+    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
+      em.setValue(BAND_EXPRESSIONS[band], values[band]);
+    }
+  } else if (phonemeViseme !== null) {
     isAudioActive = true;
     for (const expr of BAND_EXPRESSIONS) {
       if (phonemeViseme === 'nil') {
@@ -589,17 +712,21 @@ function updateAudioLipSync(delta: number) {
         em.setValue(expr, 0);
       }
     }
-  } else if (hasIncomingRms) {
-    isAudioActive = true;
-    for (let band = 0; band < BAND_EXPRESSIONS.length; band++) {
-      const val = Math.min(smoothedBandRMS[band] * BAND_SENSITIVITY[band], 1.0);
-      em.setValue(BAND_EXPRESSIONS[band], val);
-    }
   } else if (proceduralLipSyncActive) {
     isAudioActive = true;
     proceduralLipTime += delta;
-    const mouthOpen = (Math.sin(proceduralLipTime * 12) * 0.5 + 0.5) * 0.6;
-    em.setValue('aa', mouthOpen);
+    const speed = 8;
+    const jaw = Math.max(
+      0,
+      Math.sin(proceduralLipTime * speed) * 0.5 +
+        Math.sin(proceduralLipTime * speed * 1.7 + 0.5) * 0.25 +
+        Math.sin(proceduralLipTime * speed * 0.6 + 1.2) * 0.15
+    );
+    const vowelPhase = (proceduralLipTime * speed * 0.5) % 4;
+    em.setValue('aa', jaw * 0.8);
+    em.setValue('ih', vowelPhase > 1 && vowelPhase < 2 ? jaw * 0.3 : 0);
+    em.setValue('ou', vowelPhase > 2 && vowelPhase < 3 ? jaw * 0.4 : 0);
+    em.setValue('ee', vowelPhase > 3 ? jaw * 0.3 : 0);
   } else if (isAudioActive) {
     isAudioActive = false;
     for (const expr of BAND_EXPRESSIONS) {
@@ -745,7 +872,11 @@ function renderLoop(now: number) {
   const isAvatarIdle =
     !dangleActive &&
     !isAudioActive &&
+    !hasIncomingRms &&
+    !proceduralLipSyncActive &&
+    !rimState.isTransitioning() &&
     !faceTrackingActive &&
+    (!workerLocomotionActive || workerLocomotion.snapshot().state === 'idle') &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
     (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
@@ -768,6 +899,19 @@ function renderLoop(now: number) {
   const rawDelta = clock.getDelta();
   const delta = Math.min(rawDelta, 0.1);
 
+  // U33: Tích phân locomotion bước cố định 120 Hz ngay trong worker (đồng bộ 1:1 với animation)
+  if (workerLocomotionActive && !dangleActive) {
+    const stepped = locomotionStepper.advance(delta);
+    const snap = stepped.latest;
+    avatarScreenX = stepped.interpolated.x;
+    avatarScreenY = stepped.interpolated.y;
+    applyScreenPosition();
+    if (!workerInspecting) {
+      facingTarget = snap.state === 'walk' || snap.state === 'run' ? snap.facing * MAX_TURN : 0;
+    }
+    emitScreenPosition(snap, stepped.interpolated, now);
+  }
+
   // Dynamic turn banking & pendulum dangle
   if (dangleActive) {
     const targetBank = Math.max(-0.35, Math.min(0.35, -dangleVelocityX * 0.0006));
@@ -789,16 +933,16 @@ function renderLoop(now: number) {
 
   // ── Unified 6-Step Humanoid Pose Execution Order ──
   if (vrm) {
-    // Step 1: Base pose evaluation (locomotion / clip + FootPlantIK)
-    animation.update(vrm, delta);
-
-    // Step 2: Rest pose reset (spine, chest, neck, head)
+    // Step 1: Rest pose reset (spine, chest, upperChest, shoulders, neck, head) before clip evaluation
     resetUpperBodyRestPose(vrm);
 
-    // Step 3: Locomotion upper-body procedural layer (motionWeight > 0)
+    // Step 2: Base pose evaluation (retargeted clip + procedural fallback + FootPlantIK)
+    animation.update(vrm, delta);
+
+    // Step 3: Locomotion upper-body procedural layer (motionWeight > 0; clip wins on spine)
     updateLocomotionUpperBody(vrm);
 
-    // Step 4: Idle procedural layer (breathing sine + OpenSimplex noise sway)
+    // Step 4: Idle procedural layer (procedural spine breathing only when not clip-driven + head sway)
     updateIdle(delta);
 
     // Step 5: Facial blend shapes, eye saccades, spring look-at, micro-expressions, lip-sync
@@ -809,6 +953,7 @@ function renderLoop(now: number) {
     updateMicroExpressions(delta);
     updateEmotions(delta);
     updateBargeIn(delta);
+    rimState.update(vrm.expressionManager, delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
     const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
@@ -980,6 +1125,13 @@ function disposeAll() {
     vrm = null;
   }
   emotionLayer.reset();
+  rimState.reset();
+  workerLocomotion.reset();
+  locomotionStepper.snapTo(workerLocomotion.snapshot());
+  workerLocomotionActive = false;
+  workerInspecting = false;
+  lastEmittedScreenPos = null;
+  lastScreenPosEmitTime = 0;
   if (contactShadowMesh) {
     avatarRoot.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
@@ -1137,6 +1289,11 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       break;
     }
 
+    case 'SET_FOOT_PLANT': {
+      (globalThis as unknown as Record<string, unknown>).LIVA_FOOT_PLANT = msg.enabled;
+      break;
+    }
+
     case 'SET_LOCOMOTION': {
       animation.setState(msg.state);
       if (typeof msg.motionWeight === 'number') {
@@ -1145,10 +1302,54 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       break;
     }
 
+    case 'LOCOMOTION_MOVE_TO': {
+      workerLocomotionActive = true;
+      workerLocomotion.moveTo(msg.x, msg.y, { run: msg.run });
+      break;
+    }
+
+    case 'LOCOMOTION_TELEPORT': {
+      workerLocomotionActive = true;
+      workerLocomotion.teleport(msg.x, msg.y);
+      const snap = workerLocomotion.snapshot();
+      locomotionStepper.snapTo(snap);
+      avatarScreenX = snap.x;
+      avatarScreenY = snap.y;
+      applyScreenPosition();
+      emitScreenPosition(snap, { x: snap.x, y: snap.y }, performance.now(), true);
+      break;
+    }
+
+    case 'LOCOMOTION_JUMP': {
+      workerLocomotionActive = true;
+      workerLocomotion.jump();
+      break;
+    }
+
+    case 'LOCOMOTION_STOP': {
+      workerLocomotionActive = true;
+      workerLocomotion.stop();
+      const snap = workerLocomotion.snapshot();
+      locomotionStepper.snapTo(snap);
+      animation.updateLocomotionStep?.(0, 0, snap.airborne, FIXED_STEP_SECONDS);
+      emitScreenPosition(snap, { x: snap.x, y: snap.y }, performance.now(), true);
+      break;
+    }
+
+    case 'LOCOMOTION_SET_WANDER': {
+      workerLocomotionActive = true;
+      workerLocomotion.setWander(msg.enabled);
+      break;
+    }
+
     case 'SET_SCREEN_POS':
     case 'SET_SCREEN_POSITION': {
       avatarScreenX = Math.min(Math.max(msg.nx, 0), 1);
       avatarScreenY = Math.min(Math.max(msg.ny, 0), 1);
+      if (!workerLocomotionActive) {
+        workerLocomotion.teleport(avatarScreenX, avatarScreenY);
+        locomotionStepper.snapTo(workerLocomotion.snapshot());
+      }
       applyScreenPosition();
       break;
     }
@@ -1188,6 +1389,10 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       dangleActive = msg.active;
       dangleVelocityX = msg.velocityX ?? 0;
       if (msg.active) {
+        if (workerLocomotionActive) {
+          workerLocomotion.stop();
+          locomotionStepper.snapTo(workerLocomotion.snapshot());
+        }
         animation.setMotionWeight(1);
         animation.setState('dangle');
         if (vrm?.expressionManager) {
@@ -1224,6 +1429,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'SET_INSPECTING': {
+      workerInspecting = msg.active;
       animation.setInspecting(msg.active);
       break;
     }
@@ -1234,6 +1440,46 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         msg.intensity,
         msg.holdMs === undefined ? undefined : msg.holdMs / 1000
       );
+      break;
+    }
+
+    case 'SET_RIM_STATE': {
+      rimState.setState(msg.state);
+      break;
+    }
+
+    case 'SET_SACCADES_ENABLED': {
+      saccadesEnabled = msg.enabled;
+      if (!msg.enabled) {
+        saccadeYaw = 0;
+        saccadePitch = 0;
+        saccadePhase = 'drift';
+        saccadeTimer = 0;
+      }
+      break;
+    }
+
+    case 'TRIGGER_SACCADE': {
+      saccadeTimer = 0;
+      nextSaccadeInterval = randomSaccadeInterval();
+      saccadePhase = 'jump';
+      saccadePhaseTimer = 0;
+      saccadeStartX = saccadeYaw;
+      saccadeStartY = saccadePitch;
+      if (msg.targetYaw !== undefined && msg.targetPitch !== undefined) {
+        saccadeTargetX = Math.max(
+          -MAX_SACCADE_AMPLITUDE_DEG,
+          Math.min(MAX_SACCADE_AMPLITUDE_DEG, msg.targetYaw)
+        );
+        saccadeTargetY = Math.max(
+          -MAX_SACCADE_AMPLITUDE_DEG,
+          Math.min(MAX_SACCADE_AMPLITUDE_DEG, msg.targetPitch)
+        );
+      } else {
+        const disp = randomSaccadeDisplacement(MAX_SACCADE_AMPLITUDE_DEG);
+        saccadeTargetX = disp.yaw;
+        saccadeTargetY = disp.pitch;
+      }
       break;
     }
 
@@ -1304,6 +1550,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'START_LIP_SYNC': {
+      if (proceduralLipSyncActive) break;
       proceduralLipSyncActive = true;
       proceduralLipTime = 0;
       break;
@@ -1311,8 +1558,16 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
 
     case 'STOP_LIP_SYNC': {
       proceduralLipSyncActive = false;
+      proceduralLipTime = 0;
+      if (!hasIncomingRms) {
+        isAudioActive = false;
+      }
       if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue('aa', 0);
+        const em = vrm.expressionManager;
+        em.setValue('aa', 0);
+        em.setValue('ih', 0);
+        em.setValue('ou', 0);
+        em.setValue('ee', 0);
       }
       break;
     }
@@ -1321,6 +1576,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       proceduralLipSyncActive = false;
       timelineQueue.reset();
       hasIncomingRms = false;
+      isAudioActive = false;
       smoothedBandRMS.fill(0);
       bargeInTimer = BARGE_IN_DURATION_S;
       targetYaw = 0;
@@ -1377,22 +1633,35 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     case 'AUDIO_RMS': {
       hasIncomingRms = true;
       for (let i = 0; i < 5 && i < msg.bands.length; i++) {
-        const rms = msg.bands[i];
-        const smooth = rms > smoothedBandRMS[i] ? 0.8 : 0.25;
-        smoothedBandRMS[i] = lerp(smoothedBandRMS[i], rms, smooth);
+        const raw = msg.bands[i];
+        smoothedBandRMS[i] = Number.isFinite(raw) ? Math.max(0, Math.min(raw, 1.0)) : 0;
+      }
+      break;
+    }
+
+    case 'STOP_AUDIO_LIP_SYNC': {
+      hasIncomingRms = false;
+      smoothedBandRMS.fill(0);
+      if (!proceduralLipSyncActive) {
+        isAudioActive = false;
+      }
+      if (vrm?.expressionManager) {
+        for (const expr of BAND_EXPRESSIONS) {
+          vrm.expressionManager.setValue(expr, 0);
+        }
       }
       break;
     }
 
     case 'FLUSH': {
+      // FLUSH chỉ xoá hàng đợi viseme và đưa 5 band khẩu hình về 0 — KHÔNG kích giật mình barge-in.
       timelineQueue.reset();
       hasIncomingRms = false;
       smoothedBandRMS.fill(0);
-      bargeInTimer = BARGE_IN_DURATION_S;
-      targetYaw = 0;
-      targetPitch = 0;
+      if (!proceduralLipSyncActive) {
+        isAudioActive = false;
+      }
       if (vrm?.expressionManager) {
-        vrm.expressionManager.setValue('surprised', 0.45);
         for (const expr of BAND_EXPRESSIONS) {
           vrm.expressionManager.setValue(expr, 0);
         }

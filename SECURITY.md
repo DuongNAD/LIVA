@@ -59,16 +59,6 @@ Out of scope:
 - Secrets or model files that a user intentionally exposes outside LIVA's data
   directory or supported credential storage.
 
-### `liva-voice` (separate Python service)
-
-`liva-voice/liva_api.py` is a separate FastAPI service that is started by hand.
-By default it listens on **`0.0.0.0:8765`**, that is on every network
-interface, and its endpoints (including `DELETE /voices/{voice_name}` and the
-`/ws` WebSocket) have no authentication. Its `/tts` endpoint uses `edge-tts`,
-which sends the text to Microsoft's online speech service. Run it with
-`--host 127.0.0.1` unless you need access from another machine. It is not part
-of the desktop application or its installer.
-
 ## Safe harbor
 
 Good-faith research that avoids privacy violations, data destruction, service

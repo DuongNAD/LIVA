@@ -42,6 +42,15 @@ fn main() {
             println!("cargo:rustc-link-arg=/INCLUDE:__imp_WakeByAddressSingle");
             println!("cargo:rustc-link-arg=/INCLUDE:__imp_WakeByAddressAll");
         }
+        // QD-C36 (phương án b+a1): với bản CUDA trên Windows MSVC, delay-load
+        // `nvcuda.dll` để máy không có driver NVIDIA vẫn khởi động tới `main()`,
+        // `ggml_cuda_init()` trả 0 thiết bị rồi tự lùi về CPU thay vì chết câm
+        // `0xC0000135` (`STATUS_DLL_NOT_FOUND`) trong trình nạp PE.
+        println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CUDA");
+        if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
+            println!("cargo:rustc-link-lib=delayimp");
+            println!("cargo:rustc-link-arg=/DELAYLOAD:nvcuda.dll");
+        }
     }
 
     // Tắt liên kết tĩnh VC++ runtime theo QD-VCRT (phương án A: đóng kèm 4 DLL động)

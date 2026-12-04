@@ -54,6 +54,7 @@ impl MouseController {
                 }
                 CuaDeliveryMode::Foreground => {
                     force_foreground_attached(win_hwnd)?;
+                    crate::security::ensure_screen_point_not_self_owned(x, y)?;
                     unsafe {
                         SetCursorPos(x, y);
                     }
@@ -154,6 +155,8 @@ impl MouseController {
                 }
                 CuaDeliveryMode::Foreground => {
                     force_foreground_attached(win_hwnd)?;
+                    crate::security::ensure_screen_point_not_self_owned(start_x, start_y)?;
+                    crate::security::ensure_screen_point_not_self_owned(end_x, end_y)?;
                     unsafe {
                         SetCursorPos(start_x, start_y);
                     }

@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-12-02
-commit: fb9675fe
-stale-ok: ed4e5b98
+updated: 2026-12-03
+commit: cbd1020
+stale-ok: 269e3474
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -13,6 +13,7 @@ covers:
   - liva-native-core/src/webrtc/voice_coordinator.rs
   - liva-ui/src/composables/useGateway.ts
   - liva-ui/src/composables/useWidgetTransport.ts
+  - liva-ui/src/composables/useSpeakerPlayback.ts
 ---
 
 # Giao thức IPC Tauri v2 và giao thức stdin/stdout
@@ -35,8 +36,8 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
 |---|---|---|---|
-| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` (riêng `voice:ack_playing` chỉ cho `widget`) | Gọi một lệnh lõi, trả kết quả; chặn `voice:ack_playing` chuyển thẳng tới `VoiceCoordinator::ack_playing` |
-| `native_ipc_call_stream` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` | Như trên, kèm luồng mảnh trả lời (mục 4) |
+| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` (riêng `voice:ack_playing` chỉ cho `widget`) | Gọi một lệnh lõi, trả kết quả; chặn `voice:ack_playing` chuyển thẳng tới `VoiceCoordinator::ack_playing`; `consent:grant` buộc xác nhận bằng hộp thoại gốc; mọi chuyển đổi trạng thái `{ granted, active, pausedReason, diskWarning }` đi theo kênh FIFO `liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder_with`, còn `consent:revoke`/`consent:purge` phát thêm thống kê/cảnh báo qua `liva-desktop/src-tauri/src/lib.rs#post_ipc_consent_broadcast_payload` (`liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT`, `liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`) |
+| `native_ipc_call_stream` | widget, dashboard, setup | Có, qua `validate_stream_command` và `authorize_tauri_principal` | Như trên, kèm luồng mảnh trả lời (mục 4); chặn toàn bộ lệnh `consent:*` bằng `liva-desktop/src-tauri/src/lib.rs#validate_stream_command` |
 | `voice_subscribe` | widget | Có, chỉ `widget` | Đăng ký `Channel<VoiceIpcEvent>` (mục 5) |
 | `voice_mic_chunk` | widget | Có, chỉ `widget` | Đẩy khung micro `{ seq_id, samples }` vào bộ điều phối thoại |
 | `voice_wake_probe` | widget | Có, chỉ `widget` | Kiểm từ đánh thức trên một đoạn âm thanh |
@@ -52,11 +53,12 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
-| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
-| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`) và, từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`)… |
+| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, quyền đồng ý quan sát một chiều (`consent:get` chỉ đọc và `consent:revoke` dừng khẩn cấp kèm xoá sạch bảng `visual_observations` ở mức byte từ đèn báo góc màn hình — không có `consent:grant`, `consent:stats` hay lệnh xoá độc lập `consent:purge`), và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
+| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý (`consent:get`, `consent:grant`, `consent:revoke` kèm xoá sạch bảng `visual_observations` ở mức byte, cùng `consent:stats` và `consent:purge` từ U20 PR 2), toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`), từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`), và từ M19 B6a (`65aa7b80`), nhóm điều khiển ghép đôi Body Link `cup:pair_start`, `cup:pair_cancel`, `cup:status`, `cup:unpair` (chỉ cửa sổ dashboard; test `liva-native-core/src/authorization/mod.rs#cup_chi_mo_cho_dashboard_tu_choi_widget_setup_telegram_va_local_cli`)… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
 | Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
-| CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |
+| CLI cục bộ | `LocalCli` | Mọi lệnh **trừ** nhóm `cup:*` (`liva-native-core/src/authorization/mod.rs#authorize_command`) |
+| Test | `Test` | Mọi lệnh |
 
 Lệnh ngoài danh sách bị từ chối bằng một chuỗi lỗi dạng `principal TauriWidget is not authorized for command '…'`; không có mã lỗi riêng. Thứ bậc `privilege_level` trong `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` tồn tại nhưng `authorize_command` dùng danh sách cho phép, không dùng thứ bậc.
 
@@ -108,11 +110,11 @@ await invoke('voice_subscribe', { channel });
 
 `voice_interrupt` gọi `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::interrupt`; độ trễ ngắt chưa đo. Ngắt do giọng nói (VAD) lúc trợ lý đang nói chỉ có hiệu lực sau ngưỡng thời lượng tiếng nói, mặc định 300 ms, đổi bằng `LIVA_VAD_BARGE_IN_MIN_MS` (N24, `ca15e598`; `0` tắt ngưỡng).
 
-Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ client (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ack_playing` và `VoiceCoordinator::on_client_frame`). Từ N23c phía desktop (`4faa0a5c`), vỏ desktop chặn lệnh `command = "voice:ack_playing"` với payload `{"turn_epoch": u32, "seq_id": u32}` ngay trong `liva-desktop/src-tauri/src/lib.rs#native_ipc_call` (không thêm lệnh Tauri mới), kiểm tra nhãn cửa sổ `widget` và payload qua hàm thuần `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`, rồi chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing` mà không đi qua `handle_command_as`. **[MỘT PHẦN]**: phía `liva-ui/src` chưa gửi `voice:ack_playing` khi chunk loa kết thúc tự nhiên (việc điểm 2 của N23c), nên đầu-cuối trên UI vẫn chờ nối tiếp.
+Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ client (`liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::ack_playing` → `liva-native-core/src/webrtc/pipeline.rs#WebRTCPipelineHandle::on_ack_playing` và nhánh khung nhị phân `liva-native-core/src/webrtc/voice_coordinator.rs#VoiceCoordinator::on_client_frame`). Từ N23c phía desktop (`4faa0a5c`, PR #44), vỏ desktop chặn lệnh `command = "voice:ack_playing"` (`liva-desktop/src-tauri/src/lib.rs#VOICE_ACK_PLAYING_COMMAND`) với payload `{"turn_epoch": u32, "seq_id": u32}` ngay trong `liva-desktop/src-tauri/src/lib.rs#native_ipc_call` (không thêm lệnh Tauri mới), kiểm tra nhãn cửa sổ `widget` và payload qua hàm thuần `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`, rồi chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing` mà không đi qua `handle_command_as`. Từ N23c phía UI (`0fd80d5d`, PR #45), `liva-ui/src/composables/useWidgetTransport.ts#useWidgetTransport` truyền `seq_id` của sự kiện `Speaker` sang `liva-ui/src/composables/useSpeakerPlayback.ts#useSpeakerPlayback`; khi chunk loa kết thúc tự nhiên (không phải stop/flush và có `seq_id` hợp lệ), callback `onChunkEnded` trong `liva-ui/src/WidgetApp.vue#speaker` gửi `native_ipc_call` `voice:ack_playing` (lỗi IPC chỉ ghi log). **[OK]** cho nối dây IPC desktop + widget (nhánh khung nhị phân `OP_ACK_PLAYING` qua `VoiceCoordinator::on_client_frame` chưa có client production và đầu-cuối trên giọng thật chưa đo).
 
 ## 6. Ngoài Tauri: stdin/stdout và HTTP
 
-**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`, giới hạn tối đa `16 MiB` một dòng trong `liva-native-core/src/main.rs#run_stdin_loop`, tối đa `32` lệnh xử lý đồng thời); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON hoặc vượt trần độ dài nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi qua `liva-native-core/src/lib.rs#handle_command_as` với `CommandPrincipal::LocalCli` (`LocalCli` hiện có toàn quyền cho tiến trình cha tin cậy). Ví dụ:
+**Binary độc lập** **[OK]**. Mỗi dòng stdin là một JSON `{ "id", "command", "payload" }` (`liva-native-core/src/main.rs#IpcRequest`, giới hạn tối đa `16 MiB` một dòng trong `liva-native-core/src/main.rs#run_stdin_loop`, tối đa `32` lệnh xử lý đồng thời); lõi trả một dòng `{ "id", "status": "ok" | "error", "data"?, "error"? }` (`liva-native-core/src/main.rs#IpcResponse`). Các mảnh luồng cũng được ghi ra stdout thành từng dòng riêng, mang cùng `id`. Dòng không phải JSON hoặc vượt trần độ dài nhận về `id: "unknown"`. Lõi thoát khi stdin đóng. Binary gọi qua `liva-native-core/src/lib.rs#handle_command_as` (`liva-native-core/src/main.rs#async_main`) với `CommandPrincipal::LocalCli`, giữ nguyên quyền cục bộ cho mọi lệnh trừ nhóm `cup:*` (bị từ chối để tránh lộ mã ghép đôi/quản trị Body Link qua pipe stdin). Ví dụ:
 
 ```text
 {"id":"1","command":"ping","payload":{}}
@@ -132,7 +134,7 @@ Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ cli
 - **`voice_interrupt` bỏ qua `epoch_id`.** UI gửi `{ epoch_id }` nhưng hàm Rust không có tham số nào; mọi lời gọi ngắt lượt hiện tại bất kể epoch.
 - **Lệnh `vault_*` không kiểm nhãn cửa sổ trong code Rust.** Lớp chặn duy nhất là capability `dashboard.json`; sửa nhầm file capability là mở kho bí mật cho cửa sổ khác. Các lệnh `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_*` cũng chỉ dựa vào capability.
 - **Widget được phép chạy CUA.** `cua:execute_action` và `cua:set_mode` nằm trong danh sách của widget, nên giao diện nổi có thể đổi chế độ quyền CUA.
-- Binary độc lập đi qua `handle_command_as(CommandPrincipal::LocalCli)` (mục 6, `LocalCli` vẫn toàn quyền cho tiến trình cha tin cậy); API HTTP không xác thực.
+- `LocalCli` (binary độc lập qua stdin, mục 6) có quyền rộng với các lệnh cục bộ (chỉ chặn `cup:*`), nên tiến trình nào điều khiển được stdin vẫn cần được tin cậy; API HTTP OpenAI kiểm Bearer token (`LIVA_OPENAI_TOKEN`, tối thiểu 32 ký tự).
 
 ## Liên quan
 

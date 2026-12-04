@@ -123,11 +123,19 @@ Chip XMOS trên ReSpeaker XVF3800 gom cả **4 micro** lẫn **kênh phát loa L
    lsusb | grep -i '2886:001a'
    wpctl status
    ```
-3. Tìm ID của Audio Sink và Audio Source mang tên `reSpeaker XVF3800` trong mục `Audio -> Sinks:` và `Audio -> Sources:` của `wpctl status`, đặt làm mặc định:
-   ```bash
-   wpctl set-default <SINK_ID_XVF3800>
-   wpctl set-default <SOURCE_ID_XVF3800>
-   ```
+3. **Tự động đặt ReSpeaker XVF3800 làm Sink & Source mặc định (WirePlumber `0.4.13` trên Pi OS Bookworm):**
+   - `install.sh` (Bước 4) tự cài tệp quy tắc Lua `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` nâng `priority.session` / `priority.driver` cho ReSpeaker XVF3800 (`2500` cho Audio Sink, `3000` cho Audio Source — cao hơn mức mặc định `1009`/`2009` trong `alsa.lua` của WirePlumber `0.4.13`, thắng cổng HDMI `vc4hdmi`).
+   - *Lưu ý hiện trạng:* tệp quy tắc đã kiểm nạp và đối khớp bằng `wpexec` trong container Debian Bookworm `arm64` (`wireplumber 0.4.13-1`), **chưa chạy trên Pi 5 thật**.
+   - Sau khi cài (hoặc nếu trước đó từng chọn nhầm HDMI), tải lại WirePlumber và xoá lựa chọn mặc định cũ đã lưu:
+     ```bash
+     wpctl clear-default
+     systemctl --user restart wireplumber
+     ```
+   - *(Dự phòng thủ công hoặc nếu nâng cấp hệ điều hành lên WirePlumber `0.5+` dùng SPA-JSON `.conf`)*: tìm ID của `reSpeaker XVF3800` trong `wpctl status` và đặt trực tiếp:
+     ```bash
+     wpctl set-default <SINK_ID_XVF3800>
+     wpctl set-default <SOURCE_ID_XVF3800>
+     ```
 4. *(Tham chiếu nâng cao)* Nếu cần kiểm tra nút Mute cứng (`X1D09` / LED đỏ `X0D30`) hoặc đọc thanh ghi mức khuếch đại/AEC, dùng công cụ `host_control/rpi_64bit/xvf_host` của Seeed. Firmware USB **`16 kHz` (`16k6ch`)** khớp trực tiếp đường thu âm 16 kHz của LIVA (không cần resample); với PipeWire chia sẻ giữa Chromium và cầu nối, giữ rate sạch (`16000` / `48000`).
 
 - **Kiểm tra đúng / sai (tại bước này dùng công cụ sẵn có trên Pi OS; sau Bước 4.2 sẽ xác nhận thêm bằng `/usr/local/bin/liva-cup-check-audio`):**

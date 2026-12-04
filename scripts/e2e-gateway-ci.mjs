@@ -44,9 +44,11 @@ const lay = (ten) => {
 }
 
 const profile = argv.includes('--release') ? 'release' : 'debug'
+// Tên binary theo nền tảng: `.exe` chỉ có trên Windows; macOS/Linux không hậu tố.
+const BIN_NAME = process.platform === 'win32' ? 'liva-native-core.exe' : 'liva-native-core'
 const BIN = path.resolve(
   ROOT,
-  lay('--bin') || path.join('target', profile, 'liva-native-core.exe'),
+  lay('--bin') || path.join('target', profile, BIN_NAME),
 )
 
 if (!fs.existsSync(BIN)) {

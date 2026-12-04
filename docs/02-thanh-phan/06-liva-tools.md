@@ -2,7 +2,7 @@
 title: "Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá"
 updated: 2026-12-03
 commit: 82db7cab
-stale-ok: 454f41ac
+stale-ok: 4d2a48ad
 status: living
 covers:
   - crates/liva-tools/Cargo.toml
@@ -97,7 +97,7 @@ Không kiểm CUDA/VRAM. Cờ `--check-models` được khai báo nhưng không 
 
 ## 4. Quan hệ với `liva-native-core/src/bin/`
 
-Thư mục `liva-native-core/src/bin/` vẫn còn 30 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_benchmark.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo bảy `[[bin]]` — `liva-native-core`, `ttft_bench`, `kv_snapshot_probe` (thêm ở N27a, `5a02bc40`: công cụ đo chụp KV so với warm-up lại persona), `wer_bench`, `token_count` (thêm ở N32, `4d8324cc`: công cụ đo token/từ trên từ vựng GGUF), `smart_turn_eval` (thêm ở N34, `99b1d44e`: công cụ đo Smart Turn v3 trên tập kiểm tiếng Việt) và `voice_turn_replay` (thêm ở `QD-REPLAY-BIN`, `ff2e8020`: phát lại WAV qua `VoiceCoordinator` cho C8/C12) (`liva-native-core/Cargo.toml:126-152`) — 24 file còn lại **không được build** (30 file trong thư mục, trừ sáu file có khai báo). **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
+Thư mục `liva-native-core/src/bin/` vẫn còn 29 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_benchmark.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo sáu `[[bin]]` — `liva-native-core`, `ttft_bench`, `kv_snapshot_probe` (thêm ở N27a, `5a02bc40`: công cụ đo chụp KV so với warm-up lại persona), `wer_bench`, `token_count` (thêm ở N32, `4d8324cc`: công cụ đo token/từ trên từ vựng GGUF) và `smart_turn_eval` (thêm ở N34, `99b1d44e`: công cụ đo Smart Turn v3 trên tập kiểm tiếng Việt) (`liva-native-core/Cargo.toml:126-148`) — 24 file còn lại **không được build** (29 file trong thư mục, trừ năm file có khai báo). **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
 
 ## 5. Hạn chế đã biết
 

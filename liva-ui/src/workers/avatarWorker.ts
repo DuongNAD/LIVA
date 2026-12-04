@@ -33,6 +33,11 @@ import {
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import {
+  BASE_SHADOW_OPACITY,
+  RADIAL_SHADOW_STOPS,
+  computeContactShadow,
+} from '../utils/contactShadow';
 import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
 import {
   useAvatarLocomotion,
@@ -42,6 +47,11 @@ import {
   createFixedLocomotionStepper,
   FIXED_STEP_SECONDS,
 } from '../composables/fixedLocomotionStep';
+import {
+  computeMinFrameIntervalMs,
+  DEFAULT_AVATAR_RENDER_PROFILE,
+  type AvatarRenderProfileConfig,
+} from '../cup/cupRenderProfile';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -63,6 +73,7 @@ export type AvatarWorkerInbound =
       dpr: number;
       modelPath?: string;
       timeOrigin?: number;
+      renderProfile?: AvatarRenderProfileConfig;
     }
   | { type: 'LOAD_MODEL'; modelPath: string }
   | { type: 'LOAD_ANIMATIONS'; paths?: Partial<Record<AvatarClipState, string>> }
@@ -313,6 +324,12 @@ function emitScreenPosition(
 
 // Shading & Contact Shadow
 let contactShadowMesh: THREE.Mesh | null = null;
+let contactShadowMaterial: (THREE.MeshBasicMaterial & { opacity: number }) | null = null;
+let groundScreenY: number | null = null;
+let groundedAnkleOffsetY: number | null = null;
+let shadowTrackedVrm: VRM | null = null;
+const shadowLeftFootPos = new THREE.Vector3();
+const shadowRightFootPos = new THREE.Vector3();
 let lightsInitialized = false;
 
 function createRadialShadowTexture(): THREE.Texture {
@@ -321,10 +338,9 @@ function createRadialShadowTexture(): THREE.Texture {
     const ctx = canvas.getContext('2d');
     if (ctx && typeof ctx.createRadialGradient === 'function') {
       const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-      gradient.addColorStop(0, 'rgba(0, 0, 0, 0.45)');
-      gradient.addColorStop(0.35, 'rgba(0, 0, 0, 0.26)');
-      gradient.addColorStop(0.7, 'rgba(0, 0, 0, 0.06)');
-      gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      for (const [offset, color] of RADIAL_SHADOW_STOPS) {
+        gradient.addColorStop(offset, color);
+      }
       ctx.fillStyle = gradient;
       ctx.fillRect(0, 0, 128, 128);
       const texture = new THREE.CanvasTexture(canvas as unknown as HTMLCanvasElement);
@@ -337,17 +353,81 @@ function createRadialShadowTexture(): THREE.Texture {
 
 function ensureContactShadow() {
   if (contactShadowMesh) return;
-  const shadowGeo = new THREE.PlaneGeometry(0.85, 0.85);
+  const shadowGeo = new THREE.PlaneGeometry(1, 1);
   const shadowMat = new THREE.MeshBasicMaterial({
     map: createRadialShadowTexture(),
     transparent: true,
-    opacity: 0.38,
+    opacity: BASE_SHADOW_OPACITY,
     depthWrite: false,
-  });
+  }) as THREE.MeshBasicMaterial & { opacity: number };
   contactShadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadowMesh.name = 'contactShadow';
+  contactShadowMaterial = shadowMat;
   contactShadowMesh.rotation.x = -Math.PI / 2;
+  contactShadowMesh.rotation.y = 0;
+  contactShadowMesh.rotation.z = 0;
   contactShadowMesh.position.set(0, 0.002, 0);
-  avatarRoot.add(contactShadowMesh);
+  // Gắn vào scene (world) thay vì avatarRoot để bóng luôn nằm ngang, không nghiêng theo banking/quay
+  scene.add(contactShadowMesh);
+}
+
+function updateContactShadow() {
+  if (!contactShadowMesh) return;
+
+  if (vrm !== shadowTrackedVrm) {
+    shadowTrackedVrm = vrm;
+    groundedAnkleOffsetY = null;
+  }
+
+  const isAirborne = animation.getState() === 'jump' || dangleActive;
+  if (!isAirborne || groundScreenY === null) {
+    groundScreenY = avatarScreenY;
+  }
+
+  const view = getViewSize();
+  const groundWorldY = camera.position.y + view.height / 2 - groundScreenY * view.height;
+
+  const leftFootNode = vrm?.humanoid?.getNormalizedBoneNode('leftFoot');
+  const rightFootNode = vrm?.humanoid?.getNormalizedBoneNode('rightFoot');
+  const hasFootBones =
+    typeof leftFootNode?.getWorldPosition === 'function' &&
+    typeof rightFootNode?.getWorldPosition === 'function';
+
+  let footLift = 0;
+  if (hasFootBones) {
+    avatarRoot.updateMatrixWorld(true);
+    leftFootNode.getWorldPosition(shadowLeftFootPos);
+    rightFootNode.getWorldPosition(shadowRightFootPos);
+    const footMinOffset = Math.min(shadowLeftFootPos.y, shadowRightFootPos.y) - avatarRoot.position.y;
+    if (!isAirborne && groundedAnkleOffsetY === null) {
+      groundedAnkleOffsetY = footMinOffset;
+    }
+    if (groundedAnkleOffsetY !== null) {
+      footLift = Math.max(0, footMinOffset - groundedAnkleOffsetY);
+    }
+  } else {
+    const halfStance = 0.1 * avatarScale;
+    shadowLeftFootPos.set(avatarRoot.position.x - halfStance, avatarRoot.position.y, avatarRoot.position.z);
+    shadowRightFootPos.set(avatarRoot.position.x + halfStance, avatarRoot.position.y, avatarRoot.position.z);
+  }
+
+  const height = Math.max(0, avatarRoot.position.y - groundWorldY + footLift);
+  const shadow = computeContactShadow({
+    leftFoot: shadowLeftFootPos,
+    rightFoot: shadowRightFootPos,
+    groundY: groundWorldY,
+    height,
+    scale: avatarScale,
+  });
+
+  contactShadowMesh.position.set(shadow.center.x, shadow.center.y, shadow.center.z);
+  contactShadowMesh.rotation.x = -Math.PI / 2;
+  contactShadowMesh.rotation.y = 0;
+  contactShadowMesh.rotation.z = 0;
+  contactShadowMesh.scale.set(shadow.width, shadow.depth, 1);
+  if (contactShadowMaterial) {
+    contactShadowMaterial.opacity = shadow.opacity;
+  }
 }
 
 function ensureLighting() {
@@ -452,6 +532,7 @@ let proceduralLipTime = 0;
 
 // Adaptive throttle & telemetry
 const ECO_FRAME_INTERVAL_MS = 33;
+let activeRenderProfile: AvatarRenderProfileConfig = DEFAULT_AVATAR_RENDER_PROFILE;
 let isWindowVisible = true;
 let isEcoMode = false;
 let demoteLevel: 'normal' | 'eco' | 'freeze' | 'preempted' = 'normal';
@@ -882,13 +963,15 @@ function renderLoop(now: number) {
     (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
     facingCurrent === facingTarget;
 
-  const throttleInterval = isEcoMode
+  const baseThrottleInterval = isEcoMode
     ? ECO_FRAME_INTERVAL_MS
     : !isWindowVisible
       ? 66
       : isAvatarIdle
         ? ECO_FRAME_INTERVAL_MS
         : 0;
+  const profileFrameInterval = computeMinFrameIntervalMs(activeRenderProfile.maxFps);
+  const throttleInterval = Math.max(baseThrottleInterval, profileFrameInterval);
 
   if (throttleInterval > 0 && lastFrameTime > 0 && now - lastFrameTime < throttleInterval) {
     return;
@@ -956,12 +1039,15 @@ function renderLoop(now: number) {
     rimState.update(vrm.expressionManager, delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
-    const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
+    const maxPhysicsSubsteps = Math.max(1, Math.min(2, activeRenderProfile.maxPhysicsSubsteps));
+    const physicsSteps = Math.min(maxPhysicsSubsteps, Math.max(1, Math.ceil(delta / (1 / 60))));
     const physicsDelta = delta / physicsSteps;
     for (let step = 0; step < physicsSteps; step += 1) {
       vrm.update(physicsDelta);
     }
   }
+
+  updateContactShadow();
 
   // Step 7: Offscreen WebGL render
   if (renderer) {
@@ -972,8 +1058,8 @@ function renderLoop(now: number) {
   telemetryFrames++;
   telemetryFrameTimeSum += frameDuration;
 
-  // Throttled Screen Bounds emission (every 100ms)
-  if (now - lastBoundsCheckTime >= 100) {
+  // Throttled Screen Bounds emission (every 100ms; skipped when profile disables boundsPolling)
+  if (activeRenderProfile.boundsPolling && now - lastBoundsCheckTime >= 100) {
     lastBoundsCheckTime = now;
     const currentBounds = computeScreenBounds();
     if (currentBounds) {
@@ -1133,19 +1219,24 @@ function disposeAll() {
   lastEmittedScreenPos = null;
   lastScreenPosEmitTime = 0;
   if (contactShadowMesh) {
-    avatarRoot.remove(contactShadowMesh);
+    scene.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
     const mat = contactShadowMesh.material as THREE.MeshBasicMaterial;
     mat.map?.dispose();
     mat.dispose();
     contactShadowMesh = null;
+    contactShadowMaterial = null;
   }
+  groundScreenY = null;
+  groundedAnkleOffsetY = null;
+  shadowTrackedVrm = null;
   if (renderer) {
     renderer.dispose();
     renderer.forceContextLoss();
     renderer = null;
   }
   timelineQueue.reset();
+  activeRenderProfile = DEFAULT_AVATAR_RENDER_PROFILE;
   workerScope.close();
 }
 
@@ -1160,7 +1251,8 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
   switch (msg.type) {
     case 'INIT': {
       try {
-        const { canvas, width, height, dpr, modelPath } = msg;
+        const { canvas, width, height, dpr, modelPath, renderProfile } = msg;
+        activeRenderProfile = renderProfile ?? DEFAULT_AVATAR_RENDER_PROFILE;
         viewportWidth = width;
         viewportHeight = height;
         devicePixelRatio = dpr;
@@ -1168,7 +1260,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         renderer = new THREE.WebGLRenderer({
           canvas: canvas as unknown as HTMLCanvasElement,
           alpha: true,
-          antialias: true,
+          antialias: activeRenderProfile.antialias,
         });
         renderer.setClearColor(0x000000, 0);
         renderer.setPixelRatio(devicePixelRatio);
@@ -1187,7 +1279,9 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         camera.updateProjectionMatrix();
 
         ensureLighting();
-        ensureContactShadow();
+        if (activeRenderProfile.contactShadow) {
+          ensureContactShadow();
+        }
         applyScreenPosition();
 
         if (modelPath) {

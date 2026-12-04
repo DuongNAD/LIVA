@@ -17,6 +17,7 @@ import {
   useAvatarWorkerBridge,
   type AvatarDemoteLevel,
 } from '../composables/useAvatarWorkerBridge';
+import type { AvatarRenderProfileConfig } from '../cup/cupRenderProfile';
 import { avatarRimState } from '../composables/useAvatarRimState';
 import {
   useAvatarLocomotion,
@@ -51,6 +52,8 @@ const props = defineProps<{
   screenPos?: { x: number; y: number };
   /** Cỡ nhân vật so với khung nhìn; 1.0 = cao ~64% chiều cao màn hình. */
   avatarScale?: number;
+  /** Hồ sơ hiển thị tuỳ chọn (vd. `pi` cho Cốc trên Raspberry Pi 5); bỏ trống = mặc định desktop. */
+  renderProfile?: AvatarRenderProfileConfig;
 }>();
 
 // Global Mouse LookAt (eyes follow cursor across screen)
@@ -105,6 +108,7 @@ const {
   resetVisemes,
   dispose: disposeVRM,
 } = useAvatarWorkerBridge({
+  ...(props.renderProfile ? { renderProfile: props.renderProfile } : {}),
   onError: (err: Error) => {
     logger.error('[VRMEngine]', 'Avatar worker error:', err.message, err);
     loadError.value = `Avatar worker error: ${err.message}`;

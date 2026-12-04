@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 
 use crate::error::BridgeError;
 use crate::mcp::{UiMcpBroker, UiMcpResponse};
+use crate::mute::{MicMuteState, should_block_relay_frame};
 use crate::protocol::{
     BridgeControlEvent, ClientControlCommand, MAX_CONTROL_TEXT_BYTES, MAX_WS_BINARY_FRAME_BYTES,
     WS_PATH, WS_SUBPROTOCOL, WS_TOKEN_PREFIX, validate_relay_frame,
@@ -65,6 +66,7 @@ pub(crate) struct LocalAppState {
     status_rx: watch::Receiver<BridgeControlEvent>,
     downstream_tx: broadcast::Sender<DownstreamPacket>,
     ui_broker: Arc<UiMcpBroker>,
+    mic_mute: Arc<MicMuteState>,
 }
 
 /// Bind listener loopback trên `bind_addr` và khởi chạy vòng phục vụ HTTP + WS tới khi tắt.
@@ -78,6 +80,7 @@ pub(crate) async fn bind_and_prepare(
     status_rx: watch::Receiver<BridgeControlEvent>,
     downstream_tx: broadcast::Sender<DownstreamPacket>,
     ui_broker: Arc<UiMcpBroker>,
+    mic_mute: Arc<MicMuteState>,
 ) -> Result<(SocketAddr, TcpListener, Arc<LocalAppState>), BridgeError> {
     ensure_loopback_bind(bind_addr)?;
     if max_clients == 0 {
@@ -101,6 +104,7 @@ pub(crate) async fn bind_and_prepare(
         status_rx,
         downstream_tx,
         ui_broker,
+        mic_mute,
     });
     Ok((bound_addr, listener, state))
 }
@@ -400,6 +404,7 @@ async fn handle_ws_upgrade_request(
     let status_rx = state.status_rx.clone();
     let downstream_rx = state.downstream_tx.subscribe();
     let ui_broker = Arc::clone(&state.ui_broker);
+    let mic_mute = Arc::clone(&state.mic_mute);
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -412,7 +417,15 @@ async fn handle_ws_upgrade_request(
                 };
                 let ws_stream =
                     WebSocketStream::from_raw_socket(upgraded, Role::Server, Some(ws_cfg)).await;
-                serve_ws_client(ws_stream, cmd_tx, status_rx, downstream_rx, ui_broker).await;
+                serve_ws_client(
+                    ws_stream,
+                    cmd_tx,
+                    status_rx,
+                    downstream_rx,
+                    ui_broker,
+                    mic_mute,
+                )
+                .await;
             }
             Err(err) => {
                 debug!(error = %err, "nâng cấp hyper WebSocket thất bại");
@@ -442,11 +455,18 @@ async fn serve_ws_client(
     status_rx: watch::Receiver<BridgeControlEvent>,
     mut downstream_rx: broadcast::Receiver<DownstreamPacket>,
     ui_broker: Arc<UiMcpBroker>,
+    mic_mute: Arc<MicMuteState>,
 ) {
     let _ui_guard = ui_broker.on_client_connected();
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-    let initial_status = status_rx.borrow().clone();
+    let mut initial_status = status_rx.borrow().clone();
+    if let BridgeControlEvent::Status {
+        ref mut mic_muted, ..
+    } = initial_status
+    {
+        *mic_muted = mic_mute.is_muted();
+    }
     if let Ok(json) = serde_json::to_string(&initial_status)
         && ws_sink.send(Message::Text(json)).await.is_err()
     {
@@ -482,7 +502,11 @@ async fn serve_ws_client(
                 match msg_res {
                     Ok(Message::Binary(payload)) => {
                         match validate_relay_frame(&payload, true) {
-                            Ok(_) => {
+                            Ok(frame_type) => {
+                                if should_block_relay_frame(frame_type, mic_mute.is_muted()) {
+                                    debug!("chặn khung MIC_IN tại cổng WS cục bộ vì mic đang tắt");
+                                    continue;
+                                }
                                 if cmd_tx
                                     .send(UpstreamCommand::RelayFromWeb(Bytes::from(payload)))
                                     .await
@@ -521,7 +545,13 @@ async fn serve_ws_client(
                         }
                         match serde_json::from_str::<ClientControlCommand>(&text) {
                             Ok(ClientControlCommand::GetStatus) => {
-                                let st = status_rx.borrow().clone();
+                                let mut st = status_rx.borrow().clone();
+                                if let BridgeControlEvent::Status {
+                                    ref mut mic_muted, ..
+                                } = st
+                                {
+                                    *mic_muted = mic_mute.is_muted();
+                                }
                                 if let Ok(json) = serde_json::to_string(&st)
                                     && ws_sink.send(Message::Text(json)).await.is_err()
                                 {

@@ -11,6 +11,7 @@ pub mod error;
 pub mod health;
 pub mod local_ws;
 pub mod mcp;
+pub mod mute;
 pub mod protocol;
 pub mod static_files;
 pub mod store;
@@ -42,6 +43,11 @@ pub use crate::mcp::{
     CUP_MCP_CAPABILITY, CUP_MCP_PROTOCOL_VERSION, CUP_MCP_SERVER_NAME, CupMcpServer,
     MAX_CUP_MCP_IN_FLIGHT, MAX_PHOTO_RAW_BYTES, McpServerConfig, UiMcpBroker,
 };
+pub use crate::mute::{
+    ButtonEdge, ButtonEvent, ButtonPoll, DEFAULT_MUTE_DEBOUNCE, DEFAULT_MUTE_DEBOUNCE_MS,
+    MicMuteState, MockMuteButtonHandle, MockMuteButtonReader, MuteButtonReader, MuteDebouncer,
+    open_platform_mute_button, should_block_relay_frame,
+};
 pub use crate::protocol::{
     BridgeControlEvent, ClientControlCommand, ConnectionState, DEFAULT_MAX_LOCAL_CLIENTS,
     MAX_CONTROL_TEXT_BYTES, MAX_STATIC_FILE_BYTES, MAX_WS_BINARY_FRAME_BYTES, WS_PATH,
@@ -54,7 +60,8 @@ pub use crate::store::{
 use crate::upstream::{DownstreamPacket, UpstreamConfig, run_upstream_manager};
 pub use crate::upstream::{MIN_BACKOFF_FLOOR, compute_backoff_with_jitter};
 pub use crate::wled::{
-    DEFAULT_WLED_MAX_BRIGHTNESS, DEFAULT_WLED_TIMEOUT, WLED_ALLOWED_PATHS, WledConfig,
+    DEFAULT_WLED_MAX_BRIGHTNESS, DEFAULT_WLED_TIMEOUT, WLED_ALLOWED_PATHS, WLED_ALLOWED_PRESETS,
+    WLED_MIC_MUTED_PRESET, WledConfig, build_mic_muted_wled_payload,
 };
 
 /// Trả `true` cho mọi target thuộc `tungstenite`, `tokio_tungstenite` hoặc `hyper`.
@@ -156,6 +163,13 @@ pub struct BridgeConfig {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub mcp: McpServerConfig,
+    /// Chân GPIO (ví dụ `Some(17)` cho GPIO17 / pin 11 trên Pi 5) để đọc nút tắt mic vật lý.
+    /// Mặc định `None` (tắt) để máy phát triển không đụng thiết bị GPIO.
+    pub mute_button_gpio: Option<u32>,
+    /// Đường dẫn `/dev/gpiochip*` tuỳ chọn (mặc định tự dò `GPIO<line>` / `pinctrl-rp1` / `gpiochip0`).
+    pub mute_button_chip: Option<PathBuf>,
+    /// Thời gian chống dội phần mềm cho nút tắt mic (mặc định 40 ms).
+    pub mute_debounce: Duration,
 }
 
 impl Default for BridgeConfig {
@@ -170,6 +184,9 @@ impl Default for BridgeConfig {
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             mcp: McpServerConfig::default(),
+            mute_button_gpio: None,
+            mute_button_chip: None,
+            mute_debounce: DEFAULT_MUTE_DEBOUNCE,
         }
     }
 }
@@ -179,6 +196,7 @@ pub struct BridgeHandle {
     local_addr: SocketAddr,
     identity: SelfSignedIdentity,
     session_token: Zeroizing<String>,
+    mic_mute: std::sync::Arc<MicMuteState>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -201,6 +219,11 @@ impl BridgeHandle {
         &self.session_token
     }
 
+    /// Trạng thái tắt mic hiện hành tại cầu nối (`true` = đang chặn mọi khung `MIC_IN`).
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_mute.is_muted()
+    }
+
     /// Gửi tín hiệu tắt sạch cho cả máy chủ cục bộ và trình quản lý chiều ra LIVA.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
@@ -216,6 +239,31 @@ pub struct BridgeServer;
 impl BridgeServer {
     /// Khởi chạy máy chủ HTTP/WS cục bộ (`ws://127.0.0.1:9444`) và trình quản lý TLS 1.3 chiều ra LIVA.
     pub async fn start(cfg: BridgeConfig) -> Result<BridgeHandle, BridgeError> {
+        let button_reader = match open_platform_mute_button(
+            cfg.mute_button_gpio,
+            cfg.mute_button_chip.as_deref(),
+            cfg.mute_debounce,
+        ) {
+            Ok(reader) => reader,
+            Err(err) => {
+                // Đọc/mở GPIO lỗi không làm mất trạng thái tắt mic đã lưu và không tự bật mic;
+                // ghi cảnh báo rõ ràng và vẫn khởi chạy cầu nối với trạng thái mic đã nạp từ đĩa.
+                tracing::warn!(
+                    gpio = ?cfg.mute_button_gpio,
+                    error = %err,
+                    "không mở được thiết bị GPIO cho nút tắt mic; giữ nguyên trạng thái mic từ đĩa"
+                );
+                None
+            }
+        };
+        Self::start_with_mute_button(cfg, button_reader).await
+    }
+
+    /// Khởi chạy cầu nối với nguồn nút tắt mic tuỳ biến (dùng để tiêm nút giả trong kiểm thử).
+    pub async fn start_with_mute_button(
+        cfg: BridgeConfig,
+        button_reader: Option<Box<dyn MuteButtonReader>>,
+    ) -> Result<BridgeHandle, BridgeError> {
         let static_web = match &cfg.web_dir {
             Some(dir) => Some(StaticWebDir::open(dir)?),
             None => None,
@@ -253,6 +301,19 @@ impl BridgeServer {
             write_session_token_file(token_path, &session_token)?;
         }
 
+        let initial_mic_muted = match store.load_mic_muted() {
+            Ok(v) => v,
+            Err(err) => {
+                // Fail-closed: nếu tệp trạng thái mic hỏng thì giữ tắt mic để bảo vệ quyền riêng tư.
+                tracing::warn!(
+                    error = %err,
+                    "không đọc được mic_mute_state.json; bật chế độ fail-closed (mic_muted = true)"
+                );
+                true
+            }
+        };
+        let mic_mute = std::sync::Arc::new(MicMuteState::new(initial_mic_muted));
+
         let initial_status = match store.load_paired_server()? {
             Some(rec) => BridgeControlEvent::Status {
                 connection: ConnectionState::Connecting,
@@ -262,6 +323,7 @@ impl BridgeServer {
                 server_fp: Some(rec.server_fp_hex),
                 attempt: 0,
                 backoff_ms: 0,
+                mic_muted: initial_mic_muted,
             },
             None => BridgeControlEvent::Status {
                 connection: ConnectionState::Unpaired,
@@ -271,6 +333,7 @@ impl BridgeServer {
                 server_fp: None,
                 attempt: 0,
                 backoff_ms: 0,
+                mic_muted: initial_mic_muted,
             },
         };
 
@@ -281,9 +344,14 @@ impl BridgeServer {
 
         let ui_broker = std::sync::Arc::new(UiMcpBroker::new(downstream_tx.clone()));
         let mcp_server = std::sync::Arc::new(
-            CupMcpServer::new(cfg.mcp, std::sync::Arc::clone(&ui_broker))
-                .map_err(BridgeError::InvalidConfig)?,
+            CupMcpServer::new_with_mute_state(
+                cfg.mcp,
+                std::sync::Arc::clone(&ui_broker),
+                std::sync::Arc::clone(&mic_mute),
+            )
+            .map_err(BridgeError::InvalidConfig)?,
         );
+        let mute_wled = mcp_server.wled_client();
 
         let (bound_addr, listener, local_state) = local_ws::bind_and_prepare(
             cfg.ws_bind,
@@ -294,6 +362,7 @@ impl BridgeServer {
             status_rx,
             downstream_tx.clone(),
             ui_broker,
+            std::sync::Arc::clone(&mic_mute),
         )
         .await?;
 
@@ -306,16 +375,38 @@ impl BridgeServer {
         };
         let upstream_identity = identity.clone();
         let upstream_shutdown = shutdown_rx.clone();
+        let upstream_store = store.clone();
+        let upstream_mic_mute = std::sync::Arc::clone(&mic_mute);
+        let upstream_status_tx = status_tx.clone();
+        let upstream_downstream_tx = downstream_tx.clone();
         let upstream_task = tokio::spawn(async move {
             run_upstream_manager(
                 up_cfg,
-                store,
+                upstream_store,
                 upstream_identity,
                 mcp_server,
+                upstream_mic_mute,
                 cmd_rx,
+                upstream_status_tx,
+                upstream_downstream_tx,
+                upstream_shutdown,
+            )
+            .await;
+        });
+
+        let mute_mic_state = std::sync::Arc::clone(&mic_mute);
+        let mute_shutdown = shutdown_rx.clone();
+        let mute_debounce = cfg.mute_debounce;
+        let mute_task = tokio::spawn(async move {
+            mute::run_mute_controller(
+                button_reader,
+                mute_debounce,
+                store,
+                mute_mic_state,
+                mute_wled,
                 status_tx,
                 downstream_tx,
-                upstream_shutdown,
+                mute_shutdown,
             )
             .await;
         });
@@ -328,8 +419,9 @@ impl BridgeServer {
             local_addr: bound_addr,
             identity,
             session_token,
+            mic_mute,
             shutdown_tx,
-            tasks: vec![upstream_task, local_task],
+            tasks: vec![upstream_task, mute_task, local_task],
         })
     }
 }

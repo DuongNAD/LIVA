@@ -76,6 +76,15 @@ if ! id -u liva >/dev/null 2>&1; then
   useradd --system --no-create-home --shell "$NOLOGIN_BIN" --home-dir "$STATE_DIR" liva
 fi
 
+# Cho user `liva` vào nhóm `gpio` (idempotent) để đọc nút tắt mic phần mềm /dev/gpiochip* (M34).
+if getent group gpio >/dev/null 2>&1; then
+  if ! id -nG liva | tr ' ' '\n' | grep -qx gpio; then
+    usermod -aG gpio liva
+  fi
+else
+  echo "[info] Chưa thấy nhóm 'gpio' trên hệ thống; bỏ qua usermod -aG gpio liva."
+fi
+
 install -d -m 0700 "$STATE_DIR"
 chown liva:liva "$STATE_DIR"
 chmod 0700 "$STATE_DIR"

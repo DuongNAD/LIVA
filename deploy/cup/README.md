@@ -2,6 +2,9 @@
 
 Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), script kiểm cấu hình âm thanh USB XVF3800 (`QD-CUP-SPEAKER`), và autostart Chromium kiosk xoay màn hình `180°` (`CR7`) cho Raspberry Pi 5.
 
+> - **Người dùng cuối** (ghép đôi, ý nghĩa màn hình & đèn LED, cách tắt/xoá dữ liệu U20): xem [Hướng dẫn người dùng Cốc Lyra](../../docs/03-phat-trien-van-hanh/06-huong-dan-nguoi-dung-coc-lyra.md).
+> - **Cài đặt phần cứng từng bước trên Raspberry Pi 5**: xem [Sổ tay bringup Raspberry Pi 5](RUNBOOK.md).
+
 ## 1. Thành phần trong `deploy/cup/`
 
 | Tệp | Đích cài đặt trên Pi | Vai trò |
@@ -13,14 +16,29 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 | `check-pi-audio.sh` | `/usr/local/bin/liva-cup-check-audio` | Kiểm tra thiết bị phát mặc định **là ReSpeaker XVF3800 USB** (từ chối HDMI / `vc4hdmi` / onboard) theo `QD-CUP-SPEAKER` |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva`, cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
+| `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |
 
-## 2. Build trên máy Mac Apple Silicon (không cần cài cross-toolchain lên host)
+## 2. Build & kiểm thử "Pi giả lập" trên máy Mac Apple Silicon (không cần cài cross-toolchain lên host)
 
 ```bash
 ./deploy/cup/build-arm64.sh /tmp/cup-arm64-out
 file /tmp/cup-arm64-out/liva-cup-bridge
 # -> ELF 64-bit LSB pie executable, ARM aarch64
 ```
+
+Kiểm thử trọn gói 4 bước trong container Debian Bookworm `arm64` (mỗi khi sửa `liva-cup-bridge` hoặc tệp trong `deploy/cup/`):
+
+```bash
+./deploy/cup/test-in-container.sh
+```
+
+Script tự đọc phiên bản image `rust:<ver>-bookworm` từ `deploy/cup/build-arm64.sh`, chạy tuần tự:
+1. Build release `liva-cup-bridge` (`aarch64`) qua `build-arm64.sh`.
+2. Chạy `cargo test --locked -p liva-cup-bridge` trong `rust:<ver>-bookworm --platform linux/arm64`.
+3. Trong container Debian Bookworm `arm64` có `systemd`: chạy `install.sh` hai lần, `systemd-analyze verify /etc/systemd/system/liva-cup-bridge.service`, `uninstall.sh` hai lần và `--purge-state`.
+4. Khởi chạy `liva-cup-bridge` dưới user `liva`, xác nhận HTTP 200 tại `http://127.0.0.1:9444/cup.html` kèm `<meta name="liva-cup-token">` khớp `/var/lib/liva-cup-bridge/session.token` (`600 liva:liva`).
+
+Kết thúc luôn in bảng `PASS`/`FAIL` kèm thời gian từng bước và thoát khác `0` nếu có bất kỳ bước nào hỏng. Hỗ trợ `--deploy-dir <dir>` để thử đối chứng âm trên bản sao tạm của unit systemd mà không sửa file repo.
 
 ## 3. Cài đặt trên Raspberry Pi 5
 

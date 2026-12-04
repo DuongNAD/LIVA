@@ -13,7 +13,12 @@ liva-core-types = { path = "../crates/liva-core-types" }
 liva-llm = { path = "../crates/liva-llm" }
 liva-storage = { path = "../crates/liva-storage" }
 liva-cua = { path = "../crates/liva-cua" }
+liva-body-link = { path = "../crates/liva-body-link" }
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+zeroize = "1"
 arc-swap = { workspace = true }
 tokio-tungstenite = { workspace = true, optional = true }
 # Bề mặt tương thích OpenAI (`openai_api.rs`). hyper 0.14 ĐÃ nằm trong cây phụ
@@ -105,6 +110,19 @@ hkdf = "0.13.0"
 sha2 = "0.11.0"
 blake3 = "1.5"
 
+# Windows UIAutomation (U20 bộ nhớ thị giác chỉ-chữ, không hook bàn phím).
+# `windows 0.62.2` đã sẵn có trong Cargo.lock nên không kéo thêm crate mới.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 default = []
 # Ba module chưa nối dây vào bất kỳ đường chạy nào (0 call site ngoài chính
@@ -150,6 +168,10 @@ path = "src/bin/smart_turn_eval.rs"
 [[test]]
 name = "harness"
 path = "tests/harness.rs"
+
+[dev-dependencies]
+liva-body-sim = { path = "../crates/liva-body-sim" }
+tempfile = "3"
 
 [lints]
 workspace = true

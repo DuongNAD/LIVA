@@ -120,3 +120,67 @@ export const conversationMemoryContains = (
     db.close()
   }
 }
+
+/**
+ * Danh sách bảng RAG / lịch sử / sổ lượt bị xoá trong chế độ nghiệm thu
+ * L3-only (`QD-U13`), để tách riêng đóng góp của đồ thị CSR (`l3_nodes`,
+ * `l3_edges`) khỏi tìm kiếm vector/FTS.
+ */
+export const RAG_TABLES_TO_WIPE = Object.freeze([
+  'events',
+  'vectors_meta',
+  'vectors_fts',
+  'checkpoints',
+  'turn_ledger',
+  'turn_telemetry',
+  'consolidation_checkpoints',
+])
+
+/**
+ * Xoá sạch toàn bộ bảng RAG/lịch sử/sổ lượt trong `dbPath`, chỉ giữ nguyên
+ * `l3_nodes` và `l3_edges` (trừ khi `keepL3 === false`, dùng cho đối chứng âm
+ * DB rỗng). Chỉ chạm bảng đang tồn tại trong `sqlite_master` nên an toàn với
+ * các bản schema lược bớt.
+ *
+ * @param {string} dbPath đường dẫn file SQLite cần dọn (mở ghi)
+ * @param {{ keepL3?: boolean }} [options]
+ * @returns {{ before: Record<string, number>, after: Record<string, number>, l3EdgesKept: Array<{ source: string, relation: string, target: string }> }}
+ */
+export const wipeRagKeepL3 = (dbPath, { keepL3 = true } = {}) => {
+  const db = new DatabaseSync(dbPath)
+  try {
+    const existing = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => String(r.name)),
+    )
+    const wipeTargets = keepL3
+      ? [...RAG_TABLES_TO_WIPE]
+      : [...RAG_TABLES_TO_WIPE, 'l3_edges', 'l3_nodes']
+    const tracked = [...RAG_TABLES_TO_WIPE, 'l3_nodes', 'l3_edges'].filter((t) => existing.has(t))
+
+    const countAll = () => {
+      const out = {}
+      for (const t of tracked) {
+        out[t] = Number(db.prepare(`SELECT COUNT(*) AS n FROM "${t}"`).get()?.n ?? 0)
+      }
+      return out
+    }
+
+    const before = countAll()
+    for (const t of wipeTargets) {
+      if (existing.has(t)) {
+        db.exec(`DELETE FROM "${t}"`)
+      }
+    }
+    const after = countAll()
+    const l3EdgesKept = existing.has('l3_edges')
+      ? db.prepare('SELECT source, relation, target FROM l3_edges WHERE obsolete = 0').all()
+      : []
+
+    return { before, after, l3EdgesKept }
+  } finally {
+    db.close()
+  }
+}

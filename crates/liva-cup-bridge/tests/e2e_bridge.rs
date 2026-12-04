@@ -46,6 +46,7 @@ async fn start_bridge(
         device_name: "cup-e2e".to_string(),
         initial_backoff: Duration::from_millis(250),
         max_backoff: Duration::from_millis(1000),
+        ..BridgeConfig::default()
     };
     BridgeServer::start(cfg)
         .await
@@ -911,6 +912,7 @@ async fn e2e_fatal_error_after_hello_ack_keeps_exponential_backoff() {
         device_name: "cup-fatal-backoff".to_string(),
         initial_backoff: Duration::from_millis(250),
         max_backoff: Duration::from_millis(1000),
+        ..BridgeConfig::default()
     };
     let bridge = BridgeServer::start(cfg).await.unwrap();
     let addr = bridge.local_addr();

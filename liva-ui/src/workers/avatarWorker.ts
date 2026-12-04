@@ -33,6 +33,11 @@ import {
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import {
+  BASE_SHADOW_OPACITY,
+  RADIAL_SHADOW_STOPS,
+  computeContactShadow,
+} from '../utils/contactShadow';
 import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
 import {
   useAvatarLocomotion,
@@ -313,6 +318,12 @@ function emitScreenPosition(
 
 // Shading & Contact Shadow
 let contactShadowMesh: THREE.Mesh | null = null;
+let contactShadowMaterial: (THREE.MeshBasicMaterial & { opacity: number }) | null = null;
+let groundScreenY: number | null = null;
+let groundedAnkleOffsetY: number | null = null;
+let shadowTrackedVrm: VRM | null = null;
+const shadowLeftFootPos = new THREE.Vector3();
+const shadowRightFootPos = new THREE.Vector3();
 let lightsInitialized = false;
 
 function createRadialShadowTexture(): THREE.Texture {
@@ -321,10 +332,9 @@ function createRadialShadowTexture(): THREE.Texture {
     const ctx = canvas.getContext('2d');
     if (ctx && typeof ctx.createRadialGradient === 'function') {
       const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-      gradient.addColorStop(0, 'rgba(0, 0, 0, 0.45)');
-      gradient.addColorStop(0.35, 'rgba(0, 0, 0, 0.26)');
-      gradient.addColorStop(0.7, 'rgba(0, 0, 0, 0.06)');
-      gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      for (const [offset, color] of RADIAL_SHADOW_STOPS) {
+        gradient.addColorStop(offset, color);
+      }
       ctx.fillStyle = gradient;
       ctx.fillRect(0, 0, 128, 128);
       const texture = new THREE.CanvasTexture(canvas as unknown as HTMLCanvasElement);
@@ -337,17 +347,81 @@ function createRadialShadowTexture(): THREE.Texture {
 
 function ensureContactShadow() {
   if (contactShadowMesh) return;
-  const shadowGeo = new THREE.PlaneGeometry(0.85, 0.85);
+  const shadowGeo = new THREE.PlaneGeometry(1, 1);
   const shadowMat = new THREE.MeshBasicMaterial({
     map: createRadialShadowTexture(),
     transparent: true,
-    opacity: 0.38,
+    opacity: BASE_SHADOW_OPACITY,
     depthWrite: false,
-  });
+  }) as THREE.MeshBasicMaterial & { opacity: number };
   contactShadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadowMesh.name = 'contactShadow';
+  contactShadowMaterial = shadowMat;
   contactShadowMesh.rotation.x = -Math.PI / 2;
+  contactShadowMesh.rotation.y = 0;
+  contactShadowMesh.rotation.z = 0;
   contactShadowMesh.position.set(0, 0.002, 0);
-  avatarRoot.add(contactShadowMesh);
+  // Gắn vào scene (world) thay vì avatarRoot để bóng luôn nằm ngang, không nghiêng theo banking/quay
+  scene.add(contactShadowMesh);
+}
+
+function updateContactShadow() {
+  if (!contactShadowMesh) return;
+
+  if (vrm !== shadowTrackedVrm) {
+    shadowTrackedVrm = vrm;
+    groundedAnkleOffsetY = null;
+  }
+
+  const isAirborne = animation.getState() === 'jump' || dangleActive;
+  if (!isAirborne || groundScreenY === null) {
+    groundScreenY = avatarScreenY;
+  }
+
+  const view = getViewSize();
+  const groundWorldY = camera.position.y + view.height / 2 - groundScreenY * view.height;
+
+  const leftFootNode = vrm?.humanoid?.getNormalizedBoneNode('leftFoot');
+  const rightFootNode = vrm?.humanoid?.getNormalizedBoneNode('rightFoot');
+  const hasFootBones =
+    typeof leftFootNode?.getWorldPosition === 'function' &&
+    typeof rightFootNode?.getWorldPosition === 'function';
+
+  let footLift = 0;
+  if (hasFootBones) {
+    avatarRoot.updateMatrixWorld(true);
+    leftFootNode.getWorldPosition(shadowLeftFootPos);
+    rightFootNode.getWorldPosition(shadowRightFootPos);
+    const footMinOffset = Math.min(shadowLeftFootPos.y, shadowRightFootPos.y) - avatarRoot.position.y;
+    if (!isAirborne && groundedAnkleOffsetY === null) {
+      groundedAnkleOffsetY = footMinOffset;
+    }
+    if (groundedAnkleOffsetY !== null) {
+      footLift = Math.max(0, footMinOffset - groundedAnkleOffsetY);
+    }
+  } else {
+    const halfStance = 0.1 * avatarScale;
+    shadowLeftFootPos.set(avatarRoot.position.x - halfStance, avatarRoot.position.y, avatarRoot.position.z);
+    shadowRightFootPos.set(avatarRoot.position.x + halfStance, avatarRoot.position.y, avatarRoot.position.z);
+  }
+
+  const height = Math.max(0, avatarRoot.position.y - groundWorldY + footLift);
+  const shadow = computeContactShadow({
+    leftFoot: shadowLeftFootPos,
+    rightFoot: shadowRightFootPos,
+    groundY: groundWorldY,
+    height,
+    scale: avatarScale,
+  });
+
+  contactShadowMesh.position.set(shadow.center.x, shadow.center.y, shadow.center.z);
+  contactShadowMesh.rotation.x = -Math.PI / 2;
+  contactShadowMesh.rotation.y = 0;
+  contactShadowMesh.rotation.z = 0;
+  contactShadowMesh.scale.set(shadow.width, shadow.depth, 1);
+  if (contactShadowMaterial) {
+    contactShadowMaterial.opacity = shadow.opacity;
+  }
 }
 
 function ensureLighting() {
@@ -963,6 +1037,8 @@ function renderLoop(now: number) {
     }
   }
 
+  updateContactShadow();
+
   // Step 7: Offscreen WebGL render
   if (renderer) {
     renderer.render(scene, camera);
@@ -1133,13 +1209,17 @@ function disposeAll() {
   lastEmittedScreenPos = null;
   lastScreenPosEmitTime = 0;
   if (contactShadowMesh) {
-    avatarRoot.remove(contactShadowMesh);
+    scene.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
     const mat = contactShadowMesh.material as THREE.MeshBasicMaterial;
     mat.map?.dispose();
     mat.dispose();
     contactShadowMesh = null;
+    contactShadowMaterial = null;
   }
+  groundScreenY = null;
+  groundedAnkleOffsetY = null;
+  shadowTrackedVrm = null;
   if (renderer) {
     renderer.dispose();
     renderer.forceContextLoss();

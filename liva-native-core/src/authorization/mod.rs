@@ -61,6 +61,10 @@ const WIDGET_COMMANDS: &[&str] = &[
     "message:pending",
     "messenger:status",
     "telemetry:summary",
+    // U20 Passive Observation (Read-Only Status & One-Way Emergency Revoke/Purge Only;
+    // granting consent remains strictly Dashboard-only)
+    "consent:get",
+    "consent:revoke",
     // CUA Subsystem (Read-Only Inspection & One-Way Emergency Halt Only)
     "cua:list_windows",
     "cua:emergency_stop",
@@ -97,6 +101,8 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "consent:get",
     "consent:grant",
     "consent:revoke",
+    "consent:stats",
+    "consent:purge",
     "integrations:list",
     "llm:embed",
     "llm:health_check",

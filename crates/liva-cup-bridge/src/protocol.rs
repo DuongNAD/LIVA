@@ -45,7 +45,7 @@ pub enum ConnectionState {
 }
 
 /// Thông điệp điều khiển JSON từ cầu nối gửi xuống trang web (`Bridge -> Web`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeControlEvent {
     Status {
@@ -69,10 +69,17 @@ pub enum BridgeControlEvent {
         message: String,
         fatal: bool,
     },
+    /// Lệnh uỷ quyền MCP từ `liva-cup-bridge` xuống `cup.html` (`QD-D21-CUP-MCP` Phương án C).
+    McpUiRequest {
+        req_id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
+    },
 }
 
 /// Lệnh điều khiển JSON từ trang web gửi lên cầu nối (`Web -> Bridge`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientControlCommand {
     GetStatus,
@@ -87,6 +94,17 @@ pub enum ClientControlCommand {
     PairCancel,
     Unpair,
     Reconnect,
+    /// Hồi âm uỷ quyền MCP từ `cup.html` gửi trả `liva-cup-bridge` (`QD-D21-CUP-MCP` Phương án C).
+    McpUiResponse {
+        req_id: String,
+        ok: bool,
+        #[serde(default)]
+        result: Option<serde_json::Value>,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        error_code: Option<String>,
+    },
 }
 
 impl fmt::Debug for ClientControlCommand {
@@ -109,19 +127,37 @@ impl fmt::Debug for ClientControlCommand {
             Self::PairCancel => f.write_str("PairCancel"),
             Self::Unpair => f.write_str("Unpair"),
             Self::Reconnect => f.write_str("Reconnect"),
+            Self::McpUiResponse {
+                req_id,
+                ok,
+                result,
+                error: _,
+                error_code,
+            } => f
+                .debug_struct("McpUiResponse")
+                .field("req_id", req_id)
+                .field("ok", ok)
+                .field("error_code", error_code)
+                .field("has_result", &result.is_some())
+                .finish(),
         }
     }
 }
 
 /// Chỉ các loại khung mà trang web được phép gửi lên LIVA qua cầu nối (`QD-CUP-CLIENT`).
+///
+/// Kênh `McpMessage` (`0x30`) do chính `liva-cup-bridge` chủ quản (`QD-D21-CUP-MCP` Phương án C),
+/// nên không cho phép trang web tự phát khung `MCP_MESSAGE` thô lên LIVA.
 pub const fn is_allowed_web_to_liva(ft: FrameType) -> bool {
     matches!(
         ft,
-        FrameType::MicIn | FrameType::AckPlaying | FrameType::Presence | FrameType::McpMessage
+        FrameType::MicIn | FrameType::AckPlaying | FrameType::Presence
     )
 }
 
 /// Chỉ các loại khung mà cầu nối chuyển tiếp từ LIVA xuống trang web.
+///
+/// `McpMessage` (`0x30`) được xử lý trực tiếp tại `CupMcpServer` của cầu nối.
 pub const fn is_allowed_liva_to_web(ft: FrameType) -> bool {
     matches!(
         ft,
@@ -130,7 +166,6 @@ pub const fn is_allowed_liva_to_web(ft: FrameType) -> bool {
             | FrameType::Viseme
             | FrameType::Error
             | FrameType::State
-            | FrameType::McpMessage
     )
 }
 
@@ -255,5 +290,32 @@ mod tests {
         assert!(!rendered.contains("482-915"));
         assert!(!rendered.contains("482915"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn mcp_message_blocked_from_raw_relay_and_ui_control_roundtrips() {
+        let mcp_raw = RawFrame::new(
+            FrameType::McpMessage,
+            9,
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":"1","method":"ping"}"#),
+        )
+        .encode()
+        .expect("encode mcp");
+        assert!(validate_relay_frame(&mcp_raw, true).is_err());
+        assert!(validate_relay_frame(&mcp_raw, false).is_err());
+
+        let req = BridgeControlEvent::McpUiRequest {
+            req_id: "r1".into(),
+            action: "set_expression".into(),
+            params: Some(serde_json::json!({ "emotion": "happy" })),
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert!(req_json.contains(r#""type":"mcp_ui_request""#));
+
+        let resp_json = r#"{"type":"mcp_ui_response","req_id":"r1","ok":true,"result":{"data":"SECRET_BASE64"}}"#;
+        let parsed: ClientControlCommand = serde_json::from_str(resp_json).unwrap();
+        let dbg = format!("{parsed:?}");
+        assert!(!dbg.contains("SECRET_BASE64"));
+        assert!(dbg.contains("has_result: true"));
     }
 }

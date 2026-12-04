@@ -34,6 +34,14 @@ import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
 import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
+import {
+  useAvatarLocomotion,
+  type LocomotionSnapshot,
+} from '../composables/useAvatarLocomotion';
+import {
+  createFixedLocomotionStepper,
+  FIXED_STEP_SECONDS,
+} from '../composables/fixedLocomotionStep';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -69,6 +77,11 @@ export type AvatarWorkerInbound =
   | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_LOCOMOTION'; state: LocomotionState; motionWeight?: number }
+  | { type: 'LOCOMOTION_MOVE_TO'; x: number; y: number; run?: boolean }
+  | { type: 'LOCOMOTION_TELEPORT'; x: number; y: number }
+  | { type: 'LOCOMOTION_JUMP' }
+  | { type: 'LOCOMOTION_STOP' }
+  | { type: 'LOCOMOTION_SET_WANDER'; enabled: boolean }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
   | { type: 'SET_SCREEN_POSITION'; nx: number; ny: number }
   | { type: 'SET_SCALE'; scale: number }
@@ -109,6 +122,17 @@ export type AvatarWorkerOutbound =
       failures: Partial<Record<AvatarClipState, string>>;
     }
   | { type: 'BOUNDS_UPDATED'; bounds: ScreenBoundsRect }
+  | {
+      type: 'SCREEN_POSITION';
+      x: number;
+      y: number;
+      state: LocomotionState;
+      facing: 1 | -1;
+      airborne: boolean;
+      speed: number;
+      motion: number;
+      stepDistance: number;
+    }
   | { type: 'FPS_METRICS'; currentFps: number; drawCalls: number; frameTimeMs: number }
   | { type: 'ERROR'; message: string; stack?: string };
 
@@ -238,6 +262,54 @@ let facingTarget = 0;
 let facingCurrent = 0;
 let dangleActive = false;
 let dangleVelocityX = 0;
+
+// U33: Worker-owned locomotion (mặc định tắt wander để CupApp.vue giữ đứng yên)
+const workerLocomotion = useAvatarLocomotion({
+  start: { x: avatarScreenX, y: avatarScreenY },
+});
+const locomotionStepper = createFixedLocomotionStepper((fixedDelta) => {
+  const snap = workerLocomotion.update(fixedDelta);
+  animation.updateLocomotionStep?.(snap.stepDistance, snap.speed, snap.airborne, fixedDelta);
+  return snap;
+}, workerLocomotion.snapshot());
+let workerLocomotionActive = false;
+let workerInspecting = false;
+const SCREEN_POS_EMIT_INTERVAL_MS = 40; // ~25 Hz khi đang di chuyển; 0 msg/s khi đứng yên
+let lastScreenPosEmitTime = 0;
+let lastEmittedScreenPos: { x: number; y: number; state: LocomotionState } | null = null;
+
+function emitScreenPosition(
+  snap: LocomotionSnapshot,
+  pos: { x: number; y: number },
+  nowMs: number,
+  force = false
+) {
+  const changed =
+    !lastEmittedScreenPos ||
+    lastEmittedScreenPos.state !== snap.state ||
+    Math.abs(lastEmittedScreenPos.x - pos.x) > 1e-4 ||
+    Math.abs(lastEmittedScreenPos.y - pos.y) > 1e-4;
+  if (!force && !changed) return;
+
+  const stateChanged = !lastEmittedScreenPos || lastEmittedScreenPos.state !== snap.state;
+  if (!force && !stateChanged && nowMs - lastScreenPosEmitTime < SCREEN_POS_EMIT_INTERVAL_MS) {
+    return;
+  }
+
+  lastScreenPosEmitTime = nowMs;
+  lastEmittedScreenPos = { x: pos.x, y: pos.y, state: snap.state };
+  workerScope.postMessage({
+    type: 'SCREEN_POSITION',
+    x: pos.x,
+    y: pos.y,
+    state: snap.state,
+    facing: snap.facing,
+    airborne: snap.airborne,
+    speed: snap.speed,
+    motion: snap.motion,
+    stepDistance: snap.stepDistance,
+  });
+}
 
 // Shading & Contact Shadow
 let contactShadowMesh: THREE.Mesh | null = null;
@@ -804,6 +876,7 @@ function renderLoop(now: number) {
     !proceduralLipSyncActive &&
     !rimState.isTransitioning() &&
     !faceTrackingActive &&
+    (!workerLocomotionActive || workerLocomotion.snapshot().state === 'idle') &&
     animation.getState() === 'idle' &&
     animation.getMotionWeight() <= 0.01 &&
     (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
@@ -825,6 +898,19 @@ function renderLoop(now: number) {
   const frameStart = performance.now();
   const rawDelta = clock.getDelta();
   const delta = Math.min(rawDelta, 0.1);
+
+  // U33: Tích phân locomotion bước cố định 120 Hz ngay trong worker (đồng bộ 1:1 với animation)
+  if (workerLocomotionActive && !dangleActive) {
+    const stepped = locomotionStepper.advance(delta);
+    const snap = stepped.latest;
+    avatarScreenX = stepped.interpolated.x;
+    avatarScreenY = stepped.interpolated.y;
+    applyScreenPosition();
+    if (!workerInspecting) {
+      facingTarget = snap.state === 'walk' || snap.state === 'run' ? snap.facing * MAX_TURN : 0;
+    }
+    emitScreenPosition(snap, stepped.interpolated, now);
+  }
 
   // Dynamic turn banking & pendulum dangle
   if (dangleActive) {
@@ -1040,6 +1126,12 @@ function disposeAll() {
   }
   emotionLayer.reset();
   rimState.reset();
+  workerLocomotion.reset();
+  locomotionStepper.snapTo(workerLocomotion.snapshot());
+  workerLocomotionActive = false;
+  workerInspecting = false;
+  lastEmittedScreenPos = null;
+  lastScreenPosEmitTime = 0;
   if (contactShadowMesh) {
     avatarRoot.remove(contactShadowMesh);
     contactShadowMesh.geometry.dispose();
@@ -1210,10 +1302,54 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       break;
     }
 
+    case 'LOCOMOTION_MOVE_TO': {
+      workerLocomotionActive = true;
+      workerLocomotion.moveTo(msg.x, msg.y, { run: msg.run });
+      break;
+    }
+
+    case 'LOCOMOTION_TELEPORT': {
+      workerLocomotionActive = true;
+      workerLocomotion.teleport(msg.x, msg.y);
+      const snap = workerLocomotion.snapshot();
+      locomotionStepper.snapTo(snap);
+      avatarScreenX = snap.x;
+      avatarScreenY = snap.y;
+      applyScreenPosition();
+      emitScreenPosition(snap, { x: snap.x, y: snap.y }, performance.now(), true);
+      break;
+    }
+
+    case 'LOCOMOTION_JUMP': {
+      workerLocomotionActive = true;
+      workerLocomotion.jump();
+      break;
+    }
+
+    case 'LOCOMOTION_STOP': {
+      workerLocomotionActive = true;
+      workerLocomotion.stop();
+      const snap = workerLocomotion.snapshot();
+      locomotionStepper.snapTo(snap);
+      animation.updateLocomotionStep?.(0, 0, snap.airborne, FIXED_STEP_SECONDS);
+      emitScreenPosition(snap, { x: snap.x, y: snap.y }, performance.now(), true);
+      break;
+    }
+
+    case 'LOCOMOTION_SET_WANDER': {
+      workerLocomotionActive = true;
+      workerLocomotion.setWander(msg.enabled);
+      break;
+    }
+
     case 'SET_SCREEN_POS':
     case 'SET_SCREEN_POSITION': {
       avatarScreenX = Math.min(Math.max(msg.nx, 0), 1);
       avatarScreenY = Math.min(Math.max(msg.ny, 0), 1);
+      if (!workerLocomotionActive) {
+        workerLocomotion.teleport(avatarScreenX, avatarScreenY);
+        locomotionStepper.snapTo(workerLocomotion.snapshot());
+      }
       applyScreenPosition();
       break;
     }
@@ -1253,6 +1389,10 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
       dangleActive = msg.active;
       dangleVelocityX = msg.velocityX ?? 0;
       if (msg.active) {
+        if (workerLocomotionActive) {
+          workerLocomotion.stop();
+          locomotionStepper.snapTo(workerLocomotion.snapshot());
+        }
         animation.setMotionWeight(1);
         animation.setState('dangle');
         if (vrm?.expressionManager) {
@@ -1289,6 +1429,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
     }
 
     case 'SET_INSPECTING': {
+      workerInspecting = msg.active;
       animation.setInspecting(msg.active);
       break;
     }

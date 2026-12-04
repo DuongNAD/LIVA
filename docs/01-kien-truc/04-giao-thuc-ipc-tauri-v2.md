@@ -1,7 +1,7 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
 updated: 2026-12-03
-commit: a1c0aa5e
+commit: cbd1020
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -35,8 +35,8 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
 |---|---|---|---|
-| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` (riêng `voice:ack_playing` chỉ cho `widget`) | Gọi một lệnh lõi, trả kết quả; chặn `voice:ack_playing` chuyển thẳng tới `VoiceCoordinator::ack_playing` |
-| `native_ipc_call_stream` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` | Như trên, kèm luồng mảnh trả lời (mục 4) |
+| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` (riêng `voice:ack_playing` chỉ cho `widget`) | Gọi một lệnh lõi, trả kết quả; chặn `voice:ack_playing` chuyển thẳng tới `VoiceCoordinator::ack_playing`; `consent:grant` buộc xác nhận bằng hộp thoại gốc; mọi chuyển đổi trạng thái `{ granted, active, pausedReason, diskWarning }` đi theo kênh FIFO `liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder_with`, còn `consent:revoke`/`consent:purge` phát thêm thống kê/cảnh báo qua `liva-desktop/src-tauri/src/lib.rs#post_ipc_consent_broadcast_payload` (`liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT`, `liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`) |
+| `native_ipc_call_stream` | widget, dashboard, setup | Có, qua `validate_stream_command` và `authorize_tauri_principal` | Như trên, kèm luồng mảnh trả lời (mục 4); chặn toàn bộ lệnh `consent:*` bằng `liva-desktop/src-tauri/src/lib.rs#validate_stream_command` |
 | `voice_subscribe` | widget | Có, chỉ `widget` | Đăng ký `Channel<VoiceIpcEvent>` (mục 5) |
 | `voice_mic_chunk` | widget | Có, chỉ `widget` | Đẩy khung micro `{ seq_id, samples }` vào bộ điều phối thoại |
 | `voice_wake_probe` | widget | Có, chỉ `widget` | Kiểm từ đánh thức trên một đoạn âm thanh |
@@ -52,8 +52,8 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
-| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
-| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý, toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`) và, từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`)… |
+| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, quyền đồng ý quan sát một chiều (`consent:get` chỉ đọc và `consent:revoke` dừng khẩn cấp kèm xoá sạch bảng `visual_observations` ở mức byte từ đèn báo góc màn hình — không có `consent:grant`, `consent:stats` hay lệnh xoá độc lập `consent:purge`), và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
+| Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý (`consent:get`, `consent:grant`, `consent:revoke` kèm xoá sạch bảng `visual_observations` ở mức byte, cùng `consent:stats` và `consent:purge` từ U20 PR 2), toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, và từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read` và, từ N28 (`158545ea`), `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`) và, từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`)… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
 | Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
 | CLI cục bộ, test | `LocalCli`, `Test` | Mọi lệnh |

@@ -1034,22 +1034,20 @@ describe('use3DModel', () => {
       model.dispose();
     });
 
-    it("khởi tạo contact shadow mesh dưới chân avatar và giải phóng sạch sẽ khi dispose", () => {
+    it("khởi tạo contact shadow mesh trên mặt đất và giải phóng sạch sẽ khi dispose", () => {
       const model = use3DModel();
       model.initRenderer(document.createElement('canvas'), 800, 600);
 
-      // Tìm mesh đổ bóng trong scene hierarchy của avatarRoot
-      const avatarRoot = model.scene.children.find((c) => c instanceof THREE.Group);
-      expect(avatarRoot).toBeDefined();
-
-      const shadowMesh = avatarRoot?.children.find(
-        (c) => c instanceof THREE.Mesh && c.position.y === 0.002
+      // Bóng gắn thẳng vào scene (world) để luôn nằm ngang, không nghiêng theo banking của avatarRoot
+      const shadowMesh = model.scene.children.find(
+        (c): c is THREE.Mesh => c instanceof THREE.Mesh && c.name === 'contactShadow',
       );
       expect(shadowMesh).toBeDefined();
+      expect(shadowMesh?.rotation.x).toBeCloseTo(-Math.PI / 2, 6);
 
       model.dispose();
-      const shadowAfterDispose = avatarRoot?.children.find(
-        (c) => c instanceof THREE.Mesh && c.position.y === 0.002
+      const shadowAfterDispose = model.scene.children.find(
+        (c): c is THREE.Mesh => c instanceof THREE.Mesh && c.name === 'contactShadow',
       );
       expect(shadowAfterDispose).toBeUndefined();
     });

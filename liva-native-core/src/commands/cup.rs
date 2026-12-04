@@ -10,15 +10,15 @@ use crate::AppState;
 use crate::cup;
 
 pub async fn handle(_state: Arc<AppState>, verb: &str, payload: Value) -> Result<Value, String> {
-    handle_verb(verb, payload)
+    handle_verb(verb, payload).await
 }
 
-/// Xử lý thuần đồng bộ cho miền lệnh `"cup:*"` (tách khỏi `AppState` để dễ kiểm thử).
+/// Xử lý cho miền lệnh `"cup:*"` (tách khỏi `AppState` để dễ kiểm thử).
 ///
 /// Bất biến bảo mật (`QD-BODYLINK-MUTED` #2): tuyệt đối không có lệnh bật/tắt mic của cốc từ lõi.
-pub(crate) fn handle_verb(verb: &str, payload: Value) -> Result<Value, String> {
+pub(crate) async fn handle_verb(verb: &str, payload: Value) -> Result<Value, String> {
     match verb {
-        "status" => serde_json::to_value(cup::active_status())
+        "status" => serde_json::to_value(cup::active_status_snapshot())
             .map_err(|e| format!("lỗi tuần tự hoá cup:status: {e}")),
         "pair_start" => {
             let handle = cup::active_handle_or_err()?;
@@ -65,7 +65,7 @@ pub(crate) fn handle_verb(verb: &str, payload: Value) -> Result<Value, String> {
                     "cup:unpair bắt buộc truyền deviceId hoặc all: true để gỡ toàn bộ".to_string(),
                 );
             }
-            let outcome = handle.unpair(device_id)?;
+            let outcome = handle.unpair_async(device_id).await?;
             Ok(json!({
                 "unpaired": !outcome.removed_device_ids.is_empty(),
                 "removedDeviceIds": outcome.removed_device_ids,
@@ -81,8 +81,8 @@ mod tests {
     use super::*;
     use crate::authorization::{CommandPrincipal, authorize_command};
 
-    #[test]
-    fn core_has_no_remote_unmute_or_mic_control_command() {
+    #[tokio::test]
+    async fn core_has_no_remote_unmute_or_mic_control_command() {
         for forbidden_verb in [
             "unmute",
             "mute",
@@ -91,7 +91,7 @@ mod tests {
             "mic_status",
             "toggle_mute",
         ] {
-            let res = handle_verb(forbidden_verb, json!({ "muted": false }));
+            let res = handle_verb(forbidden_verb, json!({ "muted": false })).await;
             assert!(
                 res.is_err(),
                 "lõi tuyệt đối không được phép cung cấp lệnh điều khiển mic cốc: cup:{forbidden_verb}"

@@ -93,19 +93,25 @@ impl SelfSignedIdentity {
         cert_der: CertificateDer<'static>,
         key_pkcs8_der: Vec<u8>,
     ) -> Result<Self, TlsError> {
+        let key_pkcs8_der = Zeroizing::new(key_pkcs8_der);
         if cert_der.as_ref().is_empty() || key_pkcs8_der.is_empty() {
             return Err(TlsError::InvalidDer);
         }
         let fingerprint = cert_fingerprint_sha256(cert_der.as_ref());
         Ok(Self {
             cert_der,
-            key_pkcs8_der: Zeroizing::new(key_pkcs8_der),
+            key_pkcs8_der,
             fingerprint,
         })
     }
 
     pub fn cert_der(&self) -> CertificateDer<'static> {
         self.cert_der.clone()
+    }
+
+    /// Trả tham chiếu trực tiếp tới byte PKCS#8 DER đã bọc `Zeroizing` (tránh nhân bản không cần thiết).
+    pub fn private_key_pkcs8_der_bytes(&self) -> &[u8] {
+        &self.key_pkcs8_der
     }
 
     pub fn private_key_der(&self) -> PrivateKeyDer<'static> {

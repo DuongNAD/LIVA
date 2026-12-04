@@ -21,10 +21,10 @@ pub use frame::{
 };
 pub use message::{
     AckPlaying, BodyLinkMessage, BrainState, Envelope, ErrorPayload, Flush, FlushReason,
-    HeartbeatPacket, Hello, HelloAck, McpMessage, MicIn, MicStatusPayload, PairChallenge,
-    PairConfirm, PairResult, PairStart, PresencePayload, PresenceSource, PresenceState, SpeakerOut,
-    StatePayload, Viseme, VisemeCue, VisemeKind, decode_envelope, encode_envelope, pcm_f32_to_i16,
-    pcm_i16_to_f32,
+    HeartbeatPacket, Hello, HelloAck, MAX_DEVICE_ID_LEN, McpMessage, MicIn, MicStatusPayload,
+    PairChallenge, PairConfirm, PairResult, PairStart, PresencePayload, PresenceSource,
+    PresenceState, SpeakerOut, StatePayload, Viseme, VisemeCue, VisemeKind, decode_envelope,
+    encode_envelope, pcm_f32_to_i16, pcm_i16_to_f32, validate_device_id,
 };
 pub use pairing::{
     ClientPairingSession, PairedCredentials, PairedDeviceRecord, PairingError, PairingWindow,

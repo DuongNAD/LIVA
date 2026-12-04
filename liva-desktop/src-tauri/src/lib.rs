@@ -981,7 +981,7 @@ fn spawn_cup_status_forwarder(handle: tauri::AppHandle) {
     let rx = liva_native_core::cup::subscribe_cup_status();
     drop(spawn_cup_status_forwarder_with(
         rx,
-        liva_native_core::cup::active_status,
+        liva_native_core::cup::active_status_snapshot,
         move |event, payload| {
             if let Err(err) = handle.emit(event, &payload) {
                 tracing::warn!("Không phát được sự kiện {event}: {err}");

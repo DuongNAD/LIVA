@@ -11,12 +11,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use liva_body_link::{
-    IdentityRole, PairedDeviceRecord, SelfSignedIdentity, fingerprint_to_hex, parse_fingerprint_hex,
+    IdentityRole, PairedDeviceRecord, SelfSignedIdentity, fingerprint_to_hex,
+    parse_fingerprint_hex, validate_device_id,
 };
 use rand::RngCore;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::EncryptionEngine;
 
@@ -37,6 +38,12 @@ struct TrustStoreDiskV1 {
     server_cert_der_hex: String,
     server_key_pkcs8_der_hex: String,
     paired_devices: Vec<StoredPairedDevice>,
+}
+
+impl Drop for TrustStoreDiskV1 {
+    fn drop(&mut self) {
+        self.server_key_pkcs8_der_hex.zeroize();
+    }
 }
 
 /// Hồ sơ thiết bị đã ghép kèm dấu thời gian lưu trong bộ nhớ.
@@ -90,7 +97,7 @@ impl CupTrustStore {
                         store.path.display()
                     )
                 })?);
-            let disk: TrustStoreDiskV1 = serde_json::from_str(&plaintext)
+            let mut disk: TrustStoreDiskV1 = serde_json::from_str(&plaintext)
                 .map_err(|e| format!("cup_trust.enc hỏng cấu trúc JSON: {e}"))?;
             if disk.version != TRUST_STORE_VERSION {
                 return Err(format!(
@@ -100,19 +107,22 @@ impl CupTrustStore {
             }
             let cert_der = hex::decode(disk.server_cert_der_hex.trim())
                 .map_err(|e| format!("server_cert_der_hex không hợp lệ: {e}"))?;
-            let key_der = Zeroizing::new(
+            let mut key_der = Zeroizing::new(
                 hex::decode(disk.server_key_pkcs8_der_hex.trim())
                     .map_err(|e| format!("server_key_pkcs8_der_hex không hợp lệ: {e}"))?,
             );
-            let identity =
-                SelfSignedIdentity::from_der(CertificateDer::from(cert_der), key_der.to_vec())
-                    .map_err(|e| format!("chứng chỉ server trong cup_trust.enc hỏng: {e}"))?;
+            let identity = SelfSignedIdentity::from_der(
+                CertificateDer::from(cert_der),
+                std::mem::take(&mut *key_der),
+            )
+            .map_err(|e| format!("chứng chỉ server trong cup_trust.enc hỏng: {e}"))?;
 
-            let mut paired = HashMap::with_capacity(disk.paired_devices.len());
-            for item in disk.paired_devices {
-                if item.device_id.trim().is_empty() {
-                    return Err("cup_trust.enc chứa device_id rỗng".to_string());
-                }
+            let paired_items = std::mem::take(&mut disk.paired_devices);
+            let mut paired = HashMap::with_capacity(paired_items.len());
+            for item in paired_items {
+                validate_device_id(&item.device_id).map_err(|reason| {
+                    format!("cup_trust.enc chứa device_id không hợp lệ: {reason}")
+                })?;
                 let token_sha256 = parse_fingerprint_hex(item.token_sha256_hex.trim())
                     .map_err(|e| format!("token_sha256_hex hỏng: {e}"))?;
                 let client_cert_sha256 = parse_fingerprint_hex(item.client_cert_sha256_hex.trim())
@@ -146,11 +156,7 @@ impl CupTrustStore {
         identity: &SelfSignedIdentity,
         devices: &HashMap<String, PairedDeviceEntry>,
     ) -> Result<(), String> {
-        let key_der = match identity.private_key_der() {
-            PrivateKeyDer::Pkcs8(k) => Zeroizing::new(k.secret_pkcs8_der().to_vec()),
-            _ => return Err("khoá riêng server không phải định dạng PKCS#8".to_string()),
-        };
-        let key_hex = Zeroizing::new(hex::encode(&*key_der));
+        let mut key_hex = Zeroizing::new(hex::encode(identity.private_key_pkcs8_der_bytes()));
 
         let mut stored_devices = Vec::with_capacity(devices.len());
         for entry in devices.values() {
@@ -167,7 +173,7 @@ impl CupTrustStore {
         let payload = TrustStoreDiskV1 {
             version: TRUST_STORE_VERSION,
             server_cert_der_hex: hex::encode(identity.cert_der().as_ref()),
-            server_key_pkcs8_der_hex: key_hex.to_string(),
+            server_key_pkcs8_der_hex: std::mem::take(&mut *key_hex),
             paired_devices: stored_devices,
         };
         let json = Zeroizing::new(
@@ -652,8 +658,8 @@ mod tests {
         assert_eq!(reloaded.get("cup-1").unwrap().record, map["cup-1"].record);
 
         let wrong_engine = EncryptionEngine::new_rescue("wrong-cup-master-key-fedcba9876543210");
-        let err =
-            CupTrustStore::load_or_init(path, wrong_engine).expect_err("sai khoá phải fail-closed");
+        let err = CupTrustStore::load_or_init(path.clone(), wrong_engine)
+            .expect_err("sai khoá phải fail-closed");
         assert!(err.contains("AuthFailed") || err.contains("không giải mã được"));
     }
 
@@ -846,5 +852,42 @@ mod tests {
         let file_mode = fs::metadata(&trust_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700, "thư mục chứa cup_trust.enc phải là 0700");
         assert_eq!(file_mode, 0o600, "cup_trust.enc phải là 0600");
+    }
+
+    #[test]
+    fn trust_store_rejects_oversized_device_id_and_drop_zeroizes_key_hex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cup_trust.enc");
+        let engine = EncryptionEngine::new_rescue("test-cup-master-key-0123456789abcdef");
+        let (store, id, _) = CupTrustStore::load_or_init(path.clone(), engine.clone()).unwrap();
+
+        let mut map = HashMap::new();
+        let bad_id = "x".repeat(liva_body_link::MAX_DEVICE_ID_LEN + 1);
+        map.insert(
+            bad_id.clone(),
+            PairedDeviceEntry {
+                record: PairedDeviceRecord {
+                    device_id: bad_id,
+                    device_name: "Oversized".to_string(),
+                    token_sha256: [0x11; 32],
+                    client_cert_sha256: [0x22; 32],
+                },
+                paired_at_ms: 1,
+            },
+        );
+        store.save(&id, &map).unwrap();
+
+        let err = CupTrustStore::load_or_init(path, engine)
+            .expect_err("device_id > 64 byte phải bị từ chối khi nạp cup_trust.enc");
+        assert!(err.contains("64"), "{err}");
+
+        let mut disk_struct = TrustStoreDiskV1 {
+            version: TRUST_STORE_VERSION,
+            server_cert_der_hex: "aa".to_string(),
+            server_key_pkcs8_der_hex: "deadbeef".to_string(),
+            paired_devices: Vec::new(),
+        };
+        disk_struct.server_key_pkcs8_der_hex.zeroize();
+        assert!(disk_struct.server_key_pkcs8_der_hex.is_empty());
     }
 }

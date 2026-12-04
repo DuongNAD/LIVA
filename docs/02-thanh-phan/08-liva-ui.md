@@ -1,8 +1,8 @@
 ---
 title: "Thành phần liva-ui: giao diện Vue 3"
-updated: 2026-12-03
+updated: 2026-12-05
 commit: cbd1020
-stale-ok: ea91ed3f
+stale-ok: 6a4e4658
 status: living
 covers:
   - liva-ui/package.json
@@ -65,7 +65,7 @@ Giao diện chung là `liva-ui/src/platform/IPlatformAdapter.ts#IPlatformAdapter
 
 | Phương thức | `TauriAdapter` | `MockWebAdapter` | Nơi gọi ngoài `platform/` |
 |---|---|---|---|
-| `invokeBackend` | `invoke(command, args)` của `@tauri-apps/api/core` | Trả `{ success: true }` cho `voice_subscribe` và `native_ipc_call`, `null` cho lệnh khác | `WidgetApp.vue`, `useWidgetTransport.ts`, `useWidgetWindow.ts`, `App.vue` |
+| `invokeBackend` | `invoke(command, args)` của `@tauri-apps/api/core` | Trả `{ success: true }` cho `voice_subscribe` và `native_ipc_call` (riêng `cup:status`, `cup:pair_start`, `cup:pair_cancel`, `cup:unpair` mô phỏng trạng thái Cốc cho xem trước web mà không ghi log mã/QR), `null` cho lệnh khác | `WidgetApp.vue`, `useWidgetTransport.ts`, `useWidgetWindow.ts`, `App.vue`, `useReports.ts`, `useCup.ts` |
 | `hasVaultSecret`, `storeVaultSecret` | `vault_secret_present`, `store_vault_secret` | Nhớ tên khoá trong một `Set`, không lưu giá trị | `AISettings.vue`, `ApiManagementView.vue` |
 | `deleteVaultSecret` | `delete_vault_secret` | Xoá khỏi `Set` | Không có |
 | `toggleGhostMode` | `toggle_ghost_mode` | Ghi log | Chỉ `App.vue` (trang không được build) |
@@ -154,14 +154,14 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 
 ## 5. Dashboard
 
-`liva-ui/src/DashboardApp.vue` là khung một trang: thanh tiêu đề tự vẽ (`TitleBar.vue`: thu nhỏ, phóng to/thu về, nút đóng chỉ **ẩn** cửa sổ — `liva-ui/src/components/dashboard/TitleBar.vue#close`), thanh bên 13 mục + mục Cài đặt (thêm mục `reports` ở N22b) (`liva-ui/src/components/dashboard/Sidebar.vue#settingsItem`), vùng nội dung bọc `<KeepAlive>` và thanh trạng thái. `onMounted` gọi `gateway.init()`. Các lớp phủ:
+`liva-ui/src/DashboardApp.vue` là khung một trang: thanh tiêu đề tự vẽ (`TitleBar.vue`: thu nhỏ, phóng to/thu về, nút đóng chỉ **ẩn** cửa sổ — `liva-ui/src/components/dashboard/TitleBar.vue#close`), thanh bên 14 mục + mục Cài đặt (thêm `reports` ở N22b và `cup` ở D14) (`liva-ui/src/components/dashboard/Sidebar.vue#settingsItem`), vùng nội dung bọc `<KeepAlive>` và thanh trạng thái. `onMounted` gọi `gateway.init()`. Các lớp phủ:
 
 - Đang nạp hồ sơ: hiện khi `isProfileLoading`; trong Tauri cờ này tắt ngay ở `connect`.
 - Form làm quen (`OnboardingForm.vue`): hiện khi hồ sơ rỗng, kiểm sau 3500 ms (`liva-ui/src/DashboardApp.vue#needsOnboarding`, `liva-ui/src/DashboardApp.vue:105-111`); gửi `update_user_profile`.
 - "Smart GPU Wizard": chỉ hiện khi `gpuSetupStatus` khác rỗng, mà giá trị này không còn nơi đặt sau khi N4 gỡ nhánh WebSocket `gpu_setup_progress`. **[THIẾU]**
 - Lỗi render bắt bằng `onErrorCaptured` được in nguyên văn kèm stack vào vùng nội dung.
 
-`liva-ui/src/DashboardApp.vue#pageMap` ánh xạ 14 trang (đếm `markRaw(` trong file, 30/11/2026; N22b thêm `reports`). Danh sách lệnh lấy bằng cách tìm `sendMsg('…')` và các hàm bọc (`updateConfig`, `saveUserProfile`, `askVision`, `startScreenWatch`) trong từng file; tất cả lệnh dưới đây nằm trong `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`, trừ chỗ ghi rõ.
+`liva-ui/src/DashboardApp.vue#pageMap` ánh xạ 15 trang (đếm `markRaw(` trong file; N22b thêm `reports`, D14 thêm `cup`). Danh sách lệnh lấy bằng cách tìm `sendMsg('…')` và các hàm bọc (`updateConfig`, `saveUserProfile`, `askVision`, `startScreenWatch`) trong từng file; tất cả lệnh dưới đây nằm trong `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`, trừ chỗ ghi rõ.
 
 | Trang | Component | Việc làm | Lệnh gửi lõi | Trạng thái |
 |---|---|---|---|---|
@@ -177,6 +177,7 @@ Trong Tauri, widget nhận từ lõi hai nguồn: sự kiện của kênh thoạ
 | `system` | `SystemView.vue` | Tình trạng các dịch vụ, bộ nhớ, preflight; hỏi lại mỗi 3000 ms khi trang đang mở (`liva-ui/src/components/dashboard/SystemView.vue#startPoll`) | `get_system_status`, `get_preflight_status` | **[OK]** |
 | `vision` | `VisionView.vue` | Hỏi về màn hình; canh chừng thay đổi màn hình | `vision:ask`; canh chừng: `vision:capture` → `vision:remove_region` | Hỏi: **[MỘT PHẦN]** — cần cấu hình mmproj, và trên Windows cần bản build release (`liva-native-core/src/llm/engine.rs:1419-1435`). Canh chừng: **[THIẾU]** trong Tauri — `mapTauriResponse` chưa có nhánh `vision:capture` nên nút kẹt ở trạng thái "đang bật" (vòng poll WebSocket cũ đã gỡ ở N4) |
 | `reports` | `ReportsView.vue` + `liva-ui/src/components/dashboard/reports/useReports.ts#useReports` | Sổ báo cáo của Lyra (N22b, `c2ae49e1`): danh sách mới nhất trước kèm mức `info`/`important`/`urgent`, nguồn, thời gian tương đối; lọc chưa đọc; mở một mục để xem nội dung (mở là đánh dấu đã đọc); đánh dấu tất cả đã đọc; báo cáo bị khoá hiện thông báo thay vì nội dung | `reports:list` (`limit` 200, `unread_only`), `reports:mark_read` (`id` hoặc `all: true`), gọi qua `native_ipc_call` bằng `invokeBackend` chứ không qua `sendMsg` vì cần kết quả và lỗi quyền (`liva-ui/src/components/dashboard/reports/useReports.ts#useReports`); cả hai nằm trong `DASHBOARD_COMMANDS` | **[OK]** theo test vitest `liva-ui/src/components/dashboard/reports/__tests__/ReportsView.test.ts` (11 ca, đếm `it(`); chưa chạy trên vỏ Tauri thật. Nguồn báo cáo ở lõi: model không nạp được lúc khởi động (N22a) và, từ N28 (`158545ea`), hạn chót Sirius và thẻ cần ôn Vega khi đặt `SIRIUS_HUB`/`VEGA_HUB` (chưa chạy với dữ liệu thật; xem [lộ trình](../04-ke-hoach/01-lo-trinh.md), hàng N22 và N28). `liva-ui/src` không gọi `reports:refresh_learning` (grep 30/11/2026: 0 kết quả) |
+| `cup` | `CupView.vue` + `liva-ui/src/components/dashboard/cup/useCup.ts#useCup` + `liva-ui/src/utils/qrSvg.ts#renderQrSvg` | Màn ghép đôi và quản lý Cốc Body Link v1 (D14): trạng thái bật/tắt/lỗi khởi động (`startupError`), thiết bị đang nối và hiện diện; nút ghép đôi hiển thị mã 6 số + mã QR SVG ngoại tuyến không phụ thuộc + đếm ngược TTL 120 s (không ghi mã/`qrUri` ra log, `console` hay storage); danh sách thiết bị đã ghép, gỡ từng thiết bị và gỡ tất cả có hộp xác nhận | `cup:status`, `cup:pair_start`, `cup:pair_cancel`, `cup:unpair` (`deviceId` hoặc `all: true`) gọi qua `native_ipc_call` bằng `invokeBackend` (chỉ cửa sổ Dashboard được cấp quyền trong `DASHBOARD_COMMANDS`) | **[OK]** theo test vitest `liva-ui/src/components/dashboard/cup/__tests__/CupView.test.ts` và `liva-ui/tests/utils/qrSvg.test.ts`, kèm xem trước `vite dev` với `MockWebAdapter` |
 | `profile` | `UserProfile.vue` | Hồ sơ người dùng, trong đó có ngôn ngữ giao diện | `get_user_profile`, `update_user_profile` | **[OK]** |
 | `settings` | `SettingsView.vue` (+ `ObservationConsentPanel.vue`) | Cấu hình chung, xoá trí nhớ, công tắc đồng ý quan sát thụ động U20 kèm trạng thái 3 mức (`Đang ghi` / `Đang tạm dừng (game_mode)` / `Không có gì đang được ghi`), thanh hạn mức lưu trữ (7 ngày / 20.000 dòng / 50 MB) và nút xoá ngay 1 chạm | `get_config`, `update_config`, `memory:delete_subject` (`liva-ui/src/components/dashboard/SettingsView.vue#confirmReset`), `consent:get`, `consent:grant`, `consent:revoke`, `consent:stats`, `consent:purge` | **[OK]** |
 

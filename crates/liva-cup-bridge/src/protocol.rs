@@ -56,6 +56,8 @@ pub enum BridgeControlEvent {
         server_fp: Option<String>,
         attempt: u32,
         backoff_ms: u64,
+        #[serde(default)]
+        mic_muted: bool,
     },
     PairingResult {
         ok: bool,

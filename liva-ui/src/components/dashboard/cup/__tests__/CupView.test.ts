@@ -5,6 +5,16 @@ import type { IPlatformAdapter } from '../../../../platform/IPlatformAdapter';
 import type { CupStatus, PairingTicket } from '../useCup';
 
 const invokeBackendMock = vi.fn();
+const tauriEventHandlers = new Map<string, (ev: { payload: unknown }) => void>();
+const unlistenMock = vi.fn();
+const listenMock = vi.fn(async (eventName: string, cb: (ev: { payload: unknown }) => void) => {
+  tauriEventHandlers.set(eventName, cb);
+  return unlistenMock;
+});
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (...args: Parameters<typeof listenMock>) => listenMock(...args),
+}));
 
 const mockPlatform: IPlatformAdapter = {
   platformName: 'tauri',
@@ -38,6 +48,12 @@ vi.mock('../../../../composables/useI18n', () => ({
 }));
 
 import { logger } from '../../../../utils/logger';
+import {
+  CUP_STATUS_EVENT,
+  deriveCupMicStatus,
+  normalizeCupStatus,
+  shouldAcceptCupStatusUpdate,
+} from '../useCup';
 import CupView from '../../CupView.vue';
 
 const makeStatus = (overrides: Partial<CupStatus> = {}): CupStatus => ({
@@ -71,6 +87,7 @@ const makeStatus = (overrides: Partial<CupStatus> = {}): CupStatus => ({
 describe('CupView.vue — trạng thái Cốc, ghép đôi SPAKE2 + QR, gỡ thiết bị & bất biến bảo mật', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    tauriEventHandlers.clear();
     vi.useFakeTimers();
     localStorage.clear();
     sessionStorage.clear();
@@ -250,5 +267,171 @@ describe('CupView.vue — trạng thái Cốc, ghép đôi SPAKE2 + QR, gỡ thi
     expect(wrapper.find('[data-test="cup-devices-empty"]').exists()).toBe(true);
 
     wrapper.unmount();
+  });
+
+  it('D48: hiển thị đủ 3 trạng thái micro (đang nghe / đang tắt mic / không rõ) và tuyệt đối không có nút bật mic từ xa', async () => {
+    // 1. Cốc đời cũ hoặc chưa gửi 0x22 (micMuted: null) -> PHẢI là 'unknown' (không suy thành 'listening')
+    invokeBackendMock.mockResolvedValueOnce(
+      makeStatus({ connected: true, micMuted: null, micMuteSeq: null, statusSeq: 1 }),
+    );
+    const wrapper = mount(CupView);
+    await flushPromises();
+
+    // Đăng ký lắng nghe sự kiện `cup:status` trước khi hoàn tất bootstrap
+    expect(listenMock).toHaveBeenCalledWith(CUP_STATUS_EVENT, expect.any(Function));
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('unknown');
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').text()).toContain('cup_mic_unknown');
+    expect(wrapper.get('[data-test="cup-mic-status-hint"]').text()).toBe('cup_mic_unknown_legacy_hint');
+    expect(wrapper.find('[data-test="cup-mic-muted-banner"]').exists()).toBe(false);
+
+    const emitCupStatus = tauriEventHandlers.get(CUP_STATUS_EVENT);
+    expect(emitCupStatus).toBeDefined();
+
+    // 2. Nhận sự kiện đang nghe (micMuted: false, micMuteSeq: 1, statusSeq: 2)
+    emitCupStatus!({
+      payload: makeStatus({ connected: true, micMuted: false, micMuteSeq: 1, statusSeq: 2 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('listening');
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').text()).toContain('cup_mic_listening');
+    expect(wrapper.find('[data-test="cup-mic-muted-banner"]').exists()).toBe(false);
+
+    // 3. Nhận sự kiện nút đế tắt mic (micMuted: true, micMuteSeq: 2, statusSeq: 3) -> hiện rõ biểu ngữ + biểu tượng
+    emitCupStatus!({
+      payload: makeStatus({ connected: true, micMuted: true, micMuteSeq: 2, statusSeq: 3 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').text()).toContain('cup_mic_muted');
+    expect(wrapper.find('[data-test="cup-mic-muted-banner"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="cup-mic-muted-banner"]').text()).toContain('cup_mic_muted_banner_title');
+
+    // Bất biến bảo mật (QD-BODYLINK-MUTED #2): KHÔNG có bất kỳ nút bật/tắt mic nào trên Dashboard
+    const buttonTexts = wrapper.findAll('button').map((b) => `${b.attributes('data-test') ?? ''} ${b.text()}`).join('\n');
+    expect(buttonTexts.toLowerCase()).not.toContain('unmute');
+    expect(buttonTexts.toLowerCase()).not.toContain('mute');
+
+    // 4. Ngắt kết nối -> quay về 'unknown' với gợi ý chưa kết nối
+    emitCupStatus!({
+      payload: makeStatus({
+        connected: false,
+        activeDeviceId: null,
+        activeDeviceName: null,
+        micMuted: null,
+        micMuteSeq: null,
+        statusSeq: 4,
+      }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('unknown');
+    expect(wrapper.get('[data-test="cup-mic-status-hint"]').text()).toBe('cup_mic_unknown_disconnected_hint');
+    expect(wrapper.find('[data-test="cup-mic-muted-banner"]').exists()).toBe(false);
+
+    wrapper.unmount();
+    await flushPromises();
+    expect(unlistenMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('D48: bỏ qua tin có statusSeq hoặc micMuteSeq cũ đến trễ (kể cả đua RPC/event) và nhận đúng khi nối lại', async () => {
+    invokeBackendMock.mockResolvedValueOnce(
+      makeStatus({ connected: true, micMuted: true, micMuteSeq: 5, statusSeq: 20 }),
+    );
+    const wrapper = mount(CupView);
+    await flushPromises();
+
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+    const emitCupStatus = tauriEventHandlers.get(CUP_STATUS_EVENT)!;
+
+    // 1. Sự kiện có statusSeq cũ (15 < 20) & micMuteSeq cũ (3 < 5) tới trễ -> PHẢI BỊ BỎ
+    emitCupStatus({
+      payload: makeStatus({ connected: true, micMuted: false, micMuteSeq: 3, statusSeq: 15 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+    expect(wrapper.find('[data-test="cup-mic-muted-banner"]').exists()).toBe(true);
+
+    // 2. Sự kiện cùng thiết bị nhưng micMuteSeq tụt lùi (4 < 5) dù statusSeq cao hơn (21) -> PHẢI BỊ BỎ
+    emitCupStatus({
+      payload: makeStatus({ connected: true, micMuted: false, micMuteSeq: 4, statusSeq: 21 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+
+    // 3. Sự kiện statusSeq = 0 sau khi đã có seq > 0 -> PHẢI BỊ BỎ
+    emitCupStatus({
+      payload: makeStatus({ connected: false, micMuted: null, micMuteSeq: null, statusSeq: 0 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+
+    // 4. Sự kiện trùng đúng seq hiện hành -> bỏ qua an toàn
+    emitCupStatus({
+      payload: makeStatus({ connected: true, micMuted: true, micMuteSeq: 5, statusSeq: 20 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+
+    // 5. RPC làm mới trả ảnh chụp cũ hơn (statusSeq 19 < 20) -> PHẢI BỊ BỎ
+    invokeBackendMock.mockResolvedValueOnce(
+      makeStatus({ connected: true, micMuted: false, micMuteSeq: 2, statusSeq: 19 }),
+    );
+    await wrapper.get('[data-test="cup-refresh"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+
+    // 6. Sự kiện mới hợp lệ (micMuted: false, micMuteSeq: 6, statusSeq: 22) -> ĐƯỢC CHẤP NHẬN
+    emitCupStatus({
+      payload: makeStatus({ connected: true, micMuted: false, micMuteSeq: 6, statusSeq: 22 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('listening');
+
+    // 7. Ngắt kết nối (statusSeq: 23) rồi cầu nối khởi động lại nối lại từ micMuteSeq: 1 (statusSeq: 24) -> ĐƯỢC CHẤP NHẬN
+    emitCupStatus({
+      payload: makeStatus({ connected: false, activeDeviceId: null, micMuted: null, micMuteSeq: null, statusSeq: 23 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('unknown');
+
+    emitCupStatus({
+      payload: makeStatus({ connected: true, micMuted: true, micMuteSeq: 1, statusSeq: 24 }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+
+    wrapper.unmount();
+  });
+
+  it('D48: hàm thuần deriveCupMicStatus, normalizeCupStatus và shouldAcceptCupStatusUpdate xử lý đúng các biên', () => {
+    expect(deriveCupMicStatus(null)).toBe('unknown');
+    expect(deriveCupMicStatus(makeStatus({ connected: false, micMuted: false }))).toBe('unknown');
+    expect(deriveCupMicStatus(makeStatus({ connected: true, micMuted: undefined }))).toBe('unknown');
+    expect(deriveCupMicStatus(makeStatus({ connected: true, micMuted: null }))).toBe('unknown');
+    expect(deriveCupMicStatus(makeStatus({ connected: true, micMuted: true }))).toBe('muted');
+    expect(deriveCupMicStatus(makeStatus({ connected: true, micMuted: false }))).toBe('listening');
+
+    expect(normalizeCupStatus(null)).toBeNull();
+    expect(normalizeCupStatus({ foo: 'bar' })).toBeNull();
+    const norm = normalizeCupStatus({
+      enabled: true,
+      running: true,
+      connected: true,
+      micMuted: 'true', // sai kiểu -> rơi về null (không rõ)
+      micMuteSeq: 0, // < 1 -> rơi về null
+      statusSeq: -3, // < 0 -> rơi về 0
+    });
+    expect(norm?.micMuted).toBeNull();
+    expect(norm?.micMuteSeq).toBeNull();
+    expect(norm?.statusSeq).toBe(0);
+
+    const curr = makeStatus({ connected: true, micMuted: true, micMuteSeq: 5, statusSeq: 10 });
+    expect(
+      shouldAcceptCupStatusUpdate(
+        curr,
+        makeStatus({ connected: true, micMuted: null, micMuteSeq: null, statusSeq: 10 }),
+        { lastStatusSeq: 10, lastMicMuteSeq: 5 },
+        'event',
+      ),
+    ).toBe(false);
   });
 });

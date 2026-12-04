@@ -84,6 +84,9 @@ export class MockWebAdapter implements IPlatformAdapter {
           lastPresence: active
             ? { state: 'present', source: 'camera', confidence: 0.94, timestampMs: Date.now() }
             : null,
+          micMuted: null,
+          micMuteSeq: null,
+          statusSeq: 1,
           startupError: null,
         };
       }

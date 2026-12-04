@@ -10,9 +10,11 @@ import { computed, onActivated, onMounted, ref } from 'vue';
 import { useI18n } from '../../composables/useI18n';
 import { renderQrSvg, type QrSvgRender } from '../../utils/qrSvg';
 import {
+  deriveCupMicStatus,
   formatCountdown,
   shortFingerprint,
   useCup,
+  type CupMicStatusKind,
   type PairedDeviceSummary,
 } from './cup/useCup';
 
@@ -26,6 +28,7 @@ const {
   ticket,
   remainingSecs,
   loadStatus,
+  subscribeStatusEvents,
   startPairing,
   cancelPairing,
   unpairDevice,
@@ -53,6 +56,29 @@ const statusBadgeLabel = computed(() => {
     default:
       return t('cup_state_waiting');
   }
+});
+
+const micStatusKind = computed<CupMicStatusKind>(() => deriveCupMicStatus(status.value));
+
+const micStatusLabel = computed(() => {
+  switch (micStatusKind.value) {
+    case 'muted':
+      return t('cup_mic_muted');
+    case 'listening':
+      return t('cup_mic_listening');
+    default:
+      return t('cup_mic_unknown');
+  }
+});
+
+const micStatusHint = computed(() => {
+  if (micStatusKind.value === 'muted') {
+    return t('cup_mic_muted_hint');
+  }
+  if (micStatusKind.value === 'unknown') {
+    return status.value?.connected ? t('cup_mic_unknown_legacy_hint') : t('cup_mic_unknown_disconnected_hint');
+  }
+  return t('cup_mic_listening_hint');
 });
 
 const canStartPairing = computed(
@@ -105,7 +131,10 @@ const onConfirmUnpairAll = async () => {
 };
 
 onMounted(() => {
-  void loadStatus();
+  // Đăng ký lắng nghe sự kiện `cup:status` trước khi hỏi `cup:status` RPC để không bỏ lỡ chuyển đổi micMuted.
+  void subscribeStatusEvents().finally(() => {
+    void loadStatus();
+  });
 });
 
 onActivated(() => {
@@ -167,6 +196,23 @@ onActivated(() => {
           <span>{{ status.startupError }}</span>
         </div>
 
+        <!-- Biểu ngữ nổi bật khi Cốc đang tắt mic bằng nút trên đế (D48 / QD-BODYLINK-MUTED; tuyệt đối không có nút bật mic từ xa) -->
+        <div
+          v-if="micStatusKind === 'muted'"
+          class="cup-alert cup-alert-mic-muted"
+          data-test="cup-mic-muted-banner"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="cup-mic-banner-content">
+            <span class="cup-mic-icon" aria-hidden="true">🔇</span>
+            <span>
+              <strong>{{ t('cup_mic_muted_banner_title') }}</strong>
+              — {{ t('cup_mic_muted_hint') }}
+            </span>
+          </span>
+        </div>
+
         <p v-if="!status.enabled" class="cup-hint" data-test="cup-disabled-hint">
           {{ t('cup_disabled_hint') }}
         </p>
@@ -187,6 +233,22 @@ onActivated(() => {
                 {{ status.activeDeviceName || status.activeDeviceId }}
               </template>
               <template v-else>{{ t('cup_no_active_device') }}</template>
+            </dd>
+          </div>
+          <div class="cup-meta-item" data-test="cup-mic-status-item">
+            <dt>{{ t('cup_mic_status_label') }}</dt>
+            <dd class="cup-mic-status-cell">
+              <span
+                :class="['cup-badge', `badge-mic-${micStatusKind}`]"
+                data-test="cup-mic-status-badge"
+                :data-mic-state="micStatusKind"
+              >
+                <span class="cup-mic-icon" aria-hidden="true">{{
+                  micStatusKind === 'muted' ? '🔇' : micStatusKind === 'listening' ? '🎙️' : '❔'
+                }}</span>
+                {{ micStatusLabel }}
+              </span>
+              <span class="cup-mic-hint" data-test="cup-mic-status-hint">{{ micStatusHint }}</span>
             </dd>
           </div>
           <div v-if="status.lastPresence" class="cup-meta-item" data-test="cup-presence">
@@ -437,6 +499,41 @@ onActivated(() => {
   background: rgba(239, 68, 68, 0.12);
   border: 1px solid rgba(239, 68, 68, 0.4);
   color: #fca5a5;
+}
+.cup-alert-mic-muted {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  color: #fecaca;
+}
+.cup-mic-banner-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.cup-mic-icon {
+  margin-right: 4px;
+}
+.cup-mic-status-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.cup-mic-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.badge-mic-listening {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+.badge-mic-muted {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+.badge-mic-unknown {
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--text-secondary);
 }
 .cup-hint {
   font-size: 12px;

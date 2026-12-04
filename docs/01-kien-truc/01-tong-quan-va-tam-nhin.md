@@ -1,8 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-12-03
-commit: 863c6b7a
-stale-ok: c2b098da
+updated: 2026-12-05
+commit: d887c150
 status: living
 covers:
   - Cargo.toml
@@ -17,7 +16,7 @@ covers:
 
 # Tổng quan kiến trúc LIVA
 
-Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, chỉ có một API HTTP tuỳ chọn (`LIVA_OPENAI_PORT`) tắt mặc định.
+Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định; có hai bề mặt mạng tuỳ chọn, đều tắt mặc định: API HTTP tương thích OpenAI (`LIVA_OPENAI_PORT`) và máy chủ Body Link của cốc (`LIVA_CUP_ENABLE`).
 
 ## 1. LIVA là gì
 

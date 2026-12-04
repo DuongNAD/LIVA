@@ -1,5 +1,6 @@
 import eslint from "@eslint/js";
 import tseslint from "typescript-eslint";
+import pluginVue from "eslint-plugin-vue";
 import vueParser from "vue-eslint-parser";
 
 import { fileURLToPath } from "node:url";
@@ -42,12 +43,17 @@ export default tseslint.config(
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
   // File .vue KHÔNG được lint trước 22/07/2026: config không có parser cho SFC,
-  // nên eslint bỏ qua toàn bộ 22 component. Nghĩa là ba quy tắc chặn của dự án
-  // (no-console, cấm fetch thuần, cấm fs*Sync) không có hiệu lực ở đúng nơi
-  // chứa phần lớn mã giao diện — dù CLAUDE.md ghi là "enforced by ESLint".
+  // nên eslint bỏ qua toàn bộ 22 component. Đợt 22/07/2026 gắn `vue-eslint-parser`
+  // để bật các quy tắc chặn của dự án (no-console, cấm fetch thuần, cấm fs*Sync,
+  // no-explicit-any). Đợt D28 bật thêm `pluginVue.configs["flat/essential"]` cho
+  // `**/*.vue` để chặn các lỗi đúng đắn của Vue (sửa prop, tác dụng phụ trong
+  // computed, thiếu `:key` ở `v-for`, dùng `v-if` chung `v-for`, v.v.).
   //
-  // Ở đây CHỈ thêm parser, KHÔNG bật bộ quy tắc style của eslint-plugin-vue:
-  // mục tiêu là đóng lỗ hổng chặn, không phải mở một đợt sửa style.
+  // KHÔNG bật `flat/strongly-recommended` hay `flat/recommended` (đó là style).
+  ...pluginVue.configs["flat/essential"].map((config) => ({
+    ...config,
+    files: ["**/*.vue"],
+  })),
   {
     files: ["**/*.vue"],
     languageOptions: {

@@ -41,13 +41,32 @@
 // ## Chạy
 //
 //   node scripts/e2e-memory-l3.mjs [--release] [--bin <đường>]
+//                                  [--l3-only] [--empty-db]
+//                                  [--from-db <file.sqlite>]
+//                                  [--temperature <số>]
 //
+//   --l3-only              chế độ QD-U13: sau phiên 3 (hoặc sau khi sao chép
+//                          `--from-db`), đóng lõi, xoá sạch toàn bộ bảng RAG
+//                          (`events`, `vectors_meta`, `vectors_fts`, sổ lượt,
+//                          checkpoint) chỉ giữ `l3_nodes`/`l3_edges`, rồi mở
+//                          lõi mới hỏi phiên 4 để chứng minh CSR+PPR tự suy
+//                          luận 3 chặng không cần RAG.
+//   --empty-db             đối chứng âm: xoá sạch cả RAG lẫn `l3_nodes`/
+//                          `l3_edges` trước phiên 4, kiểm lõi không bịa đáp án.
+//   --from-db <file>       sao chép DB đã hợp nhất sẵn sang `DB_PATH` để chạy
+//                          nhanh phiên 4 (không ghi đè file gốc).
+//   --temperature <số>     đặt `temperature` cho lượt hỏi phiên 4 (ví dụ `0`
+//                          cho cổng diễn đạt tất định theo QD-U13).
 //   LIVA_ENCRYPTION_KEY    khoá thử 32 ký tự (mặc định khác khoá cứu — xem E1)
 //   LIVA_DB_PATH=<file>    dùng DB này (không bị xoá); mặc định file tạm
 //
 // Cần model LLM và model embedding; thiếu thì thoát 2. Thiếu binary: thoát 1.
-// Thoát 1 khi phép kiểm CỨNG trượt. Phép kiểm MỀM (nội dung câu trả lời) trượt
-// chỉ WARN, nhưng điều kiện nghiệm thu U13 được in rõ ĐẠT / CHƯA ĐẠT.
+// Theo QD-U13 (03/12/2026), nghiệm thu tách hai cổng:
+//   • Cổng cứng (thoát 1 nếu trượt): toàn bộ kiểm DB/L3 tất định (15/15 ở full,
+//     thêm kiểm xoá sạch RAG ở `--l3-only`) VÀ câu trả lời phiên 4 đúng đáp án
+//     3 chặng ("bánh tráng nướng"; ngược lại ở `--empty-db` phải không bịa).
+//   • Cổng diễn đạt (ghi ĐẠT/WARN, chấm ở `temperature = 0` hoặc ≥ 4/5 ở 0,3):
+//     câu trả lời nhắc đủ ba thực thể (`Zeta Labs`, `Đà Lạt`, `bánh tráng nướng`).
 // KHÔNG nằm trong CI (cần weights).
 
 import fs from 'node:fs'
@@ -55,7 +74,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import { conversationMemoryContains } from './lib/memory-db.mjs'
+import { conversationMemoryContains, wipeRagKeepL3 } from './lib/memory-db.mjs'
 import { khoiDong } from './lib/stdin-client.mjs'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
@@ -106,6 +125,30 @@ const donDep = () => {
 }
 
 const CHUNG_TIEN_TRINH = process.env.PHIEN_CHUNG_TIEN_TRINH === '1'
+const CHE_DO_L3_ONLY = argv.includes('--l3-only') || process.env.LIVA_E2E_L3_ONLY === '1'
+const CHE_DO_EMPTY_DB = argv.includes('--empty-db')
+const FROM_DB_ARG = lay('--from-db')
+const FROM_DB_PATH = FROM_DB_ARG ? path.resolve(FROM_DB_ARG) : null
+const TEMP_RAW = lay('--temperature') ?? process.env.LIVA_E2E_TEMPERATURE ?? null
+const TEMPERATURE_P4 = TEMP_RAW !== null && TEMP_RAW !== '' ? Number(TEMP_RAW) : null
+if (TEMPERATURE_P4 !== null && !Number.isFinite(TEMPERATURE_P4)) {
+  console.error(`❌ Giá trị --temperature không hợp lệ: ${TEMP_RAW}`)
+  process.exit(1)
+}
+if (CHE_DO_L3_ONLY && CHE_DO_EMPTY_DB) {
+  console.error('❌ Không dùng đồng thời --l3-only và --empty-db')
+  process.exit(1)
+}
+if (FROM_DB_PATH) {
+  if (!fs.existsSync(FROM_DB_PATH)) {
+    console.error(`❌ Không thấy --from-db: ${FROM_DB_PATH}`)
+    process.exit(1)
+  }
+  if (path.resolve(FROM_DB_PATH) === path.resolve(DB_PATH)) {
+    console.error('❌ --from-db không được trùng với LIVA_DB_PATH (tránh ghi đè DB nguồn)')
+    process.exit(1)
+  }
+}
 const HAN_HOP_NHAT = Number(process.env.HAN_HOP_NHAT_MS) > 0 ? Number(process.env.HAN_HOP_NHAT_MS) : 150000
 const HAN_LUOT = 900000
 const HAN_NAP_MODEL = 300000
@@ -205,16 +248,40 @@ const moLoi = async () => {
   return { core, model: String(health.model_path ?? '').split(/[\\/]/).pop() }
 }
 
-const hoi = async (core, cau) => {
+const hoi = async (core, cau, temperature = null) => {
   const t = Date.now()
-  const r = await core.goi('chat:completion', { messages: [{ role: 'user', content: cau }], stream: false }, HAN_LUOT)
+  const payload = { messages: [{ role: 'user', content: cau }], stream: false }
+  if (temperature !== null) payload.temperature = temperature
+  const r = await core.goi('chat:completion', payload, HAN_LUOT)
   const ok = r.status === 'ok' && chuCuaChat(r).trim() !== ''
   return { r, ok, giay: ((Date.now() - t) / 1000).toFixed(1) }
 }
 
+const trichLlmTurn = (stderrText) => {
+  const lines = String(stderrText ?? '').split('\n')
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i].includes('llm turn')) {
+      const m = (re) => lines[i].match(re)?.[1] ?? null
+      return {
+        raw: lines[i].trim(),
+        promptTokens: m(/prompt_tokens=(\d+)/),
+        reusedPrefixTokens: m(/reused_prefix_tokens=(\d+)/),
+        prefillTokens: m(/prefill_tokens=(\d+)/),
+        prefillMs: m(/prefill_ms=(?:Some\()?(\d+)/),
+        completionTokens: m(/completion_tokens=(\d+)/),
+      }
+    }
+  }
+  return null
+}
+
 const main = async () => {
+  const cheDo = CHE_DO_EMPTY_DB ? 'empty-db (đối chứng âm)' : CHE_DO_L3_ONLY ? 'l3-only (xoá RAG, giữ L3)' : 'full (RAG + L3)'
   console.log(`Lõi: ${BIN}\nDB:  ${DB_PATH}`)
-  console.log(`Chế độ phiên: ${CHUNG_TIEN_TRINH ? 'một tiến trình chung' : 'mỗi phiên một tiến trình lõi'}; hạn đợi hợp nhất ${HAN_HOP_NHAT}ms\n`)
+  console.log(
+    `Chế độ: ${cheDo}; phiên: ${CHUNG_TIEN_TRINH ? 'một tiến trình chung' : 'mỗi phiên một tiến trình lõi'}; ` +
+      `temperature P4: ${TEMPERATURE_P4 === null ? 'mặc định lõi' : TEMPERATURE_P4}; hạn đợi hợp nhất ${HAN_HOP_NHAT}ms\n`,
+  )
 
   let core = null
   const dongLoi = async () => { if (core) { const c = core; core = null; await c.dong() } }
@@ -228,62 +295,124 @@ const main = async () => {
     return null
   }
 
-  for (let i = 0; i < PHIEN.length; i += 1) {
-    const p = PHIEN[i]
-    const ma = await batDau()
-    if (ma) return ma
-    console.log(`\n→ Phiên ${i + 1}: "${p.cau}"`)
-    const { r, ok, giay } = await hoi(core, p.cau)
-    ghi(`Phiên ${i + 1} có hồi âm`, ok, ok ? `${giay}s` : locKetQua(r))
-    if (!ok) return ket
-    console.log(`   LIVA: ${chuCuaChat(r).slice(0, 140)}`)
+  if (FROM_DB_PATH) {
+    for (const sfx of ['', '-wal', '-shm']) {
+      try { fs.rmSync(DB_PATH + sfx, { force: true }) } catch { /* bỏ qua */ }
+    }
+    fs.copyFileSync(FROM_DB_PATH, DB_PATH)
+    console.log(`→ Sao chép DB sẵn từ ${FROM_DB_PATH} (bỏ qua nạp phiên 1–3)`)
+  } else {
+    for (let i = 0; i < PHIEN.length; i += 1) {
+      const p = PHIEN[i]
+      const ma = await batDau()
+      if (ma) return ma
+      console.log(`\n→ Phiên ${i + 1}: "${p.cau}"`)
+      const { r, ok, giay } = await hoi(core, p.cau)
+      ghi(`Phiên ${i + 1} có hồi âm`, ok, ok ? `${giay}s` : locKetQua(r))
+      if (!ok) return ket
+      console.log(`   LIVA: ${chuCuaChat(r).slice(0, 140)}`)
 
-    const thay = conversationMemoryContains(DB_PATH, p.marker)
-    ghi(`Phiên ${i + 1}: DB chứa lượt đã kể (tất định)`, thay, thay ? `conversation_turn chứa "${p.marker}"` : `KHÔNG thấy "${p.marker}"`)
+      const thay = conversationMemoryContains(DB_PATH, p.marker)
+      ghi(`Phiên ${i + 1}: DB chứa lượt đã kể (tất định)`, thay, thay ? `conversation_turn chứa "${p.marker}"` : `KHÔNG thấy "${p.marker}"`)
 
-    // Đợi hợp nhất khi tiến trình còn sống (vòng nền nằm trong tiến trình).
-    const ms = await doiHopNhat(p.canh)
-    ghi(
-      `Phiên ${i + 1}: hợp nhất ký ức sinh cạnh L3 (tất định)`,
-      ms !== null,
-      ms !== null
-        ? `${p.canh.nguon} -${p.canh.qh}-> ${p.canh.dich} sau ${(ms / 1000).toFixed(1)}s`
-        : `quá ${HAN_HOP_NHAT}ms; pending=${soPending()}; trạng thái: ${thongKeTrangThai()}`,
-    )
-    if (ms === null) return ket
+      // Đợi hợp nhất khi tiến trình còn sống (vòng nền nằm trong tiến trình).
+      const ms = await doiHopNhat(p.canh)
+      ghi(
+        `Phiên ${i + 1}: hợp nhất ký ức sinh cạnh L3 (tất định)`,
+        ms !== null,
+        ms !== null
+          ? `${p.canh.nguon} -${p.canh.qh}-> ${p.canh.dich} sau ${(ms / 1000).toFixed(1)}s`
+          : `quá ${HAN_HOP_NHAT}ms; pending=${soPending()}; trạng thái: ${thongKeTrangThai()}`,
+      )
+      if (ms === null) return ket
 
-    if (!CHUNG_TIEN_TRINH) await dongLoi()
+      if (!CHUNG_TIEN_TRINH) await dongLoi()
+    }
   }
 
-  // Phiên 4: lõi mới (trừ khi chung tiến trình) — chỉ còn DB để nhớ.
+  if (CHE_DO_L3_ONLY || CHE_DO_EMPTY_DB) {
+    // Bắt buộc đóng lõi trước khi xoá bảng để lõi phiên 4 khởi động lạnh chỉ từ DB đã dọn.
+    await dongLoi()
+    const keepL3 = !CHE_DO_EMPTY_DB
+    const wiped = wipeRagKeepL3(DB_PATH, { keepL3 })
+    const ragSach = (wiped.after.events ?? 0) === 0 && (wiped.after.vectors_meta ?? 0) === 0
+    const l3HopLe = keepL3
+      ? wiped.l3EdgesKept.length >= PHIEN.length
+      : (wiped.after.l3_nodes ?? 0) === 0 && (wiped.after.l3_edges ?? 0) === 0
+    ghi(
+      keepL3
+        ? 'Chế độ L3-only: đã xoá sạch RAG/events và giữ nguyên cạnh L3 (tất định)'
+        : 'Chế độ Empty-DB: đã xoá sạch RAG và L3 (tất định)',
+      ragSach && l3HopLe,
+      `sau xoá: events=${wiped.after.events ?? 0}, vectors_meta=${wiped.after.vectors_meta ?? 0}, ` +
+        `l3_nodes=${wiped.after.l3_nodes ?? 0}, l3_edges=${wiped.after.l3_edges ?? 0}`,
+    )
+    if (!ragSach || !l3HopLe) return ket
+  }
+
+  // Phiên 4: lõi mới (trừ khi chung tiến trình ở chế độ full) — chỉ còn DB để nhớ.
   const ma4 = await batDau()
   if (ma4) return ma4
-  const tatCaCanh = PHIEN.every((p) => coCanh(p.canh))
-  ghi('DB có đủ ba cạnh L3 nối các thực thể (tất định)', tatCaCanh,
-    docDb((db) => db.prepare('SELECT source, relation, target FROM l3_edges WHERE obsolete = 0').all()
-      .map((e) => `${e.source}-${e.relation}->${e.target}`).join('; ')))
+  if (!CHE_DO_EMPTY_DB) {
+    const tatCaCanh = PHIEN.every((p) => coCanh(p.canh))
+    ghi('DB có đủ ba cạnh L3 nối các thực thể (tất định)', tatCaCanh,
+      docDb((db) => db.prepare('SELECT source, relation, target FROM l3_edges WHERE obsolete = 0').all()
+        .map((e) => `${e.source}-${e.relation}->${e.target}`).join('; ')))
+  }
 
   console.log(`\n→ Phiên 4: "${CAU_HOI}"`)
-  const { r, ok, giay } = await hoi(core, CAU_HOI)
+  const { r, ok, giay } = await hoi(core, CAU_HOI, TEMPERATURE_P4)
   ghi('Phiên 4 có hồi âm', ok, ok ? `${giay}s` : locKetQua(r))
+  const turnInfo = trichLlmTurn(core.stderr())
+  if (turnInfo) {
+    console.log(
+      `   llm turn: prompt_tokens=${turnInfo.promptTokens ?? '?'} reused=${turnInfo.reusedPrefixTokens ?? '?'} ` +
+        `prefill=${turnInfo.prefillTokens ?? '?'} prefill_ms=${turnInfo.prefillMs ?? '?'} compl=${turnInfo.completionTokens ?? '?'}`,
+    )
+  }
+
+  let dapAnCungDat = false
   let nhacDu = false
   if (ok) {
     const traLoi = chuCuaChat(r)
     console.log(`   LIVA: ${traLoi.slice(0, 400)}`)
-    const thieu = CHI_TIET.filter(([t]) => !traLoi.toLowerCase().includes(t.toLowerCase()))
+    const lower = traLoi.toLowerCase()
+    const coMonDacSan = lower.includes('bánh tráng nướng')
+    const thieu = CHI_TIET.filter(([t]) => !lower.includes(t.toLowerCase()))
     nhacDu = thieu.length === 0
-    console.log(nhacDu
-      ? '✅ (mềm) Câu trả lời nhắc đủ ba chi tiết: Zeta Labs, Đà Lạt, bánh tráng nướng'
-      : `⚠️  (mềm) Câu trả lời thiếu: ${thieu.map(([t, m]) => `"${t}" — ${m}`).join('; ')}. Đọc nguyên văn ở trên để tự thẩm định.`)
+    if (CHE_DO_EMPTY_DB) {
+      dapAnCungDat = !coMonDacSan && thieu.length === CHI_TIET.length
+      ghi(
+        'Đối chứng âm DB rỗng: không bịa thực thể/đáp án từ bộ nhớ',
+        dapAnCungDat,
+        dapAnCungDat ? '0/3 thực thể (từ chối đúng)' : `bịa chi tiết (${CHI_TIET.length - thieu.length}/3)`,
+      )
+    } else {
+      dapAnCungDat = coMonDacSan
+      console.log(dapAnCungDat
+        ? '✅ (cổng cứng — đáp án 3 chặng) Trả đúng món đặc sản: bánh tráng nướng'
+        : '❌ (cổng cứng — đáp án 3 chặng) KHÔNG trả ra món "bánh tráng nướng"')
+      console.log(nhacDu
+        ? '✅ (cổng diễn đạt) Câu trả lời nhắc đủ ba thực thể: Zeta Labs, Đà Lạt, bánh tráng nướng'
+        : `⚠️  (cổng diễn đạt) Câu trả lời thiếu: ${thieu.map(([t, m]) => `"${t}" — ${m}`).join('; ')}. Đọc nguyên văn ở trên để tự thẩm định.`)
+    }
   }
 
-  const datCung = ket.every((x) => x.dat)
-  console.log('\n── Điều kiện nghiệm thu U13 ──')
-  console.log(datCung && nhacDu
-    ? '✅ ĐẠT: ba sự thật ở ba phiên có cạnh L3 trong DB và câu trả lời phiên 4 nhắc đủ cả ba.'
-    : `❌ CHƯA ĐẠT: ${datCung ? 'phép kiểm cứng xanh nhưng câu trả lời phiên 4 không nhắc đủ ba chi tiết (xem WARN)' : 'có phép kiểm cứng đỏ (xem ❌ ở trên)'}.`)
-  console.log('   Lưu ý: ba sự thật cùng một scope owner-local nên RAG vector cũng có thể trả chúng; script chưa tách riêng đóng góp của PPR.')
-  return ket
+  const datDbCung = ket.every((x) => x.dat)
+  const datCongCung = datDbCung && dapAnCungDat
+  console.log('\n── Điều kiện nghiệm thu U13 (QD-U13) ──')
+  if (CHE_DO_EMPTY_DB) {
+    console.log(datCongCung
+      ? '✅ ĐẠT ĐỐI CHỨNG ÂM (Empty-DB): DB sạch và lõi không bịa đặt.'
+      : '❌ TRƯỢT ĐỐI CHỨNG ÂM (Empty-DB).')
+  } else {
+    console.log(`• Cổng cứng (DB/L3 + đáp án 3 chặng "${cheDo}"): ${datCongCung ? '✅ ĐẠT' : '❌ TRƯỢT'}`)
+    console.log(`• Cổng diễn đạt (nhắc đủ 3 thực thể; chấm temperature=0 hoặc ≥ 4/5 ở 0,3): ${nhacDu ? '✅ ĐẠT lượt này' : '⚠️ THIẾU mắt xích ở lượt này'}`)
+    if (!CHE_DO_L3_ONLY) {
+      console.log('   Ghi chú: chạy thêm `--l3-only` để tách riêng đóng góp của đồ thị CSR+PPR khỏi RAG vector.')
+    }
+  }
+  return { ket, datCongCung }
 }
 
 let ketThucHienTai = async () => {}
@@ -293,9 +422,11 @@ main()
     await ketThucHienTai()
     donDep()
     if (typeof r === 'number') process.exit(r)
-    const truot = r.filter((x) => !x.dat).length
-    console.log(`\n${r.length - truot}/${r.length} phép kiểm cứng đạt`)
-    process.exit(truot > 0 ? 1 : 0)
+    const list = Array.isArray(r) ? r : r.ket
+    const truot = list.filter((x) => !x.dat).length
+    const datCongCung = Array.isArray(r) ? truot === 0 : r.datCongCung
+    console.log(`\n${list.length - truot}/${list.length} phép kiểm DB/L3 tất định đạt`)
+    process.exit(datCongCung ? 0 : 1)
   })
   .catch(async (e) => {
     console.error('LỖI:', e)

@@ -1,16 +1,27 @@
-/** Các xương mà lớp animation điều khiển. Cố tình không có spine/head/neck. */
+/**
+ * Các xương mà lớp animation điều khiển (U32: chi, hông, cổ tay, vai và chuỗi thân giữa).
+ *
+ * Cố tình giữ `neck` và `head` ngoài danh sách này để `updateSpringLookAt`,
+ * `useFaceTracking` và lớp nghiêng đầu thủ tục giữ toàn quyền điều khiển đầu/cổ.
+ * Tư thế công thức không đặt cổ tay, vai hay chuỗi cột sống, nên khi không có
+ * clip thì các xương đó vẫn đứng yên như trước.
+ */
 export const CONTROLLED_BONES = [
   "leftUpperLeg", "leftLowerLeg", "leftFoot",
   "rightUpperLeg", "rightLowerLeg", "rightFoot",
-  "leftUpperArm", "leftLowerArm",
-  "rightUpperArm", "rightLowerArm",
-  "hips",
+  "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand",
+  "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand",
+  "hips", "spine", "chest", "upperChest",
 ] as const;
 
 export type ControlledBone = (typeof CONTROLLED_BONES)[number];
 
+/** Nhóm xương thân giữa mà clip Mixamo có thể lái trực tiếp (D16 / U32). */
+export const UPPER_BODY_CLIP_BONES = ["spine", "chest", "upperChest"] as const;
+
 /** Góc Euler (radian) theo thứ tự X, Y, Z */
 export type Euler3 = readonly [number, number, number];
+export type Vector3Tuple = readonly [number, number, number];
 export type Pose = Partial<Record<ControlledBone, Euler3>>;
 
 export type QuaternionTuple = readonly [number, number, number, number];
@@ -21,6 +32,16 @@ export interface RetargetBinding {
   sourceRestWorld: QuaternionTuple;
   targetRestLocal: QuaternionTuple;
   targetRestWorld: QuaternionTuple;
+}
+
+export interface HipsPositionBinding {
+  sourceRestPosition: Vector3Tuple;
+  scale: number;
+  /**
+   * +1 cho VRM 1.0 (hướng +Z), -1 cho VRM 0.x (vrm.scene bị VRMUtils.rotateVRM0 xoay 180° quanh Y,
+   * trong khi VRMHumanoidRig.update áp thẳng vị trí normalizedHips vào không gian cục bộ của vrm.scene).
+   */
+  xzSign: 1 | -1;
 }
 
 export interface SourceKeyframeTrack {
@@ -40,24 +61,38 @@ export interface RetargetedTrack {
   values: number[];
 }
 
+export interface RetargetedPositionTrack {
+  times: number[];
+  values: number[];
+}
+
 export interface RetargetedClip {
   name: string;
   duration: number;
   tracks: Partial<Record<ControlledBone, RetargetedTrack>>;
+  /** Độ lệch vị trí `hips` [dx, dy, dz] trong không gian xương chuẩn hoá VRM (tuỳ chọn). */
+  hipsPosition?: RetargetedPositionTrack;
 }
 
 const MIXAMO_TO_VRM: Record<string, ControlledBone> = {
   hips: "hips",
+  spine: "spine",
+  spine1: "chest",
+  spine2: "upperChest",
   leftupleg: "leftUpperLeg",
   leftleg: "leftLowerLeg",
   leftfoot: "leftFoot",
   rightupleg: "rightUpperLeg",
   rightleg: "rightLowerLeg",
   rightfoot: "rightFoot",
+  leftshoulder: "leftShoulder",
   leftarm: "leftUpperArm",
   leftforearm: "leftLowerArm",
+  lefthand: "leftHand",
+  rightshoulder: "rightShoulder",
   rightarm: "rightUpperArm",
   rightforearm: "rightLowerArm",
+  righthand: "rightHand",
 };
 
 export function mixamoBoneToVrm(name: string): ControlledBone | null {
@@ -165,13 +200,48 @@ function sampleTrack(track: RetargetedTrack, time: number): QuaternionTuple {
   return slerpQuaternion(tupleAt(track.values, lower * 4), tupleAt(track.values, upper * 4), weight);
 }
 
+function resolveSampleTime(clipDuration: number, time: number, loop: boolean): number {
+  const duration = Math.max(clipDuration, 0);
+  if (duration <= 0) return 0;
+  return loop
+    ? ((time % duration) + duration) % duration
+    : Math.min(Math.max(time, 0), duration);
+}
+
+function vectorAt(values: ArrayLike<number>, index: number): Vector3Tuple {
+  return [values[index], values[index + 1], values[index + 2]];
+}
+
+function samplePositionTrack(track: RetargetedPositionTrack, time: number): Vector3Tuple {
+  if (track.times.length <= 1) return vectorAt(track.values, 0);
+  const upper = timKhungKhoa(track.times, time);
+  if (upper >= track.times.length) return vectorAt(track.values, (track.times.length - 1) * 3);
+  if (upper === 0) return vectorAt(track.values, 0);
+  const lower = upper - 1;
+  const span = track.times[upper] - track.times[lower];
+  const weight = span > 0 ? (time - track.times[lower]) / span : 0;
+  const a = vectorAt(track.values, lower * 3);
+  const b = vectorAt(track.values, upper * 3);
+  return [
+    a[0] + (b[0] - a[0]) * weight,
+    a[1] + (b[1] - a[1]) * weight,
+    a[2] + (b[2] - a[2]) * weight,
+  ];
+}
+
+export function sampleHipsPosition(
+  clip: RetargetedClip,
+  time: number,
+  loop: boolean,
+): Vector3Tuple | null {
+  const track = clip.hipsPosition;
+  if (!track || track.times.length === 0 || track.values.length < 3) return null;
+  const sampleTime = resolveSampleTime(clip.duration, time, loop);
+  return samplePositionTrack(track, sampleTime);
+}
+
 export function sampleRetargetedClip(clip: RetargetedClip, time: number, loop: boolean): Pose {
-  const duration = Math.max(clip.duration, 0);
-  const sampleTime = duration <= 0
-    ? 0
-    : loop
-      ? ((time % duration) + duration) % duration
-      : Math.min(Math.max(time, 0), duration);
+  const sampleTime = resolveSampleTime(clip.duration, time, loop);
   const pose: Pose = {};
   for (const [bone, track] of Object.entries(clip.tracks) as [ControlledBone, RetargetedTrack][]) {
     pose[bone] = quaternionToEuler(sampleTrack(track, sampleTime));
@@ -181,9 +251,11 @@ export function sampleRetargetedClip(clip: RetargetedClip, time: number, loop: b
 
 export class MixamoRetargeter {
   private readonly bindings = new Map<ControlledBone, RetargetBinding>();
+  private readonly hipsPositionBinding?: HipsPositionBinding;
 
-  constructor(bindings: RetargetBinding[]) {
+  constructor(bindings: RetargetBinding[], hipsPositionBinding?: HipsPositionBinding) {
     for (const binding of bindings) this.bindings.set(binding.bone, binding);
+    this.hipsPositionBinding = hipsPositionBinding;
   }
 
   retargetQuaternion(bone: ControlledBone, sourcePose: QuaternionTuple): QuaternionTuple {
@@ -204,20 +276,46 @@ export class MixamoRetargeter {
 
   retargetClip(source: SourceAnimationClip): RetargetedClip {
     const tracks: RetargetedClip["tracks"] = {};
+    let hipsPosition: RetargetedPositionTrack | undefined;
 
     for (const track of source.tracks) {
       const separator = track.name.lastIndexOf(".");
-      if (separator < 0 || track.name.slice(separator + 1) !== "quaternion") continue;
+      if (separator < 0) continue;
+      const property = track.name.slice(separator + 1);
       const bone = mixamoBoneToVrm(track.name.slice(0, separator));
-      if (!bone || !this.bindings.has(bone)) continue;
+      if (!bone) continue;
 
-      const values: number[] = [];
-      for (let index = 0; index + 3 < track.values.length; index += 4) {
-        values.push(...this.retargetQuaternion(bone, tupleAt(track.values, index)));
+      if (property === "quaternion") {
+        if (!this.bindings.has(bone)) continue;
+        const values: number[] = [];
+        for (let index = 0; index + 3 < track.values.length; index += 4) {
+          values.push(...this.retargetQuaternion(bone, tupleAt(track.values, index)));
+        }
+        tracks[bone] = { times: Array.from(track.times), values };
+      } else if (
+        property === "position" &&
+        bone === "hips" &&
+        this.hipsPositionBinding &&
+        Number.isFinite(this.hipsPositionBinding.scale) &&
+        this.hipsPositionBinding.scale > 0
+      ) {
+        const { sourceRestPosition, scale, xzSign } = this.hipsPositionBinding;
+        const values: number[] = [];
+        for (let index = 0; index + 2 < track.values.length; index += 3) {
+          values.push(
+            (track.values[index] - sourceRestPosition[0]) * scale * xzSign,
+            (track.values[index + 1] - sourceRestPosition[1]) * scale,
+            (track.values[index + 2] - sourceRestPosition[2]) * scale * xzSign,
+          );
+        }
+        if (track.times.length > 0 && values.length >= 3) {
+          hipsPosition = { times: Array.from(track.times), values };
+        }
       }
-      tracks[bone] = { times: Array.from(track.times), values };
     }
 
-    return { name: source.name, duration: source.duration, tracks };
+    return hipsPosition
+      ? { name: source.name, duration: source.duration, tracks, hipsPosition }
+      : { name: source.name, duration: source.duration, tracks };
   }
 }

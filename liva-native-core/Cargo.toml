@@ -88,9 +88,9 @@ encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
 xcap = { version = "0.9.6", default-features = false, features = ["wgc"] }
 
-# Pure-Rust WebRTC AEC3 (acoustic echo cancellation) — cancels LIVA's own
-# TTS voice bleeding back into the mic during barge-in.
-sonora = "0.1"
+# Pure-Rust WebRTC AEC3 (sonora 0.3+ fixes adaptive_fir_filter resize panic
+# on multi-turn echo-path resets and ports WebRTC M156 underrun headroom fixes).
+sonora = "0.3"
 
 # Đọc tải GPU cho governor (trụ "sống chung với mọi workload nặng"). Nạp
 # nvml.dll ĐỘNG lúc chạy — build không cần CUDA, máy không có NVIDIA thì
@@ -104,6 +104,19 @@ nvml-wrapper = "0.12.1"
 hkdf = "0.13.0"
 sha2 = "0.11.0"
 blake3 = "1.5"
+
+# Windows UIAutomation (U20 bộ nhớ thị giác chỉ-chữ, không hook bàn phím).
+# `windows 0.62.2` đã sẵn có trong Cargo.lock nên không kéo thêm crate mới.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 default = []
@@ -142,6 +155,10 @@ path = "src/bin/wer_bench.rs"
 [[bin]]
 name = "token_count"
 path = "src/bin/token_count.rs"
+
+[[bin]]
+name = "smart_turn_eval"
+path = "src/bin/smart_turn_eval.rs"
 
 [[test]]
 name = "harness"

@@ -1,6 +1,7 @@
 //! Quản lý kết nối TLS 1.3 mTLS ghim vân tay, ghép đôi SPAKE2 và tự nối lại backoff tới LIVA.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -17,11 +18,13 @@ use rand::rngs::OsRng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::error::BridgeError;
+use crate::mcp::{CUP_MCP_CAPABILITY, CupMcpServer};
 use crate::protocol::{
     BridgeControlEvent, ConnectionState, is_allowed_liva_to_web, validate_relay_frame,
 };
@@ -67,10 +70,12 @@ pub struct UpstreamConfig {
 }
 
 /// Chạy vòng điều phối chính của kết nối chiều ra LIVA tới khi nhận tín hiệu tắt.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_upstream_manager(
     cfg: UpstreamConfig,
     store: BridgeStore,
     identity: SelfSignedIdentity,
+    mcp_server: Arc<CupMcpServer>,
     mut cmd_rx: mpsc::Receiver<UpstreamCommand>,
     status_tx: watch::Sender<BridgeControlEvent>,
     downstream_tx: broadcast::Sender<DownstreamPacket>,
@@ -220,6 +225,7 @@ pub async fn run_upstream_manager(
             &rec,
             &identity,
             &cfg.device_name,
+            &mcp_server,
             &mut cmd_rx,
             &status_tx,
             &downstream_tx,
@@ -424,10 +430,12 @@ enum SessionOutcome {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pinned_session(
     rec: &PairedServerRecord,
     identity: &SelfSignedIdentity,
     device_name: &str,
+    mcp_server: &Arc<CupMcpServer>,
     cmd_rx: &mut mpsc::Receiver<UpstreamCommand>,
     status_tx: &watch::Sender<BridgeControlEvent>,
     downstream_tx: &broadcast::Sender<DownstreamPacket>,
@@ -490,7 +498,12 @@ async fn run_pinned_session(
         device_id: rec.device_id.clone(),
         device_name: device_name.to_string(),
         auth_token: rec.auth_token.to_string(),
-        capabilities: vec!["mic_in".into(), "speaker_out".into(), "viseme".into()],
+        capabilities: vec![
+            "mic_in".into(),
+            "speaker_out".into(),
+            "viseme".into(),
+            CUP_MCP_CAPABILITY.into(),
+        ],
     });
     if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &hello).await {
         return SessionOutcome::Disconnected {
@@ -601,6 +614,8 @@ async fn run_pinned_session(
     ping_ticker.tick().await;
     let mut last_activity = Instant::now();
     let mut ping_nonce: u64 = 1;
+    let (mcp_reply_tx, mut mcp_reply_rx) = mpsc::channel::<BodyLinkMessage>(64);
+    let mut mcp_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -610,6 +625,16 @@ async fn run_pinned_session(
                     return SessionOutcome::Shutdown;
                 }
             }
+            Some(mcp_reply) = mcp_reply_rx.recv() => {
+                if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &mcp_reply).await {
+                    return SessionOutcome::Disconnected {
+                        had_handshake: true,
+                        fatal: false,
+                        reason: err.to_string(),
+                    };
+                }
+            }
+            Some(_) = mcp_tasks.join_next(), if !mcp_tasks.is_empty() => {}
             _ = ping_ticker.tick() => {
                 if last_activity.elapsed() > HEARTBEAT_MISS_TIMEOUT {
                     let _ = tls_write.shutdown().await;
@@ -696,6 +721,13 @@ async fn run_pinned_session(
                                 }
                             }
                             FrameType::Pong => {}
+                            FrameType::McpMessage => {
+                                mcp_server.handle_raw_frame(
+                                    raw_frame.payload,
+                                    mcp_reply_tx.clone(),
+                                    &mut mcp_tasks,
+                                );
+                            }
                             ft if is_allowed_liva_to_web(ft) => {
                                 let mut fatal_reason: Option<String> = None;
                                 if ft == FrameType::Error {

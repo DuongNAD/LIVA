@@ -443,4 +443,54 @@ describe('useGateway — Tauri IPC transport & mapTauriResponse (N4)', () => {
     await vi.waitFor(() => expect(gw.userProfile.value?.language).toBe('en'));
     expect(gw.userProfile.value?.name).toBe('Alice');
   });
+
+  it('U20 PR 3: syncs consent:stats, consent:purge, and Tauri consent:changed broadcast (and unregisters on destroy)', async () => {
+    vi.resetModules();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    let consentCb: ((event: { payload: unknown }) => void) | null = null;
+    const unlistenConsent = vi.fn();
+    tauriListenSpy.mockImplementation(async (eventName: string, cb: (event: { payload: unknown }) => void) => {
+      if (eventName === 'consent:changed') consentCb = cb;
+      return unlistenConsent;
+    });
+    tauriInvokeSpy.mockImplementation(async (_cmd: string, args?: { command?: string }) => {
+      if (args?.command === 'consent:stats') {
+        return { granted: true, active: true, updatedAt: 1700002000, pausedReason: null, rows: 19, totalBytes: 32768 };
+      }
+      if (args?.command === 'consent:purge') {
+        return { deletedRows: 19, walTruncated: true, rows: 0, totalBytes: 0 };
+      }
+      return {};
+    });
+
+    const { useGateway: useTauriGateway, bootstrapCommandsForPrincipal: bootFor } = await import(
+      '../../src/composables/useGateway'
+    );
+    expect(bootFor('widget')).toContain('consent:get');
+    expect(bootFor('widget')).not.toContain('consent:grant');
+    expect(bootFor('widget')).not.toContain('consent:stats');
+    expect(bootFor('widget')).not.toContain('consent:purge');
+    expect(bootFor('dashboard')).toContain('consent:stats');
+
+    const gw = useTauriGateway();
+    gw.init();
+    await vi.waitFor(() => expect(consentCb).not.toBeNull());
+
+    gw.sendMsg('consent:stats');
+    await vi.waitFor(() => expect(gw.observationConsent.value.rows).toBe(19));
+    expect(gw.observationConsent.value.active).toBe(true);
+    expect(gw.observationConsent.value.totalBytes).toBe(32768);
+
+    gw.sendMsg('consent:purge');
+    await vi.waitFor(() => expect(gw.observationConsent.value.rows).toBe(0));
+    expect(gw.observationConsent.value.lastPurgedRows).toBe(19);
+
+    consentCb!({ payload: { granted: false, active: false, pausedReason: null, purgedRows: 0 } });
+    expect(gw.observationConsent.value.granted).toBe(false);
+    expect(gw.observationConsent.value.active).toBe(false);
+
+    gw.destroy();
+    expect(unlistenConsent).toHaveBeenCalledTimes(1);
+  });
 });

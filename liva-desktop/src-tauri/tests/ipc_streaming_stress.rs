@@ -198,6 +198,8 @@ fn test_widget_strict_capability_isolation_matrix() {
         "message:cancel",
         "message:pending",
         "messenger:status",
+        "consent:get",
+        "consent:revoke",
     ];
     for cmd in allowed {
         assert!(
@@ -216,9 +218,9 @@ fn test_widget_strict_capability_isolation_matrix() {
         "update_user_profile",
         "import_avatar_folder",
         "delete_avatar_model",
-        "consent:get",
         "consent:grant",
-        "consent:revoke",
+        "consent:stats",
+        "consent:purge",
         "integrations:list",
         "llm:embed",
         "task_plan_chat",
@@ -331,6 +333,8 @@ fn test_dashboard_strict_capability_isolation_matrix() {
         "consent:get",
         "consent:grant",
         "consent:revoke",
+        "consent:stats",
+        "consent:purge",
         "integrations:list",
         "llm:embed",
         "llm:health_check",

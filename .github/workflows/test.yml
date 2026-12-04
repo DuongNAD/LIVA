@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint-and-docs:
     name: Lint & Documentation
@@ -56,6 +60,9 @@ jobs:
     - name: Voice turn latency aggregator tests
       run: npm run test:voice-turn
 
+    - name: Conflict marker gate tests
+      run: npm run test:conflict-markers
+
     - name: ESLint
       working-directory: liva-ui
       run: npx eslint . --max-warnings 0 --no-warn-ignored
@@ -88,6 +95,11 @@ jobs:
         npm run build -w liva-ui
         npm run build -w liva-desktop
         npm run build -w liva-mobile-client
+
+    - name: Verify UI Dist Bundle
+      run: |
+        node --test scripts/check-ui-dist.test.mjs
+        node scripts/check-ui-dist.mjs
 
     - name: Validate Knowledge Vault
       run: |
@@ -201,6 +213,9 @@ jobs:
 
     - name: Build UI Frontend
       run: npm run build -w liva-ui
+
+    - name: Verify UI Dist Bundle
+      run: node scripts/check-ui-dist.mjs
 
     - name: Run Native Core Tests
       run: cargo test -p liva-native-core -j 2 -- --test-threads 2

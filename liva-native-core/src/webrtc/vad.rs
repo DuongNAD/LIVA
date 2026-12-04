@@ -289,6 +289,11 @@ pub struct VadEngine {
     session: Arc<Mutex<Session>>,
     config: VadConfig,
     state: Vec<f32>, // recurrent state buffer [2, 1, 128]
+    /// Sliding context samples prepended before each frame per official
+    /// `snakers4/silero-vad` `OnnxWrapper` contract (64 samples at 16 kHz ->
+    /// `[1, 576]` for a 512-sample frame; 32 samples at 8 kHz -> `[1, 288]`).
+    /// Cleared alongside `state` on `reset()` and initialized to zeros per `fork_session()`.
+    context: Vec<f32>,
 
     // Internal audio buffering
     residual_buffer: Vec<f32>,
@@ -309,6 +314,43 @@ pub struct VadEngine {
 /// Maximum capacity for the internal residual buffer (32,000 samples = 2.0s at 16kHz).
 /// Prevents unbounded heap growth in case of frame consumption lag or corrupted inputs.
 pub const MAX_RESIDUAL_CAPACITY: usize = 32_000;
+
+/// Sliding context length expected by official `snakers4/silero-vad` `OnnxWrapper`
+/// at 16 kHz (`64` context + `512` frame = `[1, 576]`).
+pub const SILERO_CONTEXT_SAMPLES_16K: usize = 64;
+
+/// Sliding context length expected by official `snakers4/silero-vad` `OnnxWrapper`
+/// at 8 kHz (`32` context + `256` frame = `[1, 288]`).
+pub const SILERO_CONTEXT_SAMPLES_8K: usize = 32;
+
+/// Number of leading context samples required by Silero VAD v5/v6 for a given sample rate.
+pub fn silero_context_samples(sample_rate: i64) -> usize {
+    if sample_rate == 8000 {
+        SILERO_CONTEXT_SAMPLES_8K
+    } else {
+        SILERO_CONTEXT_SAMPLES_16K
+    }
+}
+
+/// Concatenate `context` before `frame` (zero-padding sub-256 frames to 256 samples
+/// to preserve legacy short-frame behavior) and return `(model_input, next_context)`
+/// where `next_context` holds the trailing `context.len()` samples of `model_input`.
+pub(crate) fn build_silero_input_with_context(
+    context: &[f32],
+    frame: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let ctx_len = context.len();
+    let effective_frame_len = frame.len().max(256);
+    let mut input = Vec::with_capacity(ctx_len + effective_frame_len);
+    input.extend_from_slice(context);
+    input.extend_from_slice(frame);
+    if frame.len() < 256 {
+        input.resize(ctx_len + 256, 0.0);
+    }
+    let tail_start = input.len().saturating_sub(ctx_len);
+    let next_context = input[tail_start..].to_vec();
+    (input, next_context)
+}
 
 impl VadEngine {
     /// Initialize a new VAD Engine with the specified ONNX model path and config.
@@ -331,11 +373,13 @@ impl VadEngine {
 
         // Initialize state to 0.0 with dimension [2, 1, 128] = 256 floats
         let state = vec![0.0f32; 2 * 128];
+        let context = vec![0.0f32; silero_context_samples(config.sample_rate)];
 
         Ok(Self {
             session: Arc::new(Mutex::new(session)),
             config,
             state,
+            context,
             residual_buffer: Vec::new(),
             consecutive_speech_frames: 0,
             consecutive_silence_frames: 0,
@@ -353,6 +397,7 @@ impl VadEngine {
             session: Arc::clone(&self.session),
             config: self.config,
             state: vec![0.0; 2 * 128],
+            context: vec![0.0; silero_context_samples(self.config.sample_rate)],
             residual_buffer: Vec::new(),
             consecutive_speech_frames: 0,
             consecutive_silence_frames: 0,
@@ -364,9 +409,10 @@ impl VadEngine {
         }
     }
 
-    /// Reset recurrent states and debounce counters.
+    /// Reset recurrent states, sliding audio context, and debounce counters.
     pub fn reset(&mut self) {
         self.state.fill(0.0);
+        self.context.fill(0.0);
         self.residual_buffer.clear();
         self.consecutive_speech_frames = 0;
         self.consecutive_silence_frames = 0;
@@ -451,16 +497,12 @@ impl VadEngine {
 
     /// Execute ONNX Runtime forward pass for a single frame.
     fn run_inference(&mut self, frame: &[f32]) -> Result<(bool, f32), String> {
-        let (input_size, padded_frame) = if self.config.frame_size < 256 {
-            let mut padded = frame.to_vec();
-            padded.resize(256, 0.0);
-            (256, padded)
-        } else {
-            (self.config.frame_size, frame.to_vec())
-        };
+        let (input_with_context, next_context) =
+            build_silero_input_with_context(&self.context, frame);
+        let input_size = input_with_context.len();
 
         let inputs = ort::inputs![
-            "input" => Value::from_array((vec![1, input_size], padded_frame)).map_err(|e| e.to_string())?,
+            "input" => Value::from_array((vec![1, input_size], input_with_context)).map_err(|e| e.to_string())?,
             "sr" => Value::from_array((vec![1], vec![self.config.sample_rate])).map_err(|e| e.to_string())?,
             "state" => Value::from_array((vec![2, 1, 128], self.state.clone())).map_err(|e| e.to_string())?,
         ];
@@ -482,7 +524,7 @@ impl VadEngine {
             .map_err(|e| format!("Failed to extract output tensor: {}", e))?;
         let confidence = output_data[0];
 
-        // 2. Extract and Update LSTM States
+        // 2. Extract and Update LSTM States & Sliding Context
         let state_n_tensor = outputs
             .get("stateN")
             .ok_or_else(|| "Missing stateN tensor".to_string())?;
@@ -491,6 +533,7 @@ impl VadEngine {
             .map_err(|e| format!("Failed to extract stateN tensor: {}", e))?;
 
         self.state.copy_from_slice(state_n_data);
+        self.context.copy_from_slice(&next_context);
 
         let is_speech = confidence >= self.config.threshold;
         Ok((is_speech, confidence))
@@ -799,6 +842,8 @@ mod tests {
         );
         assert!(!fork.is_speaking(), "fork must start outside an utterance");
         assert!(fork.state.iter().all(|&value| value == 0.0));
+        assert_eq!(fork.context.len(), SILERO_CONTEXT_SAMPLES_16K);
+        assert!(fork.context.iter().all(|&value| value == 0.0));
         assert!(fork.residual_buffer.is_empty());
         assert_eq!(fork.consecutive_speech_frames, 0);
         assert_eq!(fork.consecutive_silence_frames, 0);
@@ -825,6 +870,10 @@ mod tests {
         assert!(
             prototype.state.iter().all(|&value| value == 0.0),
             "session inference must not mutate the process-level prototype"
+        );
+        assert!(
+            prototype.context.iter().all(|&value| value == 0.0),
+            "session inference must not mutate the process-level prototype context"
         );
     }
 
@@ -1039,5 +1088,67 @@ mod tests {
             })
         );
         assert!(engine.is_speaking());
+    }
+
+    #[test]
+    fn silero_context_input_shape_and_sliding_tail_16k_and_8k() {
+        // 16 kHz contract: 64 context + 512 frame = 576 samples per ONNX call.
+        assert_eq!(silero_context_samples(16000), SILERO_CONTEXT_SAMPLES_16K);
+        let ctx0 = vec![0.0f32; SILERO_CONTEXT_SAMPLES_16K];
+        let frame1: Vec<f32> = (0..512).map(|i| (i as f32 + 1.0) / 1000.0).collect();
+        let (in1, ctx1) = build_silero_input_with_context(&ctx0, &frame1);
+        assert_eq!(in1.len(), 64 + 512);
+        assert!(in1[..64].iter().all(|&v| v == 0.0));
+        assert_eq!(&in1[64..], frame1.as_slice());
+        assert_eq!(ctx1.len(), 64);
+        assert_eq!(ctx1.as_slice(), &frame1[512 - 64..]);
+
+        let frame2: Vec<f32> = (0..512).map(|i| -(i as f32 + 1.0) / 1000.0).collect();
+        let (in2, ctx2) = build_silero_input_with_context(&ctx1, &frame2);
+        assert_eq!(in2.len(), 64 + 512);
+        assert_eq!(&in2[..64], &frame1[512 - 64..]);
+        assert_eq!(&in2[64..], frame2.as_slice());
+        assert_eq!(ctx2.as_slice(), &frame2[512 - 64..]);
+
+        // 8 kHz contract: 32 context + 256 frame = 288 samples.
+        assert_eq!(silero_context_samples(8000), SILERO_CONTEXT_SAMPLES_8K);
+        let ctx8 = vec![0.0f32; SILERO_CONTEXT_SAMPLES_8K];
+        let frame8: Vec<f32> = (0..256).map(|i| i as f32 * 0.001).collect();
+        let (in8, next8) = build_silero_input_with_context(&ctx8, &frame8);
+        assert_eq!(in8.len(), 32 + 256);
+        assert_eq!(next8.len(), 32);
+        assert_eq!(next8.as_slice(), &frame8[256 - 32..]);
+
+        // Legacy 160-sample short frame pads to 256 after the 64-sample context (= 320).
+        let short_frame = vec![0.25f32; 160];
+        let (in_short, next_short) = build_silero_input_with_context(&ctx1, &short_frame);
+        assert_eq!(in_short.len(), 64 + 256);
+        assert_eq!(&in_short[..64], ctx1.as_slice());
+        assert_eq!(next_short.len(), 64);
+    }
+
+    #[test]
+    fn reset_clears_silero_context_alongside_rnn_state() {
+        let model_path = resolve_model_path("models/nemotron-asr");
+        if !model_path.exists() {
+            eprintln!("skip: Silero VAD model not present");
+            return;
+        }
+
+        let mut engine =
+            VadEngine::new(&model_path, VadConfig::default()).expect("load Silero VAD model");
+        assert_eq!(engine.context.len(), SILERO_CONTEXT_SAMPLES_16K);
+        assert!(engine.context.iter().all(|&v| v == 0.0));
+
+        // Feed one distinct 512-sample frame so context captures its trailing 64 samples.
+        let frame: Vec<f32> = (0..512).map(|i| ((i + 1) as f32) * 0.0005).collect();
+        engine.process_audio(&frame).expect("process frame");
+        assert_eq!(engine.context.as_slice(), &frame[512 - 64..]);
+        assert!(engine.context.iter().any(|&v| v != 0.0));
+
+        // Session boundary reset (G3.10) must zero both recurrent state and context.
+        engine.reset();
+        assert!(engine.state.iter().all(|&v| v == 0.0));
+        assert!(engine.context.iter().all(|&v| v == 0.0));
     }
 }

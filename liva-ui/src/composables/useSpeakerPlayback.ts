@@ -16,6 +16,15 @@ import { parseSpeakerPayload } from "../utils/speakerFrame";
  * and reset the cursor.
  */
 
+export interface SpeakerChunkAck {
+  turnEpoch: number;
+  seqId: number;
+}
+
+export interface EnqueueSpeakerMeta {
+  seqId?: number;
+}
+
 export interface UseSpeakerPlaybackOptions {
   /** Logger channel, e.g. '[App]' or '[Widget]'. */
   channel?: string;
@@ -50,6 +59,8 @@ export interface UseSpeakerPlaybackOptions {
    * theo đồng hồ AudioContext — để neo timeline viseme với audio thật.
    */
   onChunkScheduled?: (info: { startTimeSec: number; durationSec: number }) => void;
+  /** Chunk PCM phát hết tự nhiên (không phải stop/flush); dùng để gửi voice:ack_playing (N23c). */
+  onChunkEnded?: (info: SpeakerChunkAck) => void;
   /** Queue emptied naturally or playback stopped — stop lip-sync, release voice state. */
   onQueueDrained?: () => void;
 }
@@ -61,7 +72,7 @@ export interface UseSpeakerPlaybackReturn {
   /** Smoothed master volume for audio ducking. No-op until the master gain exists. */
   setMasterVolume: (volume: number) => void;
   /** OP_SPEAKER_OUT payload → PCM only; malformed binary payloads are dropped. */
-  enqueueSpeakerPayload: (payload: Uint8Array) => Promise<void>;
+  enqueueSpeakerPayload: (payload: Uint8Array, meta?: EnqueueSpeakerMeta) => Promise<void>;
   /** JSON audio path: compressed bytes (MP3) → decodeAudioData → schedule. */
   enqueueEncodedAudio: (data: ArrayBuffer) => Promise<void>;
   /**
@@ -110,6 +121,7 @@ export function useSpeakerPlayback(
   /** Gapless scheduling cursor: earliest time the next chunk may start. */
   let nextStartTime = 0;
   let activeSources: AudioBufferSourceNode[] = [];
+  const stoppedSources = new WeakSet<AudioBufferSourceNode>();
   let graceTimer: ReturnType<typeof setTimeout> | null = null;
   /** Bumped on stop/flush so in-flight async decodes drop their stale chunk. */
   let queueEpoch = 0;
@@ -161,8 +173,32 @@ export function useSpeakerPlayback(
     return analyser;
   }
 
-  function handleSourceEnded(source: AudioBufferSourceNode): void {
+  function isValidU32(value: unknown): value is number {
+    return (
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= 0 &&
+      value <= 0xffffffff
+    );
+  }
+
+  function handleSourceEnded(source: AudioBufferSourceNode, ackMeta?: SpeakerChunkAck): void {
+    const wasStopped = stoppedSources.has(source);
     activeSources = activeSources.filter((item) => item !== source);
+    if (wasStopped) return;
+
+    if (ackMeta && options.onChunkEnded) {
+      try {
+        options.onChunkEnded(ackMeta);
+      } catch (err: unknown) {
+        logger.warn(
+          channel,
+          "onChunkEnded callback error:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+
     if (activeSources.length > 0) return;
 
     if (graceTimeoutMs <= 0) {
@@ -194,6 +230,7 @@ export function useSpeakerPlayback(
     ctx: AudioContext,
     audioBuffer: AudioBuffer,
     overlap: number,
+    ackMeta?: SpeakerChunkAck,
   ): { startTimeSec: number; durationSec: number } {
     // Clear pending grace timer since new audio is being scheduled
     if (graceTimer) {
@@ -204,7 +241,12 @@ export function useSpeakerPlayback(
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
     source.connect(outputNode(ctx));
-    source.onended = () => handleSourceEnded(source);
+    let endedHandled = false;
+    source.onended = () => {
+      if (endedHandled) return;
+      endedHandled = true;
+      handleSourceEnded(source, ackMeta);
+    };
 
     const isFirstInRun = !playing && activeSources.length === 0;
     const preRoll = isFirstInRun ? configuredPreRoll : 0;
@@ -226,7 +268,10 @@ export function useSpeakerPlayback(
     return { startTimeSec, durationSec: audioBuffer.duration };
   }
 
-  async function enqueueSpeakerPayload(payload: Uint8Array): Promise<void> {
+  async function enqueueSpeakerPayload(
+    payload: Uint8Array,
+    meta?: EnqueueSpeakerMeta
+  ): Promise<void> {
     if (blocked) return;
 
     const chunk = parseSpeakerPayload(payload);
@@ -234,6 +279,10 @@ export function useSpeakerPlayback(
       logger.warn(channel, "Dropping malformed OP_SPEAKER_OUT payload");
       return;
     }
+
+    const ackMeta: SpeakerChunkAck | undefined = isValidU32(meta?.seqId)
+      ? { turnEpoch: chunk.turnEpoch, seqId: meta.seqId }
+      : undefined;
 
     try {
       const ctx = ensureContext();
@@ -247,7 +296,7 @@ export function useSpeakerPlayback(
       audioBuffer.copyToChannel(chunk.samples, 0);
       // VC-8: chỉ chunk PCM mới neo timeline viseme (MP3 legacy không có cặp
       // timeline đi kèm).
-      const scheduled = scheduleBuffer(ctx, audioBuffer, 0);
+      const scheduled = scheduleBuffer(ctx, audioBuffer, 0, ackMeta);
       if (options.onChunkScheduled) {
         options.onChunkScheduled({
           startTimeSec: scheduled.startTimeSec,
@@ -289,6 +338,9 @@ export function useSpeakerPlayback(
     queueEpoch++;
     const sources = activeSources;
     activeSources = [];
+    for (const source of sources) {
+      stoppedSources.add(source);
+    }
 
     if (audioCtx && masterGain && sources.length > 0) {
       const now = audioCtx.currentTime;

@@ -1688,11 +1688,11 @@ mod tests {
     fn turn_ledger_db_moi_co_bang_va_version_13() {
         let pool = DatabasePool::new_in_memory().expect("db");
         let conn = pool.writer.get().unwrap();
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 15);
+        assert_eq!(v, 16);
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_ledger'",
@@ -1740,7 +1740,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 15);
+            assert_eq!(v, SCHEMA_VERSION);
             let (n, lat): (i64, i64) = conn
                 .query_row(
                     "SELECT count(*), max(latency_ms) FROM turn_telemetry",
@@ -1807,7 +1807,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 15);
+            assert_eq!(v, SCHEMA_VERSION);
             let n: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM turn_ledger WHERE turn_id = 'giu-lai'",
@@ -2005,7 +2005,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, 15);
+            assert_eq!(v, SCHEMA_VERSION);
             let n: i64 = conn
                 .query_row("SELECT count(*) FROM turn_ledger", [], |r| r.get(0))
                 .unwrap();

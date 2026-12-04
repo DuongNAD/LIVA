@@ -1,6 +1,6 @@
 # Sổ tay Bringup Raspberry Pi 5 — "Lyra trong cốc" (`RUNBOOK.md`)
 
-Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`.
+Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`. Để in gọn **1 trang đánh dấu nghiệm thu** theo đúng thứ tự sổ tay này, xem [Giấy nghiệm thu ngày lắp cốc (`BRINGUP-CHECKLIST.md`)](./BRINGUP-CHECKLIST.md).
 
 > **Nguyên tắc chung:** Mỗi bước đều có khối **Kiểm tra đúng / sai**. Không qua **Đúng** ở bước hiện tại thì **không** đi tiếp bước sau; tra nhanh Mục 8 (Bảng xử lý sự cố nhanh) nếu gặp **Sai**.
 

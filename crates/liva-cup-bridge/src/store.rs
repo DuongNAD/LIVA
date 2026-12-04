@@ -21,6 +21,7 @@ use crate::error::BridgeError;
 
 const IDENTITY_FILE_NAME: &str = "cup_identity.json";
 const PAIRED_SERVER_FILE_NAME: &str = "paired_server.json";
+const MIC_MUTE_FILE_NAME: &str = "mic_mute_state.json";
 
 #[derive(Serialize, Deserialize)]
 struct StoredIdentityJson {
@@ -35,6 +36,11 @@ struct StoredPairedJson {
     server_fp_hex: String,
     device_id: String,
     auth_token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredMicMuteJson {
+    mic_muted: bool,
 }
 
 /// Hồ sơ máy chủ LIVA đã ghép đôi (chứa `auth_token` nhạy cảm được bọc `Zeroizing`).
@@ -162,6 +168,25 @@ impl BridgeStore {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    /// Nạp trạng thái tắt mic đã lưu từ `mic_mute_state.json` (chưa có tệp trả `false`).
+    pub fn load_mic_muted(&self) -> Result<bool, BridgeError> {
+        let path = self.state_dir.join(MIC_MUTE_FILE_NAME);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let raw = fs::read(&path)?;
+        let parsed: StoredMicMuteJson = serde_json::from_slice(&raw)?;
+        Ok(parsed.mic_muted)
+    }
+
+    /// Lưu trạng thái tắt mic nguyên tử xuống `mic_mute_state.json` với quyền `0600`.
+    pub fn save_mic_muted(&self, mic_muted: bool) -> Result<(), BridgeError> {
+        let path = self.state_dir.join(MIC_MUTE_FILE_NAME);
+        let payload = StoredMicMuteJson { mic_muted };
+        let json_bytes = serde_json::to_vec_pretty(&payload)?;
+        write_secret_file_atomic(&path, &json_bytes, true)
     }
 }
 

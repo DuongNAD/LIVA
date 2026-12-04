@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::error::BridgeError;
 use crate::mcp::{CUP_MCP_CAPABILITY, CupMcpServer};
+use crate::mute::{MicMuteState, should_block_relay_frame};
 use crate::protocol::{
     BridgeControlEvent, ConnectionState, is_allowed_liva_to_web, validate_relay_frame,
 };
@@ -76,6 +77,7 @@ pub async fn run_upstream_manager(
     store: BridgeStore,
     identity: SelfSignedIdentity,
     mcp_server: Arc<CupMcpServer>,
+    mic_mute: Arc<MicMuteState>,
     mut cmd_rx: mpsc::Receiver<UpstreamCommand>,
     status_tx: watch::Sender<BridgeControlEvent>,
     downstream_tx: broadcast::Sender<DownstreamPacket>,
@@ -114,7 +116,15 @@ pub async fn run_upstream_manager(
             } else {
                 ConnectionState::Unpaired
             };
-            publish_status(&status_tx, &downstream_tx, state, paired.as_ref(), 0, 0);
+            publish_status(
+                &status_tx,
+                &downstream_tx,
+                state,
+                paired.as_ref(),
+                0,
+                0,
+                &mic_mute,
+            );
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -142,6 +152,7 @@ pub async fn run_upstream_manager(
                                 paired.as_ref(),
                                 0,
                                 0,
+                                &mic_mute,
                             );
                             match execute_pairing(
                                 &identity,
@@ -230,6 +241,7 @@ pub async fn run_upstream_manager(
             Some(&rec),
             attempt,
             0,
+            &mic_mute,
         );
 
         let session_outcome = run_pinned_session(
@@ -237,6 +249,7 @@ pub async fn run_upstream_manager(
             &identity,
             &cfg.device_name,
             &mcp_server,
+            &mic_mute,
             &mut cmd_rx,
             &status_tx,
             &downstream_tx,
@@ -282,6 +295,7 @@ pub async fn run_upstream_manager(
                     paired.as_ref(),
                     0,
                     0,
+                    &mic_mute,
                 );
                 match execute_pairing(
                     &identity,
@@ -345,6 +359,7 @@ pub async fn run_upstream_manager(
                     Some(&rec),
                     attempt,
                     wait.as_millis() as u64,
+                    &mic_mute,
                 );
 
                 let sleep = tokio::time::sleep(wait);
@@ -385,6 +400,7 @@ pub async fn run_upstream_manager(
                                     paired.as_ref(),
                                     0,
                                     0,
+                                    &mic_mute,
                                 );
                                 match execute_pairing(
                                     &identity,
@@ -458,6 +474,7 @@ async fn run_pinned_session(
     identity: &SelfSignedIdentity,
     device_name: &str,
     mcp_server: &Arc<CupMcpServer>,
+    mic_mute: &Arc<MicMuteState>,
     cmd_rx: &mut mpsc::Receiver<UpstreamCommand>,
     status_tx: &watch::Sender<BridgeControlEvent>,
     downstream_tx: &broadcast::Sender<DownstreamPacket>,
@@ -628,6 +645,7 @@ async fn run_pinned_session(
         Some(rec),
         0,
         0,
+        mic_mute,
     );
 
     let mut ping_ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -686,9 +704,19 @@ async fn run_pinned_session(
                 };
                 match cmd {
                     UpstreamCommand::RelayFromWeb(raw_bytes) => {
-                        if let Err(err) = validate_relay_frame(&raw_bytes, true) {
-                            debug!(error = %err, "bỏ qua khung web->liva không hợp lệ");
-                            continue;
+                        match validate_relay_frame(&raw_bytes, true) {
+                            Ok(frame_type) => {
+                                if should_block_relay_frame(frame_type, mic_mute.is_muted()) {
+                                    debug!(
+                                        "chặn khung MIC_IN tại biên TLS upstream vì mic đang tắt"
+                                    );
+                                    continue;
+                                }
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "bỏ qua khung web->liva không hợp lệ");
+                                continue;
+                            }
                         }
                         if let Err(err) = tls_write.write_all(&raw_bytes).await {
                             return SessionOutcome::Disconnected {
@@ -1035,6 +1063,7 @@ fn publish_status(
     paired: Option<&PairedServerRecord>,
     attempt: u32,
     backoff_ms: u64,
+    mic_mute: &MicMuteState,
 ) {
     let event = BridgeControlEvent::Status {
         connection,
@@ -1044,6 +1073,7 @@ fn publish_status(
         server_fp: paired.map(|p| p.server_fp_hex.clone()),
         attempt,
         backoff_ms,
+        mic_muted: mic_mute.is_muted(),
     };
     let _ = status_tx.send(event.clone());
     let _ = downstream_tx.send(DownstreamPacket::Control(event));

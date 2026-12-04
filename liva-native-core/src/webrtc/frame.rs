@@ -127,6 +127,10 @@ impl SpeakerEpochGate {
         self.minimum_epoch = self.minimum_epoch.max(epoch);
     }
 
+    pub fn minimum_epoch(&self) -> u32 {
+        self.minimum_epoch
+    }
+
     pub fn accepts(&self, frame: &VoiceFrame) -> bool {
         if frame.op_code != OP_SPEAKER_OUT {
             return true;

@@ -37,7 +37,11 @@ const {
   animationGetThinkingWeightMock: vi.fn(() => 0),
   animationIsUpperBodyDrivenByClipMock: vi.fn(() => false),
   animationClips: new Set<string>(),
-  rendererInstances: [] as Array<{ setPixelRatio: ReturnType<typeof vi.fn> }>,
+  rendererInstances: [] as Array<{
+    setPixelRatio: ReturnType<typeof vi.fn>;
+    render: ReturnType<typeof vi.fn>;
+    params?: Record<string, unknown>;
+  }>,
 }));
 
 vi.mock('../../src/composables/mixamoClipLoader', () => ({
@@ -93,8 +97,10 @@ vi.mock('three', async (importOriginal) => {
     forceContextLoss = vi.fn();
     domElement = document.createElement('canvas');
     outputColorSpace = '';
+    params?: Record<string, unknown>;
 
-    constructor() {
+    constructor(params?: Record<string, unknown>) {
+      this.params = params;
       rendererInstances.push(this);
     }
   }
@@ -1580,6 +1586,88 @@ describe('use3DModel', () => {
       expect(bones.get('head')!.rotation.x).toBeCloseTo(-0.12, 6);
 
       model.dispose();
+    });
+  });
+
+  describe('D44: hồ sơ hiển thị pi trên đường fallback use3DModel', () => {
+    it('áp trần scale 0.75, tắt antialias/contactShadow, kẹp ≤ 30 FPS khi đang nói và 1 bước vật lý', async () => {
+      const { PI_AVATAR_RENDER_PROFILE } = await import('../../src/cup/cupRenderProfile');
+
+      const rafQueue: Array<(t: number) => void> = [];
+      const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+      vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+      vi.spyOn(THREE.Clock.prototype, 'getDelta').mockReturnValue(0.04);
+
+      const mockVrmLocal = {
+        scene: new THREE.Group(),
+        humanoid: { getNormalizedBoneNode: () => null },
+        expressionManager: { setValue: vi.fn(), getValue: vi.fn(() => 0) },
+        lookAt: { applier: { applyYawPitch: vi.fn() } },
+        update: vi.fn(),
+      };
+      mockLoadGLTF.mockImplementation((_url: string, onLoad: (gltf: unknown) => void) => {
+        onLoad({ scene: mockVrmLocal.scene, userData: { vrm: mockVrmLocal } });
+      });
+
+      const piModel = use3DModel(PI_AVATAR_RENDER_PROFILE);
+      piModel.initRenderer(document.createElement('canvas'), 1080, 2400);
+      const piRenderer = rendererInstances.at(-1)!;
+      expect(piRenderer.params?.antialias).toBe(false);
+      expect(piRenderer.setPixelRatio).toHaveBeenCalledWith(0.75);
+
+      await piModel.loadModel('models/avatar.vrm');
+      piModel.startLipSync();
+      piModel.startRenderLoop();
+
+      // Khung tiếp theo sau mốc performance.now() của startRenderLoop() với delta = 0.04s -> maxPhysicsSubsteps = 1
+      let nowMs = performance.now() + 100;
+      mockVrmLocal.update.mockClear();
+      const firstCb = rafQueue.shift();
+      firstCb?.(nowMs);
+      expect(mockVrmLocal.update).toHaveBeenCalledTimes(1);
+
+      const rendersBefore = piRenderer.render.mock.calls.length;
+      for (let i = 0; i < 120; i++) {
+        nowMs += 1000 / 120;
+        const cb = rafQueue.shift();
+        cb?.(nowMs);
+      }
+      const piRenders = piRenderer.render.mock.calls.length - rendersBefore;
+      expect(piRenders).toBeGreaterThanOrEqual(25);
+      expect(piRenders).toBeLessThanOrEqual(30);
+
+      piModel.stopRenderLoop();
+      piModel.dispose();
+
+      // Mặc định desktop không truyền renderProfile -> giữ antialias = true và chạy đủ 120 FPS khi đang nói
+      rafQueue.length = 0;
+      const desktopModel = use3DModel();
+      desktopModel.initRenderer(document.createElement('canvas'), 1080, 2400);
+      const desktopRenderer = rendererInstances.at(-1)!;
+      expect(desktopRenderer.params?.antialias).toBe(true);
+
+      await desktopModel.loadModel('models/avatar.vrm');
+      desktopModel.startLipSync();
+      desktopModel.startRenderLoop();
+
+      nowMs = performance.now() + 100;
+      mockVrmLocal.update.mockClear();
+      rafQueue.shift()?.(nowMs);
+      expect(mockVrmLocal.update).toHaveBeenCalledTimes(2);
+
+      const desktopBefore = desktopRenderer.render.mock.calls.length;
+      for (let i = 0; i < 120; i++) {
+        nowMs += 1000 / 120;
+        rafQueue.shift()?.(nowMs);
+      }
+      expect(desktopRenderer.render.mock.calls.length - desktopBefore).toBe(120);
+
+      desktopModel.stopRenderLoop();
+      desktopModel.dispose();
+      rafSpy.mockRestore();
     });
   });
 });

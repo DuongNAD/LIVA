@@ -38,6 +38,7 @@ import OnboardingForm from "./components/dashboard/OnboardingForm.vue";
 import MemoryViewer from "./components/dashboard/MemoryViewer.vue";
 import VisionView from "./components/dashboard/VisionView.vue";
 import ReportsView from "./components/dashboard/ReportsView.vue";
+import CupView from "./components/dashboard/CupView.vue";
 
 // N9: BI và Obsidian chưa có lệnh lõi; BiAnalyticsView.vue / ObsidianVaultView.vue
 // (dữ liệu mẫu cứng) không còn được hiển thị, thay bằng màn "Đang phát triển".
@@ -62,6 +63,7 @@ const pageMap: Record<string, Component> = {
   system: markRaw(SystemView),
   vision: markRaw(VisionView),
   reports: markRaw(ReportsView),
+  cup: markRaw(CupView),
   profile: markRaw(UserProfile),
   settings: markRaw(SettingsView),
 };

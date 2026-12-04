@@ -559,16 +559,37 @@ mod system_status_tests {
             );
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            // Từ M29 (#124), macOS đọc tải CPU thật qua `governor::cpu_sample()` (tick Mach +
+            // getrusage): cùng `null` ở mẫu đầu hoặc cùng là số nguyên 0..=100 như Windows.
+            let cpu = &s["osStats"]["cpuUsage"];
+            let liva_cpu = &s["osStats"]["livaCpuUsage"];
+            assert_eq!(
+                cpu.is_null(),
+                liva_cpu.is_null(),
+                "cpuUsage ({cpu}) và livaCpuUsage ({liva_cpu}) phải cùng đến từ governor::cpu_sample()"
+            );
+            if let (Some(c), Some(l)) = (cpu.as_u64(), liva_cpu.as_u64()) {
+                assert!(c <= 100, "cpuUsage ngoài khoảng 0..=100: {c}");
+                assert!(l <= 100, "livaCpuUsage ngoài khoảng 0..=100: {l}");
+            }
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             assert!(
                 s["osStats"]["cpuUsage"].is_null(),
-                "ngoài Windows cpuUsage phải là null thay vì hằng số 12"
+                "ngoài Windows/macOS cpuUsage phải là null thay vì hằng số 12"
             );
             assert!(
                 s["osStats"]["livaCpuUsage"].is_null(),
-                "ngoài Windows livaCpuUsage phải là null"
+                "ngoài Windows/macOS livaCpuUsage phải là null"
             );
+        }
+
+        #[cfg(not(windows))]
+        {
             assert!(
                 s["osStats"]["totalMemory"].is_null(),
                 "ngoài Windows totalMemory phải là null thay vì 16 GB giả"

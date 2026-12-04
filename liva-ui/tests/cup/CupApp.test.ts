@@ -1016,4 +1016,121 @@ describe('CupApp.vue — M32 ACK_PLAYING & loopback WebSocket URL', () => {
       meta.remove();
     }
   });
+
+  it('không gọi getUserMedia khi nút phần cứng đang khoá mic (mic_muted=true) và dừng ngay track khi mic_muted chuyển true', async () => {
+    vi.useFakeTimers();
+    const trackStop = vi.fn();
+    const fakeStream = {
+      getTracks: () => [{ stop: trackStop }],
+    } as unknown as MediaStream;
+    const getUserMedia = vi.fn(async () => fakeStream);
+    const origMediaDevices = navigator.mediaDevices;
+
+    const fakeProcessor = {
+      onaudioprocess: null as ((e: AudioProcessingEvent) => void) | null,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+    const fakeGain = {
+      gain: { value: 1 },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+    const fakeSource = {
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+    const fakeCtxClose = vi.fn(async () => {});
+    class FakeAudioContext {
+      sampleRate = 16000;
+      destination = {};
+      createMediaStreamSource = vi.fn(() => fakeSource);
+      createScriptProcessor = vi.fn(() => fakeProcessor);
+      createGain = vi.fn(() => fakeGain);
+      close = fakeCtxClose;
+    }
+
+    try {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia },
+      });
+      vi.stubGlobal('AudioContext', FakeAudioContext);
+
+      const transport = new MockCupTransport();
+      const ft = makeMockFaceTracking();
+      const wrapper = mount(CupApp, {
+        props: { transport, faceTracking: ft.api },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      transport.emitControl({
+        type: 'status',
+        connection: 'connected',
+        paired: true,
+        mic_muted: true,
+      });
+      await nextTick();
+
+      const btn = wrapper.get('[data-testid="cup-talk-button"]');
+
+      // 1. Khi mic_muted=true: bấm nút nói hoặc Space tuyệt đối không được mở getUserMedia
+      await btn.trigger('pointerdown');
+      vi.advanceTimersByTime(80);
+      await btn.trigger('pointerup');
+      await nextTick();
+      await Promise.resolve();
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
+      vi.advanceTimersByTime(80);
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
+      await nextTick();
+      await Promise.resolve();
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      // 2. Mở khoá mic phần cứng -> quay về idle trước rồi bấm nói -> getUserMedia được gọi
+      transport.emitControl({
+        type: 'status',
+        connection: 'connected',
+        paired: true,
+        mic_muted: false,
+      });
+      await nextTick();
+      // Đảm bảo talkController ở trạng thái talking (bấm nếu đang idle)
+      if (btn.attributes('data-mic-mode') !== 'talking') {
+        await btn.trigger('pointerdown');
+        vi.advanceTimersByTime(80);
+        await btn.trigger('pointerup');
+        await nextTick();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      expect(trackStop).not.toHaveBeenCalled();
+
+      // 3. Nút phần cứng khoá mic giữa lúc đang nói -> dừng track micro ngay lập tức
+      transport.emitControl({
+        type: 'status',
+        connection: 'connected',
+        paired: true,
+        mic_muted: true,
+      });
+      await nextTick();
+      await Promise.resolve();
+      expect(trackStop).toHaveBeenCalledTimes(1);
+      expect(fakeCtxClose).toHaveBeenCalledTimes(1);
+
+      wrapper.unmount();
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      });
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });

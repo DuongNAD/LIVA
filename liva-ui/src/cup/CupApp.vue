@@ -388,7 +388,7 @@ const micCapture = createCupMicCapture({
 });
 
 watch(
-  [micMode, () => uiState.value.connectionState, isSleeping],
+  [effectiveMicMode, () => uiState.value.connectionState, isSleeping],
   ([mode, conn, sleeping]) => {
     if (mode === 'talking' && conn === 'connected' && !sleeping) {
       void micCapture.start();

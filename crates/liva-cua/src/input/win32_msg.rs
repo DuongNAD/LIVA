@@ -78,6 +78,7 @@ pub fn find_deepest_child_at(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
 
 #[cfg(windows)]
 pub fn post_mouse_move(target_hwnd: HWND, client_x: i32, client_y: i32) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd as usize as u64)?;
     unsafe {
         let lparam = pack_lparam(client_x, client_y);
         let ok = PostMessageW(target_hwnd, WM_MOUSEMOVE, 0, lparam);
@@ -97,6 +98,7 @@ pub fn post_mouse_down(
     client_y: i32,
     button: MouseButton,
 ) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd as usize as u64)?;
     unsafe {
         let lparam = pack_lparam(client_x, client_y);
         let (msg, wparam) = match button {
@@ -122,6 +124,7 @@ pub fn post_mouse_up(
     client_y: i32,
     button: MouseButton,
 ) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd as usize as u64)?;
     unsafe {
         let lparam = pack_lparam(client_x, client_y);
         let msg = match button {
@@ -145,6 +148,7 @@ pub fn post_click(
     screen_y: i32,
     button: MouseButton,
 ) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(root_hwnd as usize as u64)?;
     let screen_pt = POINT {
         x: screen_x,
         y: screen_y,
@@ -166,6 +170,7 @@ pub fn post_double_click(
     screen_y: i32,
     button: MouseButton,
 ) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(root_hwnd as usize as u64)?;
     unsafe {
         let screen_pt = POINT {
             x: screen_x,
@@ -281,6 +286,7 @@ pub fn is_xaml_host_hwnd(hwnd: HWND) -> bool {
 
 #[cfg(windows)]
 pub fn post_char(target_hwnd: HWND, ch: char) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd as usize as u64)?;
     unsafe {
         if ch == '\n' || ch == '\r' {
             let lparam_down: LPARAM = 0x001C0001; // repeat 1, scancode 0x1C
@@ -309,6 +315,7 @@ pub async fn post_text(
     text: &str,
     cancel_token: Option<&crate::kill_switch::CancellationToken>,
 ) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(root_hwnd as usize as u64)?;
     if is_xaml_host_hwnd(root_hwnd) {
         return Err(CuaError::background_unavailable(
             root_hwnd as usize as u64,
@@ -344,6 +351,7 @@ pub async fn post_text(
 
 #[cfg(windows)]
 pub fn post_virtual_key(target_hwnd: HWND, vk: u16, is_extended: bool) -> Result<(), CuaError> {
+    crate::security::ensure_hwnd_not_self_owned(target_hwnd as usize as u64)?;
     unsafe {
         let mut lparam_down: LPARAM = 1;
         let mut lparam_up: LPARAM = 0xC0000001_u32 as LPARAM;

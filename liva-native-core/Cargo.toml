@@ -110,6 +110,19 @@ hkdf = "0.13.0"
 sha2 = "0.11.0"
 blake3 = "1.5"
 
+# Windows UIAutomation (U20 bộ nhớ thị giác chỉ-chữ, không hook bàn phím).
+# `windows 0.62.2` đã sẵn có trong Cargo.lock nên không kéo thêm crate mới.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 default = []
 # Ba module chưa nối dây vào bất kỳ đường chạy nào (0 call site ngoài chính

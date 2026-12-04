@@ -542,4 +542,53 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     await Promise.resolve();
     expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 99 }]);
   });
+
+  it('U20 PR 3: ẩn badge khi active=false, hiện "● Đang ghi" khi consent:changed active=true, 1 nhấp gửi consent:revoke và ẩn ngay', async () => {
+    ipcResults['consent:get'] = { granted: false, active: false, updatedAt: null, pausedReason: null };
+    ipcResults['consent:revoke'] = {
+      granted: false,
+      active: false,
+      updatedAt: 1700001000,
+      pausedReason: null,
+      purgedRows: 3,
+      walTruncated: true,
+    };
+
+    const { w } = await mountTauriWidget();
+    await vi.waitFor(() => expect(nativeCallArgs('consent:get')).toHaveLength(1));
+    await vi.waitFor(() => expect(tauri.listeners.has('consent:changed')).toBe(true));
+
+    // Mặc định fail-closed: không hiện badge
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    // Khi đang tạm dừng vì game mode (granted=true, active=false) -> KHÔNG hiện "Đang ghi"
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: false, pausedReason: 'game_mode' },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    // Khi collector thật sự ghi (granted=true, active=true) -> hiện badge không thể ẩn
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: true, pausedReason: null },
+    });
+    await nextTick();
+    const badge = w.find('[data-testid="u20-recording-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.text()).toContain('Đang ghi');
+
+    // Broadcast từ consent:purge ({ deletedRows, walTruncated }, không có active/granted)
+    // TUYỆT ĐỐI KHÔNG được ẩn đèn báo trong lúc collector vẫn đang ghi!
+    tauri.listeners.get('consent:changed')!({
+      payload: { deletedRows: 12, walTruncated: true },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(true);
+
+    // Nhấp 1 lần vào badge -> gửi consent:revoke và ẩn badge tức thì
+    await badge.trigger('click');
+    await vi.waitFor(() => expect(nativeCallArgs('consent:revoke')).toHaveLength(1));
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+  });
 });

@@ -1176,4 +1176,64 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       cancelSpy.mockRestore();
     });
   });
+
+  // ═════════════════════════════════════════════════════════════════
+  // 9. U33 — Worker-owned Locomotion Intents & SCREEN_POSITION Sync
+  // ═════════════════════════════════════════════════════════════════
+  describe('U33 Worker Locomotion Intents', () => {
+    it('gửi đủ 5 lệnh ý định LOCOMOTION_* và đồng bộ SCREEN_POSITION trả về từ worker', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({ width: 1280, height: 720 });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+      postSpy.mockClear();
+
+      bridge.locomotionTeleport(0.2, 0.95);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_TELEPORT', x: 0.2, y: 0.95 });
+
+      bridge.locomotionMoveTo(0.8, 1.0, { run: true });
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'LOCOMOTION_MOVE_TO',
+        x: 0.8,
+        y: 1.0,
+        run: true,
+      });
+
+      bridge.locomotionJump();
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_JUMP' });
+
+      bridge.locomotionStop();
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_STOP' });
+
+      bridge.locomotionSetWander(true);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_SET_WANDER', enabled: true });
+
+      const onSnap = vi.fn();
+      bridge.onLocomotionSnapshot(onSnap);
+      worker.simulateMessage({
+        type: 'SCREEN_POSITION',
+        x: 0.64,
+        y: 1.0,
+        state: 'walk',
+        facing: 1,
+        airborne: false,
+        speed: 0.085,
+        motion: 1,
+        stepDistance: 0.0007,
+      });
+
+      expect(onSnap).toHaveBeenCalledTimes(1);
+      expect(bridge.getScreenPosition()).toEqual({ x: 0.64, y: 1.0 });
+      expect(bridge.getLocomotionSnapshot()).toMatchObject({
+        x: 0.64,
+        y: 1.0,
+        state: 'walk',
+        speed: 0.085,
+      });
+
+      bridge.dispose();
+      expect(bridge.getLocomotionSnapshot()).toBeNull();
+    });
+  });
 });

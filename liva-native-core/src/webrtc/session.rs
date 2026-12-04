@@ -9,6 +9,41 @@ use std::sync::{Arc, Mutex};
 pub type SessionAec = Arc<Mutex<Option<SelfEchoCanceller>>>;
 type MicProcessingResult = (Vec<(VadEvent, f32)>, Vec<f32>);
 
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestVadHook = Arc<dyn Fn(&[f32]) -> Vec<(VadEvent, f32)> + Send + Sync>;
+
+/// Tuỳ chọn âm thanh cho một phiên `VoiceSessionAudio`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceSessionOptions {
+    /// `Some(true)` ép bật AEC3 phần mềm; `Some(false)` ép tắt (ví dụ Cốc khai báo `hardware_aec`);
+    /// `None` kế thừa cấu hình `state.aec` của tiến trình.
+    pub aec_override: Option<bool>,
+    /// Bật thu loopback WASAPI cục bộ trên Windows để làm tín hiệu tham chiếu cho AEC3.
+    /// `true` với phiên desktop; `false` với phiên Cốc vì loa Cốc nằm từ xa qua LAN.
+    pub enable_wasapi_loopback: bool,
+}
+
+impl VoiceSessionOptions {
+    pub const fn desktop() -> Self {
+        Self {
+            aec_override: None,
+            enable_wasapi_loopback: true,
+        }
+    }
+
+    /// Cấu hình phiên cho Cốc (`QD-CUP-SPEAKER`):
+    /// - Khi Cốc v1 khai báo capability `"hardware_aec"` (dải mic/DSP XVF3800 tự triệt vọng phần cứng),
+    ///   server tắt AEC3 (`aec_override = Some(false)`) cô lập riêng cho phiên Cốc, không ảnh hưởng desktop.
+    /// - Khi Cốc không khai báo `"hardware_aec"`, phiên kế thừa AEC3 phần mềm nhận render từ `OP_SPEAKER_OUT`
+    ///   (`SelfEchoCanceller::push_render`); tinh chỉnh trễ mạng + phát lớn (~150 ms) là việc nối tiếp sau B6b.
+    pub const fn cup(hardware_aec: bool) -> Self {
+        Self {
+            aec_override: if hardware_aec { Some(false) } else { None },
+            enable_wasapi_loopback: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VoiceRuntimeConfig {
     pub vad_enabled: bool,
@@ -396,6 +431,8 @@ pub struct VoiceSessionAudio {
     turn_shadow: Arc<Mutex<Option<SmartTurnClassifier>>>,
     aec: SessionAec,
     loopback: Arc<Mutex<Option<WasapiLoopbackCapturer>>>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_vad: Option<TestVadHook>,
 }
 
 impl VoiceSessionAudio {
@@ -420,11 +457,21 @@ impl VoiceSessionAudio {
             turn_shadow: Arc::new(Mutex::new(turn_shadow)),
             aec: Arc::new(Mutex::new(aec)),
             loopback: Arc::new(Mutex::new(loopback)),
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_vad: None,
         }
     }
 
-    /// Fork the process-level model holders into state owned by one WebSocket.
+    /// Fork the process-level model holders into state owned by one desktop session.
     pub async fn from_app_state(state: &AppState) -> Self {
+        Self::from_app_state_with_options(state, VoiceSessionOptions::desktop()).await
+    }
+
+    /// Fork the process-level model holders into state owned by one session with explicit AEC/loopback options.
+    pub async fn from_app_state_with_options(
+        state: &AppState,
+        options: VoiceSessionOptions,
+    ) -> Self {
         let vad = state.vad.lock().await.as_ref().map(VadEngine::fork_session);
         let denoiser = state
             .denoiser
@@ -438,15 +485,21 @@ impl VoiceSessionAudio {
             .await
             .as_ref()
             .map(SmartTurnClassifier::fork_session);
-        let aec = state
-            .aec
-            .lock()
-            .await
-            .as_ref()
-            .map(|_| SelfEchoCanceller::new());
+        let aec = match options.aec_override {
+            Some(false) => None,
+            Some(true) => Some(SelfEchoCanceller::new()),
+            None => state
+                .aec
+                .lock()
+                .await
+                .as_ref()
+                .map(|_| SelfEchoCanceller::new()),
+        };
 
         let aec_arc = Arc::new(Mutex::new(aec));
-        let loopback = if aec_arc.lock().map(|g| g.is_some()).unwrap_or(false) {
+        let loopback = if options.enable_wasapi_loopback
+            && aec_arc.lock().map(|g| g.is_some()).unwrap_or(false)
+        {
             match WasapiLoopbackCapturer::start(Arc::clone(&aec_arc)) {
                 Ok(capturer) => {
                     tracing::info!(
@@ -474,7 +527,21 @@ impl VoiceSessionAudio {
             turn_shadow: Arc::new(Mutex::new(turn_shadow)),
             aec: aec_arc,
             loopback: Arc::new(Mutex::new(loopback)),
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_vad: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    #[doc(hidden)]
+    pub fn with_test_vad(mut self, hook: TestVadHook) -> Self {
+        self.test_vad = Some(hook);
+        self
+    }
+
+    /// Kiểm tra phiên này có đang bật AEC3 phần mềm hay không.
+    pub fn has_aec(&self) -> bool {
+        self.aec.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
     pub fn evaluate_turn(&self, samples: &[f32]) -> Option<Result<AdaptiveTurnDecision, String>> {
@@ -567,6 +634,11 @@ impl VoiceSessionAudio {
                     Err(error) => tracing::error!("GTCRN denoise failed: {}", error),
                 }
             }
+        }
+
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        if let Some(ref hook) = self.test_vad {
+            return Ok((hook(&working), working));
         }
 
         let events = {

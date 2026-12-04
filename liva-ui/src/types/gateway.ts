@@ -65,6 +65,10 @@ export type GatewayPayload = {
   ok?: boolean;
   data?: unknown;
   reason?: string;
+  /** `voice:route_changed` — tuyến âm thanh đang hoạt động (`desktop` hoặc `cup`). */
+  active?: 'desktop' | 'cup' | string;
+  /** `voice:route_changed` — mã thiết bị cốc khi `active === 'cup'`, hoặc `null`. */
+  device_id?: string | null;
 };
 
 /** Một gói tin WebSocket từ Gateway (một số event đặt field ngay ở gốc). */

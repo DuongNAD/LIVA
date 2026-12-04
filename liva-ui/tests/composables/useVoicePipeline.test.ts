@@ -771,4 +771,123 @@ describe('useVoicePipeline — Composable State & Lifecycle', () => {
       }
     });
   });
+
+  describe('D22 — Chuyển tuyến mic sang cốc và trả về desktop (DESKTOP-MIC-ROUTE)', () => {
+    beforeEach(() => {
+      mockGetUserMedia.mockReset();
+    });
+
+    it('chuyển desktop → cup: dừng toàn bộ track mic (tắt đèn OS) và đóng AudioContext; quay lại desktop thì tự mở lại', async () => {
+      const firstTrackStop = vi.fn();
+      const secondTrackStop = vi.fn();
+      mockGetUserMedia
+        .mockResolvedValueOnce({ getTracks: vi.fn().mockReturnValue([{ stop: firstTrackStop }]) })
+        .mockResolvedValueOnce({ getTracks: vi.fn().mockReturnValue([{ stop: secondTrackStop }]) });
+
+      const pipeline = useVoicePipeline();
+      const mockWs = { readyState: 1, send: vi.fn() } as any;
+
+      const startPromise = pipeline.startPipeline(mockWs);
+      await vi.advanceTimersByTimeAsync(10);
+      await startPromise;
+
+      expect(pipeline.state.value).toBe('PASSIVE');
+      expect(pipeline.voiceRoute.value).toBe('desktop');
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+
+      // Chuyển tuyến sang cốc → track micro phải stop() và AudioContext phải close()
+      await pipeline.setVoiceRoute('cup', 'cup-desk-01');
+      expect(firstTrackStop).toHaveBeenCalledTimes(1);
+      expect(mockAudioContext.close).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('OFF');
+      expect(pipeline.isReady.value).toBe(false);
+      expect(pipeline.voiceRoute.value).toBe('cup');
+      expect(pipeline.cupRouteDeviceId.value).toBe('cup-desk-01');
+
+      // Gọi startPipeline lúc cốc đang giữ tuyến tuyệt đối không được gọi getUserMedia
+      await pipeline.startPipeline(mockWs);
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('OFF');
+
+      // Cốc ngắt kết nối → tự khôi phục mic desktop
+      const resumePromise = pipeline.setVoiceRoute('desktop');
+      await vi.advanceTimersByTimeAsync(10);
+      await resumePromise;
+
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(2);
+      expect(pipeline.state.value).toBe('PASSIVE');
+      expect(pipeline.isReady.value).toBe(true);
+      expect(pipeline.voiceRoute.value).toBe('desktop');
+      expect(pipeline.cupRouteDeviceId.value).toBeNull();
+
+      await pipeline.stopPipeline();
+      expect(secondTrackStop).toHaveBeenCalledTimes(1);
+    });
+
+    it('cốc đã nối trước khi widget startPipeline: không gọi getUserMedia lúc mở, tới khi cốc rời đi mới mở mic', async () => {
+      const resumedTrackStop = vi.fn();
+      mockGetUserMedia.mockResolvedValueOnce({
+        getTracks: vi.fn().mockReturnValue([{ stop: resumedTrackStop }]),
+      });
+
+      const pipeline = useVoicePipeline();
+      const mockWs = { readyState: 1, send: vi.fn() } as any;
+
+      await pipeline.setVoiceRoute('cup', 'cup-boot-01');
+      await pipeline.startPipeline(mockWs);
+      expect(mockGetUserMedia).not.toHaveBeenCalled();
+      expect(pipeline.state.value).toBe('OFF');
+
+      const resumePromise = pipeline.setVoiceRoute('desktop');
+      await vi.advanceTimersByTimeAsync(10);
+      await resumePromise;
+
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('PASSIVE');
+      expect(pipeline.isReady.value).toBe(true);
+
+      await pipeline.stopPipeline();
+      expect(resumedTrackStop).toHaveBeenCalledTimes(1);
+    });
+
+    it('không tự mở mic khi trả về desktop nếu pipeline chưa từng bật hoặc đã stopPipeline chủ động', async () => {
+      const pipeline = useVoicePipeline();
+
+      await pipeline.setVoiceRoute('cup', 'cup-idle');
+      await pipeline.setVoiceRoute('desktop');
+
+      expect(mockGetUserMedia).not.toHaveBeenCalled();
+      expect(pipeline.state.value).toBe('OFF');
+    });
+
+    it('chặn race giữa lúc getUserMedia đang chờ: cốc chiếm tuyến thì dừng track ngay khi resolve', async () => {
+      let resolveMic!: (stream: unknown) => void;
+      const raceTrackStop = vi.fn();
+      mockGetUserMedia.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveMic = resolve;
+          })
+      );
+
+      const pipeline = useVoicePipeline();
+      const mockWs = { readyState: 1, send: vi.fn() } as any;
+
+      const startPromise = pipeline.startPipeline(mockWs);
+      // Cho initWorker() hoàn tất và bước vào await getUserMedia()
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+
+      // Cốc chiếm tuyến trước khi getUserMedia kịp trả về
+      await pipeline.setVoiceRoute('cup', 'cup-race');
+
+      // getUserMedia trả stream muộn → phải bị stop() lập tức, không để lọt đèn mic
+      resolveMic({ getTracks: vi.fn().mockReturnValue([{ stop: raceTrackStop }]) });
+      await startPromise;
+
+      expect(raceTrackStop).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('OFF');
+      expect(pipeline.isReady.value).toBe(false);
+    });
+  });
 });

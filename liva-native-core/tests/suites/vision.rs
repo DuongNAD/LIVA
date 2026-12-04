@@ -8,3 +8,7 @@ pub mod vision_context_guard_tests;
 pub mod vision_diff_adversarial_challenge;
 #[path = "../vision_roi_tests.rs"]
 pub mod vision_roi_tests;
+#[path = "../visual_memory_u20_runtime_tests.rs"]
+pub mod visual_memory_u20_runtime_tests;
+#[path = "../visual_memory_u20_tests.rs"]
+pub mod visual_memory_u20_tests;

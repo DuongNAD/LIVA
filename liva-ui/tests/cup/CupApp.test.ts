@@ -779,6 +779,81 @@ describe('CupApp.vue — D21 MCP UI Delegate (QD-D21-CUP-MCP Phương án C)', (
       vi.useRealTimers();
     }
   });
+
+  it('M34: hiện biểu ngữ "Mic đang tắt", tắt đèn đang nghe và chặn gửi MIC_IN khi cầu nối báo mic_muted=true', async () => {
+    const transport = new MockCupTransport();
+    const wrapper = mount(CupApp, {
+      props: { transport },
+      global: { stubs: { VRMEngine: VRMEngineStub } },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 1. Kết nối bình thường, mic mở -> chưa có biểu ngữ "Mic đang tắt"
+    transport.emitControl({
+      type: 'status',
+      connection: 'connected',
+      paired: true,
+      mic_muted: false,
+    });
+    transport.emitEnvelope(1, { type: 'state', data: { state: 'listening', turn_epoch: 1 } });
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="cup-mic-muted-banner"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="cup-listening-indicator"]').exists()).toBe(true);
+
+    // Mở nói ở UI và xác nhận gửi được khung MIC_IN khi chưa bị khoá phần cứng
+    const talkBtn = wrapper.get('[data-testid="cup-talk-button"]');
+    await talkBtn.trigger('pointerdown');
+    await talkBtn.trigger('pointerup');
+    await nextTick();
+
+    const vm = wrapper.vm as unknown as {
+      sendMicSamples: (samples: number[], ts?: number) => boolean;
+      isBridgeMicMuted: boolean;
+      isMicMuted: boolean;
+    };
+    expect(vm.sendMicSamples([100, -100], 1000)).toBe(true);
+    expect(transport.sentFrames.filter((f) => f.message.type === 'mic_in')).toHaveLength(1);
+
+    // 2. Cầu nối báo mic_muted=true (nút trên đế được bấm) -> hiện biểu ngữ "Mic đang tắt",
+    // tắt đèn "Đang nghe", chuyển nút nói về muted và chặn sendMicSamples
+    transport.emitControl({
+      type: 'status',
+      connection: 'connected',
+      paired: true,
+      mic_muted: true,
+    });
+    await nextTick();
+
+    const banner = wrapper.find('[data-testid="cup-mic-muted-banner"]');
+    expect(banner.exists()).toBe(true);
+    expect(banner.attributes('data-source')).toBe('hardware');
+    expect(banner.text()).toContain('Mic đang tắt');
+    expect(wrapper.find('[data-testid="cup-listening-indicator"]').exists()).toBe(false);
+    expect(talkBtn.attributes('data-mic-mode')).toBe('muted');
+    expect(talkBtn.text()).toContain('Mic đang tắt');
+    expect(vm.isBridgeMicMuted).toBe(true);
+    expect(vm.isMicMuted).toBe(true);
+    expect(vm.sendMicSamples([200, -200], 1020)).toBe(false);
+    expect(transport.sentFrames.filter((f) => f.message.type === 'mic_in')).toHaveLength(1);
+
+    // 3. Bấm lại nút trên đế (mic_muted=false) -> ẩn biểu ngữ, đèn nghe hoạt động trở lại
+    transport.emitControl({
+      type: 'status',
+      connection: 'connected',
+      paired: true,
+      mic_muted: false,
+    });
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="cup-mic-muted-banner"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="cup-listening-indicator"]').exists()).toBe(true);
+    expect(vm.isBridgeMicMuted).toBe(false);
+
+    wrapper.unmount();
+  });
 });
 
 describe('CupApp.vue — M32 ACK_PLAYING & loopback WebSocket URL', () => {

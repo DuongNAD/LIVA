@@ -135,7 +135,7 @@ export function buildCupMcpToolManifest(options?: {
           on: { type: 'boolean' },
           preset: {
             type: 'string',
-            enum: ['idle', 'listening', 'thinking', 'speaking', 'sleep', 'alert', 'off'],
+            enum: ['idle', 'listening', 'thinking', 'speaking', 'sleep', 'alert', 'muted', 'off'],
           },
           color: {
             type: 'array',
@@ -152,7 +152,7 @@ export function buildCupMcpToolManifest(options?: {
       name: 'cup_get_status',
       qualifiedName: `${CUP_MCP_SERVER_NAME}/cup_get_status`,
       execPolicy: 'auto',
-      description: 'Đọc trạng thái hiện tại của cốc (kết nối UI, ngủ, biểu cảm, WLED, camera).',
+      description: 'Đọc trạng thái hiện tại của cốc (kết nối UI, ngủ, biểu cảm, trạng thái tắt mic, WLED, camera).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,

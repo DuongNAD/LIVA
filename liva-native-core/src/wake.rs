@@ -15,7 +15,7 @@
 //! - `LIVA_WAKE_PHRASES`      = CSV, default catches "liva" + common STT mis-hearings
 //! - `LIVA_WAKE_WINDOW_SECS`  = seconds the gate stays open (default 45)
 //! - `LIVA_WAKE_MODEL_PATHS`  = CSV of classifier .onnx paths (trained_model/hybrid)
-//! - `LIVA_WAKE_THRESHOLD`    = per-classifier confidence cutoff (default 0.58)
+//! - `LIVA_WAKE_THRESHOLD`    = per-classifier confidence cutoff (default 0.58; set 0.85 manually for opt-in `wake_lyra_best_medium.onnx`)
 //!
 //! ## Hybrid (recommended for bilingual vi+en)
 //! `hybrid` combines both tiers with OR logic: the trained classifier scans
@@ -61,11 +61,20 @@ pub struct WakeGate {
     detector_load_attempted: bool,
 }
 
-/// Classifier mặc định cho đường probe khi `LIVA_WAKE_MODEL_PATHS` để trống.
+/// Classifier mặc định cho đường streaming/probe khi `LIVA_WAKE_MODEL_PATHS` để trống.
 /// Artifact v3 personalized với 24 human positive và 20 negative audio clips;
 /// hash được pin trong `data/models-manifest.json` và kiểm tra trước khi ORT nạp model.
 const DEFAULT_PROBE_MODEL: &str = "wake_liva_en_v3.onnx";
 const DEFAULT_WAKE_THRESHOLD: f32 = 0.58;
+
+/// Classifier tuỳ chọn (opt-in qua `LIVA_WAKE_MODEL_PATHS`; người dùng phải tự đặt
+/// `LIVA_WAKE_THRESHOLD=0.85`, mã không tự đổi ngưỡng từ mặc định 0,58):
+/// artifact C28c (`Hey Lyra` medium bổ sung hard-negative nhạc MUSAN, đặc trưng ACAV100M
+/// `CC-BY-NC-SA`, `url: null`, chỉ dùng cục bộ không phân phối công khai theo QD-C17/QD-C28C).
+/// KHÔNG bật làm mặc định vì nhạc nền `musan_music` vẫn đo được 1,00 FPPH ở 0,85 (trên đích 0,50;
+/// tiếng Việt 0,00 FPPH trên 4,889 h).
+pub const OPT_IN_LYRA_MEDIUM_MODEL: &str = "wake_lyra_best_medium.onnx";
+pub const OPT_IN_LYRA_MEDIUM_THRESHOLD: f32 = 0.85;
 /// Cụm đánh thức mặc định (C16, từ kết quả thực nghiệm C12): gồm tên hiển thị Lyra,
 /// các cách Parakeet-TDT-0.6B-v3 thường chép lệch trên giọng bản ngữ (`hey lira`,
 /// `hai lyra`, `hey laira`, `laira`, `lire`), cụm hai từ tiếng Việt (`lyra oi`,
@@ -79,6 +88,12 @@ const DEFAULT_WAKE_PHRASES: &str =
 /// Clips shorter than 2.5s (40,000 samples @ 16kHz) are padded with leading silence
 /// up to 40,000 samples to match the native streaming ring buffer duration.
 pub const WAKE_PAD_TARGET_SAMPLES: usize = 40_000;
+
+enum DetectorLoadOutcome {
+    Loaded(TrainedWakeDetector),
+    Missing { target: String },
+    LoadError { target: String, reason: String },
+}
 
 /// Verify a resolver-produced model path without weakening the shared
 /// traversal guard. Tauri dev may return `../../models/file.onnx`; the parent
@@ -116,19 +131,63 @@ impl WakeGate {
         };
         let phrases_raw =
             std::env::var("LIVA_WAKE_PHRASES").unwrap_or_else(|_| DEFAULT_WAKE_PHRASES.to_string());
-        let phrases = parse_wake_phrases(&phrases_raw);
         let window_secs = std::env::var("LIVA_WAKE_WINDOW_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(45u64);
+        let paths_raw = std::env::var("LIVA_WAKE_MODEL_PATHS").unwrap_or_default();
+        let threshold = Self::model_threshold_from_env();
+        let default_candidate =
+            crate::resolve_resource_path(&format!("models/{}", DEFAULT_PROBE_MODEL));
 
-        let trained_detector = if matches!(mode, WakeMode::TrainedModel | WakeMode::Hybrid) {
-            Self::load_trained_detector(mode)
+        Self::from_config(
+            mode,
+            &phrases_raw,
+            window_secs,
+            &paths_raw,
+            threshold,
+            &default_candidate,
+        )
+    }
+
+    fn from_config(
+        requested_mode: WakeMode,
+        phrases_raw: &str,
+        window_secs: u64,
+        paths_raw: &str,
+        threshold: f32,
+        default_candidate: &Path,
+    ) -> Self {
+        let phrases = parse_wake_phrases(phrases_raw);
+        let (mode, trained_detector, detector_load_attempted) = if matches!(
+            requested_mode,
+            WakeMode::TrainedModel | WakeMode::Hybrid
+        ) {
+            match Self::load_trained_detector_from(paths_raw, threshold, default_candidate) {
+                DetectorLoadOutcome::Loaded(d) => (requested_mode, Some(d), true),
+                DetectorLoadOutcome::Missing { target } => {
+                    tracing::warn!(
+                        "LIVA_WAKE_MODE={:?} thiếu file classifier '{}' (model cục bộ không phân phối công khai) — tự lùi về asr_prefix (STT)",
+                        requested_mode,
+                        target
+                    );
+                    (WakeMode::AsrPrefix, None, true)
+                }
+                DetectorLoadOutcome::LoadError { target, reason } => {
+                    tracing::error!(
+                        "LIVA_WAKE_MODE={:?} không nạp được classifier '{}' ({}) — tự lùi về asr_prefix (STT)",
+                        requested_mode,
+                        target,
+                        reason
+                    );
+                    (WakeMode::AsrPrefix, None, true)
+                }
+            }
         } else {
-            // Mode Off/AsrPrefix: đường probe của widget vẫn có thể cần
-            // classifier, nhưng nạp lười trong `score_clip` — kết nối không bao
-            // giờ probe thì không phải trả tiền tải model.
-            None
+            // Mode Off/AsrPrefix: đường probe của widget không dùng classifier
+            // (C30b), chỉ dựa vào STT. `score_clip` vẫn nạp lười nếu caller gọi
+            // trực tiếp (vd. benchmark / stress test classifier).
+            (requested_mode, None, false)
         };
 
         Self {
@@ -137,12 +196,26 @@ impl WakeGate {
             window: Duration::from_secs(window_secs),
             awake_until: None,
             trained_detector,
-            model_threshold: Self::model_threshold_from_env(),
-            detector_load_attempted: false,
+            model_threshold: threshold,
+            detector_load_attempted,
         }
     }
 
-    /// Ngưỡng confidence của classifier (`LIVA_WAKE_THRESHOLD`, mặc định 0,58).
+    /// Khởi tạo `WakeGate` theo mode cố định cho unit test (không đọc env, không chạm đĩa).
+    #[cfg(test)]
+    pub(crate) fn for_mode_for_test(mode: WakeMode, model_threshold: f32) -> Self {
+        Self {
+            mode,
+            phrases: parse_wake_phrases(DEFAULT_WAKE_PHRASES),
+            window: Duration::from_secs(45),
+            awake_until: None,
+            trained_detector: None,
+            model_threshold,
+            detector_load_attempted: true,
+        }
+    }
+
+    /// Ngưỡng confidence của classifier (`LIVA_WAKE_THRESHOLD`, mặc định 0,58; đặt tay 0,85 khi opt-in `wake_lyra_best_medium.onnx`).
     pub fn model_threshold(&self) -> f32 {
         self.model_threshold
     }
@@ -156,63 +229,94 @@ impl WakeGate {
 
     /// Nạp classifier theo `LIVA_WAKE_MODEL_PATHS`; để trống thì thử
     /// [`DEFAULT_PROBE_MODEL`] ở các vị trí `models/` quen thuộc.
-    fn load_trained_detector(mode: WakeMode) -> Option<TrainedWakeDetector> {
-        let paths_raw = std::env::var("LIVA_WAKE_MODEL_PATHS").unwrap_or_default();
-        let mut paths: Vec<String> = paths_raw
+    fn load_trained_detector_from(
+        paths_raw: &str,
+        threshold: f32,
+        default_candidate: &Path,
+    ) -> DetectorLoadOutcome {
+        let configured: Vec<String> = paths_raw
             .split(',')
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect();
 
-        if paths.is_empty() {
+        let mut paths = Vec::new();
+        if !configured.is_empty() {
+            let mut missing = Vec::new();
+            for p in configured {
+                if Path::new(&p).is_file() {
+                    paths.push(p);
+                } else {
+                    missing.push(p);
+                }
+            }
+            if paths.is_empty() {
+                return DetectorLoadOutcome::Missing {
+                    target: missing.join(", "),
+                };
+            }
+            if !missing.is_empty() {
+                tracing::warn!(
+                    "Bỏ qua file wake classifier không tồn tại: {}",
+                    missing.join(", ")
+                );
+            }
+        } else {
             // BẮT BUỘC qua `resolve_resource_path`: `tauri dev` chạy core với cwd
             // `liva-desktop/src-tauri`, không phải gốc repo, nên `models/...`
             // trần sẽ trượt. Đúng lỗi đã làm Piper biến mất khỏi danh sách TTS
             // hôm 27/07/2026 — triệu chứng đọc như thiếu model, thực ra là cwd.
-            let candidate =
-                crate::resolve_resource_path(&format!("models/{}", DEFAULT_PROBE_MODEL));
-            if candidate.exists() {
-                let manifest_path = format!("models/{DEFAULT_PROBE_MODEL}");
-                let verified = crate::artifact_trust::embedded_file_hash(&manifest_path).and_then(
-                    |expected_hash| verify_default_probe_candidate(&candidate, &expected_hash),
-                );
-                match verified {
-                    Ok(path) => paths.push(path.to_string_lossy().into_owned()),
-                    Err(error) => tracing::error!(
-                        "Từ chối wake classifier mặc định không đáng tin cậy {}: {}",
-                        candidate.display(),
-                        error
-                    ),
+            let manifest_path = format!("models/{DEFAULT_PROBE_MODEL}");
+            if !default_candidate.exists() {
+                return DetectorLoadOutcome::Missing {
+                    target: manifest_path,
+                };
+            }
+            let verified = crate::artifact_trust::embedded_file_hash(&manifest_path).and_then(
+                |expected_hash| verify_default_probe_candidate(default_candidate, &expected_hash),
+            );
+            match verified {
+                Ok(path) => paths.push(path.to_string_lossy().into_owned()),
+                Err(reason) => {
+                    return DetectorLoadOutcome::LoadError {
+                        target: default_candidate.display().to_string(),
+                        reason,
+                    };
                 }
             }
         }
 
-        if paths.is_empty() {
-            match mode {
-                // In pure trained_model an empty list means the gate can never open.
-                WakeMode::TrainedModel => tracing::error!(
-                    "LIVA_WAKE_MODE=trained_model nhưng không tìm được classifier nào (LIVA_WAKE_MODEL_PATHS trống và không thấy {})",
-                    DEFAULT_PROBE_MODEL
-                ),
-                // In hybrid this is fine — tier 2 (STT) still gates.
-                WakeMode::Hybrid => tracing::warn!(
-                    "LIVA_WAKE_MODE=hybrid không có classifier — chỉ chạy STT (tầng 2)"
-                ),
-                _ => tracing::warn!(
-                    "Không tìm thấy {} — cổng đánh thức của widget chỉ còn dựa vào STT",
-                    DEFAULT_PROBE_MODEL
-                ),
-            }
-            return None;
-        }
-
-        match TrainedWakeDetector::new(&paths, Self::model_threshold_from_env()) {
+        match TrainedWakeDetector::new(&paths, threshold) {
             Ok(d) => {
                 tracing::info!("Wake classifier đã nạp: {}", paths.join(", "));
-                Some(d)
+                DetectorLoadOutcome::Loaded(d)
             }
-            Err(e) => {
-                tracing::error!("Failed to initialize trained wake-word detector: {}", e);
+            Err(e) => DetectorLoadOutcome::LoadError {
+                target: paths.join(", "),
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    fn load_trained_detector_for_probe(threshold: f32) -> Option<TrainedWakeDetector> {
+        let paths_raw = std::env::var("LIVA_WAKE_MODEL_PATHS").unwrap_or_default();
+        let default_candidate =
+            crate::resolve_resource_path(&format!("models/{}", DEFAULT_PROBE_MODEL));
+        match Self::load_trained_detector_from(&paths_raw, threshold, &default_candidate) {
+            DetectorLoadOutcome::Loaded(d) => Some(d),
+            DetectorLoadOutcome::Missing { target } => {
+                tracing::warn!(
+                    "Không tìm thấy classifier '{}' — cổng đánh thức của widget chỉ còn dựa vào STT (asr_prefix)",
+                    target
+                );
+                None
+            }
+            DetectorLoadOutcome::LoadError { target, reason } => {
+                tracing::error!(
+                    "Không nạp được wake classifier '{}' ({}) — cổng đánh thức của widget chỉ còn dựa vào STT (asr_prefix)",
+                    target,
+                    reason
+                );
                 None
             }
         }
@@ -222,10 +326,10 @@ impl WakeGate {
     /// other mode). On a hit the gate opens exactly like `try_wake` and the
     /// classifier name + score is returned for logging.
     pub fn check_streaming(&mut self, samples: &[f32]) -> Option<(String, f32)> {
-        // `uses_model()` là bắt buộc: từ khi `score_clip` nạp detector theo kiểu
-        // lười cho đường probe của widget, `trained_detector` có thể tồn tại
-        // ngay cả ở mode Off. Thiếu chốt này thì quét streaming sẽ tự mở gate
-        // trong đúng cái mode mà hợp đồng nói là "gate trong suốt".
+        // `uses_model()` là bắt buộc: nếu caller gọi trực tiếp `score_clip`
+        // (nạp lười detector cho benchmark/test) thì `trained_detector` có thể
+        // tồn tại ngay cả ở mode Off/AsrPrefix. Thiếu chốt này thì quét
+        // streaming sẽ tự mở gate trong chế độ không cho dùng classifier.
         if !self.uses_model() {
             return None;
         }
@@ -235,17 +339,21 @@ impl WakeGate {
     }
 
     /// Chấm điểm MỘT clip bằng classifier đã train — một phát, không đụng vòng
-    /// đệm streaming, không mở gate. Dành cho `OP_WAKE_PROBE`.
+    /// đệm streaming, không mở gate. Trên đường `OP_WAKE_PROBE`
+    /// (`VoiceCoordinator::evaluate_wake_probe`), hàm này chỉ được gọi khi
+    /// `uses_model()` là `true` (`TrainedModel` hoặc `Hybrid`, C30b); ở `Off`
+    /// và `AsrPrefix` đường probe bỏ qua classifier và chỉ dựa vào STT.
     ///
-    /// Vì sao tồn tại song song với so-cụm-từ bằng STT: hai tầng hỏng độc lập
-    /// nhau. Đường STT (`transcribe_for_wake`) **nhạy với cách clip rơi vào
-    /// biên chunk** — đo 2026-07-27 trên cùng một nội dung dịch đầu 0/60/120/
-    /// 200/300 ms cho ra chữ / rỗng / rỗng / rỗng / chữ, tái lập y hệt qua các
-    /// lần chạy. Classifier chạy trên cửa sổ mel 2,5 s nên không dính kiểu hỏng
-    /// đó. Một trong hai bắt được là đủ.
+    /// Vì sao tồn tại song song với so-cụm-từ bằng STT ở chế độ dùng model:
+    /// hai tầng hỏng độc lập nhau. Đường STT (`transcribe_for_wake`) **nhạy
+    /// với cách clip rơi vào biên chunk** — đo 2026-07-27 trên cùng một nội
+    /// dung dịch đầu 0/60/120/200/300 ms cho ra chữ / rỗng / rỗng / rỗng /
+    /// chữ, tái lập y hệt qua các lần chạy. Classifier chạy trên cửa sổ mel
+    /// 2,5 s nên không dính kiểu hỏng đó.
     ///
-    /// Nạp lười: mô hình chỉ tải ở lần probe đầu, nên kết nối không bao giờ
-    /// probe (Telegram, e2e) không phải trả ~70 ms + vài MB.
+    /// Nạp lười: nếu `trained_detector` chưa sẵn sàng (vd. caller ngoài gọi
+    /// trực tiếp `score_clip` trong benchmark/test), mô hình chỉ tải ở lần gọi
+    /// đầu để kết nối không dùng classifier không phải trả ~70 ms + vài MB.
     pub fn score_clip(&mut self, audio: &[f32]) -> Option<(String, f32)> {
         if audio.is_empty() {
             return None;
@@ -255,7 +363,7 @@ impl WakeGate {
             // Chỉ thử MỘT lần. Thiếu file thì mọi probe sau đó sẽ lặp lại đúng
             // một lần mở file hỏng và một dòng log — mỗi câu nói một lần.
             self.detector_load_attempted = true;
-            self.trained_detector = Self::load_trained_detector(self.mode);
+            self.trained_detector = Self::load_trained_detector_for_probe(self.model_threshold);
         }
         let detector = self.trained_detector.as_mut()?;
 
@@ -642,9 +750,162 @@ mod tests {
     }
 
     #[test]
-    fn default_classifier_uses_evaluated_v3_release() {
+    fn default_classifier_stays_v3_and_lyra_medium_is_opt_in_pinned() {
         assert_eq!(DEFAULT_PROBE_MODEL, "wake_liva_en_v3.onnx");
         assert!((DEFAULT_WAKE_THRESHOLD - 0.58).abs() < f32::EPSILON);
+        assert_eq!(OPT_IN_LYRA_MEDIUM_MODEL, "wake_lyra_best_medium.onnx");
+        assert!((OPT_IN_LYRA_MEDIUM_THRESHOLD - 0.85).abs() < f32::EPSILON);
+        assert_eq!(
+            crate::artifact_trust::embedded_file_hash("models/wake_lyra_best_medium.onnx")
+                .expect("manifest must pin opt-in wake_lyra_best_medium.onnx sha256"),
+            "c0c702cdd057d29db934a81c6778961c311d690e0c494aa7772b9c322cb38f9b"
+        );
+    }
+
+    #[test]
+    fn load_error_logs_error_and_downgrades_to_asr_prefix() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "liva_wake_hash_err_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tampered_default = dir.join(DEFAULT_PROBE_MODEL);
+        std::fs::write(&tampered_default, b"tampered-not-valid-v3-model")
+            .expect("write tampered model");
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let g = WakeGate::from_config(
+                WakeMode::TrainedModel,
+                DEFAULT_WAKE_PHRASES,
+                45,
+                "",
+                DEFAULT_WAKE_THRESHOLD,
+                &tampered_default,
+            );
+            assert_eq!(g.mode(), WakeMode::AsrPrefix);
+            assert!(g.detector_is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("ERROR") && logs.contains(DEFAULT_PROBE_MODEL),
+            "hash mismatch / ORT load failure must log ERROR naming the classifier; got:\n{logs}"
+        );
+    }
+
+    #[test]
+    fn missing_model_downgrades_trained_and_hybrid_to_asr_prefix_with_warn() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+
+        let missing_default = PathBuf::from("__nonexistent_dir_c28b__/wake_liva_en_v3.onnx");
+        let missing_custom = "__nonexistent_dir_c28b__/wake_lyra_best_medium.onnx";
+
+        tracing::subscriber::with_default(subscriber, || {
+            // 1. trained_model with missing default model -> downgrades to AsrPrefix
+            let mut g_trained = WakeGate::from_config(
+                WakeMode::TrainedModel,
+                DEFAULT_WAKE_PHRASES,
+                45,
+                "",
+                DEFAULT_WAKE_THRESHOLD,
+                &missing_default,
+            );
+            assert_eq!(g_trained.mode(), WakeMode::AsrPrefix);
+            assert!(g_trained.uses_stt_confirm());
+            assert!(!g_trained.uses_model());
+            assert!(g_trained.detector_is_none());
+            assert!(g_trained.try_wake("Hey Lyra, check status"));
+
+            // 2. hybrid with missing explicit LIVA_WAKE_MODEL_PATHS -> downgrades to AsrPrefix
+            let mut g_hybrid = WakeGate::from_config(
+                WakeMode::Hybrid,
+                DEFAULT_WAKE_PHRASES,
+                45,
+                missing_custom,
+                DEFAULT_WAKE_THRESHOLD,
+                &missing_default,
+            );
+            assert_eq!(g_hybrid.mode(), WakeMode::AsrPrefix);
+            assert!(g_hybrid.uses_stt_confirm());
+            assert!(!g_hybrid.uses_model());
+            assert!(g_hybrid.detector_is_none());
+            assert!(g_hybrid.try_wake("Lyra ơi, mấy giờ rồi"));
+        });
+
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("WARN") && logs.contains("models/wake_liva_en_v3.onnx"),
+            "missing default model must log WARN naming models/wake_liva_en_v3.onnx; got:\n{logs}"
+        );
+        assert!(
+            logs.contains("WARN") && logs.contains(missing_custom),
+            "missing explicit model must log WARN naming missing file; got:\n{logs}"
+        );
+        assert!(
+            !logs.contains("ERROR"),
+            "missing non-distributed local model must downgrade via WARN, not ERROR; got:\n{logs}"
+        );
     }
 
     #[test]

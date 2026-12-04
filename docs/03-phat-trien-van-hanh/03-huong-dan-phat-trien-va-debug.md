@@ -23,7 +23,7 @@ Tài liệu này dành cho người dựng môi trường phát triển LIVA: c�
 
 | Công cụ | Yêu cầu | Nguồn trong repo |
 |---|---|---|
-| Rust | Kênh `stable`, tối thiểu 1.88. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ví dụ `liva-native-core/src/paths.rs#data_dir`), cú pháp này ổn định từ Rust 1.88. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:31-34` |
+| Rust | Kênh `stable`, tối thiểu 1.91. Workspace không khai báo `rust-version`; mã dùng let-chains của edition 2024 (ổn định từ 1.88, ví dụ `liva-native-core/src/paths.rs#data_dir`) và crate `sonora` 0.3 yêu cầu `rustc >= 1.91`. Cần thêm `rustfmt` và `clippy` | `liva-native-core/Cargo.toml:6`, `.github/workflows/test.yml:31-34` |
 | Node.js | Từ 20 trở lên theo trường `engines.node` của `package.json` gốc; CI dùng 22 | `.github/workflows/test.yml:25-29` |
 | LLVM/Clang | Cần `libclang` để sinh binding khi biên dịch llama.cpp; đặt `LIBCLANG_PATH` trỏ vào thư mục `bin` của LLVM. CI cài bằng `choco install llvm` | `.github/workflows/test.yml:169`, `.github/workflows/test.yml:189-190` |
 | CMake | Llama.cpp được biên dịch từ mã C++ qua crate `cmake` | (khai báo trong `Cargo.lock`, gói `cmake`) |
@@ -139,7 +139,7 @@ cargo run -p liva-native-core --bin liva-native-core 2> core.log
 ## 7. Hạn chế đã biết
 
 - **[THIẾU]** `npm run test:e2e` gọi `scripts/e2e-test-suite.mjs`, script này vẫn quay số tới gateway WebSocket đã bị xoá ở `f041c08` (`scripts/e2e-test-suite.mjs:94`). Kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`, chạy `scripts/e2e-gateway-ci.mjs` qua stdin.
-- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có bốn `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:127-141`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
+- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có sáu `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:126-148`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
 - **[MỘT PHẦN]** `npm run dev` và `scripts/start_all.ps1` chỉ chạy được trên Windows (PowerShell, `npm.cmd`, `Get-NetTCPConnection`). Trên hệ điều hành khác phải chạy liva-ui và `tauri dev` bằng tay như mục 3.2.
 
 ## Liên quan

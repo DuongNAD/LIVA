@@ -748,3 +748,424 @@ async fn test_press_key_sequence_blocks_dangerous_modifier_combinations() {
     assert!(engine.execute_action(press("Alt", false)).await.is_ok());
     assert!(engine.execute_action(press("Ctrl", false)).await.is_ok());
 }
+
+// ===========================================================================
+// C38: LIVA Self-PID & Self-Window Protection
+// ===========================================================================
+
+#[tokio::test]
+async fn c38_self_pid_window_blocked_across_all_modes_even_without_process_name() {
+    let self_pid = std::process::id();
+    let extra_self_pid = self_pid.saturating_add(77_777);
+    let mock = Arc::new(MockCuaDriver::new());
+
+    // 1. Self PID with process_name = None (e.g. OpenProcess failed or unnamed dialog)
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC381,
+        pid: self_pid,
+        title: "Xác nhận".into(),
+        class_name: "#32770".into(),
+        process_name: None,
+        bounds: CuaRect::new(100, 100, 600, 400),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 0,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    // 2. Self PID with spoofed/renamed benign executable name
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC382,
+        pid: self_pid,
+        title: "Renamed Binary".into(),
+        class_name: "TauriWindow".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 600, 400),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 1,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    // 3. UWP host wrapping self PID
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC383,
+        pid: 4242,
+        title: "Hosted Self".into(),
+        class_name: "ApplicationFrameWindow".into(),
+        process_name: Some("ApplicationFrameHost.exe".into()),
+        bounds: CuaRect::new(100, 100, 600, 400),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 2,
+        is_uwp_frame: true,
+        uwp_app_pid: Some(self_pid),
+    });
+
+    // 4. Extra registered self PID
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC384,
+        pid: extra_self_pid,
+        title: "Helper Window".into(),
+        class_name: "Helper".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 600, 400),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 3,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    // 5. Legitimate external Notepad window (positive control)
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC389,
+        pid: self_pid.saturating_add(12_345),
+        title: "Untitled - Notepad".into(),
+        class_name: "Notepad".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 600, 400),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 4,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    for mode in [
+        PermissionMode::Standard,
+        PermissionMode::Bounded,
+        PermissionMode::Unrestricted,
+    ] {
+        let engine = CuaEngine::new_with_driver(
+            CuaConfig {
+                permission_mode: mode,
+                process_allowlist: vec![
+                    "notepad.exe".into(),
+                    "ApplicationFrameHost.exe".into(),
+                    "liva-desktop.exe".into(),
+                ],
+                kill_switch_enabled: false,
+                ..Default::default()
+            },
+            mock.clone(),
+        );
+        engine
+            .security_governor
+            .add_protected_self_pid(extra_self_pid);
+
+        for self_hwnd in [0xC381_u64, 0xC382, 0xC383, 0xC384] {
+            for action in [
+                CuaAction::BringToFront {
+                    target_hwnd: self_hwnd,
+                },
+                CuaAction::RestoreWindow {
+                    target_hwnd: self_hwnd,
+                },
+                CuaAction::Click {
+                    target_hwnd: self_hwnd,
+                    x: Some(300),
+                    y: Some(250),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    delivery_mode: CuaDeliveryMode::Foreground,
+                },
+                CuaAction::TypeText {
+                    target_hwnd: self_hwnd,
+                    text: "\n".into(),
+                    delivery_mode: CuaDeliveryMode::Foreground,
+                },
+                CuaAction::PressKey {
+                    target_hwnd: self_hwnd,
+                    key: "Enter".into(),
+                    down: true,
+                    delivery_mode: CuaDeliveryMode::Foreground,
+                },
+            ] {
+                let res = engine.execute_action(action).await;
+                assert!(
+                    matches!(res, Err(CuaError::PermissionDenied(_))),
+                    "Self-owned HWND {self_hwnd:#x} must be refused in {mode:?}, got {res:?}"
+                );
+            }
+        }
+
+        // Positive control: external Notepad still works for BringToFront in all modes
+        // and Click in Bounded/Unrestricted modes.
+        let btf_ext = engine
+            .execute_action(CuaAction::BringToFront {
+                target_hwnd: 0xC389,
+            })
+            .await;
+        assert!(
+            btf_ext.is_ok(),
+            "External Notepad BringToFront must stay allowed in {mode:?}, got {btf_ext:?}"
+        );
+        if mode != PermissionMode::Standard {
+            let click_ext = engine
+                .execute_action(CuaAction::Click {
+                    target_hwnd: 0xC389,
+                    x: Some(300),
+                    y: Some(250),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    delivery_mode: CuaDeliveryMode::Background,
+                })
+                .await;
+            assert!(
+                click_ext.is_ok(),
+                "External Notepad Click must stay allowed in {mode:?}, got {click_ext:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn c38_self_liva_process_names_blocked_across_windows_and_unix_paths() {
+    use liva_cua::security::{extract_base_filename, is_self_liva_process_name};
+
+    assert_eq!(
+        extract_base_filename(r"C:\Program Files\LIVA\liva-desktop.exe"),
+        "liva-desktop.exe"
+    );
+    assert_eq!(
+        extract_base_filename("/usr/local/bin/liva-cup-bridge"),
+        "liva-cup-bridge"
+    );
+    assert_eq!(extract_base_filename(r"\\\"), "");
+
+    for path in [
+        r"C:\Program Files\LIVA\liva-desktop.exe",
+        r"D:\bin\LIVA-NATIVE-CORE.EXE",
+        r"C:\LIVA\Lyra.exe",
+        "/opt/liva/liva-cup-bridge",
+        "liva-cup-bridge.exe",
+    ] {
+        assert!(
+            is_self_liva_process_name(path),
+            "{path} must be recognized as a protected LIVA process"
+        );
+    }
+    assert!(!is_self_liva_process_name(r"C:\Windows\notepad.exe"));
+
+    let mock = Arc::new(MockCuaDriver::new());
+    for (idx, proc_path) in [
+        r"C:\Program Files\LIVA\liva-desktop.exe",
+        r"C:\LIVA\Lyra.exe",
+        "/usr/local/bin/liva-cup-bridge",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let hwnd = 0xC390 + idx as u64;
+        mock.insert_window(CuaWindowInfo {
+            hwnd,
+            pid: 99_100 + idx as u32,
+            title: "Dialog".into(),
+            class_name: "#32770".into(),
+            process_name: Some((*proc_path).into()),
+            bounds: CuaRect::new(100, 100, 600, 400),
+            is_on_screen: true,
+            is_minimized: false,
+            z_index: idx,
+            is_uwp_frame: false,
+            uwp_app_pid: None,
+        });
+
+        let engine = CuaEngine::new_with_driver(
+            CuaConfig {
+                permission_mode: PermissionMode::Unrestricted,
+                kill_switch_enabled: false,
+                ..Default::default()
+            },
+            mock.clone(),
+        );
+        let res = engine
+            .execute_action(CuaAction::Click {
+                target_hwnd: hwnd,
+                x: Some(300),
+                y: Some(250),
+                button: MouseButton::Left,
+                click_count: 1,
+                delivery_mode: CuaDeliveryMode::Background,
+            })
+            .await;
+        assert!(
+            matches!(res, Err(CuaError::PermissionDenied(_))),
+            "{proc_path} must be refused in Unrestricted mode, got {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn c38_inspect_ui_tree_perceive_and_list_windows_exclude_self_pid() {
+    let self_pid = std::process::id();
+    let ext_pid = self_pid.saturating_add(54_321);
+    let mock = Arc::new(MockCuaDriver::new());
+
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC3A1,
+        pid: self_pid,
+        title: "Lyra — Xác nhận".into(),
+        class_name: "#32770".into(),
+        process_name: None,
+        bounds: CuaRect::new(100, 100, 500, 300),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 0,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+    mock.insert_window(CuaWindowInfo {
+        hwnd: 0xC3A2,
+        pid: ext_pid,
+        title: "Notepad".into(),
+        class_name: "Notepad".into(),
+        process_name: Some("notepad.exe".into()),
+        bounds: CuaRect::new(100, 100, 800, 600),
+        is_on_screen: true,
+        is_minimized: false,
+        z_index: 1,
+        is_uwp_frame: false,
+        uwp_app_pid: None,
+    });
+
+    let engine = CuaEngine::new_with_driver(
+        CuaConfig {
+            permission_mode: PermissionMode::Unrestricted,
+            kill_switch_enabled: false,
+            ..Default::default()
+        },
+        mock,
+    );
+
+    let listed = engine.list_windows(None).await.expect("list_windows ok");
+    assert!(
+        listed.iter().all(|w| w.hwnd != 0xC3A1 && w.pid != self_pid),
+        "list_windows must hide LIVA's own windows"
+    );
+    assert!(
+        listed.iter().any(|w| w.hwnd == 0xC3A2),
+        "list_windows must still expose external windows"
+    );
+
+    assert!(matches!(
+        engine.inspect_ui_tree(0xC3A1).await,
+        Err(CuaError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        engine.perceive_target(0xC3A1, None).await,
+        Err(CuaError::PermissionDenied(_))
+    ));
+    assert!(engine.inspect_ui_tree(0xC3A2).await.is_ok());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn c38_live_win32_self_hwnd_and_owned_popup_rejected_across_driver_and_input() {
+    use liva_cua::input::validate_window_and_uipi;
+    use liva_cua::security::ensure_hwnd_not_self_owned;
+    use liva_cua::traits::CuaDriverTrait;
+    use liva_cua::Win32CuaDriver;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+
+    let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let owner_title: Vec<u16> = "LIVA C38 Test Owner\0".encode_utf16().collect();
+    let popup_title: Vec<u16> = "LIVA C38 Test Dialog\0".encode_utf16().collect();
+
+    let owner_hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            owner_title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            200,
+            120,
+            0,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(owner_hwnd, 0, "CreateWindowExW owner window must succeed");
+
+    let popup_hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            popup_title.as_ptr(),
+            WS_POPUP,
+            10,
+            10,
+            160,
+            90,
+            owner_hwnd,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(popup_hwnd, 0, "CreateWindowExW owned popup must succeed");
+
+    let owner_u64 = owner_hwnd as usize as u64;
+    let popup_u64 = popup_hwnd as usize as u64;
+
+    let res = async {
+        assert!(matches!(
+            ensure_hwnd_not_self_owned(owner_u64),
+            Err(CuaError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            ensure_hwnd_not_self_owned(popup_u64),
+            Err(CuaError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            validate_window_and_uipi(popup_u64),
+            Err(CuaError::PermissionDenied(_))
+        ));
+
+        let driver = Win32CuaDriver::new();
+        assert!(matches!(
+            driver
+                .dispatch_action(CuaAction::Click {
+                    target_hwnd: popup_u64,
+                    x: Some(20),
+                    y: Some(20),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    delivery_mode: CuaDeliveryMode::Background,
+                })
+                .await,
+            Err(CuaError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            driver
+                .dispatch_action(CuaAction::BringToFront {
+                    target_hwnd: owner_u64,
+                })
+                .await,
+            Err(CuaError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            driver.restore_window(owner_u64).await,
+            Err(CuaError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            driver.inspect_ui_tree(popup_u64).await,
+            Err(CuaError::PermissionDenied(_))
+        ));
+    }
+    .await;
+
+    unsafe {
+        DestroyWindow(popup_hwnd);
+        DestroyWindow(owner_hwnd);
+    }
+    res
+}

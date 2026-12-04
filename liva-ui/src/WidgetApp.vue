@@ -402,6 +402,21 @@ const speaker = useSpeakerPlayback({
       voice.setPassive();
     }
   },
+  onChunkEnded: ({ turnEpoch, seqId }) => {
+    if (!platform?.invokeBackend) return;
+    void platform
+      .invokeBackend('native_ipc_call', {
+        command: 'voice:ack_playing',
+        payload: { turn_epoch: turnEpoch, seq_id: seqId },
+      })
+      .catch((err: unknown) => {
+        logger.warn(
+          '[Widget]',
+          'Failed to send voice:ack_playing:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+  },
 });
 
 const avatarRimState = computed(() =>
@@ -485,6 +500,11 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
     } else if (data.event === 'eco_mode_changed') {
       const enabled = !!data.payload?.enabled;
       (window as LivaWindow).LIVA_ECO_MODE = enabled;
+      (
+        engineRef.value as (AvatarEngineApi & {
+          setEcoMode?: (eco: boolean, demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted') => void;
+        }) | null
+      )?.setEcoMode?.(enabled);
       logger.info(
         '[Widget]',
         `Eco Mode status changed: ${enabled}. Throttling avatar renderer.`
@@ -493,23 +513,34 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       // [Phase 3] Graduated VRAM Protection — reduce avatar rendering to free GPU resources
       const level = data.payload?.level as string;
       const fps = data.payload?.fps as number;
+      const ecoEngine = engineRef.value as (AvatarEngineApi & {
+        setEcoMode?: (eco: boolean, demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted') => void;
+      }) | null;
       if (level === 'eco') {
         (window as LivaWindow).LIVA_ECO_MODE = true;
         (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'eco';
+        ecoEngine?.setEcoMode?.(true, 'eco');
         logger.info('[Widget]', `VRAM Protection: Avatar demoted to ECO (${fps}fps)`);
       } else if (level === 'freeze') {
         (window as LivaWindow).LIVA_ECO_MODE = true;
         (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'freeze';
+        ecoEngine?.setEcoMode?.(true, 'freeze');
         logger.info('[Widget]', 'VRAM Protection: Avatar FROZEN (0fps)');
       } else if (level === 'preempted') {
         (window as LivaWindow).LIVA_ECO_MODE = true;
         (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'preempted';
+        ecoEngine?.setEcoMode?.(true, 'preempted');
         logger.warn('[Widget]', 'VRAM Protection: Avatar PREEMPTED (hard stop)');
       }
     } else if (data.event === 'avatar_restore') {
       // [Phase 3] Restore avatar rendering after VRAM pressure relieved
       (window as LivaWindow).LIVA_ECO_MODE = false;
       (window as LivaWindow).LIVA_AVATAR_DEMOTE_LEVEL = 'normal';
+      (
+        engineRef.value as (AvatarEngineApi & {
+          setEcoMode?: (eco: boolean, demoteLevel?: 'normal' | 'eco' | 'freeze' | 'preempted') => void;
+        }) | null
+      )?.setEcoMode?.(false, 'normal');
       logger.info('[Widget]', 'VRAM Protection: Avatar restored to normal rendering');
     } else if (data.event === 'debug_log') {
       logger.info('[Widget]', 'Gateway debug', data.payload ?? data);
@@ -797,9 +828,9 @@ const {
     });
     void cleanup;
   },
-  onSpeakerBinary: (payload, turnEpoch) => {
+  onSpeakerBinary: (payload, turnEpoch, seqId) => {
     if (speakerEpochGate.accepts(turnEpoch)) {
-      speaker.enqueueSpeakerPayload(payload);
+      speaker.enqueueSpeakerPayload(payload, seqId !== undefined ? { seqId } : undefined);
     }
   },
   onVisemeBinary: (payload) => {
@@ -839,6 +870,65 @@ const avatarScale = ref(0.6);
 const chatUIRef = ref<HTMLElement | null>(null);
 const miniIconsRef = ref<HTMLElement | null>(null);
 const toolPanelZoneRef = ref<HTMLElement | null>(null);
+const recordingBadgeRef = ref<HTMLElement | null>(null);
+
+// U20 — chỉ báo "Đang ghi" thường trực (fail-closed mặc định false).
+// Bấm vào là thu hồi đồng ý + xoá sạch lịch sử quan sát ngay lập tức (1 cú nhấp).
+const observationRecordingActive = ref(false);
+const observationRevoking = ref(false);
+let consentChangedUnlisten: (() => void) | null = null;
+let widgetUnmounted = false;
+
+const applyWidgetConsentPayload = (payload: unknown) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  const p = payload as { active?: unknown; granted?: unknown };
+  const hasActive = typeof p.active === 'boolean';
+  const hasGranted = typeof p.granted === 'boolean';
+  // Bỏ qua các broadcast không mang trạng thái ghi (ví dụ consent:purge chỉ trả
+  // { deletedRows, walTruncated }) để không ẩn nhầm đèn báo khi collector vẫn đang ghi.
+  if (!hasActive && !hasGranted) return;
+  const nextActive =
+    p.granted === false
+      ? false
+      : hasActive
+        ? (p.active as boolean)
+        : observationRecordingActive.value;
+  if (observationRecordingActive.value !== nextActive) {
+    observationRecordingActive.value = nextActive;
+    nextTick(updateInteractiveZones);
+  }
+};
+
+const syncWidgetConsentStatus = async () => {
+  if (!platform || platform.platformName !== 'tauri') return;
+  try {
+    const res = await platform.invokeBackend('native_ipc_call', {
+      command: 'consent:get',
+      payload: {},
+    });
+    applyWidgetConsentPayload(res);
+  } catch (err) {
+    logger.warn('[Widget] Failed to query consent:get:', err);
+  }
+};
+
+const revokeObservationConsent = async () => {
+  if (!platform || platform.platformName !== 'tauri' || observationRevoking.value) return;
+  observationRevoking.value = true;
+  try {
+    const res = await platform.invokeBackend('native_ipc_call', {
+      command: 'consent:revoke',
+      payload: {},
+    });
+    applyWidgetConsentPayload(res);
+    observationRecordingActive.value = false;
+    nextTick(updateInteractiveZones);
+  } catch (err) {
+    logger.warn('[Widget] Failed to revoke U20 consent:', err);
+  } finally {
+    observationRevoking.value = false;
+  }
+};
 
 const messagesLength = computed(() => messages.value.length);
 const {
@@ -862,6 +952,7 @@ const {
   chatContainer,
   miniIconsRef,
   toolPanelZoneRef,
+  extraZoneRefs: [recordingBadgeRef],
   engineRef,
   platform,
 });
@@ -1108,13 +1199,47 @@ onMounted(() => {
     }
   };
 
-  // 3. Connect WebSocket
-  // Connect directly because the Tauri event might fire before this component mounts.
-
-
+  // 3. Đăng ký nghe consent:changed TRƯỚC rồi mới hỏi consent:get để không bỏ lỡ
+  // chuyển đổi active: false -> true của collector trong lúc widget vừa mount.
+  if (platform?.platformName === 'tauri') {
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('consent:changed', (ev: { payload: unknown }) => {
+          applyWidgetConsentPayload(ev.payload);
+        }),
+      )
+      .then((unlisten) => {
+        if (widgetUnmounted) {
+          Promise.resolve()
+            .then(() => unlisten())
+            .catch((err) => {
+              logger.warn('[Widget] Failed to unlisten consent:changed:', err);
+            });
+          return;
+        }
+        consentChangedUnlisten = unlisten;
+        void syncWidgetConsentStatus();
+      })
+      .catch((err) => {
+        logger.warn('[Widget] Failed to listen consent:changed:', err);
+        if (!widgetUnmounted) {
+          void syncWidgetConsentStatus();
+        }
+      });
+  }
 });
 
 onUnmounted(() => {
+  widgetUnmounted = true;
+  if (consentChangedUnlisten) {
+    const unlisten = consentChangedUnlisten;
+    consentChangedUnlisten = null;
+    Promise.resolve()
+      .then(() => unlisten())
+      .catch((err) => {
+        logger.warn('[Widget] Failed to unlisten consent:changed:', err);
+      });
+  }
   globalThis.removeEventListener('keydown', handleKeydown);
   closeTransport();
   speaker.close();
@@ -1175,6 +1300,31 @@ onDeactivated(() => {
     <div class="resource-meter-slot">
       <ResourceMeter />
     </div>
+
+    <!-- U20: chỉ báo "● Đang ghi" thường trực (không thể ẩn khi collector thật sự chạy).
+         Đăng ký trong interactive zones để bấm thu hồi ngay trong 1 nhấp kể cả khi ở Ghost Mode. -->
+    <button
+      v-if="observationRecordingActive"
+      ref="recordingBadgeRef"
+      type="button"
+      class="u20-recording-badge"
+      data-testid="u20-recording-badge"
+      :disabled="observationRevoking"
+      :title="
+        t('u20_recording_tooltip') !== 'u20_recording_tooltip'
+          ? t('u20_recording_tooltip')
+          : 'Lyra đang đọc cấu trúc chữ UI cục bộ (không lưu ảnh, không móc phím). Nhấp để dừng và xoá sạch ngay lập tức.'
+      "
+      @click="revokeObservationConsent"
+    >
+      <span class="u20-rec-dot" aria-hidden="true" />
+      <span>{{
+        t('u20_recording_label') !== 'u20_recording_label'
+          ? t('u20_recording_label')
+          : 'Đang ghi'
+      }}</span>
+      <span class="u20-rec-stop" aria-hidden="true">×</span>
+    </button>
 
     <Transition name="tool-panel-fade">
       <div v-if="toolPanel" ref="toolPanelZoneRef" class="tool-panel-zone">
@@ -2073,6 +2223,59 @@ onDeactivated(() => {
   right: 12px;
   z-index: 5;
   pointer-events: none;
+}
+
+.u20-recording-badge {
+  position: fixed;
+  top: 10px;
+  left: 12px;
+  z-index: 20;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(248, 113, 113, 0.75);
+  background: rgba(24, 10, 14, 0.82);
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.u20-recording-badge:hover {
+  background: rgba(127, 29, 29, 0.92);
+  border-color: #fca5a5;
+}
+.u20-recording-badge:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.u20-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 6px #ef4444;
+  animation: u20-pulse 1.6s ease-in-out infinite;
+}
+.u20-rec-stop {
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.85;
+  margin-left: 2px;
+}
+@keyframes u20-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .tool-panel-zone {

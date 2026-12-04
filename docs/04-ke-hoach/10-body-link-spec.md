@@ -69,7 +69,7 @@ flowchart LR
 | **Giao thức nền** | TCP + TLS 1.3 (`rustls`) | Chuẩn v1 | Đảm bảo thứ tự FIFO cho cặp `VISEME` → `SPEAKER_OUT` và `FLUSH`; tránh phụ thuộc OpenSSL trên 3 OS/Pi 5 |
 | **ALPN** | `"liva-body-link/1"` | Chuẩn v1 | Từ chối sớm kết nối nhầm giao thức ngay ở bước TLS handshake |
 | **Socket flag** | `TCP_NODELAY = true` | Bắt buộc | Tránh thuật toán Nagle giữ gói audio `20 ms` / `FLUSH` thêm tới `40–200 ms` |
-| **Cổng mặc định phía LIVA** | **`TCP 9443`** (`LIVA_BODY_LINK_PORT`) | **`[Đề xuất]`** | Không đụng các cổng cũ/hiện có (`8000` `liva_eval`, `8002` WS cũ bỏ ở `f041c08`, `8765` `liva-voice`, `9222` CDP, `5173` Vite, `1420` Tauri) và không cần quyền root/admin trên Linux/macOS |
+| **Cổng mặc định phía LIVA** | **`TCP 9443`** (`LIVA_BODY_LINK_PORT`) | **`[Đề xuất]`** | Không đụng các cổng cũ/hiện có (`8000` `liva_eval`, `8002` WS cũ bỏ ở `f041c08`, `9222` CDP, `5173` Vite, `1420` Tauri) và không cần quyền root/admin trên Linux/macOS |
 | **Trạng thái mặc định** | Tắt cho tới khi người dùng bật tính năng Cốc (`QD-BODYLINK` Q8) | Đã chốt v1 | Giữ nguyên bề mặt mạng tối giản mặc định của LIVA; Windows Firewall chỉ mở Private và gỡ khi tắt |
 | **Số kết nối hoạt động** | **1 kết nối hoạt động/phiên LIVA** (`QD-BODYLINK` Q2) | Đã chốt v1 | Cùng `device_id` thì kết nối mới thay kết nối cũ (`ERR_SESSION_SUPERSEDED`); thiết bị khác bị từ chối khi đang bận (`ERR_DEVICE_BUSY`) |
 | **Chế độ phát triển B3** | TCP thuần **chỉ** `loopback` (`127.0.0.1`/`::1`) sau feature/cờ dev (`QD-BODYLINK` Q5) | Đã chốt B3 | Phải từ chối mọi địa chỉ khác loopback (có test); sản phẩm chính thức & B5 luôn bắt buộc TLS 1.3 + SPAKE2 |
@@ -525,7 +525,7 @@ Cả ghép đôi lần đầu lẫn phiên thường đều chạy qua **cùng m
 
 | Thông số | Giá trị | Trạng thái | Lý do chọn |
 |---|---|---|---|
-| Cổng Body Link phía LIVA | `TCP 9443` (`LIVA_BODY_LINK_PORT`) | `[Đề xuất]` | Tránh xung đột các cổng cũ/hiện hành (`8000`, `8002`, `8765`, `9222`, `5173`, `1420`); không cần quyền admin |
+| Cổng Body Link phía LIVA | `TCP 9443` (`LIVA_BODY_LINK_PORT`) | `[Đề xuất]` | Tránh xung đột các cổng cũ/hiện hành (`8000`, `8002`, `9222`, `5173`, `1420`); không cần quyền admin |
 | Cổng cầu nối nội bộ trên cốc | `127.0.0.1:9444` | `[Đề xuất]` | Tách biệt UI web khỏi TLS tự ký ngoài Wi-Fi; chỉ bind loopback |
 | Header khung | `12 byte` Little-Endian | Chuẩn v1 | Đủ `version` + `frame_type` + `flags` + `seq_id` + `payload_len`, căn biên 4 byte |
 | Trần `payload_len` chung | `262_144 B` (`256 KiB`) | `[Đề xuất]` | Đủ lớn cho `MCP_MESSAGE` `tools/list` và audio chunk; an toàn RAM cho thiết bị nhúng |

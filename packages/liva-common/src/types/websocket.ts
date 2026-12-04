@@ -1,19 +1,17 @@
 /**
- * liva-common/src/types/websocket.ts — WebSocket Event Contract (SSOT)
- * =====================================================================
- * Defines all valid WebSocket event names and their payload shapes.
- * Used by the Rust command plane clients and useGateway (UI) to improve
- * compile-time safety across the communication boundary.
+ * liva-common/src/types/websocket.ts — Native IPC Command Contract (SSOT)
+ * =======================================================================
+ * Tên file và các bí danh `WS*` được giữ để không làm gãy import cũ; cổng
+ * WebSocket 8002 (`websocket.rs`) đã bị gỡ ở `f041c087` và chế độ trình duyệt
+ * đã đóng ở N4 (`QD-N4`). Mọi lệnh UI đều đi qua Tauri `native_ipc_call`.
  */
 
-// ─── Client → Gateway (Requests) ───
+// ─── Client → Core (Tauri IPC Commands) ───
 //
-// Nguồn sự thật: các danh sách cho phép trong `liva-native-core/src/authorization.rs`
-// (SETUP_/WIDGET_/DASHBOARD_/REMOTE_COMMANDS) cộng `user_voice_command` — bí danh tầng
-// WebSocket được quy về `chat:completion` ở `websocket.rs:190-192`. Đối chiếu lại 16/08/2026:
-// bản trước khai 27 lệnh thật, 15 lệnh KHÔNG có handler, và **thiếu 42 lệnh có thật** —
-// một hợp đồng mô tả đúng chưa tới 40% bề mặt lệnh. Sửa lệnh ở Rust thì sửa cả ở đây.
-export type WSClientEvent =
+// Nguồn sự thật: các danh sách cho phép trong `liva-native-core/src/authorization/mod.rs`
+// (SETUP_/WIDGET_/DASHBOARD_/REMOTE_COMMANDS) cộng bí danh `user_voice_command`
+// được `useWidgetTransport.ts` đổi sang `chat:completion` có luồng mảnh.
+export type IpcClientCommand =
     // Utility & vòng đời
     | 'ping'
     | 'echo'
@@ -130,7 +128,11 @@ export type WSClientEvent =
     | 'start_voice_training'
     | 'stop_voice_training';
 
-// ─── Gateway → Client (Responses / Broadcasts) ───
+/** @deprecated Dùng `IpcClientCommand` — cổng WebSocket 8002 đã gỡ (N4 / QD-N4). */
+export type WSClientEvent = IpcClientCommand;
+
+// ─── Legacy Event Names (đã thay bằng kết quả Tauri IPC / VoiceIpcEvent) ───
+/** @deprecated Hợp đồng sự kiện cũ trước khi chuyển sang Tauri IPC (N4 / QD-N4). */
 export type WSServerEvent =
     // Config
     | 'config_data'
@@ -186,7 +188,8 @@ export type WSServerEvent =
     | 'vision_inspect'
     | 'vision_inspect_clear';
 
-// ─── Unified Message Envelope ───
+// ─── Legacy Unified Message Envelope ───
+/** @deprecated Hợp đồng gói tin WebSocket cũ đã gỡ (N4 / QD-N4). */
 export interface WSMessage<P = unknown> {
     event: WSClientEvent | WSServerEvent;
     payload?: P;

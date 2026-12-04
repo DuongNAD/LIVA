@@ -60,6 +60,9 @@ jobs:
     - name: Voice turn latency aggregator tests
       run: npm run test:voice-turn
 
+    - name: Conflict marker gate tests
+      run: npm run test:conflict-markers
+
     - name: ESLint
       working-directory: liva-ui
       run: npx eslint . --max-warnings 0 --no-warn-ignored

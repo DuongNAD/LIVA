@@ -350,9 +350,9 @@ describe('CupView.vue — trạng thái Cốc, ghép đôi SPAKE2 + QR, gỡ thi
     expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
     expect(wrapper.find('[data-test="cup-mic-muted-banner"]').exists()).toBe(true);
 
-    // 2. Sự kiện cùng thiết bị nhưng micMuteSeq tụt lùi (4 < 5) dù statusSeq cao hơn (21) -> PHẢI BỊ BỎ
+    // 2. Sự kiện cùng thiết bị, cùng statusSeq (20) nhưng micMuteSeq tụt lùi (4 < 5) -> PHẢI BỊ BỎ
     emitCupStatus({
-      payload: makeStatus({ connected: true, micMuted: false, micMuteSeq: 4, statusSeq: 21 }),
+      payload: makeStatus({ connected: true, micMuted: false, micMuteSeq: 4, statusSeq: 20 }),
     });
     await flushPromises();
     expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
@@ -402,6 +402,72 @@ describe('CupView.vue — trạng thái Cốc, ghép đôi SPAKE2 + QR, gỡ thi
     wrapper.unmount();
   });
 
+  it('D48: hồi quy Lagged/onActivated — cùng activeDeviceId nối lại bỏ qua connected:false vẫn reset lastMicMuteSeq', async () => {
+    invokeBackendMock.mockResolvedValueOnce(
+      makeStatus({ connected: true, activeDeviceId: 'cup-pi-01', micMuted: true, micMuteSeq: 5, statusSeq: 20 }),
+    );
+    const wrapper = mount(CupView);
+    await flushPromises();
+
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+    const emitCupStatus = tauriEventHandlers.get(CUP_STATUS_EVENT)!;
+
+    // 1. Bỏ lỡ statusSeq=21 (connected:false) do Lagged; nhận thẳng statusSeq=22 (phiên TLS mới, micMuted:null)
+    emitCupStatus({
+      payload: makeStatus({
+        connected: true,
+        activeDeviceId: 'cup-pi-01',
+        micMuted: null,
+        micMuteSeq: null,
+        statusSeq: 22,
+      }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('unknown');
+
+    // 2. Phiên mới phát micMuteSeq=1 (< 5 của phiên cũ) ở statusSeq=23 -> PHẢI ĐƯỢC CHẤP NHẬN
+    emitCupStatus({
+      payload: makeStatus({
+        connected: true,
+        activeDeviceId: 'cup-pi-01',
+        micMuted: false,
+        micMuteSeq: 1,
+        statusSeq: 23,
+      }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('listening');
+
+    // 3. Kéo lên micMuteSeq=5 ở statusSeq=25, rồi nhảy thẳng sang phiên mới qua RPC onActivated/refresh
+    //    (bỏ qua cả connected:false lẫn micMuted:null): statusSeq=28, micMuteSeq=1 -> PHẢI ĐƯỢC CHẤP NHẬN
+    emitCupStatus({
+      payload: makeStatus({
+        connected: true,
+        activeDeviceId: 'cup-pi-01',
+        micMuted: false,
+        micMuteSeq: 5,
+        statusSeq: 25,
+      }),
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('listening');
+
+    invokeBackendMock.mockResolvedValueOnce(
+      makeStatus({
+        connected: true,
+        activeDeviceId: 'cup-pi-01',
+        micMuted: true,
+        micMuteSeq: 1,
+        statusSeq: 28,
+      }),
+    );
+    await wrapper.get('[data-test="cup-refresh"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="cup-mic-status-badge"]').attributes('data-mic-state')).toBe('muted');
+
+    wrapper.unmount();
+  });
+
   it('D48: hàm thuần deriveCupMicStatus, normalizeCupStatus và shouldAcceptCupStatusUpdate xử lý đúng các biên', () => {
     expect(deriveCupMicStatus(null)).toBe('unknown');
     expect(deriveCupMicStatus(makeStatus({ connected: false, micMuted: false }))).toBe('unknown');
@@ -433,5 +499,31 @@ describe('CupView.vue — trạng thái Cốc, ghép đôi SPAKE2 + QR, gỡ thi
         'event',
       ),
     ).toBe(false);
+    // Dòng cũ không có statusSeq (=0): vẫn chặn micMuteSeq tụt lùi hoặc rơi về null
+    expect(
+      shouldAcceptCupStatusUpdate(
+        makeStatus({ connected: true, micMuted: true, micMuteSeq: 5, statusSeq: 0 }),
+        makeStatus({ connected: true, micMuted: false, micMuteSeq: 4, statusSeq: 0 }),
+        { lastStatusSeq: 0, lastMicMuteSeq: 5 },
+        'rpc',
+      ),
+    ).toBe(false);
+    // Khi statusSeq tăng (11 > 10), chấp nhận cả micMuteSeq=null lẫn micMuteSeq=1 (phiên TLS mới bị Lagged)
+    expect(
+      shouldAcceptCupStatusUpdate(
+        curr,
+        makeStatus({ connected: true, micMuted: null, micMuteSeq: null, statusSeq: 11 }),
+        { lastStatusSeq: 10, lastMicMuteSeq: 5 },
+        'event',
+      ),
+    ).toBe(true);
+    expect(
+      shouldAcceptCupStatusUpdate(
+        curr,
+        makeStatus({ connected: true, micMuted: false, micMuteSeq: 1, statusSeq: 12 }),
+        { lastStatusSeq: 10, lastMicMuteSeq: 5 },
+        'event',
+      ),
+    ).toBe(true);
   });
 });

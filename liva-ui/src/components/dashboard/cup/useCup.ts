@@ -164,21 +164,23 @@ export function shouldAcceptCupStatusUpdate(
     }
   }
 
-  // 2. Trong cùng một phiên thiết bị đang kết nối: bỏ bản tin có `micMuteSeq` cũ hơn hoặc tụt về null cùng `statusSeq`
+  // 2. Khi `statusSeq` không tăng (`incomingStatusSeq === 0` hoặc `<= lastStatusSeq`) trong cùng
+  //    một phiên thiết bị đang kết nối: bỏ bản tin có `micMuteSeq` cũ hơn hoặc tụt về null.
+  //    Ngược lại, khi `incomingStatusSeq > lastStatusSeq`, máy chủ M38 đã tuần tự hoá toàn cục dưới
+  //    `status_emit_lock` và chặn `seq` cũ trong phiên bằng `MicMuteTracker`, nên ảnh chụp chắc chắn
+  //    mới hơn (kể cả khi Cốc nối lại cùng `activeDeviceId` làm `micMuteSeq` khởi động lại từ 0/1
+  //    mà sự kiện `connected: false` bị gộp do `Lagged` hoặc `onActivated -> loadStatus()`).
   const sameConnectedDevice =
     Boolean(current?.connected) &&
     incoming.connected &&
     (current?.activeDeviceId ?? null) === (incoming.activeDeviceId ?? null);
+  const statusSeqAdvanced = incomingStatusSeq > watermarks.lastStatusSeq;
 
-  if (sameConnectedDevice && watermarks.lastMicMuteSeq > 0) {
+  if (sameConnectedDevice && watermarks.lastMicMuteSeq > 0 && !statusSeqAdvanced) {
     if (incomingMicSeq !== null && incomingMicSeq < watermarks.lastMicMuteSeq) {
       return false;
     }
-    if (
-      incomingMicSeq === null &&
-      incomingStatusSeq > 0 &&
-      incomingStatusSeq <= watermarks.lastStatusSeq
-    ) {
+    if (incomingMicSeq === null) {
       return false;
     }
   }
@@ -261,12 +263,17 @@ export function useCup(options: UseCupOptions = {}) {
     const nextStatusSeq = normalized.statusSeq ?? 0;
     const nextMicSeq = normalized.micMuteSeq ?? null;
 
-    if (nextStatusSeq > seqWatermarks.lastStatusSeq) {
+    const advancedStatusSeq = nextStatusSeq > seqWatermarks.lastStatusSeq;
+    if (advancedStatusSeq) {
       seqWatermarks.lastStatusSeq = nextStatusSeq;
     }
     if (!normalized.connected) {
       seqWatermarks.lastMicMuteSeq = 0;
-    } else if (!prevConnected || prevDeviceId !== (normalized.activeDeviceId ?? null)) {
+    } else if (
+      !prevConnected ||
+      prevDeviceId !== (normalized.activeDeviceId ?? null) ||
+      advancedStatusSeq
+    ) {
       seqWatermarks.lastMicMuteSeq = nextMicSeq ?? 0;
     } else if (nextMicSeq !== null && nextMicSeq > seqWatermarks.lastMicMuteSeq) {
       seqWatermarks.lastMicMuteSeq = nextMicSeq;

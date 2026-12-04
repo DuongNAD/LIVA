@@ -2,7 +2,7 @@
 title: "Mô hình actor và vòng một lượt hội thoại"
 updated: 2026-12-03
 commit: bc4bb9e5
-stale-ok: 269e3474
+stale-ok: fd846423
 status: living
 covers:
   - crates/liva-llm/src/actor.rs
@@ -84,7 +84,7 @@ Mốc 4 và 6 khung còn có công tắc `LIVA_SPECULATIVE_PREFILL_ENABLED` / `L
 
 Test dùng bộ giả mô phỏng bộ đệm của `ParakeetVi` (`liva-native-core/src/stt/mod.rs#parakeet_final_buffer_is_exactly_full_utterance_under_cap`, `#parakeet_final_buffer_keeps_tail_of_utterance_over_cap` cho trường hợp vượt trần `STREAMING_BUFFER_MAX_SAMPLES`, `#parakeet_only_speculative_probe_runs_non_final`) và `liva-native-core/src/webrtc/pipeline.rs#parakeet_live_chunks_run_no_inference_on_default_voice_path`. **Chưa đo:** lượng CPU tiết kiệm trên máy thật, và `wer_bench --engine parakeet --limit 100` (điều kiện (3) của R3-1 trong [nghiên cứu ASR/TTS](../04-ke-hoach/06-nghien-cuu-asr-tts-tieng-viet.md)) chưa chạy lại.
 
-**Cổng từ đánh thức `WakeGate`** **[MỘT PHẦN]**. `liva-native-core/src/wake.rs#WakeGate::from_env` nằm giữa lúc VAD kết thúc lượt và `on_vad_end` trong `liva-native-core/src/webrtc/voice_coordinator.rs`: khi cổng chưa mở thì ở chế độ `asr_prefix`/`hybrid` lượt được chép STT một lần (`transcribe_for_wake`) và đối chiếu cụm đánh thức theo ranh giới từ (`matches_phrase`), còn ở `trained_model` cổng chỉ mở qua classifier chạy theo dòng âm thanh (`check_streaming`); không khớp thì lượt bị bỏ, không tới LLM. Tắt mặc định (`LIVA_WAKE_MODE=off`, mọi lượt đi tiếp); `asr_prefix`, `trained_model` hoặc `hybrid` mới bật cổng. Cụm mặc định (`DEFAULT_WAKE_PHRASES`) gồm `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` (`LIVA_WAKE_PHRASES` ghi đè được), cổng mở `LIVA_WAKE_WINDOW_SECS` mặc định 45 s sau khớp; chế độ dùng model cần file classifier (mặc định `wake_liva_en_v3.onnx`).
+**Cổng từ đánh thức `WakeGate`** **[MỘT PHẦN]**. `liva-native-core/src/wake.rs#WakeGate::from_env` nằm giữa lúc VAD kết thúc lượt và `on_vad_end` trong `liva-native-core/src/webrtc/voice_coordinator.rs`: khi cổng chưa mở thì ở chế độ `asr_prefix`/`hybrid` lượt được chép STT một lần (`transcribe_for_wake`) và đối chiếu cụm đánh thức theo ranh giới từ (`matches_phrase`), còn ở `trained_model` cổng mở qua classifier chạy theo dòng âm thanh (`check_streaming`); không khớp thì lượt bị bỏ, không tới LLM. Tắt mặc định (`LIVA_WAKE_MODE=off`, mọi lượt đi tiếp); `asr_prefix`, `trained_model` hoặc `hybrid` mới bật cổng. Cụm mặc định (`DEFAULT_WAKE_PHRASES`) gồm `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` (`LIVA_WAKE_PHRASES` ghi đè được), cổng mở `LIVA_WAKE_WINDOW_SECS` mặc định 45 s sau khớp; classifier mặc định vẫn là `wake_liva_en_v3.onnx` (ngưỡng `0,58`), và bản C28c `wake_lyra_best_medium.onnx` chỉ là opt-in qua `LIVA_WAKE_MODEL_PATHS` kèm đặt tay `LIVA_WAKE_THRESHOLD=0.85` (đo `0,00 FPPH` tiếng Việt và `1,00 FPPH` nhạc nền `musan_music`, chưa đạt đích `0,50` nên không bật mặc định). Khi thiếu file classifier cục bộ (`url: null`), cả `trained_model` lẫn `hybrid` tự lùi về `asr_prefix` kèm một dòng `WARN` nêu tên file thiếu, không gây lỗi cứng.
 
 **Smart Turn v3.2** (`liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::evaluate_turn`) là bộ phân loại **âm thanh** dạng ONNX: nhận log-mel 80×800 của 8 giây cuối, trả xác suất người nói đã xong. `crates/liva-core-types/src/lib.rs#AdaptiveTurnDecision::from_probability` chia ba nhánh:
 

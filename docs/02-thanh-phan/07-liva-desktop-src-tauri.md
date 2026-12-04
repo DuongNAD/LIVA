@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
-updated: 2026-12-03
-commit: dffb0376
-stale-ok: dfcb7869
+updated: 2026-12-04
+commit: 4d2a48ad
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -74,9 +73,9 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 | Vault | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | Kiểm/lưu/xoá bí mật trong `liva_vault.app` (`liva-desktop/src-tauri/src/lib.rs#store_vault_secret`) | **[OK]** |
 | IPC lõi | `native_ipc_call` | Chặn `voice:ack_playing` (chỉ cửa sổ `widget`, payload `{"turn_epoch": u32, "seq_id": u32}` kiểm bằng `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`) chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing`; với `consent:grant` (`liva-desktop/src-tauri/src/lib.rs#requires_native_grant_confirmation`) buộc đi qua hộp thoại xác nhận gốc của hệ điều hành (`tauri_plugin_dialog`) trước khi gọi lõi; các lệnh khác gọi `handle_command_as` (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`). Mọi chuyển đổi `{ stateSeq, granted, active, pausedReason, diskWarning }` đi qua kênh FIFO duy nhất (`liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder_with`, chuẩn hoá bằng `liva-desktop/src-tauri/src/lib.rs#capture_state_event_to_json`); sau IPC, vỏ chỉ phát bổ sung thống kê xoá/cảnh báo đĩa kèm `stateSeq` cho `consent:revoke` và `consent:purge` (`liva-desktop/src-tauri/src/lib.rs#post_ipc_consent_broadcast_payload`, `liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`) qua `liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT` (`"consent:changed"`) tới mọi cửa sổ | **[OK]** |
 | | `native_ipc_call_stream` | Chặn mọi lệnh `consent:*` bằng `liva-desktop/src-tauri/src/lib.rs#validate_stream_command` trước khi định tuyến; các lệnh stream khác chuyển từng thông điệp thành sự kiện `ipc-stream:{req_id}` trên cửa sổ gọi (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`) | **[OK]** |
-| Thoại | `voice_subscribe` | Tạo `VoiceCoordinator` (nếu chưa có) và đẩy sự kiện qua `tauri::ipc::Channel` | **[OK]** |
-| | `voice_mic_chunk` | Đẩy khung âm thanh mic vào coordinator (`liva-desktop/src-tauri/src/lib.rs#voice_mic_chunk`) | **[OK]** |
-| | `voice_wake_probe` | Chấm điểm wake-word trên một đoạn âm thanh (`liva-desktop/src-tauri/src/lib.rs#voice_wake_probe`) | **[OK]** |
+| Thoại | `voice_subscribe` | Tạo `VoiceCoordinator` (nếu chưa có), đẩy sự kiện qua `tauri::ipc::Channel`, và theo dõi `liva_native_core::cup::subscribe_voice_route` (`liva-desktop/src-tauri/src/lib.rs#voice_subscribe`) — khi chuyển sang Cốc thì gọi `coordinator.interrupt()` dừng loa desktop và phát sự kiện `voice:route_changed` | **[OK]** |
+| | `voice_mic_chunk` | Đẩy khung âm thanh mic vào coordinator (`liva-desktop/src-tauri/src/lib.rs#voice_mic_chunk`); bỏ qua chunk khi tuyến Cốc đang hoạt động | **[OK]** |
+| | `voice_wake_probe` | Chấm điểm wake-word trên một đoạn âm thanh (`liva-desktop/src-tauri/src/lib.rs#voice_wake_probe`); trả `matched = false` (`tier = "cup_route_active"`) khi Cốc đang nắm tuyến thoại | **[OK]** |
 | | `voice_interrupt` | Ngắt câu trả lời đang phát (`liva-desktop/src-tauri/src/lib.rs#voice_interrupt`) | **[OK]** |
 
 ## 6. Kho bí mật (vault)

@@ -2232,7 +2232,11 @@ mod aec_render_pacing_tests {
         while speaker_rx.try_recv().is_ok() {}
 
         let mut observed_markers = Vec::with_capacity(NUM_FRAMES);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // On shared Windows CI runners, default timer resolution is 15.625 ms, so
+        // 600 × 2 ms sleeps can take ~9.4 s (vs ~1.2 s on Linux/macOS). A 30 s safety
+        // ceiling prevents false timeout failures while fast hosts still exit as soon
+        // as all 600 frames arrive.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while observed_markers.len() < NUM_FRAMES && Instant::now() < deadline {
             let drained = {
                 let mut g = session_aec.lock().unwrap();
@@ -2247,7 +2251,7 @@ mod aec_render_pacing_tests {
             }
         }
         if let Some(h) = pacer_handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
         }
 
         assert_eq!(

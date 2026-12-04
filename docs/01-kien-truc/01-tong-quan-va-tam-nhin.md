@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-12-05
-commit: d887c150
+commit: 364096bf
 status: living
 covers:
   - Cargo.toml
@@ -63,6 +63,7 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 | `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:126-139`) |
 | `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:140`) |
 | `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:141-142`) |
+| `test-voice-hooks` | Chỉ dùng cho test tích hợp `cup_audio_route` (M23): gắn stub VAD/STT/LLM/TTS để chạy đường âm thanh qua cốc mà không cần model ONNX/GGUF; không bật trong build mặc định hay bản phát hành (`liva-native-core/Cargo.toml:143-145`) |
 
 ## 5. Ranh giới an toàn như đang có
 

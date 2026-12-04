@@ -196,11 +196,11 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
-| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai | `liva-native-core/src/wake.rs#WakeGate::from_env` |
+| `LIVA_WAKE_MODE` | `off` | `asr_prefix` (cũng nhận `asr`, `on`): STT phải nghe thấy câu gọi; `trained_model` (`trained`, `model`): classifier ONNX; `hybrid` (`both`): một trong hai (nếu thiếu file classifier cục bộ thì cả `trained_model` và `hybrid` tự lùi về `asr_prefix` kèm `WARN` nêu tên file thiếu) | `liva-native-core/src/wake.rs#WakeGate::from_env` |
 | `LIVA_WAKE_PHRASES` | `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` | Câu gọi (CSV, so khớp theo ranh giới từ) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES` |
 | `LIVA_WAKE_WINDOW_SECS` | `45` | Thời gian giữ trạng thái thức sau câu gọi | `liva-native-core/src/wake.rs#WakeGate::from_env` |
-| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD` |
-| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
+| `LIVA_WAKE_THRESHOLD` | `0.58` | Ngưỡng classifier mặc định (phải đặt tay `0.85` khi chọn opt-in C28c `wake_lyra_best_medium.onnx`, mã không tự đổi ngưỡng; C28c đo `0,00 FPPH` tiếng Việt và `1,00 FPPH` nhạc nền `musan_music`) | `liva-native-core/src/wake.rs#DEFAULT_WAKE_THRESHOLD`, `liva-native-core/src/wake.rs#OPT_IN_LYRA_MEDIUM_THRESHOLD` |
+| `LIVA_WAKE_MODEL_PATHS` | `models/wake_liva_en_v3.onnx` (phải khớp SHA-256 trong manifest) | CSV đường dẫn classifier; có thể chọn opt-in C28c `models/wake_lyra_best_medium.onnx` (chỉ dùng cục bộ, `url: null`, kèm đặt tay `LIVA_WAKE_THRESHOLD=0.85`; nhạc nền `1,00 FPPH` vẫn trên đích `0,50` nên chưa đặt làm mặc định) | `liva-native-core/src/wake.rs#WakeGate::load_trained_detector_from`, `liva-native-core/src/wake.rs#DEFAULT_PROBE_MODEL` |
 | `LIVA_WAKE_MELSPEC_PATH` | `wakeword_melspec.onnx` trong `models/` | Model mel-spectrogram dùng chung | `liva-native-core/src/wake_model.rs#MelspectrogramModel::new` |
 | `LIVA_WAKE_EMBEDDING_PATH` | `wakeword_embedding.onnx` trong `models/` | Model embedding dùng chung | `liva-native-core/src/wake_model.rs#EmbeddingModel::new` |
 
@@ -244,7 +244,7 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 
 ## 4. Biến không có tác dụng lúc chạy
 
-**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:144-170`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
+**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-173`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
 
 `LIVA_LLM_MODEL_DIR` (`router_stress.rs`), `LIVA_QWENVL_DIR`, `LIVA_QWENVL_LM`, `LIVA_QWENVL_MMPROJ`, `LIVA_QWENVL_NCTX`, `LIVA_QWENVL_NGL`, `LIVA_QWENVL_SKIP_VISION` (`qwen3vl_probe.rs`), `LIVA_GEMMA4_LM`, `LIVA_GEMMA4_MMPROJ`, `LIVA_GEMMA4_NCTX`, `LIVA_GEMMA4_NGL`, `LIVA_GEMMA4_SKIP_VISION` (`gemma4_probe.rs`), `LIVA_ROUTER_LM`, `LIVA_EXPERT_LM`, `LIVA_MMPROJ`, `LIVA_PROBE_NCTX`, `LIVA_PROBE_NGL`, `LIVA_PROBE_SKIP_VISION` (`router_gate_probe.rs`), `LIVA_CMP_A`, `LIVA_CMP_B`, `LIVA_CMP_NCTX`, `LIVA_CMP_NGL` (`model_compare.rs`), `LIVA_EVAL_API_BASE`, `LIVA_EVAL_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `DEEPSEEK_API_KEY` (`liva_eval.rs`). Các file trên nằm trong `liva-native-core/src/bin/`.
 

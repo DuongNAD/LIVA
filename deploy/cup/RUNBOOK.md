@@ -318,21 +318,13 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
      ```
    - Xác nhận mục **WebGL** và **WebGL2** ghi **`Hardware accelerated`** (không rơi về *Software only* / *SwiftShader*), sau đó đóng cửa sổ này và khởi động lại kiosk (`/usr/local/bin/liva-cup-kiosk &` hoặc reboot).
    - Khi cần đo FPS khung hình thực tế, kiểm qua DevTools (*Rendering → Frame Rendering Stats*) khi mở cửa sổ thường hoặc log perf của trang.
-2. **Chạy đo log tài nguyên 30 phút (trên một phiên SSH riêng):**
+2. **Chạy đo bền nhiệt độ, throttle, CPU và RAM 30 phút bằng `deploy/cup/soak.sh` (trên một phiên SSH riêng):**
+   > *Lưu ý hiện trạng:* `deploy/cup/soak.sh` đã được kiểm thử trong container Debian Bookworm `arm64` với `vcgencmd` giả và `shellcheck`; **chưa chạy trên Pi 5 thật** (chủ dự án chạy lần đầu khi phần cứng về).
    ```bash
-   # Lấy mẫu mỗi 10 giây trong 30 phút (180 mẫu) ra /tmp/pi_gd0_bench.log
-   for i in $(seq 1 180); do
-     printf '%s temp=%s arm_hz=%s thr=%s ' \
-       "$(date -Is)" \
-       "$(vcgencmd measure_temp | cut -d= -f2)" \
-       "$(vcgencmd measure_clock arm | cut -d= -f2)" \
-       "$(vcgencmd get_throttled | cut -d= -f2)"
-     free -m | awk '/^Mem:/ {printf "mem_used=%sMiB mem_avail=%sMiB ", $3, $7}'
-     ps -eo rss,pcpu,comm | awk '/liva-cup-bridge|chromium/ {printf "%s(%sKB,%s%%) ", $3, $1, $2}'
-     echo
-     sleep 10
-   done | tee /tmp/pi_gd0_bench.log
+   # Mặc định: --minutes 30 --interval 10 (180 mẫu) -> /var/tmp/liva-cup-soak-<YYYYMMDD-HHMMSS>.csv
+   ./deploy/cup/soak.sh --minutes 30 --interval 10
    ```
+   Script ghi từng dòng CSV gồm `vcgencmd measure_temp`, các bit tách rời của `vcgencmd get_throttled` (`under_voltage`, `arm_freq_capped`, `throttled`, `soft_temp_limit` hiện tại & lịch sử), `%CPU` + `RSS` của `chromium` và `liva-cup-bridge`, cùng RAM trống (`MemAvailable`/`MemFree`), rồi in tóm tắt nhiệt cao nhất, cờ throttle/under-voltage và `p95 %CPU` của từng tiến trình. Có thể thêm `--fail-on-throttle` nếu muốn thoát mã `3` ngay khi có bất kỳ bit throttle/under-voltage nào bật.
 3. Kiểm tra thêm lỗi nhân Linux sau 30 phút:
    ```bash
    dmesg -T | grep -iE 'oom|killed process|under-voltage|thermal' | tail -n 20 || true

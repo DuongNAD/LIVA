@@ -42,6 +42,7 @@
 pub mod config;
 pub mod consent;
 pub mod cua;
+pub mod cup;
 pub mod diagnostics;
 pub mod integrations;
 pub mod llm;

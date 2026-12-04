@@ -70,6 +70,11 @@ import {
 import { CupPresenceTracker } from './cupPresence';
 import { CupScreenDimmerController, type CupScreenDimSnapshot } from './cupScreenDimmer';
 import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
+import {
+  resolveCupRenderProfile,
+  type AvatarRenderProfileConfig,
+  type CupRenderProfileName,
+} from './cupRenderProfile';
 
 interface CupAvatarEngineApi {
   startAudioLipSync?: (analyser: AnalyserNode) => void;
@@ -105,6 +110,8 @@ const props = defineProps<{
   shutterClosed?: boolean;
   /** Cho phép tiêm hàm chụp đúng 1 khung ảnh khi kiểm thử GĐ5. */
   capturePhotoFrame?: (opts: { maxWidth: number; quality: number }) => Promise<CapturedJpegFrame | null>;
+  /** Hồ sơ hiển thị (`'pi'` cho Raspberry Pi 5 hoặc `'default'`); mặc định đọc từ `?profile=` hoặc `<meta name="liva-cup-profile">`. */
+  renderProfile?: CupRenderProfileName;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -112,6 +119,9 @@ const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'
 const frameRef = ref<HTMLElement | null>(null);
 const engineRef = ref<CupAvatarEngineApi | null>(null);
 const presenceVideoRef = ref<HTMLVideoElement | null>(null);
+const renderProfileConfig: AvatarRenderProfileConfig = resolveCupRenderProfile({
+  profileProp: props.renderProfile,
+});
 const modelConfig = ref({
   filename: 'models/vrm/Liva.vrm',
   path: 'models/vrm/Liva.vrm',
@@ -738,11 +748,17 @@ defineExpose({
   closeInfoPanel,
   toggleInfoPanel,
   wakeScreen,
+  renderProfile: renderProfileConfig,
 });
 </script>
 
 <template>
-  <main class="cup-stage" data-testid="cup-stage">
+  <main
+    class="cup-stage"
+    :class="{ 'cup-stage--pi': renderProfileConfig.disableBackdropBlur }"
+    data-testid="cup-stage"
+    :data-render-profile="renderProfileConfig.profile"
+  >
     <div
       ref="frameRef"
       class="cup-frame"
@@ -767,6 +783,7 @@ defineExpose({
           :full-screen="true"
           :screen-pos="{ x: 0.5, y: 0.96 }"
           :avatar-scale="0.72"
+          :render-profile="renderProfileConfig"
         />
       </div>
 
@@ -1322,5 +1339,38 @@ defineExpose({
   pointer-events: none;
   user-select: none;
   z-index: 10;
+}
+
+/* Hồ sơ hiển thị nhẹ cho Pi 5 (`?profile=pi`, D44): tắt backdrop-filter blur,
+ * box-shadow phát sáng nhiều lớp và animation vô hạn trên nền WebGL. */
+.cup-stage--pi .cup-pill,
+.cup-stage--pi :deep(.cup-info-backdrop) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.cup-stage--pi .cup-frame--listening,
+.cup-stage--pi .cup-listening-banner,
+.cup-stage--pi .cup-listening-banner--mic,
+.cup-stage--pi .cup-listening-led,
+.cup-stage--pi .cup-pill--connected .cup-dot,
+.cup-stage--pi .cup-talk-btn--talking,
+.cup-stage--pi .cup-camera-notice,
+.cup-stage--pi .cup-camera-notice-dot {
+  box-shadow: none;
+}
+
+.cup-stage--pi .cup-frame--listening {
+  outline: 2px solid rgba(52, 211, 153, 0.72);
+  outline-offset: -2px;
+}
+
+.cup-stage--pi .cup-listening-led {
+  animation: none;
+}
+
+.cup-stage--pi .cup-avatar-layer {
+  filter: none;
+  transition: opacity 0.25s linear;
 }
 </style>

@@ -103,6 +103,7 @@ pub async fn run_upstream_manager(
     let mut attempt: u32 = 0;
     let mut next_backoff = cfg.initial_backoff;
     let mut manual_pair_mode = false;
+    let mut in_reconnect_loop = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -171,6 +172,7 @@ pub async fn run_upstream_manager(
                                         paired = Some(new_rec);
                                         attempt = 0;
                                         next_backoff = cfg.initial_backoff;
+                                        in_reconnect_loop = false;
                                         emit_control(
                                             &downstream_tx,
                                             BridgeControlEvent::PairingResult {
@@ -196,11 +198,13 @@ pub async fn run_upstream_manager(
                             paired = None;
                             attempt = 0;
                             next_backoff = cfg.initial_backoff;
+                            in_reconnect_loop = false;
                         }
                         UpstreamCommand::Reconnect => {
                             manual_pair_mode = false;
                             attempt = 0;
                             next_backoff = cfg.initial_backoff;
+                            in_reconnect_loop = false;
                         }
                         UpstreamCommand::RelayFromWeb(_) => {
                             emit_control(
@@ -223,10 +227,17 @@ pub async fn run_upstream_manager(
         };
 
         attempt = attempt.saturating_add(1);
+        // Trong vòng thử nối lại sau khi mất kết nối, giữ nguyên `Reconnecting`
+        // để `cup.html` không nhấp nháy về `Connecting` (làm tỉnh nhân vật giữa mỗi nhịp backoff).
+        let dial_state = if in_reconnect_loop {
+            ConnectionState::Reconnecting
+        } else {
+            ConnectionState::Connecting
+        };
         publish_status(
             &status_tx,
             &downstream_tx,
-            ConnectionState::Connecting,
+            dial_state,
             Some(&rec),
             attempt,
             0,
@@ -251,6 +262,7 @@ pub async fn run_upstream_manager(
             SessionOutcome::ResetProgressReconnect => {
                 attempt = 0;
                 next_backoff = cfg.initial_backoff;
+                in_reconnect_loop = false;
             }
             SessionOutcome::ResetAndUnpair | SessionOutcome::UnpairedByServer { .. } => {
                 if let SessionOutcome::UnpairedByServer { ref reason } = session_outcome {
@@ -263,9 +275,11 @@ pub async fn run_upstream_manager(
                 attempt = 0;
                 next_backoff = cfg.initial_backoff;
                 manual_pair_mode = false;
+                in_reconnect_loop = false;
             }
             SessionOutcome::EnterPairing => {
                 manual_pair_mode = true;
+                in_reconnect_loop = false;
             }
             SessionOutcome::ImmediatePairSubmit {
                 host,
@@ -303,6 +317,7 @@ pub async fn run_upstream_manager(
                             paired = Some(new_rec);
                             attempt = 0;
                             next_backoff = cfg.initial_backoff;
+                            in_reconnect_loop = false;
                             emit_control(
                                 &downstream_tx,
                                 BridgeControlEvent::PairingResult {
@@ -325,6 +340,7 @@ pub async fn run_upstream_manager(
                 fatal,
                 reason,
             } => {
+                in_reconnect_loop = true;
                 warn!(attempt, fatal, reason = %reason, "mất kết nối Body Link tới LIVA");
                 if had_handshake && !fatal {
                     attempt = 0;
@@ -360,16 +376,21 @@ pub async fn run_upstream_manager(
                             break;
                         };
                         match cmd {
-                            UpstreamCommand::PairBegin => manual_pair_mode = true,
+                            UpstreamCommand::PairBegin => {
+                                manual_pair_mode = true;
+                                in_reconnect_loop = false;
+                            }
                             UpstreamCommand::Unpair => {
                                 let _ = store.delete_paired_server();
                                 paired = None;
                                 attempt = 0;
                                 next_backoff = cfg.initial_backoff;
+                                in_reconnect_loop = false;
                             }
                             UpstreamCommand::Reconnect => {
                                 attempt = 0;
                                 next_backoff = cfg.initial_backoff;
+                                in_reconnect_loop = false;
                             }
                             UpstreamCommand::PairSubmit { host, port, code, server_fp } => {
                                 publish_status(
@@ -399,6 +420,7 @@ pub async fn run_upstream_manager(
                                             paired = Some(new_rec);
                                             attempt = 0;
                                             next_backoff = cfg.initial_backoff;
+                                            in_reconnect_loop = false;
                                             emit_control(
                                                 &downstream_tx,
                                                 BridgeControlEvent::PairingResult {

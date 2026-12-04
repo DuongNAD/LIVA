@@ -3,7 +3,7 @@ set -euo pipefail
 
 # LIVA Cup Chromium Kiosk autostart script for Raspberry Pi 5 (Pi OS Bookworm Wayland / labwc).
 # Applies 180-degree display rotation per CR7, waits for liva-cup-bridge localhost HTTP,
-# and starts Chromium in kiosk mode pointed at http://127.0.0.1:9444/cup.html.
+# and starts Chromium in kiosk mode pointed at http://127.0.0.1:9444/cup.html?profile=pi.
 
 DRY_RUN=0
 for arg in "$@"; do
@@ -22,7 +22,7 @@ for arg in "$@"; do
   esac
 done
 
-BRIDGE_URL="${LIVA_CUP_URL:-http://127.0.0.1:9444/cup.html}"
+BRIDGE_URL="${LIVA_CUP_URL:-http://127.0.0.1:9444/cup.html?profile=pi}"
 DISPLAY_OUTPUT="${LIVA_CUP_DISPLAY_OUTPUT:-HDMI-A-1}"
 WAIT_SECS="${LIVA_CUP_WAIT_SECS:-30}"
 

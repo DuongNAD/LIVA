@@ -165,6 +165,11 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "cua:execute_som_action",
     "cua:run_profile",
     "cua:list_devices",
+    // Body Link v1 ("Lyra trong cốc") — chỉ dành cho TauriDashboard
+    "cup:pair_start",
+    "cup:pair_cancel",
+    "cup:status",
+    "cup:unpair",
 ];
 
 const TELEGRAM_COMMANDS: &[&str] = &["ping", "status", "chat:completion"];
@@ -178,7 +183,9 @@ pub fn is_known_command(command: &str) -> bool {
 
 pub fn authorize_command(principal: CommandPrincipal, command: &str) -> Result<(), String> {
     let allowed = match principal {
-        CommandPrincipal::LocalCli | CommandPrincipal::Test => true,
+        // Bổ sung B6a (QD-BODYLINK-B6): ngay cả LocalCli không được gọi miền nhạy cảm `cup:*`
+        CommandPrincipal::LocalCli => !command.starts_with("cup:"),
+        CommandPrincipal::Test => true,
         CommandPrincipal::TauriSetup => SETUP_COMMANDS.contains(&command),
         CommandPrincipal::TauriWidget => WIDGET_COMMANDS.contains(&command),
         CommandPrincipal::TauriDashboard => DASHBOARD_COMMANDS.contains(&command),
@@ -312,5 +319,38 @@ mod tests {
             authorize_command(CommandPrincipal::TauriSetup, "cua:reset_emergency_stop").is_err()
         );
         assert!(authorize_command(CommandPrincipal::Telegram, "cua:reset_emergency_stop").is_err());
+    }
+
+    #[test]
+    fn cup_chi_mo_cho_dashboard_tu_choi_widget_setup_telegram_va_local_cli() {
+        let cup_cmds = [
+            "cup:pair_start",
+            "cup:pair_cancel",
+            "cup:status",
+            "cup:unpair",
+        ];
+        for cmd in cup_cmds {
+            assert!(
+                is_known_command(cmd),
+                "{cmd} phải nằm trong is_known_command"
+            );
+            assert!(
+                authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok(),
+                "TauriDashboard phải được phép gọi {cmd}"
+            );
+            for denied in [
+                CommandPrincipal::TauriWidget,
+                CommandPrincipal::TauriSetup,
+                CommandPrincipal::Telegram,
+                CommandPrincipal::LocalCli,
+            ] {
+                assert!(
+                    authorize_command(denied, cmd).is_err(),
+                    "{denied:?} phải bị từ chối với {cmd}"
+                );
+            }
+        }
+        assert!(authorize_command(CommandPrincipal::TauriDashboard, "cup:unknown").is_err());
+        assert!(authorize_command(CommandPrincipal::LocalCli, "cup:unknown").is_err());
     }
 }

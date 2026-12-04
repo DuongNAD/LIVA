@@ -28,6 +28,10 @@ import { logger } from '../utils/logger';
 import { lerp } from '../utils/avatarMath';
 import type { VisemeCue } from '../utils/speakerFrame';
 import type { AvatarRimState } from './useAvatarRimState';
+import {
+  computeMinFrameIntervalMs,
+  type AvatarRenderProfileConfig,
+} from '../cup/cupRenderProfile';
 
 // ═══════════════════════════════════════════════════════
 //  Worker Message Protocol Contracts (M2 Spec)
@@ -56,6 +60,7 @@ export type AvatarWorkerInbound =
       dpr: number;
       modelPath?: string;
       timeOrigin?: number;
+      renderProfile?: AvatarRenderProfileConfig;
     }
   | { type: 'LOAD_MODEL'; modelPath: string }
   | { type: 'LOAD_ANIMATIONS'; paths?: Partial<Record<AvatarClipState, string>> }
@@ -355,11 +360,12 @@ export function checkOffscreenCanvasSupport(): boolean {
 /** Trần tổng số pixel vẽ giống `use3DModel.ts` (1920×1080) để không quá tải GPU trên màn 4K/HiDPI. */
 export const MAX_RENDER_PIXELS = 1920 * 1080;
 
-/** Tính DPR bị kẹp theo trần `MAX_RENDER_PIXELS` cho cả `INIT` lẫn `RESIZE`. */
+/** Tính DPR bị kẹp theo trần `MAX_RENDER_PIXELS` (và trần `maxRenderScale` của hồ sơ hiển thị nếu có) cho cả `INIT` lẫn `RESIZE`. */
 export function getRenderPixelRatio(
   width: number,
   height: number,
-  requestedDpr?: number
+  requestedDpr?: number,
+  maxRenderScale?: number | null
 ): number {
   const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
   const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
@@ -369,7 +375,11 @@ export function getRenderPixelRatio(
       : typeof window !== 'undefined'
         ? Math.min(Math.max(window.devicePixelRatio || 1, 1), 2)
         : 1;
-  return Math.min(baseDpr, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+  const unclamped = Math.min(baseDpr, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+  if (typeof maxRenderScale === 'number' && Number.isFinite(maxRenderScale) && maxRenderScale > 0) {
+    return Math.min(unclamped, maxRenderScale);
+  }
+  return unclamped;
 }
 
 interface GlobalFlagChannel {
@@ -472,6 +482,7 @@ export interface UseAvatarWorkerBridgeOptions {
   workerUrl?: string | URL;
   workerFactory?: () => Worker;
   forceFallback?: boolean;
+  renderProfile?: AvatarRenderProfileConfig;
   onReady?: (info: { format: 'vrm' | 'fbx'; hasClips: boolean }) => void;
   onBoundsUpdated?: (bounds: ScreenBoundsRect) => void;
   onFpsMetrics?: (metrics: { currentFps: number; drawCalls: number; frameTimeMs: number }) => void;
@@ -537,7 +548,7 @@ export function useAvatarWorkerBridge(
 
   function getFallbackModel(): Use3DModelReturn {
     if (!fallbackModel) {
-      fallbackModel = use3DModel();
+      fallbackModel = options.renderProfile ? use3DModel(options.renderProfile) : use3DModel();
     }
     return fallbackModel;
   }
@@ -692,6 +703,8 @@ export function useAvatarWorkerBridge(
   let audioAnalyserNode: AnalyserNode | null = null;
   let audioFreqData: Uint8Array | null = null;
   let audioRafId: number | null = null;
+  let lastAudioRmsEmitMs = 0;
+  const audioRmsMinIntervalMs = computeMinFrameIntervalMs(options.renderProfile?.maxFps ?? null);
   const smoothedBandRMS = new Float32Array(5);
 
   // Saccades, Rim & Eco State Mirror
@@ -850,13 +863,24 @@ export function useAvatarWorkerBridge(
   //  Audio Analysis Loop (Main Thread FFT → Worker AUDIO_RMS)
   // ─────────────────────────────────────────────────────────────
 
-  function runAudioAnalysisLoop() {
+  function runAudioAnalysisLoop(now?: number) {
     if (!audioAnalyserNode || !audioFreqData || !isWorkerActive.value) {
       audioRafId = null;
       return;
     }
 
     audioRafId = requestAnimationFrame(runAudioAnalysisLoop);
+    if (audioRmsMinIntervalMs > 0) {
+      const ts = typeof now === 'number' && Number.isFinite(now) ? now : performance.now();
+      if (
+        lastAudioRmsEmitMs > 0 &&
+        ts >= lastAudioRmsEmitMs &&
+        ts - lastAudioRmsEmitMs < audioRmsMinIntervalMs
+      ) {
+        return;
+      }
+      lastAudioRmsEmitMs = ts;
+    }
     (audioAnalyserNode.getByteFrequencyData as (arr: Uint8Array) => void)(audioFreqData);
 
     const bands = new Float32Array(5);
@@ -950,7 +974,8 @@ export function useAvatarWorkerBridge(
       const w = validW ?? (options.width ? unref(options.width) : 400);
       const h = validH ?? (options.height ? unref(options.height) : 700);
       const requestedDpr = options.dpr !== undefined ? unref(options.dpr) : undefined;
-      const dpr = getRenderPixelRatio(w, h, requestedDpr);
+      const maxRenderScale = options.renderProfile?.maxRenderScale ?? null;
+      const dpr = getRenderPixelRatio(w, h, requestedDpr, maxRenderScale);
       const modelPath = options.modelPath ? unref(options.modelPath) : undefined;
 
       postToWorker(
@@ -962,6 +987,7 @@ export function useAvatarWorkerBridge(
           dpr,
           modelPath,
           timeOrigin: typeof performance !== 'undefined' ? performance.timeOrigin : undefined,
+          ...(options.renderProfile ? { renderProfile: options.renderProfile } : {}),
         },
         [offscreen]
       );
@@ -1033,7 +1059,8 @@ export function useAvatarWorkerBridge(
       getFallbackModel().resize(width, height);
       return;
     }
-    const finalDpr = getRenderPixelRatio(width, height, dpr);
+    const maxRenderScale = options.renderProfile?.maxRenderScale ?? null;
+    const finalDpr = getRenderPixelRatio(width, height, dpr, maxRenderScale);
     postToWorker({ type: 'RESIZE', width, height, dpr: finalDpr });
   }
 
@@ -1283,6 +1310,7 @@ export function useAvatarWorkerBridge(
     }
     audioAnalyserNode = null;
     audioFreqData = null;
+    lastAudioRmsEmitMs = 0;
     smoothedBandRMS.fill(0);
     postToWorker({ type: 'STOP_AUDIO_LIP_SYNC' });
   }

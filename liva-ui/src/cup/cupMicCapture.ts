@@ -181,6 +181,7 @@ export function createCupMicCapture(options: CupMicCaptureOptions): CupMicCaptur
           }
           return false;
         }
+        stream = mediaStream;
 
         const AudioContextCls =
           globalThis.AudioContext ||
@@ -190,20 +191,12 @@ export function createCupMicCapture(options: CupMicCaptureOptions): CupMicCaptur
         }
 
         const ctx = new AudioContextCls();
+        audioCtx = ctx;
         if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
           await ctx.resume();
         }
         if (!active || myGen !== startGeneration) {
-          for (const track of mediaStream.getTracks()) {
-            try {
-              track.stop();
-            } catch {
-              // Bỏ qua
-            }
-          }
-          if (typeof ctx.close === 'function') {
-            void ctx.close().catch(() => {});
-          }
+          cleanupResources();
           return false;
         }
 
@@ -230,8 +223,6 @@ export function createCupMicCapture(options: CupMicCaptureOptions): CupMicCaptur
         proc.connect(muteGain);
         muteGain.connect(ctx.destination);
 
-        stream = mediaStream;
-        audioCtx = ctx;
         sourceNode = src;
         processorNode = proc;
         muteGainNode = muteGain;

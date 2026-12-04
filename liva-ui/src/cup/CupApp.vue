@@ -313,11 +313,13 @@ const micButtonHint = computed(() => {
 
 function onTalkPressStart(): void {
   screenDimmer.wakeByInteraction();
+  if (isBridgeMicMuted.value) return;
   isPressingTalk.value = true;
   talkController.pressStart();
 }
 
 function onTalkPressEnd(): void {
+  if (!isPressingTalk.value) return;
   isPressingTalk.value = false;
   talkController.pressEnd();
 }

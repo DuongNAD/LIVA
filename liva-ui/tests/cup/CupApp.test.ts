@@ -1076,7 +1076,8 @@ describe('CupApp.vue — M32 ACK_PLAYING & loopback WebSocket URL', () => {
 
       const btn = wrapper.get('[data-testid="cup-talk-button"]');
 
-      // 1. Khi mic_muted=true: bấm nút nói hoặc Space tuyệt đối không được mở getUserMedia
+      // 1. Khi mic_muted=true: bấm 1 lần lẻ nút nói (hoặc Space) tuyệt đối không được mở getUserMedia
+      //    và KHÔNG được chốt ngầm micMode='talking' (chống lỗi tự mở mic khi nhả nút khoá phần cứng — M1).
       await btn.trigger('pointerdown');
       vi.advanceTimersByTime(80);
       await btn.trigger('pointerup');
@@ -1084,14 +1085,8 @@ describe('CupApp.vue — M32 ACK_PLAYING & loopback WebSocket URL', () => {
       await Promise.resolve();
       expect(getUserMedia).not.toHaveBeenCalled();
 
-      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
-      vi.advanceTimersByTime(80);
-      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
-      await nextTick();
-      await Promise.resolve();
-      expect(getUserMedia).not.toHaveBeenCalled();
-
-      // 2. Mở khoá mic phần cứng -> quay về idle trước rồi bấm nói -> getUserMedia được gọi
+      // 2. Nhả khoá mic phần cứng (mic_muted=false) sau 1 lần bấm lẻ ở trên:
+      //    vẫn phải giữ trạng thái idle (không tự bật talking hay gọi getUserMedia).
       transport.emitControl({
         type: 'status',
         connection: 'connected',
@@ -1099,19 +1094,48 @@ describe('CupApp.vue — M32 ACK_PLAYING & loopback WebSocket URL', () => {
         mic_muted: false,
       });
       await nextTick();
-      // Đảm bảo talkController ở trạng thái talking (bấm nếu đang idle)
-      if (btn.attributes('data-mic-mode') !== 'talking') {
-        await btn.trigger('pointerdown');
-        vi.advanceTimersByTime(80);
-        await btn.trigger('pointerup');
-        await nextTick();
-      }
+      await Promise.resolve();
+      expect(btn.attributes('data-mic-mode')).toBe('idle');
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      // 3. Kiểm tiếp nhánh Space khi khoá mic rồi nhả khoá -> vẫn không chốt talking
+      transport.emitControl({
+        type: 'status',
+        connection: 'connected',
+        paired: true,
+        mic_muted: true,
+      });
+      await nextTick();
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space' }));
+      vi.advanceTimersByTime(80);
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space' }));
+      await nextTick();
+      await Promise.resolve();
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      transport.emitControl({
+        type: 'status',
+        connection: 'connected',
+        paired: true,
+        mic_muted: false,
+      });
+      await nextTick();
+      await Promise.resolve();
+      expect(btn.attributes('data-mic-mode')).toBe('idle');
+      expect(getUserMedia).not.toHaveBeenCalled();
+
+      // 4. Khi đã mở khoá phần cứng và người dùng chủ động bấm nói -> getUserMedia được gọi đúng 1 lần
+      await btn.trigger('pointerdown');
+      vi.advanceTimersByTime(80);
+      await btn.trigger('pointerup');
+      await nextTick();
       await Promise.resolve();
       await Promise.resolve();
+      expect(btn.attributes('data-mic-mode')).toBe('talking');
       expect(getUserMedia).toHaveBeenCalledTimes(1);
       expect(trackStop).not.toHaveBeenCalled();
 
-      // 3. Nút phần cứng khoá mic giữa lúc đang nói -> dừng track micro ngay lập tức
+      // 5. Nút phần cứng khoá mic giữa lúc đang nói -> dừng track micro ngay lập tức
       transport.emitControl({
         type: 'status',
         connection: 'connected',

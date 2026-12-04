@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-12-03
+updated: 2026-12-05
 commit: cbd1020
-stale-ok: fd846423
+stale-ok: 92096aef
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -36,7 +36,7 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
 |---|---|---|---|
-| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` (riêng `voice:ack_playing` chỉ cho `widget`) | Gọi một lệnh lõi, trả kết quả; chặn `voice:ack_playing` chuyển thẳng tới `VoiceCoordinator::ack_playing`; `consent:grant` buộc xác nhận bằng hộp thoại gốc; mọi chuyển đổi trạng thái `{ granted, active, pausedReason, diskWarning }` đi theo kênh FIFO `liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder_with`, còn `consent:revoke`/`consent:purge` phát thêm thống kê/cảnh báo qua `liva-desktop/src-tauri/src/lib.rs#post_ipc_consent_broadcast_payload` (`liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT`, `liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`) |
+| `native_ipc_call` | widget, dashboard, setup | Có, qua `authorize_tauri_principal` (riêng `voice:ack_playing` chỉ cho `widget`) | Gọi một lệnh lõi, trả kết quả; chặn `voice:ack_playing` chuyển thẳng tới `VoiceCoordinator::ack_playing`; `consent:grant` buộc xác nhận bằng hộp thoại gốc; mọi chuyển đổi trạng thái `{ granted, active, pausedReason, diskWarning }` đi theo kênh FIFO `liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder_with`, còn `consent:revoke`/`consent:purge` phát thêm thống kê/cảnh báo qua `liva-desktop/src-tauri/src/lib.rs#post_ipc_consent_broadcast_payload` (`liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT`, `liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`); trạng thái Cốc Body Link (`CupStatus` gồm `micMuted: bool \| null`, `micMuteSeq`, `statusSeq`, không có lệnh bật lại mic từ xa) được phát theo kênh FIFO `liva-desktop/src-tauri/src/lib.rs#spawn_cup_status_forwarder_with` qua sự kiện `liva-desktop/src-tauri/src/lib.rs#CUP_STATUS_EVENT` (`"cup:status"`) |
 | `native_ipc_call_stream` | widget, dashboard, setup | Có, qua `validate_stream_command` và `authorize_tauri_principal` | Như trên, kèm luồng mảnh trả lời (mục 4); chặn toàn bộ lệnh `consent:*` bằng `liva-desktop/src-tauri/src/lib.rs#validate_stream_command` |
 | `voice_subscribe` | widget | Có, chỉ `widget` | Đăng ký `Channel<VoiceIpcEvent>` (mục 5) |
 | `voice_mic_chunk` | widget | Có, chỉ `widget` | Đẩy khung micro `{ seq_id, samples }` vào bộ điều phối thoại |

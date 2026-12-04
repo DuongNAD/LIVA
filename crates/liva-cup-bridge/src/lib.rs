@@ -8,6 +8,7 @@
 //!   hoặc `Authorization: Bearer`.
 
 pub mod error;
+pub mod health;
 pub mod local_ws;
 pub mod mcp;
 pub mod mute;
@@ -32,6 +33,11 @@ use tracing_subscriber::layer::{Context, Filter};
 use tracing_subscriber::prelude::*;
 
 pub use crate::error::BridgeError;
+pub use crate::health::{
+    AudioProbe, DEFAULT_HEALTH_TIMEOUT, HealthConfig, HealthReport, LivaReachability,
+    MicMuteHealth, MockAudioProbe, PairingHealth, SystemAudioProbe, WledHealth,
+    format_health_report, run_health_check, run_health_check_with_audio,
+};
 pub use crate::local_ws::is_allowed_peer_ip;
 pub use crate::mcp::{
     CUP_MCP_CAPABILITY, CUP_MCP_PROTOCOL_VERSION, CUP_MCP_SERVER_NAME, CupMcpServer,

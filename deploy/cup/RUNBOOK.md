@@ -124,11 +124,19 @@ Chip XMOS trên ReSpeaker XVF3800 gom cả **4 micro** lẫn **kênh phát loa L
    lsusb | grep -i '2886:001a'
    wpctl status
    ```
-3. Tìm ID của Audio Sink và Audio Source mang tên `reSpeaker XVF3800` trong mục `Audio -> Sinks:` và `Audio -> Sources:` của `wpctl status`, đặt làm mặc định:
-   ```bash
-   wpctl set-default <SINK_ID_XVF3800>
-   wpctl set-default <SOURCE_ID_XVF3800>
-   ```
+3. **Tự động đặt ReSpeaker XVF3800 làm Sink & Source mặc định (WirePlumber `0.4.13` trên Pi OS Bookworm):**
+   - `install.sh` (Bước 4) tự cài tệp quy tắc Lua `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` nâng `priority.session` / `priority.driver` cho ReSpeaker XVF3800 (`2500` cho Audio Sink, `3000` cho Audio Source — cao hơn mức mặc định `1009`/`2009` trong `alsa.lua` của WirePlumber `0.4.13`, thắng cổng HDMI `vc4hdmi`).
+   - *Lưu ý hiện trạng:* tệp quy tắc đã kiểm nạp và đối khớp bằng `wpexec` trong container Debian Bookworm `arm64` (`wireplumber 0.4.13-1`), **chưa chạy trên Pi 5 thật**.
+   - Sau khi cài (hoặc nếu trước đó từng chọn nhầm HDMI), tải lại WirePlumber và xoá lựa chọn mặc định cũ đã lưu:
+     ```bash
+     wpctl clear-default
+     systemctl --user restart wireplumber
+     ```
+   - *(Dự phòng thủ công hoặc nếu nâng cấp hệ điều hành lên WirePlumber `0.5+` dùng SPA-JSON `.conf`)*: tìm ID của `reSpeaker XVF3800` trong `wpctl status` và đặt trực tiếp:
+     ```bash
+     wpctl set-default <SINK_ID_XVF3800>
+     wpctl set-default <SOURCE_ID_XVF3800>
+     ```
 4. *(Tham chiếu nâng cao)* Nếu cần kiểm tra nút Mute cứng (`X1D09` / LED đỏ `X0D30`) hoặc đọc thanh ghi mức khuếch đại/AEC, dùng công cụ `host_control/rpi_64bit/xvf_host` của Seeed. Firmware USB **`16 kHz` (`16k6ch`)** khớp trực tiếp đường thu âm 16 kHz của LIVA (không cần resample); với PipeWire chia sẻ giữa Chromium và cầu nối, giữ rate sạch (`16000` / `48000`).
 
 - **Kiểm tra đúng / sai (tại bước này dùng công cụ sẵn có trên Pi OS; sau Bước 4.2 sẽ xác nhận thêm bằng `/usr/local/bin/liva-cup-check-audio`):**
@@ -364,21 +372,13 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
      ```
    - Xác nhận mục **WebGL** và **WebGL2** ghi **`Hardware accelerated`** (không rơi về *Software only* / *SwiftShader*), sau đó đóng cửa sổ này và khởi động lại kiosk (`/usr/local/bin/liva-cup-kiosk &` hoặc reboot).
    - Khi cần đo FPS khung hình thực tế, kiểm qua DevTools (*Rendering → Frame Rendering Stats*) khi mở cửa sổ thường hoặc log perf của trang.
-2. **Chạy đo log tài nguyên 30 phút (trên một phiên SSH riêng):**
+2. **Chạy đo bền nhiệt độ, throttle, CPU và RAM 30 phút bằng `deploy/cup/soak.sh` (trên một phiên SSH riêng):**
+   > *Lưu ý hiện trạng:* `deploy/cup/soak.sh` đã được kiểm thử trong container Debian Bookworm `arm64` với `vcgencmd` giả và `shellcheck`; **chưa chạy trên Pi 5 thật** (chủ dự án chạy lần đầu khi phần cứng về).
    ```bash
-   # Lấy mẫu mỗi 10 giây trong 30 phút (180 mẫu) ra /tmp/pi_gd0_bench.log
-   for i in $(seq 1 180); do
-     printf '%s temp=%s arm_hz=%s thr=%s ' \
-       "$(date -Is)" \
-       "$(vcgencmd measure_temp | cut -d= -f2)" \
-       "$(vcgencmd measure_clock arm | cut -d= -f2)" \
-       "$(vcgencmd get_throttled | cut -d= -f2)"
-     free -m | awk '/^Mem:/ {printf "mem_used=%sMiB mem_avail=%sMiB ", $3, $7}'
-     ps -eo rss,pcpu,comm | awk '/liva-cup-bridge|chromium/ {printf "%s(%sKB,%s%%) ", $3, $1, $2}'
-     echo
-     sleep 10
-   done | tee /tmp/pi_gd0_bench.log
+   # Mặc định: --minutes 30 --interval 10 (180 mẫu) -> /var/tmp/liva-cup-soak-<YYYYMMDD-HHMMSS>.csv
+   ./deploy/cup/soak.sh --minutes 30 --interval 10
    ```
+   Script ghi từng dòng CSV gồm `vcgencmd measure_temp`, các bit tách rời của `vcgencmd get_throttled` (`under_voltage`, `arm_freq_capped`, `throttled`, `soft_temp_limit` hiện tại & lịch sử), `%CPU` + `RSS` của `chromium` và `liva-cup-bridge`, cùng RAM trống (`MemAvailable`/`MemFree`), rồi in tóm tắt nhiệt cao nhất, cờ throttle/under-voltage và `p95 %CPU` của từng tiến trình. Có thể thêm `--fail-on-throttle` nếu muốn thoát mã `3` ngay khi có bất kỳ bit throttle/under-voltage nào bật.
 3. Kiểm tra thêm lỗi nhân Linux sau 30 phút:
    ```bash
    dmesg -T | grep -iE 'oom|killed process|under-voltage|thermal' | tail -n 20 || true
@@ -409,3 +409,4 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
 | 7 | Tool `cup_set_led` lỗi hoặc dịch vụ crash-loop sau khi cấu hình WLED | Binary chưa có cờ `--wled-url`; dùng `.local` phân giải ra **`fe80::`** (bị cầu nối chặn an toàn chống SSRF); sai chân `GPIO16`; hoặc ESP32 sập nguồn quá `500 mA` | `/usr/local/bin/liva-cup-bridge --help \| grep -- --wled-url` ; `getent ahosts wled-lyra.local` ; `curl -fsS http://<IP_ESP32>/json/info` | Kiểm binary hỗ trợ `--wled-url` trước (thiếu thì xoá `wled.conf`); đặt IPv4 tĩnh cho ESP32 + `--wled-url http://<IPv4_TINH_ESP32> --wled-max-brightness 128` trong drop-in systemd (Mục 6); bật ABL `500 mA` trong WLED |
 | 8 | Chromium giật/tụt FPS hoặc Pi báo quá nhiệt sau vài phút | Quên gắn Active Cooler, tản gió bị bít, hoặc render DPR quá cao trên `1080×2400` | `vcgencmd measure_temp` ; `vcgencmd measure_clock arm` ; `vcgencmd get_throttled` | Gắn chặt Active Cooler (`2,4 GHz` ổn định); kiểm `chrome://gpu` bật GPU VideoCore VII; cân nhắc `pixelRatio=1` nếu nghẽn fill-rate |
 | 9 | Muốn gỡ gói hoặc xoá sạch cặp khoá ghép đôi để ghép lại với máy LIVA khác | Cần gỡ cài đặt hoặc xoá trạng thái `cup_identity.json` / `paired_server.json` | `sudo ls -la /var/lib/liva-cup-bridge` | Gỡ giữ pairing: `sudo ~/cup-stage/cup/uninstall.sh`. Xoá sạch để ghép lại từ đầu: `sudo ~/cup-stage/cup/uninstall.sh --purge-state` (cùng `cup:unpair` bên LIVA Windows) |
+| 10 | Cần kiểm nhanh toàn bộ tình trạng cốc sau khi lắp ráp hoặc nghi mất kết nối | Ghép đôi, TCP tới LIVA, WLED, mic tắt mềm hoặc sink âm thanh mặc định bị lệch | `sudo -u liva /usr/local/bin/liva-cup-bridge --health --state-dir /var/lib/liva-cup-bridge [--wled-url http://<IP_ESP32>]` | Lệnh chỉ-đọc in phiên bản, ghép đôi, nối LIVA, WLED, `mic_muted`, âm thanh mặc định (không bao giờ in token/chứng chỉ/khoá); đối chiếu mục hỏng với hàng 3–7 ở trên |

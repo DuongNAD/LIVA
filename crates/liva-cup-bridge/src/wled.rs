@@ -28,7 +28,7 @@ pub const DEFAULT_WLED_MAX_BRIGHTNESS: u8 = 128;
 /// Kích thước phản hồi HTTP tối đa đọc từ ESP32 WLED (64 KiB).
 pub const MAX_WLED_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Nhãn preset đồng bộ với `cupMcpDelegate.ts` (PR `#83`).
+/// Nhãn preset đồng bộ với `cupMcpDelegate.ts` (PR `#83`) và trạng thái tắt mic (`M34`).
 pub const WLED_ALLOWED_PRESETS: &[&str] = &[
     "idle",
     "listening",
@@ -36,8 +36,12 @@ pub const WLED_ALLOWED_PRESETS: &[&str] = &[
     "speaking",
     "sleep",
     "alert",
+    "muted",
     "off",
 ];
+
+/// Tên preset WLED dành riêng cho trạng thái tắt mic bằng nút trên đế (`M34`).
+pub const WLED_MIC_MUTED_PRESET: &str = "muted";
 
 /// Đường dẫn allowlist tới WLED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,8 +642,33 @@ fn apply_preset(
             seg.insert("col".to_string(), serde_json::json!([[255, 70, 20]]));
             seg.insert("fx".to_string(), serde_json::Value::from(0));
         }
+        "muted" => {
+            state.insert("on".to_string(), serde_json::Value::Bool(true));
+            state.insert("bri".to_string(), serde_json::Value::from(clamp(96)));
+            seg.insert("col".to_string(), serde_json::json!([[220, 20, 40]]));
+            seg.insert("fx".to_string(), serde_json::Value::from(0)); // Solid crimson red
+        }
         _ => {}
     }
+}
+
+/// Dựng payload `/json/state` cho vòng LED WLED khi nút phần cứng tắt hoặc mở lại mic (`M34`).
+pub fn build_mic_muted_wled_payload(mic_muted: bool, max_brightness: u8) -> serde_json::Value {
+    let mut state = serde_json::Map::new();
+    let mut seg = serde_json::Map::new();
+    let preset = if mic_muted {
+        WLED_MIC_MUTED_PRESET
+    } else {
+        "idle"
+    };
+    apply_preset(&mut state, &mut seg, preset, max_brightness);
+    if !seg.is_empty() {
+        state.insert(
+            "seg".to_string(),
+            serde_json::Value::Array(vec![serde_json::Value::Object(seg)]),
+        );
+    }
+    serde_json::Value::Object(state)
 }
 
 #[cfg(test)]

@@ -20,9 +20,10 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use crate::mute::MicMuteState;
 use crate::protocol::BridgeControlEvent;
 use crate::upstream::DownstreamPacket;
-use crate::wled::{WledClient, WledConfig, build_wled_state_payload};
+use crate::wled::{WLED_ALLOWED_PRESETS, WledClient, WledConfig, build_wled_state_payload};
 
 pub const CUP_MCP_CAPABILITY: &str = "mcp_2024_11_05";
 pub const CUP_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -228,12 +229,21 @@ pub struct CupMcpServer {
     config: McpServerConfig,
     wled: Option<WledClient>,
     ui_broker: Arc<UiMcpBroker>,
+    mic_mute: Arc<MicMuteState>,
     in_flight: Arc<Semaphore>,
     photo_cooldown_state: Arc<tokio::sync::Mutex<Option<Instant>>>,
 }
 
 impl CupMcpServer {
     pub fn new(config: McpServerConfig, ui_broker: Arc<UiMcpBroker>) -> Result<Self, String> {
+        Self::new_with_mute_state(config, ui_broker, Arc::new(MicMuteState::new(false)))
+    }
+
+    pub fn new_with_mute_state(
+        config: McpServerConfig,
+        ui_broker: Arc<UiMcpBroker>,
+        mic_mute: Arc<MicMuteState>,
+    ) -> Result<Self, String> {
         if config.max_in_flight == 0 || config.max_in_flight > MAX_CUP_MCP_IN_FLIGHT {
             return Err(format!(
                 "max_in_flight phải trong 1..={MAX_CUP_MCP_IN_FLIGHT}, nhận {}",
@@ -252,9 +262,14 @@ impl CupMcpServer {
             config,
             wled,
             ui_broker,
+            mic_mute,
             in_flight: Arc::new(Semaphore::new(permits)),
             photo_cooldown_state: Arc::new(tokio::sync::Mutex::new(None)),
         })
+    }
+
+    pub fn wled_client(&self) -> Option<WledClient> {
+        self.wled.clone()
     }
 
     pub fn ui_broker(&self) -> &Arc<UiMcpBroker> {
@@ -646,6 +661,7 @@ impl CupMcpServer {
                 "ui_connected": ui_connected,
                 "sleeping": sleeping,
                 "active_expression": active_expression,
+                "mic_muted": self.mic_mute.is_muted(),
                 "wled_configured": self.wled.is_some(),
                 "wled_reachable": wled_reachable,
                 "camera_tool_enabled": self.config.camera_tool_enabled,
@@ -895,7 +911,7 @@ fn build_tools_list(camera_tool_enabled: bool) -> Vec<Value> {
                     "on": { "type": "boolean" },
                     "preset": {
                         "type": "string",
-                        "enum": ["idle", "listening", "thinking", "speaking", "sleep", "alert", "off"]
+                        "enum": WLED_ALLOWED_PRESETS
                     },
                     "color": {
                         "type": "array",
@@ -910,7 +926,7 @@ fn build_tools_list(camera_tool_enabled: bool) -> Vec<Value> {
         }),
         json!({
             "name": "cup_get_status",
-            "description": "Đọc trạng thái hiện tại của cốc (kết nối UI, ngủ, biểu cảm, WLED, camera).",
+            "description": "Đọc trạng thái hiện tại của cốc (kết nối UI, ngủ, biểu cảm, trạng thái tắt mic, WLED, camera).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

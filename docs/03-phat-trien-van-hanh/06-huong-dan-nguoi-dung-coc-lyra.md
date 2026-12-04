@@ -144,13 +144,25 @@ Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả l
 
 ### 3.5 Vòng đèn LED phần cứng (WLED trên ESP32)
 
-Vòng LED chân đế giao tiếp qua hợp đồng `cup_set_led` của MCP server `"cup"` (`liva-ui/src/cup/cupMcpDelegate.ts#buildCupMcpToolManifest`):
+Vòng LED chân đế giao tiếp qua hợp đồng `cup_set_led` của MCP server `"cup"` (`liva-ui/src/cup/cupMcpDelegate.ts#buildCupMcpToolManifest` và `crates/liva-cup-bridge/src/wled.rs#build_wled_state_payload`):
 
-- **8 preset trạng thái chuẩn:** `idle`, `listening`, `thinking`, `speaking`, `sleep`, `alert`, `muted` (đỏ đậm tĩnh khi mic đang tắt), `off` (hỗ trợ thêm bật/tắt `on`, màu `color` `[R, G, B]` `0..255`, độ sáng `brightness` `0..255`, hiệu ứng `effect` `0..186`).
+- **8 preset trạng thái chuẩn (`crates/liva-cup-bridge/src/wled.rs#WLED_ALLOWED_PRESETS`, `crates/liva-cup-bridge/src/wled.rs#apply_preset`):** hỗ trợ thêm ghi đè bật/tắt `on`, màu `color` `[R, G, B]` (`0..=255`), độ sáng `brightness` (`0..=255`, tự kẹp trần `DEFAULT_WLED_MAX_BRIGHTNESS = 128`) và hiệu ứng `effect` (`0..=186`). Payload thực tế gửi tới `POST /json/state` ở trần độ sáng mặc định `128`:
+
+| Preset (`preset`) | Bật (`on`) | Độ sáng gửi đi (`bri`, trần `128`) | Màu `[R, G, B]` | Hiệu ứng WLED (`fx`) |
+|---|---|---|---|---|
+| `idle` | `true` | `64` | `[110, 180, 255]` | `2` (Breathe) |
+| `listening` | `true` | `120` | `[40, 220, 180]` | `0` (Solid) |
+| `thinking` | `true` | `100` | `[160, 110, 255]` | `11` (Scan) |
+| `speaking` | `true` | `128` | `[60, 200, 255]` | `2` (Breathe) |
+| `sleep` | `true` | `20` | `[60, 75, 130]` | `0` (Solid) |
+| `alert` | `true` | `128` *(gốc `160`, kẹp trần `128`)* | `[255, 70, 20]` | `0` (Solid) |
+| `muted` | `true` | `96` | `[220, 20, 40]` | `0` (Solid — đỏ đậm tĩnh khi mic đang tắt) |
+| `off` | `false` | `0` | — *(không gửi `seg`)* | — *(không gửi `seg`)* |
+
 - **Giới hạn bảo vệ nguồn & mạng:**
-  - Trên ESP32 / WLED cần bật bộ giới hạn dòng tự động (ABL) **`500 mA`** khi cấp nguồn qua USB Raspberry Pi 5; dịch vụ cầu nối kẹp trần độ sáng `≤ 128` (`deploy/cup/RUNBOOK.md` mục 6).
-  - Lớp chống SSRF chỉ cho phép gọi hai đường dẫn `/json/state` và `/json/info` (`liva-ui/src/cup/cupMcpDelegate.ts#CUP_MCP_WLED_ALLOWED_PATHS`) tới **IPv4 tĩnh trong LAN**, từ chối dải link-local (`169.254.0.0/16` và `fe80::/10` từ mDNS `.local`), xem [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md).
-- **Lưu ý hiện trạng trên `main`:** hợp đồng schema `cup_set_led` (`liva-ui/src/cup/cupMcpDelegate.ts#buildCupMcpToolManifest`) và hướng dẫn drop-in systemd trong [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) đã có; cần dùng bản binary `liva-cup-bridge` đã tích hợp hỗ trợ WLED trước khi thêm cờ `--wled-url` vào dịch vụ (nếu chưa hỗ trợ, chạy `liva-cup-bridge --help` để kiểm tra như mục 6 của runbook).
+  - Trên ESP32 / WLED cần bật bộ giới hạn dòng tự động (ABL) **`500 mA`** khi cấp nguồn qua USB Raspberry Pi 5; dịch vụ cầu nối kẹp trần độ sáng `≤ 128` (`crates/liva-cup-bridge/src/wled.rs#DEFAULT_WLED_MAX_BRIGHTNESS`, `deploy/cup/RUNBOOK.md` mục 6).
+  - Lớp chống SSRF (`crates/liva-cup-bridge/src/wled.rs#ValidatedWledEndpoint::parse_and_validate`, `crates/liva-cup-bridge/src/wled.rs#is_allowed_wled_ip`) chỉ cho phép gọi hai đường dẫn `/json/state` và `/json/info` (`crates/liva-cup-bridge/src/wled.rs#WLED_ALLOWED_PATHS`, `liva-ui/src/cup/cupMcpDelegate.ts#CUP_MCP_WLED_ALLOWED_PATHS`) qua `http://` tới IPv4 nội bộ RFC1918 / loopback, IPv6 ULA (`fc00::/7`) / loopback, `localhost` hoặc tên mDNS `*.local` (mặc định `http://wled-lyra.local` ở `crates/liva-cup-bridge/src/wled.rs:66-74`); mọi địa chỉ sau phân giải DNS đều được kiểm lại để từ chối link-local (`169.254.0.0/16`, `fe80::/10`), `0.0.0.0`, IP công cộng, IPv4-mapped IPv6 và chặn mọi HTTP redirect `3xx`.
+- **Trạng thái trên `main`:** `liva-cup-bridge` đã tích hợp sẵn máy chủ MCP JSON-RPC 2.0 và client WLED (`crates/liva-cup-bridge/src/wled.rs`, `crates/liva-cup-bridge/src/mcp.rs`) với các cờ `--wled-url`, `--wled-max-brightness`, `--wled-timeout-ms` (`crates/liva-cup-bridge/src/main.rs#Cli`); xem cấu hình drop-in systemd trong [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) mục 6. Bảng trên được khoá tự động với mã qua test `crates/liva-cup-bridge/tests/led_state_consistency.rs`.
 
 ### 3.6 Biểu ngữ riêng tư camera
 

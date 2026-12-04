@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 
-import { conversationMemoryContains } from './memory-db.mjs'
+import { conversationMemoryContains, wipeRagKeepL3 } from './memory-db.mjs'
 
 test('conversation memory verifier chỉ đọc đúng owner và audience scope', () => {
   const dir = mkdtempSync(join(tmpdir(), 'liva-memory-db-'))
@@ -205,6 +205,66 @@ test('conversation memory verifier đọc được nội dung đã mã hoá (bao
       () => conversationMemoryContains(dbPath, 'ORION-7', 'memory_owner:local', 'khoa-sai-hoan-toan-khac-32byte!!'),
       'sai khoá phải ném chứ không được trả false',
     )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('wipeRagKeepL3 xoá sạch RAG/events/ledger nhưng giữ nguyên l3_nodes và l3_edges (QD-U13)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'liva-memory-l3-only-'))
+  const dbPath = join(dir, 'memory.sqlite')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    CREATE TABLE vectors_meta (
+      vec_id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      content TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      category TEXT NOT NULL,
+      source_event_ids TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE events (
+      eventId TEXT PRIMARY KEY,
+      consolidation_status TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      category TEXT NOT NULL
+    );
+    CREATE TABLE turn_ledger (turn_id TEXT PRIMARY KEY);
+    CREATE TABLE l3_nodes (id TEXT PRIMARY KEY, label TEXT NOT NULL);
+    CREATE TABLE l3_edges (
+      source TEXT NOT NULL,
+      relation TEXT NOT NULL,
+      target TEXT NOT NULL,
+      obsolete INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO events VALUES ('e1', 'consolidated', 'memory_owner:local', 'conversation:default');
+    INSERT INTO vectors_meta VALUES ('e1', 'conversation_turn', 'Trâm làm việc tại Zeta Labs.', 'memory_owner:local', 'conversation:default', '["e1"]');
+    INSERT INTO turn_ledger VALUES ('t1');
+    INSERT INTO l3_nodes VALUES ('n1', 'Trâm'), ('n2', 'Zeta Labs');
+    INSERT INTO l3_edges VALUES ('Trâm', 'works_at', 'Zeta Labs', 0);
+  `)
+  db.close()
+
+  try {
+    assert.equal(conversationMemoryContains(dbPath, 'Zeta Labs'), true)
+    const res = wipeRagKeepL3(dbPath)
+    assert.equal(res.before.events, 1)
+    assert.equal(res.before.vectors_meta, 1)
+    assert.equal(res.before.turn_ledger, 1)
+    assert.equal(res.after.events, 0)
+    assert.equal(res.after.vectors_meta, 0)
+    assert.equal(res.after.turn_ledger, 0)
+    assert.equal(res.after.l3_nodes, 2)
+    assert.equal(res.after.l3_edges, 1)
+    assert.equal(res.l3EdgesKept.length, 1)
+    assert.equal(res.l3EdgesKept[0].relation, 'works_at')
+    assert.equal(conversationMemoryContains(dbPath, 'Zeta Labs'), false)
+
+    // Đối chứng âm DB rỗng (keepL3: false) xoá sạch cả bảng L3.
+    const emptyRes = wipeRagKeepL3(dbPath, { keepL3: false })
+    assert.equal(emptyRes.after.l3_nodes, 0)
+    assert.equal(emptyRes.after.l3_edges, 0)
+    assert.equal(emptyRes.l3EdgesKept.length, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

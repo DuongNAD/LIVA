@@ -817,4 +817,153 @@ mod tests {
             "recovery key chỉ được giao one-time qua local secure dialog"
         );
     }
+
+    #[tokio::test]
+    async fn stdin_read_bounded_line_tu_choi_vuot_tran_va_doc_tiep_dong_ke() {
+        let exact_16 = "0123456789abcdef";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(format!("{exact_16}\r\n").as_bytes());
+        raw.extend_from_slice(b"0123456789abcdefX\n");
+        raw.extend_from_slice(b"ok\n");
+        raw.extend_from_slice(b"12345678901234567890");
+        let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(raw));
+
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).await.unwrap(),
+            BoundedLine::Line(exact_16.to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).await.unwrap(),
+            BoundedLine::Line("ok".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).await.unwrap(),
+            BoundedLine::Eof
+        );
+
+        let too_long_json = format!(
+            "{{\"id\":\"big\",\"command\":\"echo\",\"payload\":{{\"pad\":\"{}\"}}}}\n{{\"id\":\"ok-after\",\"command\":\"ping\",\"payload\":{{}}}}\n",
+            "a".repeat(200)
+        );
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        run_stdin_loop(
+            tokio::io::BufReader::new(std::io::Cursor::new(too_long_json)),
+            test_state(),
+            tx,
+            128,
+            4,
+        )
+        .await;
+
+        let mut responses = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            responses.push(val);
+        }
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["id"], "unknown");
+        assert_eq!(responses[0]["status"], "error");
+        assert!(
+            responses[0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("limit")
+        );
+        assert_eq!(responses[1]["id"], "ok-after");
+        assert_eq!(responses[1]["status"], "ok");
+        assert_eq!(responses[1]["data"], serde_json::json!({ "pong": true }));
+    }
+
+    #[tokio::test]
+    async fn stdin_gioi_han_so_lenh_chay_song_song_bang_semaphore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut lines = String::new();
+        for idx in 0..6 {
+            lines.push_str(&format!(
+                "{{\"id\":\"c-{idx}\",\"command\":\"ping\",\"payload\":{{}}}}\n"
+            ));
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_clone = Arc::clone(&active);
+        let peak_clone = Arc::clone(&peak);
+
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        run_stdin_loop_with(
+            tokio::io::BufReader::new(std::io::Cursor::new(lines)),
+            tx,
+            1024,
+            2,
+            move |_req, _tx| {
+                let active = Arc::clone(&active_clone);
+                let peak = Arc::clone(&peak_clone);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({ "ok": true }))
+                }
+            },
+        )
+        .await;
+
+        let mut responses = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            responses.push(serde_json::from_str::<serde_json::Value>(&msg).unwrap());
+        }
+        assert_eq!(responses.len(), 6);
+        assert!(responses.iter().all(|r| r["status"] == "ok"));
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak <= 2,
+            "so lenh song song khong duoc vuot tran semaphore=2, thuc te={observed_peak}"
+        );
+        assert_eq!(
+            observed_peak, 2,
+            "semaphore=2 phai cho phep dung 2 lenh chay song song"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdin_di_qua_handle_command_as_local_cli() {
+        let input = "{\"id\":\"r1\",\"command\":\"ping\",\"payload\":{}}\n\
+                     {\"id\":\"r2\",\"command\":\"echo\",\"payload\":{\"k\":1}}\n\
+                     {\"id\":\"r3\",\"command\":\"khong_ton_tai\",\"payload\":{}}\n";
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        run_stdin_loop(
+            tokio::io::BufReader::new(std::io::Cursor::new(input)),
+            test_state(),
+            tx,
+            MAX_STDIN_LINE_BYTES,
+            MAX_CONCURRENT_IPC_COMMANDS,
+        )
+        .await;
+
+        let mut by_id = std::collections::HashMap::new();
+        while let Some(msg) = rx.recv().await {
+            let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            by_id.insert(val["id"].as_str().unwrap().to_string(), val);
+        }
+        assert_eq!(by_id.len(), 3);
+        assert_eq!(by_id["r1"]["status"], "ok");
+        assert_eq!(by_id["r1"]["data"], serde_json::json!({ "pong": true }));
+        assert_eq!(by_id["r2"]["status"], "ok");
+        assert_eq!(by_id["r2"]["data"], serde_json::json!({ "k": 1 }));
+        assert_eq!(by_id["r3"]["status"], "error");
+        assert!(
+            liva_native_core::authorization::authorize_command(CommandPrincipal::LocalCli, "ping")
+                .is_ok()
+        );
+    }
 }

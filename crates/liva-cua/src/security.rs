@@ -23,6 +23,18 @@ use crate::types::{CuaAction, CuaConfig, CuaError, CuaRect, CuaWindowInfo, Permi
 // Constants & Catalogs
 // ---------------------------------------------------------------------------
 
+/// LIVA/Lyra own executable basenames (protected across ALL modes regardless of allowlist).
+pub const SELF_LIVA_PROCESS_DENYLIST: &[&str] = &[
+    "liva-native-core.exe",
+    "liva-native-core",
+    "liva-desktop.exe",
+    "liva-desktop",
+    "liva-cup-bridge.exe",
+    "liva-cup-bridge",
+    "lyra.exe",
+    "lyra",
+];
+
 /// Core OS kernel processes and critical daemons (protected across ALL modes).
 pub const KERNEL_PROCESS_DENYLIST: &[&str] = &[
     "csrss.exe",
@@ -35,6 +47,10 @@ pub const KERNEL_PROCESS_DENYLIST: &[&str] = &[
     "liva-native-core",
     "liva-desktop.exe",
     "liva-desktop",
+    "liva-cup-bridge.exe",
+    "liva-cup-bridge",
+    "lyra.exe",
+    "lyra",
 ];
 
 const DANGEROUS_HOTKEY_COMBINATIONS: &[&[&str]] = &[
@@ -84,6 +100,7 @@ pub struct SecurityGovernor {
     permission_mode: RwLock<PermissionMode>,
     process_allowlist: RwLock<Vec<String>>,
     protected_denylist: RwLock<Vec<String>>,
+    protected_self_pids: RwLock<HashSet<u32>>,
     simulated_uipi_rids: RwLock<HashMap<u64, u32>>,
     simulated_agent_rid: AtomicU32,
     held_keys: RwLock<HashSet<String>>,
@@ -92,14 +109,35 @@ pub struct SecurityGovernor {
 impl SecurityGovernor {
     /// Initialize with configuration defaults.
     pub fn new(config: &CuaConfig) -> Self {
+        let mut self_pids = HashSet::new();
+        self_pids.insert(std::process::id());
         Self {
             permission_mode: RwLock::new(config.permission_mode),
             process_allowlist: RwLock::new(config.process_allowlist.clone()),
             protected_denylist: RwLock::new(config.protected_denylist.clone()),
+            protected_self_pids: RwLock::new(self_pids),
             simulated_uipi_rids: RwLock::new(HashMap::new()),
             simulated_agent_rid: AtomicU32::new(0x2000), // Medium integrity (0x2000)
             held_keys: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Registers an additional PID owned by LIVA (e.g. helper/child process or test fixture)
+    /// that CUA must never target in any permission mode.
+    pub fn add_protected_self_pid(&self, pid: u32) {
+        if pid != 0 {
+            self.protected_self_pids.write().insert(pid);
+        }
+    }
+
+    /// Returns all currently protected LIVA PIDs (always includes `std::process::id()`).
+    pub fn protected_self_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self.protected_self_pids.read().iter().copied().collect();
+        let current = std::process::id();
+        if !pids.contains(&current) {
+            pids.push(current);
+        }
+        pids
     }
 
     /// Clears tracked modifier keys (e.g., on emergency halt or session reset).
@@ -223,8 +261,72 @@ impl SecurityGovernor {
         }
     }
 
+    /// Rejects any target window belonging to LIVA's own PID, registered self PIDs,
+    /// LIVA executable names, or owned/embedded child windows of LIVA across ALL modes.
+    pub fn evaluate_self_window_target(&self, target: &CuaWindowInfo) -> Result<(), CuaError> {
+        let protected_pids = self.protected_self_pids();
+        if target.pid != 0 && protected_pids.contains(&target.pid) {
+            warn!(
+                hwnd = format!("{:#x}", target.hwnd),
+                pid = target.pid,
+                "Target window belongs to LIVA's own process PID; refusing CUA access"
+            );
+            return Err(CuaError::PermissionDenied(format!(
+                "Target HWND {:#x} belongs to LIVA's own process (PID {}). CUA interaction with LIVA windows is forbidden across all modes.",
+                target.hwnd, target.pid
+            )));
+        }
+
+        if let Some(child_pid) = target.uwp_app_pid {
+            if child_pid != 0 && protected_pids.contains(&child_pid) {
+                warn!(
+                    hwnd = format!("{:#x}", target.hwnd),
+                    uwp_app_pid = child_pid,
+                    "Target UWP host wraps LIVA's own process PID; refusing CUA access"
+                );
+                return Err(CuaError::PermissionDenied(format!(
+                    "Target HWND {:#x} hosts LIVA's own process (PID {}). CUA interaction with LIVA windows is forbidden across all modes.",
+                    target.hwnd, child_pid
+                )));
+            }
+        }
+
+        if let Some(ref proc_name) = target.process_name {
+            if is_self_liva_process_name(proc_name) {
+                let base = extract_base_filename(proc_name).to_ascii_lowercase();
+                warn!(
+                    hwnd = format!("{:#x}", target.hwnd),
+                    process = base.as_str(),
+                    pid = target.pid,
+                    "Target window belongs to protected LIVA process; refusing CUA access"
+                );
+                return Err(CuaError::PermissionDenied(format!(
+                    "Target process '{}' (PID {}) belongs to LIVA. CUA interaction with LIVA windows is forbidden across all modes.",
+                    base, target.pid
+                )));
+            }
+        }
+
+        if target.hwnd != 0 && hwnd_belongs_to_protected_pids(target.hwnd, &protected_pids) {
+            warn!(
+                hwnd = format!("{:#x}", target.hwnd),
+                pid = target.pid,
+                "Live Win32 ownership chain resolves target HWND to LIVA; refusing CUA access"
+            );
+            return Err(CuaError::PermissionDenied(format!(
+                "Target HWND {:#x} is owned by or hosted inside a LIVA window. CUA interaction with LIVA windows is forbidden across all modes.",
+                target.hwnd
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Evaluates target window against the protected window denylist.
     pub fn evaluate_protected_denylist(&self, target: &CuaWindowInfo) -> Result<(), CuaError> {
+        // 0. LIVA self-process and self-window protection (unconditional across ALL modes)
+        self.evaluate_self_window_target(target)?;
+
         // 1. PID Invariants: PID 0 (System Idle) & PID 4 (System Kernel)
         if target.pid == 0 || target.pid == 4 {
             return Err(CuaError::PermissionDenied(format!(
@@ -616,12 +718,166 @@ pub fn canonicalize_key_token(token: &str) -> String {
     }
 }
 
-/// Extracts the bare file name from an executable path (e.g. "C:\\Windows\\notepad.exe" -> "notepad.exe").
+/// Returns `true` if `path_or_name` resolves to a LIVA/Lyra executable basename.
+pub fn is_self_liva_process_name(path_or_name: &str) -> bool {
+    let base = extract_base_filename(path_or_name).to_ascii_lowercase();
+    !base.is_empty() && SELF_LIVA_PROCESS_DENYLIST.contains(&base.as_str())
+}
+
+/// Checks whether a live OS window handle (or any of its root/root-owner/owner ancestors)
+/// belongs to the current LIVA process, any PID in `protected_pids`, or a LIVA executable.
+///
+/// Walking `GA_ROOT`, `GA_ROOTOWNER`, and `GW_OWNER` ensures embedded child windows
+/// (e.g. WebView2 renderer panes) and owned native OS dialogs are rejected even when
+/// their immediate HWND belongs to a helper process or lacks a cached process name.
+pub fn hwnd_belongs_to_protected_pids(hwnd: u64, protected_pids: &[u32]) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetWindow, GetWindowThreadProcessId, IsWindow, GA_ROOT, GA_ROOTOWNER,
+            GW_OWNER,
+        };
+
+        let start = hwnd as usize as HWND;
+        if start == 0 || unsafe { IsWindow(start) } == 0 {
+            return false;
+        }
+
+        let current_pid = std::process::id();
+        let pid_is_self = |pid: u32| -> bool {
+            if pid == 0 {
+                return false;
+            }
+            if pid == current_pid || protected_pids.contains(&pid) {
+                return true;
+            }
+            crate::window::get_process_name(pid)
+                .as_deref()
+                .is_some_and(is_self_liva_process_name)
+        };
+
+        let mut stack: Vec<HWND> = vec![start];
+        let mut visited: HashSet<HWND> = HashSet::with_capacity(8);
+        let mut hops = 0usize;
+
+        while let Some(cur) = stack.pop() {
+            if cur == 0 || !visited.insert(cur) || hops >= 16 {
+                continue;
+            }
+            hops += 1;
+
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(cur, &mut pid);
+            }
+            if pid_is_self(pid) {
+                return true;
+            }
+
+            let root = unsafe { GetAncestor(cur, GA_ROOT) };
+            let root_owner = unsafe { GetAncestor(cur, GA_ROOTOWNER) };
+            let owner = unsafe { GetWindow(cur, GW_OWNER) };
+            for next in [root, root_owner, owner] {
+                if next != 0 && !visited.contains(&next) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, protected_pids);
+        false
+    }
+}
+
+/// Rejects any direct OS actuation or inspection targeting a window owned by LIVA.
+pub fn ensure_hwnd_not_self_owned(hwnd: u64) -> Result<(), CuaError> {
+    if hwnd != 0 && hwnd_belongs_to_protected_pids(hwnd, &[std::process::id()]) {
+        warn!(
+            hwnd = format!("{:#x}", hwnd),
+            self_pid = std::process::id(),
+            "Refusing low-level CUA operation on LIVA-owned window"
+        );
+        return Err(CuaError::PermissionDenied(format!(
+            "Target HWND {:#x} belongs to LIVA. CUA interaction with LIVA windows is forbidden.",
+            hwnd
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects global screen-coordinate mouse/pointer injection when a LIVA window or dialog
+/// sits topmost at `(screen_x, screen_y)`.
+pub fn ensure_screen_point_not_self_owned(screen_x: i32, screen_y: i32) -> Result<(), CuaError> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+
+        let hit = unsafe {
+            WindowFromPoint(POINT {
+                x: screen_x,
+                y: screen_y,
+            })
+        };
+        if hit != 0 && hwnd_belongs_to_protected_pids(hit as usize as u64, &[std::process::id()]) {
+            warn!(
+                x = screen_x,
+                y = screen_y,
+                hit_hwnd = format!("{:#x}", hit as usize as u64),
+                "Refusing foreground pointer/mouse input over LIVA-owned window"
+            );
+            return Err(CuaError::PermissionDenied(format!(
+                "Screen coordinate ({screen_x}, {screen_y}) resolves to a LIVA window; CUA input refused."
+            )));
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (screen_x, screen_y);
+    }
+
+    Ok(())
+}
+
+/// Rejects foreground keyboard injection whenever the active foreground window belongs to LIVA.
+pub fn ensure_foreground_not_self_owned() -> Result<(), CuaError> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != 0 && hwnd_belongs_to_protected_pids(fg as usize as u64, &[std::process::id()]) {
+            warn!(
+                fg_hwnd = format!("{:#x}", fg as usize as u64),
+                "Refusing foreground keyboard input while a LIVA window holds focus"
+            );
+            return Err(CuaError::PermissionDenied(
+                "Active foreground window belongs to LIVA; CUA keyboard input refused.".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Extracts the bare file name from an executable path across both Windows (`\`) and Unix (`/`) separators
+/// (e.g. "C:\\Windows\\notepad.exe" -> "notepad.exe").
 pub fn extract_base_filename(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(path)
+    let trimmed = path.trim().trim_end_matches(['\\', '/']).trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
         .to_string()
 }
 

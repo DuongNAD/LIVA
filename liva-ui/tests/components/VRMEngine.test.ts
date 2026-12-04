@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
-import { ref } from 'vue';
+import { defineComponent, KeepAlive, nextTick, ref } from 'vue';
 
 const initRendererMock = vi.fn();
 const loadModelMock = vi.fn().mockResolvedValue(true);
 const loadAnimationClipsMock = vi.fn().mockResolvedValue({ loaded: [], failures: {} });
 const startRenderLoopMock = vi.fn();
+const stopRenderLoopMock = vi.fn();
+const resizeMock = vi.fn();
 const setFrameUpdateMock = vi.fn();
 const startAutoBlinkMock = vi.fn();
 const startLipSyncMock = vi.fn();
@@ -21,6 +23,7 @@ const setThinkingMock = vi.fn();
 const setFacingMock = vi.fn();
 const setScreenPositionMock = vi.fn();
 const setLocomotionStateMock = vi.fn();
+const stepLocomotionMock = vi.fn();
 const setDangleStateMock = vi.fn();
 const updateExpressionsMock = vi.fn();
 const setFaceTrackingActiveMock = vi.fn();
@@ -32,9 +35,11 @@ vi.mock('../../src/composables/use3DModel', () => ({
   use3DModel: () => ({
     currentModelFormat: ref('vrm'),
     initRenderer: initRendererMock,
+    resize: resizeMock,
     loadModel: loadModelMock,
     loadAnimationClips: loadAnimationClipsMock,
     startRenderLoop: startRenderLoopMock,
+    stopRenderLoop: stopRenderLoopMock,
     setFrameUpdate: setFrameUpdateMock,
     startAutoBlink: startAutoBlinkMock,
     startLipSync: startLipSyncMock,
@@ -51,6 +56,7 @@ vi.mock('../../src/composables/use3DModel', () => ({
     setFacing: setFacingMock,
     setScreenPosition: setScreenPositionMock,
     setLocomotionState: setLocomotionStateMock,
+    stepLocomotion: stepLocomotionMock,
     setDangleState: setDangleStateMock,
     updateExpressions: updateExpressionsMock,
     setFaceTrackingActive: setFaceTrackingActiveMock,
@@ -117,10 +123,17 @@ describe('VRMEngine.vue', () => {
     const update = setFrameUpdateMock.mock.calls[0][0] as (delta: number) => void;
     expect(update).toBeTypeOf('function');
 
+    setScreenPositionMock.mockClear();
+    stepLocomotionMock.mockClear();
+    setLocomotionStateMock.mockClear();
+
     update(1 / 60);
 
     expect(setScreenPositionMock).toHaveBeenCalledTimes(1);
-    expect(setLocomotionStateMock).toHaveBeenCalledTimes(1);
+    // U33b: fallback locomotionLoop đẩy bước cố định 120 Hz qua stepLocomotion (2 bước cho 1/60s)
+    // và KHÔNG gọi setLocomotionState để tránh kéo drivenByFixedStep về false.
+    expect(stepLocomotionMock).toHaveBeenCalledTimes(2);
+    expect(setLocomotionStateMock).not.toHaveBeenCalled();
   });
 
   it('should resolve absolute/url modelConfig path', async () => {
@@ -305,5 +318,140 @@ describe('VRMEngine.vue', () => {
     const canvas = wrapper.find('canvas');
     await canvas.trigger('dblclick');
     expect(triggerMotionMock).toHaveBeenCalled();
+  });
+
+  it('khôi phục pointermove gaze listener sau chu kỳ KeepAlive onDeactivated -> onActivated (Điểm 13)', async () => {
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+
+    const active = ref(true);
+    const Host = defineComponent({
+      components: { KeepAlive, VRMEngine },
+      setup() {
+        return { active };
+      },
+      template: `<KeepAlive><VRMEngine v-if="active" :model-config="{ filename: 'avatar.vrm' }" /></KeepAlive>`,
+    });
+
+    const wrapper = mount(Host);
+    await flushPromises();
+
+    const pointerAddsAfterMount = addSpy.mock.calls.filter(([ev]) => ev === 'pointermove');
+    expect(pointerAddsAfterMount.length).toBe(1);
+    const pointerHandler = pointerAddsAfterMount[0][1];
+
+    // 1. Khi bị ẩn qua KeepAlive (onDeactivated), tháo đúng listener pointermove
+    active.value = false;
+    await nextTick();
+    expect(stopRenderLoopMock).toHaveBeenCalled();
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', pointerHandler);
+
+    // 2. Khi quay lại qua KeepAlive (onActivated), startMouseLookAt() gắn lại listener & đồng bộ gaze
+    const startLoopBefore = startRenderLoopMock.mock.calls.length;
+    updateLookAtMock.mockClear();
+    active.value = true;
+    await nextTick();
+
+    const pointerAddsAfterReactivate = addSpy.mock.calls.filter(([ev]) => ev === 'pointermove');
+    expect(pointerAddsAfterReactivate.length).toBe(2);
+    expect(pointerAddsAfterReactivate[1][1]).toBe(pointerHandler);
+    expect(startRenderLoopMock.mock.calls.length).toBe(startLoopBefore + 1);
+    expect(updateLookAtMock).toHaveBeenCalled();
+
+    wrapper.unmount();
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+
+  describe('worker error surfacing', () => {
+    function installWorkerEnv() {
+      const origWorker = (globalThis as any).Worker;
+      const origOffscreen = (globalThis as any).OffscreenCanvas;
+      const origTransfer = HTMLCanvasElement.prototype.transferControlToOffscreen;
+      const workers: Array<{
+        onmessage: ((ev: MessageEvent) => void) | null;
+        onerror: ((ev: ErrorEvent) => void) | null;
+        postMessage: ReturnType<typeof vi.fn>;
+        terminate: ReturnType<typeof vi.fn>;
+      }> = [];
+
+      class StubWorker {
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: ErrorEvent) => void) | null = null;
+        postMessage = vi.fn();
+        terminate = vi.fn();
+        constructor() {
+          workers.push(this);
+        }
+      }
+
+      (globalThis as any).Worker = StubWorker;
+      (globalThis as any).OffscreenCanvas = class StubOffscreenCanvas {};
+      HTMLCanvasElement.prototype.transferControlToOffscreen = vi.fn(() => ({} as any));
+
+      return {
+        workers,
+        restore() {
+          (globalThis as any).Worker = origWorker;
+          (globalThis as any).OffscreenCanvas = origOffscreen;
+          if (origTransfer) {
+            HTMLCanvasElement.prototype.transferControlToOffscreen = origTransfer;
+          } else {
+            delete (HTMLCanvasElement.prototype as any).transferControlToOffscreen;
+          }
+        },
+      };
+    }
+
+    it('renders loadError when worker.onerror fires during initial load (plain Event)', async () => {
+      const env = installWorkerEnv();
+      try {
+        const wrapper = mount(VRMEngine, {
+          props: { modelConfig: { filename: 'avatar.vrm' } },
+        });
+        expect(env.workers.length).toBe(1);
+        const worker = env.workers[0];
+
+        worker.onerror?.(new Event('error') as ErrorEvent);
+        await flushPromises();
+
+        const errorBox = wrapper.find('.vrm-error');
+        expect(errorBox.exists()).toBe(true);
+        expect(errorBox.text().trim().length).toBeGreaterThan(0);
+        wrapper.unmount();
+      } finally {
+        env.restore();
+      }
+    });
+
+    it('surfaces loadError via bridge onError when worker.onerror fires after model load', async () => {
+      const env = installWorkerEnv();
+      try {
+        const wrapper = mount(VRMEngine, {
+          props: { modelConfig: { filename: 'avatar.vrm' } },
+        });
+        expect(env.workers.length).toBe(1);
+        const worker = env.workers[0];
+
+        worker.onmessage?.(new MessageEvent('message', { data: { type: 'MODEL_LOADED', format: 'vrm' } }));
+        worker.onmessage?.(
+          new MessageEvent('message', {
+            data: { type: 'ANIMATIONS_LOADED', loaded: [], failures: {} },
+          })
+        );
+        await flushPromises();
+        expect(wrapper.find('.vrm-error').exists()).toBe(false);
+
+        worker.onerror?.(new ErrorEvent('error', { message: 'Worker crashed' }));
+        await flushPromises();
+
+        const errorBox = wrapper.find('.vrm-error');
+        expect(errorBox.exists()).toBe(true);
+        expect(errorBox.text()).toContain('Avatar worker error: Worker crashed');
+        wrapper.unmount();
+      } finally {
+        env.restore();
+      }
+    });
   });
 });

@@ -9,7 +9,7 @@
 
   *A local-first desktop assistant for Windows*
 
-  [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
+  [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](#licensing--usage-terms)
 
 </div>
 
@@ -79,13 +79,13 @@ The root `Cargo.toml` declares seven members. All build output goes to the root 
 | `crates/liva-tools` | 2021 | Diagnostic CLI `liva-tools` with the subcommands `probe`, `bench`, `doctor` and `eval`. |
 | `crates/liva-cua` | 2021 | Desktop automation: Win32 input injection, DPI-aware coordinates, UIPI and policy checks, a polling thread for the Escape kill switch, and an audit table in SQLite. |
 
-Audio and speech code lives in `liva-native-core`; there is no `crates/liva-voice` crate. The separate Python service in [`liva-voice/`](liva-voice/README.md) is not part of the Cargo workspace.
+Audio and speech code lives in `liva-native-core`; there is no separate voice crate or Python voice service.
 
 ### How the parts talk to each other
 
 - **Desktop app:** the UI calls Tauri commands; the shell calls the core in-process through `handle_command_as`. Streamed replies come back as window events named `ipc-stream:<req_id>`; voice events use a `tauri::ipc::Channel`.
 - **Standalone binary:** `liva-native-core` reads one JSON request per line on stdin (`{"id", "command", "payload"}`) and writes one JSON response per line on stdout (`{"id", "status", "data", "error"}`). It exits when stdin closes (`liva-native-core/src/main.rs`).
-- **No WebSocket gateway:** the gateway on port 8002 was removed in commit `f041c08` (2026-09-21). The only listeners left are the opt-in OpenAI-compatible API (`LIVA_OPENAI_PORT`) and the separate `liva-voice` service.
+- **No WebSocket gateway:** the gateway on port 8002 was removed in commit `f041c08` (2026-09-21). The only listener left is the opt-in OpenAI-compatible API (`LIVA_OPENAI_PORT`).
 
 ### A chat turn in the desktop app
 
@@ -124,7 +124,6 @@ The program reaches the network in these cases:
 - **Model downloads:** `npm run setup:models` and the in-app setup window download the files listed in `data/models-manifest.json`.
 - **Weather tool:** `get_weather` calls `open-meteo.com` when it is invoked (`liva-native-core/src/integrations/weather.rs#get_weather`).
 - **Opt-in integrations:** Telegram (`TELEGRAM_BOT_TOKEN`), IP-based location through `ipwho.is` (`LIVA_GEOLOCATION_ENABLED`) and external MCP servers (`LIVA_TOOL_CALLING_SERVERS`). The dashboard also has fields for cloud API endpoints; at this commit they are only saved to `data/liva-config.json`, and neither the core nor the UI sends requests to them.
-- **The separate `liva-voice` service:** it listens on `0.0.0.0:8765` by default and its TTS endpoint uses `edge-tts`, which calls Microsoft's online service. See [liva-voice/README.md](liva-voice/README.md).
 
 ---
 
@@ -265,7 +264,7 @@ Both scripts run `npm run check:installer` and build `liva-ui` first. The instal
 |---|---|
 | Documentation index | [`docs/README.md`](docs/README.md) |
 | Architecture | [`docs/01-kien-truc/`](docs/01-kien-truc/) |
-| Components (crates, `liva-ui`, `liva-voice`) | [`docs/02-thanh-phan/`](docs/02-thanh-phan/) |
+| Components (crates, `liva-ui`) | [`docs/02-thanh-phan/`](docs/02-thanh-phan/) |
 | Configuration and environment variables | [`docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md`](docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) |
 | Models and resources | [`docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md`](docs/03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) |
 | Development and debugging | [`docs/03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md`](docs/03-phat-trien-van-hanh/03-huong-dan-phat-trien-va-debug.md) |
@@ -281,7 +280,6 @@ Both scripts run `npm run check:installer` and build `liva-ui` first. The instal
 
 ## Related components
 
-- [`liva-voice/`](liva-voice/README.md) — a separate Python voice-cloning service (FastAPI, port 8765). It is started by hand and is not called by the core.
 - [`tools/wakeword/`](tools/wakeword/README.md) — wake-word training configuration and research probes.
 - [`models/`](models/README.md) — where model files go and where each one comes from.
 
@@ -314,8 +312,11 @@ Lead Architect & Developer of Lyra
 
 ### Licensing & Usage Terms
 
-- **Workspace Crates**: The core architectural library crates (`crates/liva-core-types`, `crates/liva-storage`, `crates/liva-llm`, `crates/liva-tools`, `crates/liva-cua`) are licensed under either the [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0) or the [MIT License](http://opensource.org/licenses/MIT) at your option.
-- **Application Distribution**: The compiled desktop application binary and user interface are protected under the **Personal & Internal Use License**. You are permitted to download, build, and use Lyra for personal and internal research. Commercial SaaS hosting, public redistribution, and unlicensed resale are strictly prohibited. Refer to [`LICENSE`](LICENSE) for complete legal terms.
+- **Source code and documentation**: All original source code and documentation in this repository are dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option (see summary in [`LICENSE`](LICENSE)). You may use, modify, and redistribute the source code and documentation under either license.
+- **Exceptions / Third-party models and assets (Ngoại lệ)**:
+  - **Third-party models and assets**: Model weights, voices, avatars, runtimes, and datasets (GGUF, ONNX, VRM, Piper, VieNeu-TTS, etc.) are **not** covered by LIVA's MIT or Apache-2.0 licenses and remain under the license terms of their respective publishers. Weights are downloaded separately (see [`models/README.md`](models/README.md)). Third-party assets stored in this repository — such as the Live2D runtime (`liva-ui/public/assets/live2d.min.js`), the `pio` Live2D model (`liva-ui/public/assets/models/pio/`), and MediaPipe face landmarker assets — keep the terms of their publishers.
+  - **Models trained on Non-Commercial (NC) data**: Wake-word models trained using Non-Commercial datasets — specifically ACAV100M features (`CC-BY-NC-SA`), including `wake_liva_en_v3` and C28 wake-word models — are **excluded** from the MIT and Apache-2.0 licenses and **must not be redistributed publicly** (personal, non-commercial local use only; `url: null` — see the `manual` notes of the wake-word entries in `data/models-manifest.json`).
+- **Contributions**: Forks and Pull Requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 

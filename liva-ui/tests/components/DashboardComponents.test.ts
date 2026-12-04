@@ -120,13 +120,58 @@ describe("Dashboard Components Test Suite", () => {
       expect(wrapper.text()).toContain("translated_connected");
       expect(wrapper.text()).toContain("active-model");
       expect(wrapper.text()).toContain("50ms");
+      expect(wrapper.text()).toContain("translated_engine_auto");
     });
 
-    it("should update display when connection goes down", async () => {
-      isConnectedRef.value = false;
+    it("falls back from systemStatus.model to configData.ai.routerModel and finally Loading...", async () => {
+      systemStatusRef.value = { latencyMs: 40 };
+      configDataRef.value = { ai: { routerModel: "gemma-4-router" }, avatar: { engineMode: "2d" } };
       const wrapper = mount(StatusBar);
+      expect(wrapper.text()).toContain("gemma-4-router");
+      expect(wrapper.text()).toContain("Engine: 2D");
+
+      configDataRef.value = { ai: {}, avatar: { engineMode: "3d" } };
+      await wrapper.vm.$nextTick();
+      expect(wrapper.text()).toContain("Loading...");
+      expect(wrapper.text()).toContain("Engine: 3D");
+
+      configDataRef.value = { avatar: { engineMode: "hybrid" } };
+      await wrapper.vm.$nextTick();
+      expect(wrapper.text()).toContain("Loading...");
+      expect(wrapper.text()).toContain("Engine: hybrid");
+
+      // Restore defaults for sibling tests
+      systemStatusRef.value = { model: "active-model", latencyMs: 50 };
+      configDataRef.value = { ai: { routerModel: "router-model-v1" }, avatar: { engineMode: "auto" } };
+    });
+
+    it("maps latency thresholds across green, lime, warning, and danger colors and resets to 0ms when disconnected", async () => {
+      const wrapper = mount(StatusBar);
+      const badge = () => wrapper.get(".latency-badge").attributes("style") || "";
+
+      systemStatusRef.value = { model: "m", latencyMs: 80 };
+      await wrapper.vm.$nextTick();
+      expect(badge()).toContain("var(--color-success)");
+
+      systemStatusRef.value = { model: "m", latencyMs: 120 };
+      await wrapper.vm.$nextTick();
+      expect(badge()).toMatch(/#84cc16|rgb\(132, 204, 22\)/);
+
+      systemStatusRef.value = { model: "m", latencyMs: 250 };
+      await wrapper.vm.$nextTick();
+      expect(badge()).toContain("var(--color-warning)");
+
+      systemStatusRef.value = { model: "m", latencyMs: 450 };
+      await wrapper.vm.$nextTick();
+      expect(badge()).toContain("var(--color-danger)");
+
+      isConnectedRef.value = false;
+      await wrapper.vm.$nextTick();
       expect(wrapper.text()).toContain("translated_disconnected");
-      isConnectedRef.value = true; // reset
+      expect(wrapper.text()).toContain("0ms");
+
+      isConnectedRef.value = true;
+      systemStatusRef.value = { model: "active-model", latencyMs: 50 };
     });
   });
 

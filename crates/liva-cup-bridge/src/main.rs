@@ -62,6 +62,15 @@ struct Cli {
     #[arg(long, default_value_t = 2500)]
     wled_timeout_ms: u64,
 
+    /// Số dòng GPIO trên Linux để đọc nút tắt mic phần mềm (ví dụ 17 cho GPIO17 / pin 11 Pi 5).
+    /// Mặc định tắt để máy phát triển không chạm thiết bị GPIO.
+    #[arg(long)]
+    mute_button_gpio: Option<u32>,
+
+    /// Đường dẫn character device GPIO tuỳ chọn (mặc định tự dò GPIO<line> / pinctrl-rp1 / /dev/gpiochip0).
+    #[arg(long)]
+    mute_button_chip: Option<PathBuf>,
+
     /// Chế độ chỉ-đọc in tình trạng cốc (ghép đôi, nối LIVA, WLED, mic, âm thanh, phiên bản) rồi thoát; tuyệt đối không in bí mật.
     #[arg(long, alias = "status", default_value_t = false)]
     health: bool,
@@ -108,6 +117,9 @@ async fn main() {
             camera_tool_enabled: false, // Tắt cứng ở v1 theo QD-BODYLINK Q7
             ..McpServerConfig::default()
         },
+        mute_button_gpio: cli.mute_button_gpio,
+        mute_button_chip: cli.mute_button_chip,
+        ..BridgeConfig::default()
     };
 
     let handle = match BridgeServer::start(cfg).await {

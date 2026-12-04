@@ -18,6 +18,7 @@ covers:
   - liva-native-core/src/visual_memory/policy.rs
   - liva-native-core/src/visual_memory/store.rs
   - crates/liva-body-link/src/pairing.rs
+  - crates/liva-cup-bridge/src/mute.rs
   - crates/liva-cup-bridge/src/protocol.rs
   - crates/liva-cup-bridge/src/store.rs
   - crates/liva-cup-bridge/src/wled.rs
@@ -113,6 +114,17 @@ Hàm `liva-ui/src/cup/cupConnectionState.ts#deriveCupUiState` tổng hợp trạ
   1. Bạn vừa mở mic bằng nút nói (`micMode === 'talking'`): chú thích `Mic đang mở` (hoặc `Mic đang mở · chờ nối LIVA` nếu chưa kết nối xong).
   2. Máy chủ LIVA báo trạng thái `listening` khi đang kết nối (`Đã nối LIVA`): chú thích `Lyra đang lắng nghe`.
 
+### 3.2b Nút tắt mic vật lý trên đế cốc (`GPIO17`)
+
+Ngoài thao tác giữ nút trên màn hình, đế Cốc Lyra có **nút nhấn vật lý PBS-11B** nối vào chân `GPIO17` (pin 11) ↔ `GND` (pin 9) của Raspberry Pi 5 (`crates/liva-cup-bridge/src/mute.rs#DEFAULT_MUTE_DEBOUNCE_MS` = `40 ms`, bật bằng cờ `--mute-button-gpio 17`):
+
+- **Ý nghĩa thao tác:** Bấm một lần để **tắt mic hoàn toàn ở tầng cầu nối** (`crates/liva-cup-bridge/src/mute.rs#should_block_relay_frame` chặn 100% khung `MIC_IN` trước khi ra kết nối TLS tới máy tính LIVA, không phụ thuộc trình duyệt); bấm lại một lần nữa để mở mic trở lại.
+- **Giữ trạng thái qua lần khởi động lại:** Trạng thái tắt mic được lưu vào `/var/lib/liva-cup-bridge/mic_mute_state.json` với quyền `0600` (`crates/liva-cup-bridge/src/store.rs#BridgeStore::save_mic_muted`). Nếu đọc GPIO gặp lỗi phần cứng, cầu nối giữ nguyên trạng thái tắt mic hiện hành và không bao giờ tự bật mic.
+- **Dấu hiệu nhận biết khi mic đang tắt:**
+  - **Trên màn hình Cốc (`liva-ui/src/cup/CupApp.vue`):** Hiện biểu ngữ đỏ nổi bật **`Mic đang tắt`** (*"Đã khoá bằng nút trên đế"*), đồng thời tắt đèn báo xanh *"Đang nghe"*.
+  - **Trên vòng đèn LED WLED (nếu đã cấu hình `--wled-url`):** Vòng LED tự chuyển sang trạng thái riêng **`muted` — màu đỏ đậm sáng tĩnh** (`RGB [220, 20, 40]`, hiệu ứng tĩnh `fx = 0`, độ sáng kẹp tối đa `96` theo trần ABL `500 mA`, xem `crates/liva-cup-bridge/src/wled.rs#build_mic_muted_wled_payload`). Khi bấm mở lại mic, vòng LED tự trở về trạng thái `idle` (xanh nhạt nhịp thở).
+  - **Qua công cụ MCP `cup_get_status`:** Trả thêm trường `"mic_muted": true/false`.
+
 ### 3.3 Viền sáng trên nhân vật 3D & 6 biểu cảm khuôn mặt
 
 - **Viền sáng 3D (Rim Glow, `liva-ui/src/composables/useAvatarRimState.ts#deriveAvatarRimState`):** ưu tiên theo thứ tự `speak > think > listen > idle`, ánh xạ vào các kênh biểu cảm tuỳ chỉnh `rimSpeak`, `rimThink`, `rimListen` (`liva-ui/src/composables/useAvatarRimState.ts#RIM_STATE_TO_EXPRESSION`) với thời gian chuyển mượt mặc định `200 ms` (`0.2 s`, `liva-ui/src/composables/useAvatarRimState.ts#DEFAULT_RIM_TRANSITION_S`).
@@ -134,7 +146,7 @@ Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả l
 
 Vòng LED chân đế giao tiếp qua hợp đồng `cup_set_led` của MCP server `"cup"` (`liva-ui/src/cup/cupMcpDelegate.ts#buildCupMcpToolManifest` và `crates/liva-cup-bridge/src/wled.rs#build_wled_state_payload`):
 
-- **7 preset trạng thái chuẩn (`crates/liva-cup-bridge/src/wled.rs#WLED_ALLOWED_PRESETS`, `crates/liva-cup-bridge/src/wled.rs#apply_preset`):** hỗ trợ thêm ghi đè bật/tắt `on`, màu `color` `[R, G, B]` (`0..=255`), độ sáng `brightness` (`0..=255`, tự kẹp trần `DEFAULT_WLED_MAX_BRIGHTNESS = 128`) và hiệu ứng `effect` (`0..=186`). Payload thực tế gửi tới `POST /json/state` ở trần độ sáng mặc định `128`:
+- **8 preset trạng thái chuẩn (`crates/liva-cup-bridge/src/wled.rs#WLED_ALLOWED_PRESETS`, `crates/liva-cup-bridge/src/wled.rs#apply_preset`):** hỗ trợ thêm ghi đè bật/tắt `on`, màu `color` `[R, G, B]` (`0..=255`), độ sáng `brightness` (`0..=255`, tự kẹp trần `DEFAULT_WLED_MAX_BRIGHTNESS = 128`) và hiệu ứng `effect` (`0..=186`). Payload thực tế gửi tới `POST /json/state` ở trần độ sáng mặc định `128`:
 
 | Preset (`preset`) | Bật (`on`) | Độ sáng gửi đi (`bri`, trần `128`) | Màu `[R, G, B]` | Hiệu ứng WLED (`fx`) |
 |---|---|---|---|---|
@@ -144,6 +156,7 @@ Vòng LED chân đế giao tiếp qua hợp đồng `cup_set_led` của MCP serv
 | `speaking` | `true` | `128` | `[60, 200, 255]` | `2` (Breathe) |
 | `sleep` | `true` | `20` | `[60, 75, 130]` | `0` (Solid) |
 | `alert` | `true` | `128` *(gốc `160`, kẹp trần `128`)* | `[255, 70, 20]` | `0` (Solid) |
+| `muted` | `true` | `96` | `[220, 20, 40]` | `0` (Solid — đỏ đậm tĩnh khi mic đang tắt) |
 | `off` | `false` | `0` | — *(không gửi `seg`)* | — *(không gửi `seg`)* |
 
 - **Giới hạn bảo vệ nguồn & mạng:**
@@ -190,7 +203,7 @@ Tính năng quan sát thụ động (bộ nhớ thị giác chỉ-chữ U20) ghi
 |---|---|
 | Cốc kẹt ở **`Chưa ghép đôi`** hoặc **`Đang nối lại…`** | Kiểm tra máy tính LIVA và Pi 5 có chung mạng LAN không; mở trang thông tin nhỏ (`CupInfoOverlay.vue`, chạm 3 lần thanh trên hoặc bấm `I`) xem IP máy chủ và nhãn ghép đôi; kiểm tra `systemctl is-active liva-cup-bridge.service` trên Pi 5 (`deploy/cup/RUNBOOK.md`). |
 | Màn hình Cốc tự tối dần khi không thao tác | Do bộ làm tối vắng mặt (`30 giây` tối nhẹ `48%`, `60 giây` tối sâu `18%`). Chạm nhẹ vào màn hình hoặc bấm phím bất kỳ để sáng lại `100%` ngay (`liva-ui/src/cup/cupScreenDimmer.ts#CupScreenDimmerController`). |
-| Bấm nói nhưng không nghe thấy thu âm, nút ghi **`Mic đang tắt`** | Bạn đã lỡ giữ nút (hoặc phím `Space`) quá **`650 ms`** nên Cốc chuyển sang khoá mic. Nhấn giữ lại **`≥ 650 ms`** (hoặc bấm nhanh để nói tiếp); nếu vẫn mất tiếng trên Pi 5, chạy `liva-cup-check-audio` kiểm tra thiết bị USB XVF3800 (`deploy/cup/README.md`). |
+| Bấm nói nhưng không nghe thấy thu âm, nút ghi **`Mic đang tắt`** | Bạn đã bật khoá mic bằng **nút trên đế cốc** (biểu ngữ đỏ *"Mic đang tắt — Đã khoá bằng nút trên đế"*, LED vòng đỏ tĩnh) hoặc lỡ giữ nút màn hình/`Space` quá **`650 ms`**. Bấm lại nút trên đế (nếu khoá phần cứng) hoặc nhấn giữ lại **`≥ 650 ms`** trên màn hình; nếu vẫn mất tiếng trên Pi 5, chạy `liva-cup-check-audio` kiểm tra thiết bị USB XVF3800 (`deploy/cup/README.md`). |
 | Muốn chắc chắn máy tính không ghi ngầm màn hình | Mở Dashboard → thẻ **"Quan sát thụ động"**: kiểm tra nhãn là **`ĐANG TẮT`** và dòng dưới cùng ghi **`Không có gì đang được ghi`** (`liva-ui/src/components/dashboard/ObservationConsentPanel.vue`). |
 
 ---

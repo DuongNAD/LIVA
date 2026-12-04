@@ -374,6 +374,44 @@ pub fn macos_cpu_percents(
 #[cfg(target_os = "macos")]
 static LAST_MACOS_CPU_SAMPLE: Mutex<Option<(u64, u64, u64, Instant)>> = Mutex::new(None);
 
+/// Tách bước cập nhật trạng thái mẫu CPU macOS khỏi biến tĩnh `LAST_MACOS_CPU_SAMPLE`
+/// để cả `cpu_sample()` lẫn unit test dùng cùng một phép tính delta mà không tranh chấp
+/// trạng thái toàn cục khi nhiều test chạy song song.
+#[cfg(target_os = "macos")]
+fn advance_macos_cpu_sample(
+    prev_slot: &mut Option<(u64, u64, u64, Instant)>,
+    busy: u64,
+    idle: u64,
+    own_us: u64,
+    now: Instant,
+) -> Option<(u8, u8)> {
+    let Some(prev) = *prev_slot else {
+        *prev_slot = Some((busy, idle, own_us, now));
+        return None;
+    };
+    if busy < prev.0 || idle < prev.1 {
+        // Phòng tràn bộ đếm u32 của Mach sau uptime dài (~50 ngày): đặt lại mốc.
+        *prev_slot = Some((busy, idle, own_us, now));
+        return None;
+    }
+    let busy_d = busy - prev.0;
+    let idle_d = idle - prev.1;
+    if busy_d == 0 && idle_d == 0 {
+        // XNU cập nhật HOST_CPU_LOAD_INFO theo nhịp ~1s; giữ nguyên mốc cũ để
+        // lần gọi kế tiếp sau khi tick nhảy vẫn giữ trọn delta đồng bộ với wall/own.
+        return None;
+    }
+    *prev_slot = Some((busy, idle, own_us, now));
+
+    let wall_d_us = now.saturating_duration_since(prev.3).as_micros() as u64;
+    let own_d_us = own_us.saturating_sub(prev.2);
+    let num_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+
+    macos_cpu_percents(busy_d, idle_d, own_d_us, wall_d_us, num_cpus)
+}
+
 /// macOS: đọc tải toàn máy qua `host_statistics64(HOST_CPU_LOAD_INFO)` (tick Mach)
 /// và CPU tiến trình qua `getrusage(RUSAGE_SELF)` chia cho `wall_delta * num_cpus`.
 /// FFI thuần `libSystem`, không thêm crate mới.
@@ -384,32 +422,7 @@ pub fn cpu_sample() -> Option<(u8, u8)> {
     let now = Instant::now();
 
     let mut guard = LAST_MACOS_CPU_SAMPLE.lock().ok()?;
-    let Some(prev) = *guard else {
-        *guard = Some((busy, idle, own_us, now));
-        return None;
-    };
-    if busy < prev.0 || idle < prev.1 {
-        // Phòng tràn bộ đếm u32 của Mach sau uptime dài (~50 ngày): đặt lại mốc.
-        *guard = Some((busy, idle, own_us, now));
-        return None;
-    }
-    let busy_d = busy - prev.0;
-    let idle_d = idle - prev.1;
-    if busy_d == 0 && idle_d == 0 {
-        // XNU cập nhật HOST_CPU_LOAD_INFO theo nhịp ~1s; giữ nguyên mốc cũ để
-        // lần gọi kế tiếp sau khi tick nhảy vẫn giữ trọn delta đồng bộ với wall/own.
-        return None;
-    }
-    *guard = Some((busy, idle, own_us, now));
-    drop(guard);
-
-    let wall_d_us = now.saturating_duration_since(prev.3).as_micros() as u64;
-    let own_d_us = own_us.saturating_sub(prev.2);
-    let num_cpus = std::thread::available_parallelism()
-        .map(|n| n.get() as u64)
-        .unwrap_or(1);
-
-    macos_cpu_percents(busy_d, idle_d, own_d_us, wall_d_us, num_cpus)
+    advance_macos_cpu_sample(&mut guard, busy, idle, own_us, now)
 }
 
 #[cfg(target_os = "macos")]
@@ -1314,19 +1327,27 @@ mod governor_cpu_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_sample_nam_trong_khoang_hop_ly() {
-        use super::{cpu_sample, macos_cpu};
-        use std::time::Duration;
+        use super::{advance_macos_cpu_sample, macos_cpu};
+        use std::time::{Duration, Instant};
 
         assert_eq!(
             std::mem::size_of::<macos_cpu::HostCpuLoadInfo>(),
             16,
             "HostCpuLoadInfo phải đúng ABI 4 * u32 (không có avenrun)"
         );
-        let _ = cpu_sample();
+        // Dùng mốc cục bộ thay vì `LAST_MACOS_CPU_SAMPLE` toàn cục để không tranh
+        // chấp với các test `system_status_tests` chạy song song trong cùng tiến trình.
+        let mut local_prev = None;
         let (busy1, idle1) = macos_cpu::busy_idle_ticks().expect("host_statistics64 lần 1");
+        let own1 = macos_cpu::own_cpu_micros().expect("getrusage lần 1");
         assert!(
             busy1 > 0 && idle1 > 0,
             "ticks phải dương: busy={busy1}, idle={idle1}"
+        );
+        assert_eq!(
+            advance_macos_cpu_sample(&mut local_prev, busy1, idle1, own1, Instant::now()),
+            None,
+            "mẫu đầu tiên phải chỉ gài mốc và trả None"
         );
 
         let (mut busy2, mut idle2) = (busy1, idle1);
@@ -1345,8 +1366,10 @@ mod governor_cpu_tests {
             "tick Mach phải tiến lên trong vòng 2.5 s"
         );
 
+        let own2 = macos_cpu::own_cpu_micros().expect("getrusage lần 2");
         let (ngoai, own) =
-            cpu_sample().expect("macOS phải lấy được số đo CPU thật sau khi tick tiến lên");
+            advance_macos_cpu_sample(&mut local_prev, busy2, idle2, own2, Instant::now())
+                .expect("macOS phải lấy được số đo CPU thật sau khi tick tiến lên");
         assert!(ngoai <= 100, "external {ngoai}% vượt 100");
         assert!(own <= 100, "own {own}% vượt 100");
     }

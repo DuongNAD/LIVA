@@ -11,9 +11,10 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 |---|---|---|
 | `build-arm64.sh` | Chạy trên Mac/Linux build | Build `liva-cup-bridge` (`aarch64-unknown-linux-gnu`) trong container `rust:1.100-bookworm` (`--platform linux/arm64`) |
 | `liva-cup-bridge.service` | `/etc/systemd/system/liva-cup-bridge.service` | Unit systemd chạy dưới user `liva:liva`, `StateDirectoryMode=0700`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true`, `MemoryDenyWriteExecute=true`, `SystemCallArchitectures=native` |
-| `kiosk-autostart.sh` | `/usr/local/bin/liva-cup-kiosk` | Xoay màn hình `wlr-randr --transform 180` (`CR7`), chờ `http://127.0.0.1:9444/cup.html`, mở Chromium Wayland `--kiosk` |
+| `kiosk-autostart.sh` | `/usr/local/bin/liva-cup-kiosk` | Xoay màn hình `wlr-randr --transform 180` (`CR7`), chờ `http://127.0.0.1:9444/cup.html?profile=pi`, mở Chromium Wayland `--kiosk` ở hồ sơ hiển thị nhẹ `pi` (scale `0.75`, trần `30 FPS`, tắt MSAA/contact shadow/blur) |
 | `liva-cup-kiosk.desktop` | `/etc/xdg/autostart/liva-cup-kiosk.desktop` | Autostart giao diện cốc khi phiên desktop Wayland (`labwc`) đăng nhập |
 | `check-pi-audio.sh` | `/usr/local/bin/liva-cup-check-audio` | Kiểm tra thiết bị phát mặc định **là ReSpeaker XVF3800 USB** (từ chối HDMI / `vc4hdmi` / onboard) theo `QD-CUP-SPEAKER` |
+| `51-liva-xvf3800-default.lua` | `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` | Quy tắc WirePlumber `0.4.13` (Pi OS Bookworm) tự ưu tiên ReSpeaker XVF3800 USB làm Audio Sink (`2500`) & Source (`3000`) mặc định (chưa chạy trên Pi 5 thật) |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva`, cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
 | `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |
@@ -81,4 +82,5 @@ sudo ./deploy/cup/uninstall.sh --purge-state # Xoá sạch cả dữ liệu ghé
    - Mở giao diện ghép đôi trên Cốc hoặc gọi API `pair_cup` từ dashboard LIVA, nhập mã PIN 6 số để cất chứng chỉ/token vào `/var/lib/liva-cup-bridge/cup_trust.enc` / `paired_server.json` (`0600`).
    - Thử nói một câu tiếng Việt qua mic XVF3800 và xác nhận nhận phản hồi âm thanh + viseme khớp trên màn hình AMOLED, và barge-in dừng loa ngay khi ngắt lời.
 5. **Đo nhiệt độ & FPS thực tế:**
+   - Mặc định `kiosk-autostart.sh` mở `http://127.0.0.1:9444/cup.html?profile=pi` (hồ sơ nhẹ cho Pi 5: trần render scale `0.75`, trần `30 FPS`, tắt WebGL MSAA, bóng tiếp xúc, quét hộp bao click-through và `backdrop-filter: blur`; có thể ghi đè qua biến môi trường `LIVA_CUP_URL`).
    - Theo dõi nhiệt độ SoC (`vcgencmd measure_temp`) và FPS WebGL/VRM của Chromium kiosk khi chạy liên tục 30 phút.

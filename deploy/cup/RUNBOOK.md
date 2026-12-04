@@ -244,7 +244,7 @@ Bảy bước kiểm (mỗi bước in `PASS`, `FAIL` hoặc `SKIP` kèm dòng `
 4. **LED vòng WLED:** chỉ chạy khi có `--wled-url` / `LIVA_CUP_WLED_URL` (ngược lại `SKIP`), bật lần lượt đỏ, xanh lá, xanh dương mỗi màu 1 giây và hỏi `c/k`.
 5. **Camera:** chạy `rpicam-hello --list-cameras` (**chỉ liệt kê, không bao giờ chụp ảnh**).
 6. **Nhiệt độ và nguồn:** đọc `vcgencmd measure_temp` (`< 80°C`) và `vcgencmd get_throttled` (bắt buộc `throttled=0x0`; khác `0x0` là `FAIL` và thoát khác `0`).
-7. **Cầu nối:** gọi `liva-cup-bridge --health` (chỉ đọc, không in bí mật).
+7. **Cầu nối:** gọi `liva-cup-bridge --health` (chỉ đọc, không in bí mật). *(Lưu ý: nếu chạy `liva-cup-selftest` bằng tài khoản desktop không có `sudo`, thư mục `/var/lib/liva-cup-bridge` quyền `0700 liva:liva` sẽ không đọc được nên bước 7 báo `paired: no`; để kiểm luôn trạng thái ghép đôi hãy chạy thêm `sudo -u liva /usr/local/bin/liva-cup-bridge --health --state-dir /var/lib/liva-cup-bridge`.)*
 
 - **Kiểm tra đúng / sai:**
   - **Đúng:** Đủ 7 bước in `PASS` hoặc `SKIP`, dòng cuối `[OK] Đủ 7/7 bước hoàn tất (không có FAIL).`, mã thoát `0`.

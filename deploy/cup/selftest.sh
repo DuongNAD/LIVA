@@ -275,22 +275,60 @@ PY
   return 1
 }
 
-# Kiểm tra URL WLED hợp lệ, chống SSRF link-local/loopback (trừ khi test cục bộ rõ ràng không chạy tới 169.254).
+# Kiểm tra URL WLED hợp lệ khớp ràng buộc chống SSRF của wled.rs:
+# chỉ chấp nhận http://<host>[:<port>][/], KHÔNG userinfo (@), KHÔNG path/query/fragment,
+# và host chỉ được là IPv4 RFC1918 (10/8, 172.16/12, 192.168/16), 127.0.0.1, localhost hoặc *.local.
 validate_wled_url() {
   local url="$1"
   if [[ "$url" != http://* ]]; then
     return 1
   fi
-  local host_port="${url#http://}"
-  host_port="${host_port%%/*}"
-  if [[ "$host_port" == *"@"* || -z "$host_port" ]]; then
+  local rest="${url#http://}"
+  # Chấp nhận tối đa một dấu '/' ở cuối; cấm mọi path, query (?), fragment (#), userinfo (@), khoảng trắng.
+  rest="${rest%/}"
+  if [[ -z "$rest" || "$rest" == *"/"* || "$rest" == *"?"* || "$rest" == *"#"* || "$rest" == *"@"* || "$rest" =~ [[:space:]] ]]; then
     return 1
   fi
-  local host="${host_port%%:*}"
-  if [[ "$host" == 169.254.* || "$host" == "0.0.0.0" ]]; then
+  # Cấm IPv6 literal (ví dụ [fe80::1]) để không lọt link-local hoặc địa chỉ không nằm trong allowlist.
+  if [[ "$rest" == *"["* || "$rest" == *"]"* ]]; then
     return 1
   fi
-  return 0
+
+  local host="$rest"
+  local port=""
+  if [[ "$rest" == *:* ]]; then
+    host="${rest%%:*}"
+    port="${rest#*:}"
+    if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+      return 1
+    fi
+  fi
+
+  local host_lc
+  host_lc="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$host_lc" == "localhost" ]]; then
+    return 0
+  fi
+  if [[ "$host_lc" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$ ]]; then
+    return 0
+  fi
+  if [[ "$host_lc" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    local o1=$((10#${BASH_REMATCH[1]}))
+    local o2=$((10#${BASH_REMATCH[2]}))
+    local o3=$((10#${BASH_REMATCH[3]}))
+    local o4=$((10#${BASH_REMATCH[4]}))
+    if (( o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255 )); then
+      return 1
+    fi
+    # RFC1918 hoặc loopback 127.0.0.1 (từ chối 169.254/16, 0.0.0.0, IP công cộng).
+    if (( o1 == 10 )) \
+      || (( o1 == 172 && o2 >= 16 && o2 <= 31 )) \
+      || (( o1 == 192 && o2 == 168 )) \
+      || (( o1 == 127 && o2 == 0 && o3 == 0 && o4 == 1 )); then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 # ── Bước 1: Màn hình (wlr-randr, đúng phép xoay 180°) ─────────────────────────
@@ -476,9 +514,9 @@ step_3_button() {
   echo "Hãy bấm nút tắt mic trên đế (chân 11 / GPIO${GPIO_LINE}) trong ${wait_secs} giây..."
   local mon_rc=0
   if command -v timeout >/dev/null 2>&1; then
-    timeout "${wait_secs}s" gpiomon -n 1 -f "$GPIO_CHIP" "$GPIO_LINE" >/dev/null 2>&1 || mon_rc=$?
+    timeout "${wait_secs}s" gpiomon --bias=pull-up -n 1 -f "$GPIO_CHIP" "$GPIO_LINE" >/dev/null 2>&1 || mon_rc=$?
   else
-    gpiomon -n 1 -f "$GPIO_CHIP" "$GPIO_LINE" >/dev/null 2>&1 || mon_rc=$?
+    gpiomon --bias=pull-up -n 1 -f "$GPIO_CHIP" "$GPIO_LINE" >/dev/null 2>&1 || mon_rc=$?
   fi
 
   if [[ "$mon_rc" -eq 0 ]]; then

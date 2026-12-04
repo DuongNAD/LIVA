@@ -492,6 +492,16 @@ EOF
 
 cat >"$MOCK_BIN/gpiomon" <<'EOF'
 #!/usr/bin/env bash
+has_pull_up=0
+for arg in "$@"; do
+  if [[ "$arg" == "--bias=pull-up" || "$arg" == "-Bpull-up" ]]; then
+    has_pull_up=1
+  fi
+done
+if [[ "$has_pull_up" -ne 1 ]]; then
+  echo "gpiomon thiếu --bias=pull-up cho nút PBS-11B kéo xuống GND" >&2
+  exit 2
+fi
 echo "event: FALLING EDGE offset: 17 timestamp: [1.000000000]"
 exit 0
 EOF
@@ -562,6 +572,28 @@ if ! grep -qE '^\[FAIL\] 6\.' /tmp/selftest_nc.log; then
   exit 1
 fi
 echo "[step5] NC PASS: vcgencmd throttle=0x50005 làm bước 6 [FAIL] và selftest thoát exit=${nc_rc}."
+
+echo "[step5] Kiểm tra chặn SSRF URL WLED ở bước 4 (IP công cộng, fe80::, path/query, 169.254)..."
+for bad_url in \
+  "http://example.com" \
+  "http://[fe80::1]" \
+  "http://192.168.1.50/foo?x=1#y" \
+  "http://169.254.169.254" \
+  "http://user@192.168.1.50"; do
+  ssrf_rc=0
+  PATH="$MOCK_BIN:$PATH" \
+    LIVA_AUDIO_MOCK_DEFAULT_SINK="reSpeaker XVF3800 USB Audio" \
+    LIVA_AUDIO_MOCK_CAPTURE="card 2: XVF3800 [reSpeaker XVF3800], device 0" \
+    MOCK_THROTTLED="0x0" \
+    /usr/local/bin/liva-cup-selftest --non-interactive --state-dir /var/lib/liva-cup-bridge --wled-url "$bad_url" \
+    >/tmp/selftest_ssrf.log 2>&1 || ssrf_rc=$?
+  if [[ "$ssrf_rc" -eq 0 ]] || ! grep -qE '^\[FAIL\] 4\.' /tmp/selftest_ssrf.log; then
+    echo "[FAIL] SSRF URL không bị chặn ở bước 4: $bad_url (exit=$ssrf_rc)" >&2
+    cat /tmp/selftest_ssrf.log >&2
+    exit 1
+  fi
+done
+echo "[step5] SSRF WLED allowlist PASS (5/5 URL độc hại bị từ chối ở bước 4)."
 INNER
     STEP_NOTES[4]="selftest / NC throttle / shellcheck thất bại"
     return 1

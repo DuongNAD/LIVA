@@ -221,6 +221,38 @@ sudo ~/cup-stage/cup/install.sh \
       ```
   - **Sai:** Dịch vụ `failed`/`activating`; `0.0.0.0:9444`; thiếu `<meta name="liva-cup-token">`; hoặc `liva-cup-check-audio` exit `1` (`SAI chuẩn QD-CUP-SPEAKER`) → kiểm `sudo journalctl -u liva-cup-bridge -n 50 --no-pager` hoặc `wpctl set-default`.
 
+### 4.3 Cập nhật từ xa & quay lui an toàn (`deploy/cup/update.sh`, M40)
+
+Từ lần cập nhật thứ hai trở đi (chạy trên macOS, Linux hoặc Windows **Git Bash**), không cần chép tay từng file lên Pi — dùng `deploy/cup/update.sh` (tự dùng SSH agent hoặc khoá SSH của bạn, tuyệt đối không lưu mật khẩu hay khoá trong script):
+
+```bash
+# Đẩy bản mới (binary arm64 + gói web) lên Pi 5, tự kiểm SHA-256 và --health trong 30 giây:
+./deploy/cup/update.sh \
+  --host lyra-cup.local \
+  --user liva-admin \
+  --bin /tmp/cup-arm64-out/liva-cup-bridge \
+  --web-dir ./liva-ui/dist
+```
+
+*(Thay `--user liva-admin` bằng tài khoản SSH thực tế trên Pi như `pi` hoặc `duong` có quyền `sudo` không cần mật khẩu, và truyền thêm `--identity ~/.ssh/<key>` nếu không dùng SSH agent.)*
+
+Trình tự tự động trên Pi:
+1. Chép binary và gói web nén kèm bảng `SHA256SUMS` vào thư mục tạm `/tmp/liva-cup-update.*` qua `scp`.
+2. Xác minh `sha256sum -c SHA256SUMS` và kiểm có `cup.html` trước khi đụng vào hệ thống.
+3. Sao lưu bản đang chạy sang `/usr/local/bin/liva-cup-bridge.prev` và `/opt/liva-cup/web.prev`.
+4. Thay bản mới, khởi động lại `liva-cup-bridge.service` (giữ nguyên `/var/lib/liva-cup-bridge`).
+5. Chờ dịch vụ `active` và `liva-cup-bridge --health` ổn định trong tối đa **30 giây**; nếu không đạt, **tự động khôi phục `.prev`**, khởi động lại bản cũ và thoát mã `1`.
+
+Khi cần quay lui thủ công về bản `.prev` trước đó:
+
+```bash
+./deploy/cup/update.sh --host lyra-cup.local --user liva-admin --rollback
+```
+
+- **Kiểm tra đúng / sai:**
+  - **Đúng:** Lệnh in `[OK] Cập nhật LIVA Cup Bridge thành công` (hoặc `[OK] Quay lui thủ công thành công`) kèm báo cáo `--health` bản mới/bản cũ và thoát mã `0`; quyền `/var/lib/liva-cup-bridge` không đổi (`700 liva:liva`).
+  - **Sai:** Bản mới lỗi → script in `[warn] Đã tự động quay lui thành công` và thoát mã `1` (Pi vẫn chạy ổn định ở bản cũ). Nếu báo thiếu quyền `sudo NOPASSWD`, cấu hình sudoers cho tài khoản SSH hoặc chạy `--user` quản trị.
+
 ---
 
 ## 5. Ghép đôi SPAKE2 (TLS 1.3 mTLS) với LIVA trên máy Windows
@@ -410,3 +442,4 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
 | 8 | Chromium giật/tụt FPS hoặc Pi báo quá nhiệt sau vài phút | Quên gắn Active Cooler, tản gió bị bít, hoặc render DPR quá cao trên `1080×2400` | `vcgencmd measure_temp` ; `vcgencmd measure_clock arm` ; `vcgencmd get_throttled` | Gắn chặt Active Cooler (`2,4 GHz` ổn định); kiểm `chrome://gpu` bật GPU VideoCore VII; cân nhắc `pixelRatio=1` nếu nghẽn fill-rate |
 | 9 | Muốn gỡ gói hoặc xoá sạch cặp khoá ghép đôi để ghép lại với máy LIVA khác | Cần gỡ cài đặt hoặc xoá trạng thái `cup_identity.json` / `paired_server.json` | `sudo ls -la /var/lib/liva-cup-bridge` | Gỡ giữ pairing: `sudo ~/cup-stage/cup/uninstall.sh`. Xoá sạch để ghép lại từ đầu: `sudo ~/cup-stage/cup/uninstall.sh --purge-state` (cùng `cup:unpair` bên LIVA Windows) |
 | 10 | Cần kiểm nhanh toàn bộ tình trạng cốc sau khi lắp ráp hoặc nghi mất kết nối | Ghép đôi, TCP tới LIVA, WLED, mic tắt mềm hoặc sink âm thanh mặc định bị lệch | `sudo -u liva /usr/local/bin/liva-cup-bridge --health --state-dir /var/lib/liva-cup-bridge [--wled-url http://<IP_ESP32>]` | Lệnh chỉ-đọc in phiên bản, ghép đôi, nối LIVA, WLED, `mic_muted`, âm thanh mặc định (không bao giờ in token/chứng chỉ/khoá); đối chiếu mục hỏng với hàng 3–7 ở trên |
+| 11 | Cập nhật bản mới bị lỗi, hoặc muốn quay lại bản cầu nối/web trước đó | Binary/web mới lỗi `--health`, hoặc muốn hoàn tác bản cập nhật vừa đẩy | `./deploy/cup/update.sh --host <IP_PI> --user <USER> --rollback` | Nếu bản mới hỏng `--health` trong 30 giây, `update.sh` đã tự quay lui về `.prev`; dùng `--rollback` để quay lui thủ công bất cứ lúc nào |

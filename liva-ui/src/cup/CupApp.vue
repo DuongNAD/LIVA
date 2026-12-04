@@ -231,22 +231,32 @@ const uiState = computed(() =>
 );
 const isSleeping = computed(() => uiState.value.isSleeping);
 
-// ── Nút nói (bấm để nói, giữ >= 650 ms để tắt/mở mic) ────────────────────────
+// ── Nút nói (bấm để nói, giữ >= 650 ms để tắt/mở mic) & trạng thái khoá mic từ cầu nối (M34) ──
 const micMode = ref<CupMicMode>('idle');
 const isPressingTalk = ref(false);
+const isBridgeMicMuted = computed(() => bridgeStatus.value?.mic_muted === true);
+const effectiveMicMode = computed<CupMicMode>(() => (isBridgeMicMuted.value ? 'muted' : micMode.value));
+const isMicMuted = computed(() => effectiveMicMode.value === 'muted');
 const talkController = new CupTalkButtonController({
   onModeChange: (next) => {
     micMode.value = next;
   },
 });
 
+watch(isBridgeMicMuted, (muted) => {
+  if (muted) {
+    talkController.forceIdleIfTalking();
+  }
+});
+
 const micButtonLabel = computed(() => {
-  if (micMode.value === 'muted') return 'Mic đang tắt';
+  if (isBridgeMicMuted.value || micMode.value === 'muted') return 'Mic đang tắt';
   if (micMode.value === 'talking') return 'Đang nói…';
   return 'Bấm để nói';
 });
 
 const micButtonHint = computed(() => {
+  if (isBridgeMicMuted.value) return 'Đã khoá bằng nút trên đế · bấm nút đế để mở';
   if (micMode.value === 'muted') return 'Bấm nói · Giữ mở mic (Space)';
   if (micMode.value === 'talking') return 'Bấm dừng · Giữ tắt mic (Space)';
   return 'Bấm nói · Giữ tắt mic (Space)';
@@ -302,9 +312,9 @@ function handleWindowBlur(): void {
   onTalkPressCancel();
 }
 
-/** Gửi khung PCM 16 kHz (`MIC_IN`) khi và chỉ khi người dùng đang mở nói và LIVA đang kết nối. */
+/** Gửi khung PCM 16 kHz (`MIC_IN`) khi và chỉ khi người dùng đang mở nói, mic không bị khoá và LIVA đang kết nối. */
 function sendMicSamples(samples: number[], timestampMs: number = Date.now()): boolean {
-  if (micMode.value !== 'talking') return false;
+  if (isBridgeMicMuted.value || micMode.value !== 'talking') return false;
   if (isSleeping.value || uiState.value.connectionState !== 'connected') return false;
   if (activeTransport.state !== 'connected') return false;
   try {
@@ -416,7 +426,7 @@ async function handleMcpUiRequest(request: CupControlMcpUiRequestInbound): Promi
 const brainState = ref<BrainState | null>(null);
 const listeningIndicator = computed(() =>
   deriveCupListeningIndicator({
-    micMode: micMode.value,
+    micMode: effectiveMicMode.value,
     brainState: brainState.value,
     isSleeping: isSleeping.value,
     connectionState: uiState.value.connectionState,
@@ -709,6 +719,8 @@ defineExpose({
   uiState,
   isSleeping,
   micMode,
+  isBridgeMicMuted,
+  isMicMuted,
   presenceState,
   isPresenceCameraOn,
   activeExpression,
@@ -776,6 +788,22 @@ defineExpose({
           {{ uiState.pairedLabel }}
         </span>
       </header>
+
+      <!-- Biểu ngữ cảnh báo rõ ràng khi mic đang tắt (nút phần cứng trên đế hoặc khoá mic cục bộ, M34) -->
+      <div
+        v-if="isMicMuted"
+        class="cup-mic-muted-banner"
+        data-testid="cup-mic-muted-banner"
+        :data-source="isBridgeMicMuted ? 'hardware' : 'ui'"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="cup-mic-muted-dot" aria-hidden="true" />
+        <span class="cup-mic-muted-label">Mic đang tắt</span>
+        <span class="cup-mic-muted-detail">
+          {{ isBridgeMicMuted ? 'Đã khoá bằng nút trên đế' : 'Nhấn giữ hoặc bấm để mở lại' }}
+        </span>
+      </div>
 
       <!-- Đèn báo "đang nghe" trên màn hình khi mic mở hoặc LIVA đang lắng nghe (D27) -->
       <div
@@ -853,10 +881,10 @@ defineExpose({
         <button
           type="button"
           class="cup-talk-btn"
-          :class="[`cup-talk-btn--${micMode}`, { 'cup-talk-btn--pressing': isPressingTalk }]"
+          :class="[`cup-talk-btn--${effectiveMicMode}`, { 'cup-talk-btn--pressing': isPressingTalk }]"
           data-testid="cup-talk-button"
-          :data-mic-mode="micMode"
-          :aria-pressed="micMode === 'talking'"
+          :data-mic-mode="effectiveMicMode"
+          :aria-pressed="effectiveMicMode === 'talking'"
           @pointerdown.prevent="onTalkPressStart"
           @pointerup="onTalkPressEnd"
           @pointercancel="onTalkPressCancel"
@@ -970,6 +998,45 @@ defineExpose({
   color: #ecfdf5;
   z-index: 14;
   pointer-events: none;
+}
+
+.cup-mic-muted-banner {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(127, 29, 29, 0.9);
+  border: 1px solid rgba(248, 113, 113, 0.88);
+  box-shadow: 0 0 24px rgba(220, 38, 38, 0.5);
+  color: #fef2f2;
+  z-index: 15;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.cup-mic-muted-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #f87171;
+  box-shadow: 0 0 10px rgba(248, 113, 113, 0.9);
+  flex-shrink: 0;
+}
+
+.cup-mic-muted-label {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.cup-mic-muted-detail {
+  font-size: 11px;
+  color: rgba(254, 226, 226, 0.9);
 }
 
 .cup-listening-banner--mic {

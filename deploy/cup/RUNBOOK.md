@@ -19,6 +19,7 @@ Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 
 | Mic + Mạch loa | **ReSpeaker XVF3800 USB (`2886:001a`, không XIAO)** | Cắm cổng USB Pi 5 (`UAC 2.0`) |
 | Loa cốc | **Loa `4 Ω 3 W` (`Ø50 mm`)** | Cắm **thẳng vào cổng JST PH 2,0 mm (`B2B-PH-SM4-TB`)** cắm đứng mặt đáy bo XVF3800 (`LM48511` chịu `5,4 W @ 4 Ω`). **Không** nối vào cổng HDMI hay jack 3,5 mm của Pi để giữ khử vọng phần cứng (`hardware_aec`). Nếu từng thử nghiệm `PAM8403`, tuyệt đối không nối `OUTL−`/`OUTR−` xuống `GND` |
 | LED vòng *(Đợt 3, tuỳ chọn)* | **LOLIN32 Lite (ESP32 4 MB, không PSRAM)** + **`20 × WS2812B`** | LOLIN32 Lite **không có chân `5V/VBUS` trên header**: cấp nguồn qua **Micro-USB**; dữ liệu LED vào **`GPIO16`** (+ trở `330 Ω` nối tiếp nếu dây dài); nguồn `5 V` LED trích tách hợp dòng (`ABL 500 mA`) và nối chung `GND` |
+| Nút tắt mic đế cốc *(M34)* | **Nút nhấn nhả PBS-11B** (JST XH 2 chân) | Nối trực tiếp giữa **chân 11 (`GPIO17`)** và **chân 9 (`GND`)** trên header 40 chân của Pi 5; dùng điện trở kéo lên nội (`Bias::PullUp`), bấm thì kéo về `GND`. **Không** nối vào chân `5V` hoặc `3V3` |
 
 ### 0.2 Kiểm tra lần bật nguồn đầu tiên
 
@@ -304,6 +305,51 @@ Kiến trúc cốc áp dụng mô hình outbound duy nhất (`10-body-link-spec.
   ```
   - **Đúng:** `/json/info` trả JSON hợp lệ (`"ver":"0.16..."` / `"leds":{"count":20,...}`); `liva-cup-bridge.service` vẫn `active`; `ExecStart` dùng `--wled-url http://<IPv4_TINH_ESP32>` (không dính `fe80::`) và `--wled-max-brightness 128`; gọi `cup_set_led` từ LIVA đổi màu vòng LED mượt không làm Pi sụt áp.
   - **Sai:** Dịch vụ `failed` sau khi thêm drop-in (do binary chưa hỗ trợ `--wled-url` → xoá `wled.conf` rồi `systemctl daemon-reload && systemctl restart liva-cup-bridge.service`); `getent ahosts` chỉ ra `fe80::...`; `/json/info` timeout; hoặc bật LED sáng trắng làm `vcgencmd get_throttled` nhảy khác `0x0` (kiểm lại ABL `500 mA` trong WLED).
+
+---
+
+## 6b. Đấu nút tắt mic phần mềm trên đế cốc (`GPIO17`, M34)
+
+Vì không có đường phần mềm nào bấm hộ nút Mute cứng trên bo mạch XVF3800, nút nhấn nhả **PBS-11B** trên đế cốc dùng để tắt/mở mic ngay tại cầu nối `liva-cup-bridge`: khi tắt, cầu nối chặn 100% khung `MIC_IN` trước khi ra TLS, lưu bền trạng thái vào `/var/lib/liva-cup-bridge/mic_mute_state.json` (`0600`), báo lên `cup.html` (*"Mic đang tắt"*) và chuyển vòng LED WLED (nếu cấu hình) sang màu đỏ tĩnh (`muted`).
+
+1. **Đấu dây (khi đã rút nguồn Pi 5):**
+   - Nối một chân của nút **PBS-11B** vào **chân vật lý 11 (`GPIO17`)** trên header 40 chân của Raspberry Pi 5.
+   - Nối chân còn lại vào **chân vật lý 9 (`GND`)**.
+   - Không cần điện trở ngoài (`liva-cup-bridge` bật pull-up nội `Bias::PullUp`; bấm nút sẽ kéo chân về `GND`).
+2. **Thử phần cứng trước khi bật dịch vụ bằng `gpiod` (`gpiodetect`, `gpioget`, `gpiomon`):**
+   ```bash
+   sudo apt-get install -y gpiod
+   gpiodetect
+   # Tìm chip 40-pin (trên Pi 5 Bookworm thường là pinctrl-rp1 ở gpiochip4 hoặc symlink gpiochip0):
+   CHIP=$(gpiofind GPIO17 | awk '{print $1}')
+   echo "Chip chứa GPIO17: ${CHIP:-gpiochip0}"
+
+   # Đọc trạng thái lúc nhả (phải ra 1 / active-high nhờ pull-up) và lúc giữ nút (phải ra 0):
+   gpioget --bias=pull-up "${CHIP:-gpiochip0}" 17
+
+   # Theo dõi cạnh trực tiếp khi bấm/nhả nút (nhấn Ctrl+C để dừng):
+   gpiomon --bias=pull-up --falling-edge "${CHIP:-gpiochip0}" 17
+   ```
+3. **Kích hoạt cờ `--mute-button-gpio 17` qua drop-in systemd:**
+   - `install.sh` đã tự thêm tài khoản `liva` vào nhóm `gpio` (`id -nG liva` có `gpio`).
+   - Kiểm tra binary hỗ trợ cờ mới, rồi cài drop-in mẫu `deploy/cup/mute-button.conf.example`:
+     ```bash
+     /usr/local/bin/liva-cup-bridge --help | grep -q -- '--mute-button-gpio' && echo "MUTE_GPIO_SUPPORTED"
+     sudo mkdir -p /etc/systemd/system/liva-cup-bridge.service.d
+     sudo cp ~/cup-stage/cup/mute-button.conf.example /etc/systemd/system/liva-cup-bridge.service.d/mute-button.conf
+     sudo systemctl daemon-reload
+     sudo systemctl restart liva-cup-bridge.service
+     ```
+   - *(Lưu ý: nếu bạn đang dùng đồng thời `wled.conf` ở Mục 6, hãy gộp cả `--wled-url ... --wled-max-brightness 128` và `--mute-button-gpio 17` vào chung một tệp drop-in để hai dòng `ExecStart=` không ghi đè nhau.)*
+
+- **Kiểm tra đúng / sai:**
+  ```bash
+  id -nG liva | tr ' ' '\n' | grep -qx gpio && echo "GPIO_GROUP_OK"
+  systemctl is-active liva-cup-bridge.service
+  sudo stat -c '%a %U:%G %n' /var/lib/liva-cup-bridge/mic_mute_state.json
+  ```
+  - **Đúng:** `gpioget --bias=pull-up` trả `1` khi nhả và `0` khi giữ nút; `gpiomon` in sự kiện `FALLING EDGE` mỗi lần bấm; `id -nG liva` có `gpio`; bấm nút trên đế làm màn hình `cup.html` hiện biểu ngữ đỏ **"Mic đang tắt"**, vòng LED WLED (nếu có) chuyển đỏ tĩnh, tệp `mic_mute_state.json` có quyền `600 liva:liva`, và trạng thái tắt mic vẫn giữ sau `sudo systemctl restart liva-cup-bridge.service`.
+  - **Sai:** `gpioget` luôn trả `0` (đấu nhầm sang nút thường đóng NC hoặc chập GND); `journalctl -u liva-cup-bridge` báo `Permission denied` trên `/dev/gpiochip*` (thiếu nhóm `gpio` → chạy lại `install.sh` hoặc `sudo usermod -aG gpio liva && sudo systemctl restart liva-cup-bridge.service`); không tìm thấy `GPIO17` trên chip mặc định (truyền thêm `--mute-button-chip /dev/gpiochip4`).
 
 ---
 

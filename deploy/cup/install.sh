@@ -17,6 +17,7 @@ AUTOSTART_DEST="/etc/xdg/autostart/liva-cup-kiosk.desktop"
 BIN_DEST="/usr/local/bin/liva-cup-bridge"
 KIOSK_DEST="/usr/local/bin/liva-cup-kiosk"
 AUDIO_CHECK_DEST="/usr/local/bin/liva-cup-check-audio"
+WIREPLUMBER_RULE_DEST="/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua"
 STATE_DIR="/var/lib/liva-cup-bridge"
 WEB_DEST="/opt/liva-cup/web"
 
@@ -103,6 +104,7 @@ fi
 
 install -D -m 0755 "$SCRIPT_DIR/kiosk-autostart.sh" "$KIOSK_DEST"
 install -D -m 0755 "$SCRIPT_DIR/check-pi-audio.sh" "$AUDIO_CHECK_DEST"
+install -D -m 0644 "$SCRIPT_DIR/51-liva-xvf3800-default.lua" "$WIREPLUMBER_RULE_DEST"
 install -D -m 0644 "$SCRIPT_DIR/liva-cup-bridge.service" "$SERVICE_DEST"
 install -D -m 0644 "$SCRIPT_DIR/liva-cup-kiosk.desktop" "$AUTOSTART_DEST"
 

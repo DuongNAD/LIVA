@@ -68,3 +68,40 @@ jobs:
         run: |
           cargo run -p liva-body-sim --bin liva-sim -j 2 -- --help
           cargo run -p liva-cup-bridge --bin liva-cup-bridge -j 2 -- --help
+
+  cup-bridge-arm64:
+    name: Body Link (linux/arm64 check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Linux ARM64 target
+        run: rustup target add aarch64-unknown-linux-gnu
+
+      - name: Install ARM64 C cross-compiler (for ring build script)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Cache Cargo registry and git db
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-aarch64-body-link-cargo-${{ hashFiles('Cargo.lock', 'crates/liva-body-link/Cargo.toml', 'crates/liva-body-sim/Cargo.toml', 'crates/liva-cup-bridge/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-aarch64-body-link-cargo-
+
+      - name: Cross-check liva-cup-bridge for aarch64-unknown-linux-gnu
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo check --target aarch64-unknown-linux-gnu -p liva-cup-bridge --all-targets -j 2

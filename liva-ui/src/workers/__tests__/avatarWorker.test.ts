@@ -47,6 +47,7 @@ const mockRendererSetClearColor = vi.fn<() => void>();
 const mockRendererSetPixelRatio = vi.fn<() => void>();
 const mockRendererSetSize = vi.fn<() => void>();
 let mockRendererShouldThrow = false;
+let lastWebGLRendererParams: Record<string, unknown> | undefined;
 
 let mockDeltaQueue: number[] = [0.016];
 let mockLoadBehavior: 'ok' | 'no-vrm' | 'error' = 'ok';
@@ -136,10 +137,11 @@ vi.mock('three', async () => {
     dispose = mockRendererDispose;
     forceContextLoss = mockRendererForceContextLoss;
 
-    constructor() {
+    constructor(params?: Record<string, unknown>) {
       if (mockRendererShouldThrow) {
         throw new Error('WebGL unavailable');
       }
+      lastWebGLRendererParams = params;
     }
   }
 
@@ -243,6 +245,7 @@ describe('avatarWorker.ts', () => {
     mockDeltaQueue = [0.016];
     mockLoadBehavior = 'ok';
     mockRendererShouldThrow = false;
+    lastWebGLRendererParams = undefined;
     latestVrm = null;
     mockSupportedExpressions = null;
     mockAnimApi.update.mockReset();
@@ -1393,6 +1396,98 @@ describe('avatarWorker.ts', () => {
       expect.closeTo(1 / 120, 6)
     );
     await dispatchWorkerMessage({ type: 'LOCOMOTION_SET_WANDER', enabled: false });
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('D44: hồ sơ pi kẹp ≤ 30 FPS ngay cả khi đang nói, tắt antialias/boundsPolling và giới hạn 1 bước vật lý; mặc định desktop giữ nguyên', async () => {
+    const { PI_AVATAR_RENDER_PROFILE } = await import('../../cup/cupRenderProfile');
+
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 1080,
+      height: 2400,
+      dpr: 0.75,
+      modelPath: '/models/lyra.vrm',
+      renderProfile: PI_AVATAR_RENDER_PROFILE,
+    });
+
+    expect(lastWebGLRendererParams?.antialias).toBe(false);
+    expect(mockRendererSetPixelRatio).toHaveBeenCalledWith(0.75);
+
+    // Kích hoạt trạng thái đang nói (lip-sync + AUDIO_RMS) → isAvatarIdle = false
+    await dispatchWorkerMessage({ type: 'START_LIP_SYNC' });
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.5, 0.3, 0.2, 0.1, 0.1]),
+    });
+
+    const stepFrame = (dtSec: number, stepMs: number) => {
+      mockDeltaQueue = [dtSec];
+      const cb = rafQueue.shift();
+      if (!cb) throw new Error('Thiếu frame RAF');
+      nowMs += stepMs;
+      cb(nowMs);
+    };
+
+    // Bước mồi để cố định mốc lastFrameTime, rồi mô phỏng 1 giây ở 120 Hz (120 khung × 8.333 ms)
+    latestVrm?.update.mockClear();
+    stepFrame(0.04, 40);
+    expect(latestVrm?.update).toHaveBeenCalledTimes(1); // maxPhysicsSubsteps = 1 dù delta = 0.04s (> 1/60s)
+
+    const rendersBefore = mockRendererRender.mock.calls.length;
+    for (let i = 0; i < 120; i++) {
+      stepFrame(1 / 120, 1000 / 120);
+    }
+    const piRendersIn1Sec = mockRendererRender.mock.calls.length - rendersBefore;
+    expect(piRendersIn1Sec).toBeGreaterThanOrEqual(25);
+    expect(piRendersIn1Sec).toBeLessThanOrEqual(30);
+
+    // boundsPolling = false → không phát BOUNDS_UPDATED suốt toàn bộ vòng đời pi
+    const piBoundsMsgs = mockPostMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m) => m.type === 'BOUNDS_UPDATED');
+    expect(piBoundsMsgs).toHaveLength(0);
+
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+
+    // Mặc định desktop (không truyền renderProfile): antialias = true, đang nói chạy đủ 120 FPS, 2 bước vật lý, có BOUNDS_UPDATED
+    rafQueue = [];
+    nowMs = 5000;
+    mockRendererRender.mockClear();
+    mockPostMessage.mockClear();
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 1080,
+      height: 2400,
+      dpr: 0.894,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    expect(lastWebGLRendererParams?.antialias).toBe(true);
+    await dispatchWorkerMessage({ type: 'START_LIP_SYNC' });
+    await dispatchWorkerMessage({
+      type: 'AUDIO_RMS',
+      bands: new Float32Array([0.5, 0.3, 0.2, 0.1, 0.1]),
+    });
+
+    latestVrm?.update.mockClear();
+    stepFrame(0.04, 40);
+    expect(latestVrm?.update).toHaveBeenCalledTimes(2); // mặc định desktop vẫn 2 bước phụ khi delta = 0.04s
+
+    const desktopRendersBefore = mockRendererRender.mock.calls.length;
+    for (let i = 0; i < 120; i++) {
+      stepFrame(1 / 120, 1000 / 120);
+    }
+    const desktopRendersIn1Sec = mockRendererRender.mock.calls.length - desktopRendersBefore;
+    expect(desktopRendersIn1Sec).toBe(120);
+
+    const desktopBoundsMsgs = mockPostMessage.mock.calls
+      .map(([m]) => m)
+      .filter((m) => m.type === 'BOUNDS_UPDATED');
+    expect(desktopBoundsMsgs.length).toBeGreaterThanOrEqual(1);
 
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });

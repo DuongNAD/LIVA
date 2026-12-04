@@ -42,6 +42,11 @@ import {
   createFixedLocomotionStepper,
   FIXED_STEP_SECONDS,
 } from '../composables/fixedLocomotionStep';
+import {
+  computeMinFrameIntervalMs,
+  DEFAULT_AVATAR_RENDER_PROFILE,
+  type AvatarRenderProfileConfig,
+} from '../cup/cupRenderProfile';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Types & Message Protocol
@@ -63,6 +68,7 @@ export type AvatarWorkerInbound =
       dpr: number;
       modelPath?: string;
       timeOrigin?: number;
+      renderProfile?: AvatarRenderProfileConfig;
     }
   | { type: 'LOAD_MODEL'; modelPath: string }
   | { type: 'LOAD_ANIMATIONS'; paths?: Partial<Record<AvatarClipState, string>> }
@@ -452,6 +458,7 @@ let proceduralLipTime = 0;
 
 // Adaptive throttle & telemetry
 const ECO_FRAME_INTERVAL_MS = 33;
+let activeRenderProfile: AvatarRenderProfileConfig = DEFAULT_AVATAR_RENDER_PROFILE;
 let isWindowVisible = true;
 let isEcoMode = false;
 let demoteLevel: 'normal' | 'eco' | 'freeze' | 'preempted' = 'normal';
@@ -882,13 +889,15 @@ function renderLoop(now: number) {
     (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
     facingCurrent === facingTarget;
 
-  const throttleInterval = isEcoMode
+  const baseThrottleInterval = isEcoMode
     ? ECO_FRAME_INTERVAL_MS
     : !isWindowVisible
       ? 66
       : isAvatarIdle
         ? ECO_FRAME_INTERVAL_MS
         : 0;
+  const profileFrameInterval = computeMinFrameIntervalMs(activeRenderProfile.maxFps);
+  const throttleInterval = Math.max(baseThrottleInterval, profileFrameInterval);
 
   if (throttleInterval > 0 && lastFrameTime > 0 && now - lastFrameTime < throttleInterval) {
     return;
@@ -956,7 +965,8 @@ function renderLoop(now: number) {
     rimState.update(vrm.expressionManager, delta);
 
     // Step 6: VRM secondary animation / spring bone physics (Verlet sub-stepping)
-    const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
+    const maxPhysicsSubsteps = Math.max(1, Math.min(2, activeRenderProfile.maxPhysicsSubsteps));
+    const physicsSteps = Math.min(maxPhysicsSubsteps, Math.max(1, Math.ceil(delta / (1 / 60))));
     const physicsDelta = delta / physicsSteps;
     for (let step = 0; step < physicsSteps; step += 1) {
       vrm.update(physicsDelta);
@@ -972,8 +982,8 @@ function renderLoop(now: number) {
   telemetryFrames++;
   telemetryFrameTimeSum += frameDuration;
 
-  // Throttled Screen Bounds emission (every 100ms)
-  if (now - lastBoundsCheckTime >= 100) {
+  // Throttled Screen Bounds emission (every 100ms; skipped when profile disables boundsPolling)
+  if (activeRenderProfile.boundsPolling && now - lastBoundsCheckTime >= 100) {
     lastBoundsCheckTime = now;
     const currentBounds = computeScreenBounds();
     if (currentBounds) {
@@ -1146,6 +1156,7 @@ function disposeAll() {
     renderer = null;
   }
   timelineQueue.reset();
+  activeRenderProfile = DEFAULT_AVATAR_RENDER_PROFILE;
   workerScope.close();
 }
 
@@ -1160,7 +1171,8 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
   switch (msg.type) {
     case 'INIT': {
       try {
-        const { canvas, width, height, dpr, modelPath } = msg;
+        const { canvas, width, height, dpr, modelPath, renderProfile } = msg;
+        activeRenderProfile = renderProfile ?? DEFAULT_AVATAR_RENDER_PROFILE;
         viewportWidth = width;
         viewportHeight = height;
         devicePixelRatio = dpr;
@@ -1168,7 +1180,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         renderer = new THREE.WebGLRenderer({
           canvas: canvas as unknown as HTMLCanvasElement,
           alpha: true,
-          antialias: true,
+          antialias: activeRenderProfile.antialias,
         });
         renderer.setClearColor(0x000000, 0);
         renderer.setPixelRatio(devicePixelRatio);
@@ -1187,7 +1199,9 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         camera.updateProjectionMatrix();
 
         ensureLighting();
-        ensureContactShadow();
+        if (activeRenderProfile.contactShadow) {
+          ensureContactShadow();
+        }
         applyScreenPosition();
 
         if (modelPath) {

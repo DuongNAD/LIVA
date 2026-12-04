@@ -34,6 +34,11 @@ import { logger } from '../utils/logger';
 import { currentVisemeFromClock } from '../utils/phonemeLipSync';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
 import { getAvatarRimState, setAvatarRimState, useAvatarRimState } from './useAvatarRimState';
+import {
+  computeMinFrameIntervalMs,
+  DEFAULT_AVATAR_RENDER_PROFILE,
+  type AvatarRenderProfileConfig,
+} from '../cup/cupRenderProfile';
 
 // ═══════════════════════════════════════════
 //  OpenSimplex 2D Noise (inline, zero-dep)
@@ -265,7 +270,11 @@ function createRadialShadowTexture(): THREE.Texture {
   return new THREE.Texture();
 }
 
-export function use3DModel(): Use3DModelReturn {
+export function use3DModel(
+  renderProfile?: AvatarRenderProfileConfig
+): Use3DModelReturn {
+  const activeProfile: AvatarRenderProfileConfig = renderProfile ?? DEFAULT_AVATAR_RENDER_PROFILE;
+  const profileMinFrameIntervalMs = computeMinFrameIntervalMs(activeProfile.maxFps);
   const vrm = shallowRef<VRM | null>(null);
   const currentModelFormat = ref<ModelFormat>(null);
   const scene = new THREE.Scene();
@@ -299,7 +308,12 @@ export function use3DModel(): Use3DModelReturn {
     const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
     const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
     const deviceRatio = Math.max(window.devicePixelRatio || 1, 1);
-    return Math.min(deviceRatio, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+    const unclamped = Math.min(deviceRatio, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+    const scaleCap = activeProfile.maxRenderScale;
+    if (typeof scaleCap === 'number' && Number.isFinite(scaleCap) && scaleCap > 0) {
+      return Math.min(unclamped, scaleCap);
+    }
+    return unclamped;
   }
 
   // ═══════════════════════════════════════════
@@ -416,7 +430,7 @@ export function use3DModel(): Use3DModelReturn {
     renderer = new THREE.WebGLRenderer({
       canvas,
       alpha: true, // Transparent background
-      antialias: true,
+      antialias: activeProfile.antialias,
     });
     const pixelRatio = getRenderPixelRatio(width, height);
     renderer.setClearColor(0x000000, 0); // Fully transparent
@@ -480,7 +494,9 @@ export function use3DModel(): Use3DModelReturn {
       lightsInitialized = true;
     }
 
-    ensureContactShadow();
+    if (activeProfile.contactShadow) {
+      ensureContactShadow();
+    }
     applyScreenPosition();
   }
 
@@ -928,13 +944,14 @@ export function use3DModel(): Use3DModelReturn {
         (typeof animation.getMotionWeight !== 'function' || animation.getMotionWeight() <= 0.01) &&
         (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
         facingCurrent === facingTarget;
-      const throttleInterval = isEcoMode
+      const baseThrottleInterval = isEcoMode
         ? ECO_FRAME_INTERVAL_MS
         : !isWindowVisible
           ? 66
           : isAvatarIdle
             ? ECO_FRAME_INTERVAL_MS // Cap idle rendering to ~30 FPS (33ms) to save CPU/GPU
             : 0;
+      const throttleInterval = Math.max(baseThrottleInterval, profileMinFrameIntervalMs);
       if (throttleInterval > 0 && lastFrameTime > 0 && now - lastFrameTime < throttleInterval) return;
       lastFrameTime = now;
 
@@ -1011,7 +1028,8 @@ export function use3DModel(): Use3DModelReturn {
         rimState.update(vrm.value.expressionManager, delta);
 
         // ── 6. VRM secondary animation / spring bone physics update (F8) ──
-        const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
+        const maxPhysicsSubsteps = Math.max(1, Math.min(2, activeProfile.maxPhysicsSubsteps));
+        const physicsSteps = Math.min(maxPhysicsSubsteps, Math.max(1, Math.ceil(delta / (1 / 60))));
         const physicsDelta = delta / physicsSteps;
         for (let step = 0; step < physicsSteps; step += 1) {
           vrm.value.update(physicsDelta);

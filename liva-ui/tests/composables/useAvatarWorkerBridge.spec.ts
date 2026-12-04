@@ -519,6 +519,66 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       });
     });
 
+    it('keeps startAudioDrivenLipSync idempotent for the same analyser and sends STOP_AUDIO_LIP_SYNC on stop', () => {
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+      const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+        modelPath: 'models/avatar.vrm',
+      });
+      bridge.initBridge(canvas);
+
+      const analyser = {
+        fftSize: 0,
+        smoothingTimeConstant: 0,
+        frequencyBinCount: 128,
+        getByteFrequencyData: vi.fn((arr: Uint8Array) => arr.fill(180)),
+      } as unknown as AnalyserNode;
+
+      bridge.startAudioDrivenLipSync(analyser);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+      expect(MockWorker.lastMessage.type).toBe('AUDIO_RMS');
+
+      // Gọi lại trên cùng analyser đang hoạt động -> không tạo RAF thứ hai và không reset bộ lọc
+      bridge.startAudioDrivenLipSync(analyser);
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+
+      bridge.stopAudioDrivenLipSync();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(MockWorker.lastMessage).toEqual({ type: 'STOP_AUDIO_LIP_SYNC' });
+
+      bridge.dispose();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    });
+
+    it('sends ON_BARGE_IN without duplicating FLUSH when onBargeIn is triggered', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 400,
+        height: 700,
+      });
+      bridge.initBridge(canvas);
+      const countBefore = MockWorker.postedMessages.length;
+
+      bridge.onBargeIn();
+
+      const sent = MockWorker.postedMessages.slice(countBefore).map((r) => r.message.type);
+      expect(sent).toContain('STOP_AUDIO_LIP_SYNC');
+      expect(sent).toContain('STOP_LIP_SYNC');
+      expect(sent).toContain('ON_BARGE_IN');
+      expect(sent).not.toContain('FLUSH');
+
+      bridge.dispose();
+    });
+
     it('wires audio clock hooks correctly using wireAudioClockToBridge', () => {
       const mockAudioCtx = { currentTime: 1.0 } as AudioContext;
       const bridgeSpy: any = {
@@ -1114,6 +1174,66 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       bridge.dispose();
       rafSpy.mockRestore();
       cancelSpy.mockRestore();
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════
+  // 9. U33 — Worker-owned Locomotion Intents & SCREEN_POSITION Sync
+  // ═════════════════════════════════════════════════════════════════
+  describe('U33 Worker Locomotion Intents', () => {
+    it('gửi đủ 5 lệnh ý định LOCOMOTION_* và đồng bộ SCREEN_POSITION trả về từ worker', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({ width: 1280, height: 720 });
+      bridge.initBridge(canvas);
+      const worker = MockWorker.instances[0];
+      const postSpy = worker.postMessage as ReturnType<typeof vi.fn>;
+      postSpy.mockClear();
+
+      bridge.locomotionTeleport(0.2, 0.95);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_TELEPORT', x: 0.2, y: 0.95 });
+
+      bridge.locomotionMoveTo(0.8, 1.0, { run: true });
+      expect(postSpy).toHaveBeenLastCalledWith({
+        type: 'LOCOMOTION_MOVE_TO',
+        x: 0.8,
+        y: 1.0,
+        run: true,
+      });
+
+      bridge.locomotionJump();
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_JUMP' });
+
+      bridge.locomotionStop();
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_STOP' });
+
+      bridge.locomotionSetWander(true);
+      expect(postSpy).toHaveBeenLastCalledWith({ type: 'LOCOMOTION_SET_WANDER', enabled: true });
+
+      const onSnap = vi.fn();
+      bridge.onLocomotionSnapshot(onSnap);
+      worker.simulateMessage({
+        type: 'SCREEN_POSITION',
+        x: 0.64,
+        y: 1.0,
+        state: 'walk',
+        facing: 1,
+        airborne: false,
+        speed: 0.085,
+        motion: 1,
+        stepDistance: 0.0007,
+      });
+
+      expect(onSnap).toHaveBeenCalledTimes(1);
+      expect(bridge.getScreenPosition()).toEqual({ x: 0.64, y: 1.0 });
+      expect(bridge.getLocomotionSnapshot()).toMatchObject({
+        x: 0.64,
+        y: 1.0,
+        state: 'walk',
+        speed: 0.085,
+      });
+
+      bridge.dispose();
+      expect(bridge.getLocomotionSnapshot()).toBeNull();
     });
   });
 });

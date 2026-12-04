@@ -43,6 +43,25 @@ pub fn data_dir() -> std::path::PathBuf {
     std::path::PathBuf::from("data")
 }
 
+/// Đường dẫn mặc định của database chính (`<data_dir>/agents/liva_core/structured_memory.sqlite`).
+pub fn default_database_path() -> std::path::PathBuf {
+    data_dir()
+        .join("agents")
+        .join("liva_core")
+        .join("structured_memory.sqlite")
+}
+
+/// Đường dẫn database đang hiệu lực: ưu tiên `LIVA_DB_PATH` (nếu khác rỗng),
+/// ngược lại dùng [`default_database_path`].
+pub fn database_path() -> std::path::PathBuf {
+    if let Some(env_path) = std::env::var_os("LIVA_DB_PATH")
+        && !env_path.is_empty()
+    {
+        return std::path::PathBuf::from(env_path);
+    }
+    default_database_path()
+}
+
 /// Có dấu vết dữ liệu thật của người dùng dưới `home` không?
 ///
 /// Không dùng riêng sự tồn tại của `data/`: NSIS cũng tạo thư mục đó để chứa

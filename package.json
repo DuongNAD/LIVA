@@ -32,7 +32,7 @@
     "vc:check": "node scripts/stage-vc-runtime.mjs --check",
     "cuda:stage": "node scripts/stage-cuda-redist.mjs",
     "cuda:check": "node scripts/stage-cuda-redist.mjs --check",
-    "docs:check": "node --test scripts/docs-capabilities.test.mjs scripts/docs-inventory.test.mjs scripts/docs-citations.test.mjs scripts/license-policy.test.mjs scripts/wake-ux-copy.test.mjs scripts/wake-training.test.mjs scripts/wake-enrollment.test.mjs && node scripts/docs-capabilities.mjs --check && node scripts/docs-inventory.mjs --check && node scripts/docs-check.mjs",
+    "docs:check": "node --test scripts/docs-capabilities.test.mjs scripts/docs-inventory.test.mjs scripts/docs-citations.test.mjs scripts/conflict-markers.test.mjs scripts/license-policy.test.mjs scripts/wake-ux-copy.test.mjs scripts/wake-training.test.mjs scripts/wake-enrollment.test.mjs && node scripts/docs-capabilities.mjs --check && node scripts/docs-inventory.mjs --check && node scripts/docs-check.mjs",
     "docs:capabilities": "node scripts/docs-capabilities.mjs",
     "docs:capabilities:check": "node scripts/docs-capabilities.mjs --check",
     "test:docs-capabilities": "node --test scripts/docs-capabilities.test.mjs",
@@ -59,7 +59,8 @@
     "test:license-policy": "node --test scripts/license-policy.test.mjs",
     "e2e:live-models": "node scripts/e2e-live-models.mjs",
     "e2e:live-models:release": "node scripts/e2e-live-models.mjs --release",
-    "test:e2e-live-models": "node --test scripts/e2e-live-models.test.mjs"
+    "test:e2e-live-models": "node --test scripts/e2e-live-models.test.mjs",
+    "test:conflict-markers": "node --test scripts/conflict-markers.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

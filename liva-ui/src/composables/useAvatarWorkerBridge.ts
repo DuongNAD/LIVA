@@ -22,6 +22,7 @@ import * as THREE from 'three';
 import type { VRM } from '@pixiv/three-vrm';
 import { use3DModel, type ModelFormat, type Use3DModelReturn } from './use3DModel';
 import type { AvatarClipState, LocomotionState } from './useAvatarAnimation';
+import type { LocomotionSnapshot, MoveOptions } from './useAvatarLocomotion';
 import type { FaceExpressions } from './useFaceTracking';
 import { logger } from '../utils/logger';
 import { lerp } from '../utils/avatarMath';
@@ -66,12 +67,18 @@ export type AvatarWorkerInbound =
   | { type: 'SCHEDULE_CHUNK'; startTimeSec: number; durationSec: number }
   | { type: 'SET_VISEME_TIMELINE'; turnEpoch: number; cues: VisemeCue[] }
   | { type: 'AUDIO_RMS'; bands: Float32Array }
+  | { type: 'STOP_AUDIO_LIP_SYNC' }
   | { type: 'FLUSH'; seq_id?: number }
   | { type: 'SET_SCREEN_POS'; nx: number; ny: number }
   | { type: 'SET_SCREEN_POSITION'; nx: number; ny: number }
   | { type: 'SET_SCALE'; scale: number }
   | { type: 'SET_FACING'; direction: 1 | -1; turned: boolean }
   | { type: 'SET_LOCOMOTION'; state: LocomotionState; motionWeight?: number }
+  | { type: 'LOCOMOTION_MOVE_TO'; x: number; y: number; run?: boolean }
+  | { type: 'LOCOMOTION_TELEPORT'; x: number; y: number }
+  | { type: 'LOCOMOTION_JUMP' }
+  | { type: 'LOCOMOTION_STOP' }
+  | { type: 'LOCOMOTION_SET_WANDER'; enabled: boolean }
   | { type: 'SET_DANGLE'; active: boolean; velocityX?: number }
   | { type: 'PLAY_GESTURE'; name: 'wave' | 'nod' | 'shake' }
   | { type: 'SET_INSPECTING'; active: boolean }
@@ -108,6 +115,17 @@ export type AvatarWorkerOutbound =
       failures: Partial<Record<AvatarClipState, string>>;
     }
   | { type: 'BOUNDS_UPDATED'; bounds: ScreenBoundsRect }
+  | {
+      type: 'SCREEN_POSITION';
+      x: number;
+      y: number;
+      state: LocomotionState;
+      facing: 1 | -1;
+      airborne: boolean;
+      speed: number;
+      motion: number;
+      stepDistance: number;
+    }
   | { type: 'FPS_METRICS'; currentFps: number; drawCalls: number; frameTimeMs: number }
   | { type: 'ERROR'; message: string; stack?: string };
 
@@ -486,6 +504,14 @@ export interface UseAvatarWorkerBridgeReturn extends Use3DModelReturn {
   setRimState: (state: AvatarRimState) => void;
   setFootPlantEnabled: (enabled: boolean) => void;
   setEcoMode: (eco: boolean, demoteLevel?: AvatarDemoteLevel) => void;
+  stepLocomotion: (stepDistance: number, speed: number, airborne: boolean, fixedDelta: number) => void;
+  locomotionMoveTo: (x: number, y: number, opts?: MoveOptions) => void;
+  locomotionTeleport: (x: number, y: number) => void;
+  locomotionJump: () => void;
+  locomotionStop: () => void;
+  locomotionSetWander: (enabled: boolean) => void;
+  onLocomotionSnapshot: (cb: ((snap: LocomotionSnapshot) => void) | null) => void;
+  getLocomotionSnapshot: () => LocomotionSnapshot | null;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -547,6 +573,8 @@ export function useAvatarWorkerBridge(
   let avatarScreenY = 1.0;
   let avatarScale = 0.45;
   const activeAnimationClips = new Set<AvatarClipState>();
+  let lastWorkerLocomotion: LocomotionSnapshot | null = null;
+  let locomotionSnapshotCb: ((snap: LocomotionSnapshot) => void) | null = null;
 
   // Deferred Model Loading Promises
   let loadModelResolve: (() => void) | null = null;
@@ -752,6 +780,24 @@ export function useAvatarWorkerBridge(
           options.onBoundsUpdated(msg.bounds);
         }
         break;
+
+      case 'SCREEN_POSITION': {
+        avatarScreenX = msg.x;
+        avatarScreenY = msg.y;
+        const snap: LocomotionSnapshot = {
+          x: msg.x,
+          y: msg.y,
+          state: msg.state,
+          facing: msg.facing,
+          airborne: msg.airborne,
+          speed: msg.speed,
+          motion: msg.motion,
+          stepDistance: msg.stepDistance,
+        };
+        lastWorkerLocomotion = snap;
+        locomotionSnapshotCb?.(snap);
+        break;
+      }
 
       case 'FPS_METRICS':
         fps.value = msg.currentFps;
@@ -1031,6 +1077,52 @@ export function useAvatarWorkerBridge(
     postToWorker({ type: 'SET_LOCOMOTION', state, motionWeight });
   }
 
+  function stepLocomotion(
+    stepDistance: number,
+    speed: number,
+    airborne: boolean,
+    fixedDelta: number,
+  ) {
+    if (!isWorkerActive.value) {
+      getFallbackModel().stepLocomotion?.(stepDistance, speed, airborne, fixedDelta);
+    }
+  }
+
+  function locomotionMoveTo(x: number, y: number, opts?: MoveOptions) {
+    if (!isWorkerActive.value) return;
+    postToWorker({ type: 'LOCOMOTION_MOVE_TO', x, y, run: opts?.run });
+  }
+
+  function locomotionTeleport(x: number, y: number) {
+    avatarScreenX = Math.min(Math.max(x, 0), 1);
+    avatarScreenY = Math.min(Math.max(y, 0), 1);
+    if (!isWorkerActive.value) return;
+    postToWorker({ type: 'LOCOMOTION_TELEPORT', x: avatarScreenX, y: avatarScreenY });
+  }
+
+  function locomotionJump() {
+    if (!isWorkerActive.value) return;
+    postToWorker({ type: 'LOCOMOTION_JUMP' });
+  }
+
+  function locomotionStop() {
+    if (!isWorkerActive.value) return;
+    postToWorker({ type: 'LOCOMOTION_STOP' });
+  }
+
+  function locomotionSetWander(enabled: boolean) {
+    if (!isWorkerActive.value) return;
+    postToWorker({ type: 'LOCOMOTION_SET_WANDER', enabled });
+  }
+
+  function onLocomotionSnapshot(cb: ((snap: LocomotionSnapshot) => void) | null) {
+    locomotionSnapshotCb = cb;
+  }
+
+  function getLocomotionSnapshot(): LocomotionSnapshot | null {
+    return lastWorkerLocomotion ? { ...lastWorkerLocomotion } : null;
+  }
+
   function setDangleState(active: boolean, velocityX = 0) {
     if (!isWorkerActive.value) {
       getFallbackModel().setDangleState(active, velocityX);
@@ -1168,6 +1260,8 @@ export function useAvatarWorkerBridge(
       getFallbackModel().startAudioDrivenLipSync(analyser);
       return;
     }
+    // Idempotent: gọi lại trên cùng analyser đang chạy không được reset smoothedBandRMS hay mở thêm vòng RAF.
+    if (audioRafId !== null && audioAnalyserNode === analyser) return;
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.4;
     audioAnalyserNode = analyser;
@@ -1190,13 +1284,12 @@ export function useAvatarWorkerBridge(
     audioAnalyserNode = null;
     audioFreqData = null;
     smoothedBandRMS.fill(0);
-    postToWorker({ type: 'AUDIO_RMS', bands: new Float32Array(5) });
+    postToWorker({ type: 'STOP_AUDIO_LIP_SYNC' });
   }
 
   function onBargeIn() {
     stopAudioDrivenLipSync();
     stopLipSync();
-    flush();
     if (!isWorkerActive.value && fallbackModel) {
       fallbackModel.onBargeIn();
     } else {
@@ -1388,6 +1481,8 @@ export function useAvatarWorkerBridge(
     audioAnalyserNode = null;
     audioFreqData = null;
     localFrameUpdate = null;
+    lastWorkerLocomotion = null;
+    locomotionSnapshotCb = null;
 
     if (workerRef.value) {
       const workerToDispose = workerRef.value;
@@ -1461,6 +1556,14 @@ export function useAvatarWorkerBridge(
     setScale,
     setFacing,
     setLocomotionState,
+    stepLocomotion,
+    locomotionMoveTo,
+    locomotionTeleport,
+    locomotionJump,
+    locomotionStop,
+    locomotionSetWander,
+    onLocomotionSnapshot,
+    getLocomotionSnapshot,
     setDangleState,
     playGesture,
     setInspecting,

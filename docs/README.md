@@ -1,7 +1,7 @@
 ---
 title: "Mục lục bộ tài liệu LIVA"
-updated: 2026-11-30
-commit: ada0cf7b
+updated: 2026-12-03
+commit: b3337b64
 status: index
 covers:
   - Cargo.toml
@@ -40,7 +40,8 @@ docs/
 │   ├── 02-mo-hinh-ai-va-tai-nguyen.md     # Weights GGUF/ONNX: lấy ở đâu, đặt ở đâu, thiếu thì sao
 │   ├── 03-huong-dan-phat-trien-va-debug.md # Chuẩn bị máy, build, chạy dev, đọc log
 │   ├── 04-kiem-thu-va-ci.md               # Bộ test, e2e qua stdin, các job CI
-│   └── 05-sao-luu-va-xu-ly-su-co.md       # Sao lưu/khôi phục SQLite và sổ tay sự cố
+│   ├── 05-sao-luu-va-xu-ly-su-co.md       # Sao lưu/khôi phục SQLite và sổ tay sự cố
+│   └── 06-huong-dan-nguoi-dung-coc-lyra.md # Ghép đôi Cốc Lyra, ý nghĩa màn hình/LED, tắt & xoá U20
 ├── 04-ke-hoach/                           # Việc còn mở và đề xuất chưa có code — lỗi thời chỉ cảnh báo
 │   ├── 01-lo-trinh.md                     # Đường cơ sở cần đo lại, việc còn mở, việc đã đóng, danh sách "không làm"
 │   ├── 02-de-xuat-harness-va-prompt.md    # Vấn đề đã đối chiếu và thiết kế cho harness LLM, system prompt
@@ -69,6 +70,7 @@ docs/
 | **Kiểm thử / CI** | [Kiểm thử và CI](03-phat-trien-van-hanh/04-kiem-thu-va-ci.md) → [liva-tools](02-thanh-phan/06-liva-tools.md) |
 | **Chọn việc để làm** | [Lộ trình](04-ke-hoach/01-lo-trinh.md) → [Đề xuất harness và prompt](04-ke-hoach/02-de-xuat-harness-va-prompt.md) → [Đối chiếu harness bên ngoài](04-ke-hoach/03-doi-chieu-harness-ben-ngoai.md) → các tài liệu nghiên cứu [prefill CPU](04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md), [ASR/TTS](04-ke-hoach/06-nghien-cuu-asr-tts-tieng-viet.md), [LLM nhỏ](04-ke-hoach/07-nghien-cuu-llm-nho-tieng-viet.md), [lượt nói](04-ke-hoach/08-nghien-cuu-luot-noi-tieng-viet.md), [phát hành Beta](04-ke-hoach/09-nghien-cuu-phat-hanh-beta-windows.md), [đối chiếu nguồn thứ hai](04-ke-hoach/11-doi-chieu-nghien-cuu-nguon-thu-hai.md) (mỗi tài liệu giữ đề xuất `R<n>-<m>` của nó; chỉ hai đề xuất đầu bảng mới được lấy lên lộ trình) |
 | **Vận hành trên máy thật** | [Biến môi trường](03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) → [Mô hình AI](03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) → [Sao lưu và sự cố](03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md) |
+| **Người dùng Cốc Lyra** | [Hướng dẫn người dùng Cốc Lyra](03-phat-trien-van-hanh/06-huong-dan-nguoi-dung-coc-lyra.md) → [Đóng gói & cài trên Pi](../deploy/cup/README.md) → [Sổ tay bringup Pi 5](../deploy/cup/RUNBOOK.md) |
 
 ---
 

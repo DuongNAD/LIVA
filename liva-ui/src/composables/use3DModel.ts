@@ -161,6 +161,7 @@ export interface Use3DModelReturn {
   setScale: (scale: number) => void;
   setFacing: (direction: 1 | -1, turned: boolean) => void;
   setLocomotionState: (state: LocomotionState, motionWeight?: number) => void;
+  stepLocomotion?: (stepDistance: number, speed: number, airborne: boolean, fixedDelta: number) => void;
   setDangleState: (active: boolean, velocityX?: number) => void;
   playGesture: (name: 'wave' | 'nod' | 'shake') => void;
   setInspecting: (active: boolean) => void;
@@ -964,16 +965,16 @@ export function use3DModel(): Use3DModelReturn {
       }
 
       if (vrm.value) {
-        // ── 1. Base pose evaluation (11-bone retargeted clip + base procedural) ──
-        animation.update(vrm.value, delta);
-
-        // ── 2. Rest pose reset for unmapped upper-body nodes (spine, head, neck, chest) ──
+        // ── 1. Rest pose reset (spine, chest, upperChest, shoulders, neck, head) trước khi nạp clip ──
         resetUpperBodyRestPose(vrm.value);
 
-        // ── 3. Locomotion upper-body procedural layer (active when motionWeight > 0) ──
+        // ── 2. Base pose evaluation (retargeted clip thân trên + chi + FootPlantIK / fallback thủ tục) ──
+        animation.update(vrm.value, delta);
+
+        // ── 3. Locomotion upper-body procedural layer (clip thắng trên spine; giữ cân bằng đầu) ──
         updateLocomotionUpperBody(vrm.value);
 
-        // ── 4. Idle procedural layer (breathing sine oscillation + OpenSimplex micro-sway, additive) ──
+        // ── 4. Idle procedural layer (nhịp thở spine khi không có clip + OpenSimplex micro-sway đầu) ──
         updateIdle(delta);
 
         // ── 5. Gaze (lookAt), blink, and lip-sync facial blend shapes ──
@@ -1042,11 +1043,26 @@ export function use3DModel(): Use3DModelReturn {
   }
 
   // ═══════════════════════════════════════════
-  //  Upper-Body Humanoid Pose Layers (Slice A1)
+  //  Upper-Body Humanoid Pose Layers (Slice A1 + U32)
   // ═══════════════════════════════════════════
-  const UPPER_BODY_BONES = ['spine', 'chest', 'neck', 'head'] as const;
+  const UPPER_BODY_BONES = [
+    'spine',
+    'chest',
+    'upperChest',
+    'leftShoulder',
+    'rightShoulder',
+    'neck',
+    'head',
+  ] as const;
 
-  /** Đặt lại tư thế chuẩn cho các xương thân trên chưa được clip/animation bao phủ */
+  function isUpperBodyDrivenByClip(): boolean {
+    return (
+      typeof animation.isUpperBodyDrivenByClip === 'function' &&
+      animation.isUpperBodyDrivenByClip()
+    );
+  }
+
+  /** Đặt lại tư thế chuẩn trước animation.update() để tránh góc cũ đọng lại khi đổi trạng thái/clip */
   function resetUpperBodyRestPose(vrmInstance: VRM) {
     const humanoid = vrmInstance.humanoid;
     if (!humanoid) return;
@@ -1060,7 +1076,7 @@ export function use3DModel(): Use3DModelReturn {
     }
   }
 
-  /** Lớp chuyển động thân trên khi di chuyển (spine counter-rotation, forward lean, head leveling) */
+  /** Lớp chuyển động thân trên khi di chuyển (clip thắng trên spine; thủ tục giữ cân bằng đầu & fallback) */
   function updateLocomotionUpperBody(vrmInstance: VRM) {
     const humanoid = vrmInstance.humanoid;
     if (!humanoid) return;
@@ -1073,23 +1089,24 @@ export function use3DModel(): Use3DModelReturn {
       Number.isFinite(rawMotionWeight) && rawMotionWeight > 0
         ? Math.min(1, rawMotionWeight)
         : 0;
-    if (motionWeight <= 0) return;
+    const currentState = animation.getState();
+    const isDangling = dangleActive || currentState === 'dangle';
+    if (motionWeight <= 0 && !isDangling) return;
 
     const rawStridePhase =
       typeof animation.getStridePhase === 'function'
         ? animation.getStridePhase()
         : (animation.stridePhase ?? 0);
     const stridePhase = Number.isFinite(rawStridePhase) ? rawStridePhase : 0;
-    const currentState = animation.getState();
     const isRunning = currentState === 'run';
-    const isDangling = currentState === 'dangle';
+    const clipDrivesUpperBody = isUpperBodyDrivenByClip();
 
     const spine = humanoid.getNormalizedBoneNode('spine');
     if (spine) {
       if (isDangling) {
         // Spine hơi uốn cong tự nhiên khi bị xách gáy
         spine.rotation.x += 0.16;
-      } else {
+      } else if (!clipDrivesUpperBody) {
         // Spine yaw counter-rotation: -Math.sin(stridePhase) * 0.08 * motionWeight
         spine.rotation.y += -Math.sin(stridePhase) * 0.08 * motionWeight;
         // Spine pitch forward lean: (isRunning ? 0.2 : 0.06) * motionWeight
@@ -1121,12 +1138,14 @@ export function use3DModel(): Use3DModelReturn {
     const safeDelta = Number.isFinite(delta) && delta > 0 ? delta : 0;
     idleTime += safeDelta;
 
-    // 1. Breathing — subtle spine/chest oscillation (additive offset)
-    const spine = vrm.value.humanoid?.getNormalizedBoneNode('spine');
-    if (spine) {
-      // Slow sine wave: 4-second cycle (15 breaths/min, natural resting rate)
-      const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
-      spine.rotation.x += breathCycle;
+    // 1. Breathing — subtle spine oscillation (chỉ chạy khi không có clip lái thân trên)
+    if (!isUpperBodyDrivenByClip()) {
+      const spine = vrm.value.humanoid?.getNormalizedBoneNode('spine');
+      if (spine) {
+        // Slow sine wave: 4-second cycle (15 breaths/min, natural resting rate)
+        const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
+        spine.rotation.x += breathCycle;
+      }
     }
 
     // 2. OpenSimplex head micro-sway (natural, never repeats, additive offset)
@@ -1788,6 +1807,15 @@ export function use3DModel(): Use3DModelReturn {
     animation.setState(state);
   }
 
+  function stepLocomotion(
+    stepDistance: number,
+    speed: number,
+    airborne: boolean,
+    fixedDelta: number,
+  ) {
+    animation.updateLocomotionStep?.(stepDistance, speed, airborne, fixedDelta);
+  }
+
   function setDangleState(active: boolean, velocityX = 0) {
     dangleActive = active;
     dangleVelocityX = velocityX;
@@ -1837,6 +1865,7 @@ export function use3DModel(): Use3DModelReturn {
     setScale,
     setFacing,
     setLocomotionState,
+    stepLocomotion,
     setDangleState,
     playGesture: animation.playGesture,
     setInspecting: animation.setInspecting,

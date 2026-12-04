@@ -14,6 +14,7 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 | `kiosk-autostart.sh` | `/usr/local/bin/liva-cup-kiosk` | Xoay màn hình `wlr-randr --transform 180` (`CR7`), chờ `http://127.0.0.1:9444/cup.html`, mở Chromium Wayland `--kiosk` |
 | `liva-cup-kiosk.desktop` | `/etc/xdg/autostart/liva-cup-kiosk.desktop` | Autostart giao diện cốc khi phiên desktop Wayland (`labwc`) đăng nhập |
 | `check-pi-audio.sh` | `/usr/local/bin/liva-cup-check-audio` | Kiểm tra thiết bị phát mặc định **là ReSpeaker XVF3800 USB** (từ chối HDMI / `vc4hdmi` / onboard) theo `QD-CUP-SPEAKER` |
+| `51-liva-xvf3800-default.lua` | `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` | Quy tắc WirePlumber `0.4.13` (Pi OS Bookworm) tự ưu tiên ReSpeaker XVF3800 USB làm Audio Sink (`2500`) & Source (`3000`) mặc định (chưa chạy trên Pi 5 thật) |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva`, cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
 | `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |

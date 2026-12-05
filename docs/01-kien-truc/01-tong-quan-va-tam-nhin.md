@@ -101,5 +101,7 @@ Chưa có số đo RAM/VRAM nào được ghi nhận làm chuẩn trong code; t�
 - [Bộ nhớ đa tầng](./03-kien-truc-bo-nho-da-tang.md) — SQLite, vector, đồ thị tri thức, mã hoá
 - [IPC Tauri và giao thức stdin/stdout](./04-giao-thuc-ipc-tauri-v2.md) — lệnh, principal, sự kiện
 - [Crate liva-native-core](../02-thanh-phan/01-liva-native-core.md) — chi tiết lõi
+- [Crate liva-body-link và liva-body-sim](../02-thanh-phan/09-liva-body-link.md) — giao thức Body Link v1 và bộ giả lập
+- [Crate liva-cup-bridge](../02-thanh-phan/10-liva-cup-bridge.md) — cầu nối Cốc Lyra trên Raspberry Pi
 - [Biến môi trường](../03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) — danh mục `LIVA_*`
 - [Mục lục tài liệu](../README.md)

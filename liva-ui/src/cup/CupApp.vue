@@ -68,6 +68,11 @@ import {
   type CupExpressionName,
 } from './cupMcpDelegate';
 import { CupPresenceTracker } from './cupPresence';
+import {
+  AMOLED_TRUE_BLACK_HEX,
+  CupAmoledGuardController,
+  type CupAmoledGuardSnapshot,
+} from './cupAmoledGuard';
 import { CupScreenDimmerController, type CupScreenDimSnapshot } from './cupScreenDimmer';
 import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
 import {
@@ -112,6 +117,12 @@ const props = defineProps<{
   capturePhotoFrame?: (opts: { maxWidth: number; quality: number }) => Promise<CapturedJpegFrame | null>;
   /** Hồ sơ hiển thị (`'pi'` cho Raspberry Pi 5 hoặc `'default'`); mặc định đọc từ `?profile=` hoặc `<meta name="liva-cup-profile">`. */
   renderProfile?: CupRenderProfileName;
+  /** Chu kỳ dịch điểm ảnh chống lưu ảnh AMOLED (ms, tuỳ chỉnh trong test). */
+  amoledShiftIntervalMs?: number;
+  /** Bán kính dịch điểm ảnh AMOLED (px, luôn bị kẹp trần `AMOLED_PIXEL_SHIFT_MAX_PX`). */
+  amoledShiftRadiusPx?: number;
+  /** Thời gian rảnh trước khi làm mờ phần tử tĩnh trên màn AMOLED (ms, tuỳ chỉnh trong test). */
+  amoledStaticFadeIdleMs?: number;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -274,6 +285,7 @@ const micButtonHint = computed(() => {
 
 function onTalkPressStart(): void {
   screenDimmer.wakeByInteraction();
+  amoledGuard.notifyInteraction();
   isPressingTalk.value = true;
   talkController.pressStart();
 }
@@ -296,6 +308,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 function handleWindowKeyDown(event: KeyboardEvent): void {
   if (isEditableElement(event.target)) return;
+  amoledGuard.notifyInteraction();
   const infoAction = resolveInfoShortcutAction(event, isInfoOpen.value);
   if (infoAction === 'toggle') {
     event.preventDefault();
@@ -366,6 +379,7 @@ const presenceLabel = computed(() => {
 });
 
 async function togglePresenceCamera(): Promise<void> {
+  amoledGuard.notifyInteraction();
   if (unref(faceTracking.isTracking)) {
     faceTracking.stopTracking();
     presenceTracker.reset();
@@ -453,8 +467,25 @@ const screenDimmer = new CupScreenDimmerController({
 const dimSnapshot = ref<CupScreenDimSnapshot>(screenDimmer.getSnapshot());
 const isPresenceDimmed = computed(() => dimSnapshot.value.isDimmed && !isSleeping.value);
 
+// ── Chống lưu ảnh AMOLED (D49): dịch điểm ảnh vòng tròn + mờ phần tử tĩnh khi rảnh ──
+const amoledGuard = new CupAmoledGuardController({
+  shiftIntervalMs: props.amoledShiftIntervalMs,
+  shiftRadiusPx: props.amoledShiftRadiusPx,
+  staticFadeIdleMs: props.amoledStaticFadeIdleMs,
+  autoStart: false,
+  onChange: (next) => {
+    amoledSnapshot.value = next;
+  },
+});
+const amoledSnapshot = ref<CupAmoledGuardSnapshot>(amoledGuard.getSnapshot());
+const amoledFrameStyle = computed<Record<string, string>>(() => ({
+  transform: `translate3d(${amoledSnapshot.value.shiftX}px, ${amoledSnapshot.value.shiftY}px, 0)`,
+  '--cup-amoled-static-opacity': String(amoledSnapshot.value.staticElementsOpacity),
+}));
+
 function wakeScreen(): void {
   screenDimmer.wakeByInteraction();
+  amoledGuard.notifyInteraction();
 }
 
 watch(presenceState, (next) => {
@@ -466,7 +497,21 @@ watch(
   (active) => {
     if (active) {
       screenDimmer.wakeByInteraction();
+      amoledGuard.notifyStateChange();
     }
+  },
+);
+
+watch(
+  () => [
+    uiState.value.connectionState,
+    uiState.value.paired,
+    effectiveMicMode.value,
+    brainState.value,
+    isSleeping.value,
+  ],
+  () => {
+    amoledGuard.notifyStateChange();
   },
 );
 
@@ -489,6 +534,7 @@ const infoSnapshot = computed(() =>
 
 function openInfoPanel(): void {
   screenDimmer.wakeByInteraction();
+  amoledGuard.notifyInteraction();
   isInfoOpen.value = true;
 }
 
@@ -514,6 +560,7 @@ function getFrameRelativePoint(event: PointerEvent): { x: number; y: number } {
 
 function handleFramePointerDown(event: PointerEvent): void {
   screenDimmer.wakeByInteraction();
+  amoledGuard.notifyInteraction();
   infoGesture.beginSwipe(getFrameRelativePoint(event));
 }
 
@@ -532,6 +579,7 @@ function handleFramePointerCancel(): void {
 
 function handleStatusBarTap(): void {
   screenDimmer.wakeByInteraction();
+  amoledGuard.notifyInteraction();
   if (infoGesture.recordTopTap() === 'toggle') {
     toggleInfoPanel();
   }
@@ -559,6 +607,8 @@ watch(isSleeping, (sleeping, wasSleeping) => {
 
 const unsubscribers: Array<() => void> = [];
 let isMounted = false;
+let prevHtmlBg: string | null = null;
+let prevBodyBg: string | null = null;
 
 function handleControl(message: CupControlInbound): void {
   switch (message.type) {
@@ -643,6 +693,15 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
 onMounted(() => {
   isMounted = true;
+  amoledGuard.start();
+  if (renderProfileConfig.profile === 'pi' && typeof document !== 'undefined') {
+    prevHtmlBg = document.documentElement.style.backgroundColor;
+    document.documentElement.style.backgroundColor = AMOLED_TRUE_BLACK_HEX;
+    if (document.body) {
+      prevBodyBg = document.body.style.backgroundColor;
+      document.body.style.backgroundColor = AMOLED_TRUE_BLACK_HEX;
+    }
+  }
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', handleWindowKeyDown);
     window.addEventListener('keyup', handleWindowKeyUp);
@@ -710,6 +769,17 @@ onUnmounted(() => {
   talkController.dispose();
   presenceTracker.dispose();
   screenDimmer.dispose();
+  amoledGuard.dispose();
+  if (renderProfileConfig.profile === 'pi' && typeof document !== 'undefined') {
+    if (prevHtmlBg !== null) {
+      document.documentElement.style.backgroundColor = prevHtmlBg;
+      prevHtmlBg = null;
+    }
+    if (document.body && prevBodyBg !== null) {
+      document.body.style.backgroundColor = prevBodyBg;
+      prevBodyBg = null;
+    }
+  }
   infoGesture.reset();
   mcpDelegate.dispose();
   if (unref(faceTracking.isTracking)) {
@@ -742,6 +812,7 @@ defineExpose({
   listeningIndicator,
   dimSnapshot,
   isPresenceDimmed,
+  amoledSnapshot,
   isInfoOpen,
   infoSnapshot,
   openInfoPanel,
@@ -758,6 +829,7 @@ defineExpose({
     :class="{ 'cup-stage--pi': renderProfileConfig.disableBackdropBlur }"
     data-testid="cup-stage"
     :data-render-profile="renderProfileConfig.profile"
+    :data-true-black="String(renderProfileConfig.profile === 'pi')"
   >
     <div
       ref="frameRef"
@@ -767,11 +839,15 @@ defineExpose({
         'cup-frame--listening': listeningIndicator.active,
         'cup-frame--presence-dimming': !isSleeping && dimSnapshot.level === 'dimming',
         'cup-frame--presence-dimmed': !isSleeping && dimSnapshot.level === 'dimmed',
+        'cup-frame--static-faded': amoledSnapshot.staticElementsFaded,
       }"
+      :style="amoledFrameStyle"
       data-testid="cup-frame"
       :data-sleeping="String(isSleeping)"
       :data-listening="String(listeningIndicator.active)"
       :data-dim-level="dimSnapshot.level"
+      :data-amoled-shift="`${amoledSnapshot.shiftX},${amoledSnapshot.shiftY}`"
+      :data-amoled-static-faded="String(amoledSnapshot.staticElementsFaded)"
       @pointerdown="handleFramePointerDown"
       @pointerup="handleFramePointerUp"
       @pointercancel="handleFramePointerCancel"
@@ -953,6 +1029,7 @@ defineExpose({
   background: #000000;
   position: relative;
   overflow: hidden;
+  will-change: transform;
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
@@ -1372,5 +1449,30 @@ defineExpose({
 .cup-stage--pi .cup-avatar-layer {
   filter: none;
   transition: opacity 0.25s linear;
+}
+
+/* Chống lưu ảnh AMOLED (D49): làm mờ phần tử giao diện tĩnh sau thời gian rảnh
+ * (tuyệt đối giữ nguyên opacity 1 cho biểu ngữ cảnh báo riêng tư camera). */
+.cup-status-bar,
+.cup-controls,
+.cup-status-indicator,
+.cup-mic-muted-banner,
+.cup-listening-banner {
+  opacity: var(--cup-amoled-static-opacity, 1);
+  transition: opacity 1.2s ease;
+}
+
+.cup-stage--pi .cup-status-bar,
+.cup-stage--pi .cup-controls,
+.cup-stage--pi .cup-status-indicator,
+.cup-stage--pi .cup-mic-muted-banner,
+.cup-stage--pi .cup-listening-banner {
+  transition: opacity 0.25s linear;
+}
+
+/* Nền đen thật #000000 ở hồ sơ pi để tắt hoàn toàn điểm ảnh nền trên màn AMOLED DFR1262. */
+.cup-stage--pi,
+.cup-stage--pi .cup-frame {
+  background: #000000;
 }
 </style>

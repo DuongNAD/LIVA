@@ -17,6 +17,7 @@ covers:
   - crates/liva-body-sim/src/main.rs
   - crates/liva-body-sim/src/server.rs
   - crates/liva-body-sim/src/client.rs
+stale-ok: e539499c
 ---
 
 # Crate `liva-body-link` và `liva-body-sim`: giao thức Body Link v1

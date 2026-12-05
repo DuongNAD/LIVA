@@ -4,9 +4,9 @@ use bytes::{BufMut, BytesMut};
 use liva_body_link::{
     AckPlaying, BodyLinkMessage, BrainState, CodecError, ErrorCode, ErrorPayload, Flush,
     FlushReason, FrameType, HEADER_BYTES, HeartbeatPacket, Hello, HelloAck, MAX_PAYLOAD_BYTES,
-    McpMessage, MicIn, PairChallenge, PairConfirm, PairResult, PairStart, PresencePayload,
-    PresenceSource, PresenceState, SpeakerOut, StatePayload, Viseme, VisemeCue, VisemeKind,
-    decode_envelope, encode_envelope,
+    McpMessage, MicIn, MicStatusPayload, PairChallenge, PairConfirm, PairResult, PairStart,
+    PresencePayload, PresenceSource, PresenceState, SpeakerOut, StatePayload, Viseme, VisemeCue,
+    VisemeKind, decode_envelope, encode_envelope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -263,6 +263,16 @@ fn valid_specs() -> Vec<ValidFixtureSpec> {
                 source: PresenceSource::Mmwave,
                 confidence: Some(0.95),
                 timestamp_ms: 1_764_590_402_500,
+            }),
+        },
+        ValidFixtureSpec {
+            name: "valid_mic_status".to_string(),
+            valid: true,
+            seq_id: 18,
+            frame_type: "MIC_STATUS".to_string(),
+            message: BodyLinkMessage::MicStatus(MicStatusPayload {
+                mic_muted: true,
+                seq: 1,
             }),
         },
         ValidFixtureSpec {

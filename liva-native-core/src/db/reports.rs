@@ -82,33 +82,110 @@ pub fn local_hour(conn: &Connection) -> Result<u8, rusqlite::Error> {
     Ok(h.clamp(0, 23) as u8)
 }
 
-/// Danh sách mới nhất trước.
+/// Ngày lịch địa phương hiện tại dạng `YYYY-MM-DD` theo SQLite.
+pub fn local_today_ymd(conn: &Connection) -> Result<String, rusqlite::Error> {
+    conn.query_row("SELECT strftime('%Y-%m-%d', 'now', 'localtime')", [], |r| {
+        r.get(0)
+    })
+}
+
+/// Ranh giới `[start_ms, end_ms)` (UTC epoch ms) cho một ngày lịch địa phương `YYYY-MM-DD`.
+pub fn local_day_bounds_ms(conn: &Connection, ymd: &str) -> Result<(i64, i64), rusqlite::Error> {
+    let start_s: i64 = conn.query_row(
+        "SELECT CAST(strftime('%s', ?1 || ' 00:00:00', 'utc') AS INTEGER)",
+        [ymd],
+        |r| r.get(0),
+    )?;
+    let end_s: i64 = conn.query_row(
+        "SELECT CAST(strftime('%s', ?1 || ' 00:00:00', '+1 day', 'utc') AS INTEGER)",
+        [ymd],
+        |r| r.get(0),
+    )?;
+    Ok((start_s.saturating_mul(1000), end_s.saturating_mul(1000)))
+}
+
+fn map_report_row(r: &rusqlite::Row<'_>) -> Result<ReportRow, rusqlite::Error> {
+    Ok(ReportRow {
+        id: r.get(0)?,
+        created_at: r.get(1)?,
+        kind: r.get(2)?,
+        level: r.get(3)?,
+        title: r.get(4)?,
+        body: r.get(5)?,
+        source: r.get(6)?,
+        read_at: r.get(7)?,
+        pushed_at: r.get(8)?,
+    })
+}
+
+/// Danh sách mới nhất trước (giữ tương thích ngược, không lọc theo `level`).
 pub fn list(
     conn: &Connection,
     limit: u32,
     unread_only: bool,
 ) -> Result<Vec<ReportRow>, rusqlite::Error> {
-    let sql = if unread_only {
+    list_filtered(conn, limit, unread_only, None)
+}
+
+/// Danh sách mới nhất trước có lọc tuỳ chọn `unread_only` và `level` (`info`/`important`/`urgent`).
+pub fn list_filtered(
+    conn: &Connection,
+    limit: u32,
+    unread_only: bool,
+    level: Option<&str>,
+) -> Result<Vec<ReportRow>, rusqlite::Error> {
+    match (unread_only, level) {
+        (true, Some(lv)) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, kind, level, title, body, source, read_at, pushed_at \
+                 FROM lyra_reports WHERE read_at IS NULL AND level = ?1 \
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![lv, limit], map_report_row)?;
+            rows.collect()
+        }
+        (false, Some(lv)) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, kind, level, title, body, source, read_at, pushed_at \
+                 FROM lyra_reports WHERE level = ?1 \
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![lv, limit], map_report_row)?;
+            rows.collect()
+        }
+        (true, None) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, kind, level, title, body, source, read_at, pushed_at \
+                 FROM lyra_reports WHERE read_at IS NULL \
+                 ORDER BY created_at DESC, id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], map_report_row)?;
+            rows.collect()
+        }
+        (false, None) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, kind, level, title, body, source, read_at, pushed_at \
+                 FROM lyra_reports ORDER BY created_at DESC, id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], map_report_row)?;
+            rows.collect()
+        }
+    }
+}
+
+/// Các báo cáo trong khoảng `[start_ms, end_ms)` theo thứ tự thời gian tăng dần (dùng cho tóm tắt ngày).
+pub fn list_in_range(
+    conn: &Connection,
+    start_ms: i64,
+    end_ms: i64,
+    limit: u32,
+) -> Result<Vec<ReportRow>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
         "SELECT id, created_at, kind, level, title, body, source, read_at, pushed_at \
-         FROM lyra_reports WHERE read_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ?1"
-    } else {
-        "SELECT id, created_at, kind, level, title, body, source, read_at, pushed_at \
-         FROM lyra_reports ORDER BY created_at DESC, id DESC LIMIT ?1"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([limit], |r| {
-        Ok(ReportRow {
-            id: r.get(0)?,
-            created_at: r.get(1)?,
-            kind: r.get(2)?,
-            level: r.get(3)?,
-            title: r.get(4)?,
-            body: r.get(5)?,
-            source: r.get(6)?,
-            read_at: r.get(7)?,
-            pushed_at: r.get(8)?,
-        })
-    })?;
+         FROM lyra_reports WHERE created_at >= ?1 AND created_at < ?2 \
+         ORDER BY created_at ASC, id ASC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![start_ms, end_ms, limit], map_report_row)?;
     rows.collect()
 }
 

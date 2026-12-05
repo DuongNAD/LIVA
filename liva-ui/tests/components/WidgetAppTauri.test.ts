@@ -13,7 +13,7 @@
  * như `handle_chat_completion_scoped`.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mount, type VueWrapper } from '@vue/test-utils';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { defineComponent, h, nextTick, ref } from 'vue';
 
 type StreamHandler = (event: { payload: unknown }) => void;
@@ -608,6 +608,49 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     // Nhấp 1 lần vào badge -> gửi consent:revoke và ẩn badge tức thì
     await badge.trigger('click');
     await vi.waitFor(() => expect(nativeCallArgs('consent:revoke')).toHaveLength(1));
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+  });
+
+  it('U20-FU (D40): phản hồi consent:get cũ (active=false) tới sau sự kiện consent:changed (active=true) không được tắt đèn "Đang ghi"', async () => {
+    let resolveConsentGet: ((val: unknown) => void) | null = null;
+    const baseImpl = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'native_ipc_call' && args.command === 'consent:get') {
+        return new Promise((resolve) => {
+          resolveConsentGet = resolve;
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const { w } = await mountTauriWidget();
+    await vi.waitFor(() => expect(tauri.listeners.has('consent:changed')).toBe(true));
+    await vi.waitFor(() => expect(resolveConsentGet).not.toBeNull());
+
+    // Sự kiện FIFO active=true tới trong lúc consent:get lúc mount vẫn đang bay (chưa cần stateSeq)
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: true, pausedReason: null },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(true);
+
+    // Phản hồi consent:get cũ (active=false) tới SAU -> tuyệt đối không tắt badge!
+    resolveConsentGet!({ granted: true, active: false, updatedAt: null, pausedReason: null });
+    await flushPromises();
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(true);
+
+    // Sự kiện thu hồi mới hơn (stateSeq=3) tắt badge ngay, sau đó sự kiện cũ hơn (stateSeq=2) không bật lại được
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: false, active: false, pausedReason: null, stateSeq: 3 },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: true, pausedReason: null, stateSeq: 2 },
+    });
     await nextTick();
     expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
   });

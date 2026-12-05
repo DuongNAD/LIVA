@@ -90,6 +90,12 @@
       "broken": "LIVA_TTS_VIENEU=1 sẽ log lỗi rồi rơi xuống Piper.",
       "note": "Tự hồi quy, RTF ~1,75 trên CPU — chậm hơn realtime, dùng như tier chất lượng."
     },
+    "tts-voice-clone": {
+      "name": "Nhân bản giọng cục bộ VieNeu (tuỳ chọn)",
+      "required": false,
+      "broken": "Chỉ tắt tính năng tự tạo giọng mới từ WAV; giọng preset VieNeu vẫn chạy bình thường.",
+      "note": "Chỉ tải khi mở tính năng Clone giọng (+116 MB). Giấy phép: MOSS encode Apache-2.0, CAM++ speaker encoder Apache-2.0, resemble-enhance denoiser MIT."
+    },
     "rag": {
       "name": "Bộ nhớ dài hạn (RAG)",
       "required": true,
@@ -329,6 +335,38 @@
       "url": "https://raw.githubusercontent.com/pnnbao97/sea-g2p/1b9be32f47e3d63919daf2025be586b621f81e02/python/sea_g2p/sea_g2p.bin",
       "bytes": 50086196,
       "sha256": "1495588cabe23376400239625b8c020666d894de5d6c5b67e1d93207441de440"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/moss_audio_tokenizer_encode.onnx",
+      "url": "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/moss_audio_tokenizer_encode.onnx",
+      "bytes": 815775,
+      "sha256": "eadea4a645abdcf98714c7aead122ee2ce7da6e080f9f80b977cd1ca8e19473a"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/moss_audio_tokenizer_encode.data",
+      "url": "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/moss_audio_tokenizer_encode.data",
+      "bytes": 44507136,
+      "sha256": "aa751265b2bab2887eac224484546b194875aa7494b607115439b3dc6b228a2c"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/speaker_encoder.onnx",
+      "url": "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/speaker_encoder.onnx",
+      "bytes": 28303423,
+      "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/denoiser.onnx",
+      "url": "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/denoiser.onnx",
+      "bytes": 42661414,
+      "sha256": "b7621953291cfe05e695a9c0ff4255aa2f93239fc17c26627e18b7b6b8f72f0b"
     },
     {
       "group": "rag",

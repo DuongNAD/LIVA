@@ -78,6 +78,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "reports:list",
     "reports:mark_read",
     "reports:refresh_learning",
+    "reports:export_daily_summary",
     "ping",
     "echo",
     "status",
@@ -228,6 +229,7 @@ mod tests {
             "reports:list",
             "reports:mark_read",
             "reports:refresh_learning",
+            "reports:export_daily_summary",
         ] {
             assert!(authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok());
             assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());

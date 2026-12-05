@@ -1235,5 +1235,41 @@ describe('useAvatarWorkerBridge & Clock Synchronization Test Suite', () => {
       bridge.dispose();
       expect(bridge.getLocomotionSnapshot()).toBeNull();
     });
+
+    it('D56 H5: gọi setScale(0.6) trước initBridge vẫn đồng bộ SET_SCALE ngay sau INIT cho Worker', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 960,
+        height: 540,
+        modelPath: 'models/avatar.vrm',
+      });
+
+      // Mô phỏng đúng thứ tự VRMEngine.vue: watch(avatarScale, { immediate: true }) chạy trước initEngine()
+      bridge.setScale(0.6);
+      expect(bridge.initBridge(canvas)).toBe(true);
+
+      const types = MockWorker.postedMessages.map((entry) => entry.message);
+      const initIdx = types.findIndex((m) => m.type === 'INIT');
+      const scaleIdx = types.findIndex((m) => m.type === 'SET_SCALE' && m.scale === 0.6);
+      expect(initIdx).toBeGreaterThanOrEqual(0);
+      expect(scaleIdx).toBeGreaterThan(initIdx);
+
+      bridge.dispose();
+    });
+
+    it('D56 H5: không gửi SET_SCALE dư thừa trong initBridge nếu scale vẫn ở mặc định 0.45', () => {
+      const canvas = document.createElement('canvas');
+      const bridge = useAvatarWorkerBridge({
+        width: 960,
+        height: 540,
+        modelPath: 'models/avatar.vrm',
+      });
+
+      expect(bridge.initBridge(canvas)).toBe(true);
+      const scaleMsgs = MockWorker.postedMessages.filter((entry) => entry.message.type === 'SET_SCALE');
+      expect(scaleMsgs).toHaveLength(0);
+
+      bridge.dispose();
+    });
   });
 });

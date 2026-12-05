@@ -61,6 +61,7 @@ const mockAnimApi = {
   getState: vi.fn<() => string>(() => 'idle'),
   setMotionWeight: vi.fn(),
   updateLocomotionStep: vi.fn(),
+  setStrideScale: vi.fn(),
   getMotionWeight: vi.fn<() => number>(() => 0),
   getStridePhase: vi.fn<() => number>(() => 0.5),
   setThinking: vi.fn(),
@@ -1611,6 +1612,26 @@ describe('avatarWorker.ts', () => {
 
     expect(mat.opacity).toBeCloseTo(standingOpacity, 5);
     mockFootWorldY = null;
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
+  it('D56 H1: SET_SCALE và RESIZE cập nhật setStrideScale với đúng avatarScale và bề rộng khung nhìn world', async () => {
+    mockAnimApi.setStrideScale.mockClear();
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 960,
+      height: 540,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+
+    await dispatchWorkerMessage({ type: 'SET_SCALE', scale: 0.6 });
+    expect(mockAnimApi.setStrideScale).toHaveBeenLastCalledWith(0.6, expect.closeTo(5.5257, 3));
+
+    await dispatchWorkerMessage({ type: 'RESIZE', width: 1080, height: 1080, dpr: 1 });
+    expect(mockAnimApi.setStrideScale).toHaveBeenLastCalledWith(0.6, expect.closeTo(3.1082, 3));
+
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 });

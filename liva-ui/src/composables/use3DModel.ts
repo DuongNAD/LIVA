@@ -607,6 +607,7 @@ export function use3DModel(
     const worldY = topY - avatarScreenY * view.height;
     avatarRoot.position.set(worldX, worldY, 0);
     avatarRoot.scale.set(avatarScale, avatarScale, avatarScale);
+    animation.setStrideScale?.(avatarScale, view.width);
   }
 
   /**

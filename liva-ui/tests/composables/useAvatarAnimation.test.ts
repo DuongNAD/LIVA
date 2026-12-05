@@ -3,12 +3,15 @@ import * as THREE from "three";
 import {
   useAvatarAnimation,
   computeBlendspaceWeights,
+  computeStrideScale,
   measureClipPhaseOffset,
   type ControlledBone,
   WALK_SPEED,
   RUN_SPEED,
   STRIDE_LENGTH,
   STRIDE_HZ,
+  REFERENCE_AVATAR_SCALE,
+  REFERENCE_VIEW_WIDTH,
 } from "../../src/composables/useAvatarAnimation";
 
 /** VRM giả: ghi lại góc xoay đã áp lên từng xương humanoid */
@@ -1280,6 +1283,43 @@ describe("useAvatarAnimation", () => {
         if (prevFlag === undefined) delete globalFlags.LIVA_FOOT_PLANT;
         else globalFlags.LIVA_FOOT_PLANT = prevFlag;
       }
+    });
+  });
+
+  describe("D56 H1 — hiệu chỉnh độ dài bước theo avatarScale và viewWidthWorld", () => {
+    it("computeStrideScale trả 1 ở tham chiếu 0.45/16:9, tăng tuyến tính theo scale và nghịch đảo theo bề rộng khung nhìn", () => {
+      expect(computeStrideScale(REFERENCE_AVATAR_SCALE, REFERENCE_VIEW_WIDTH)).toBeCloseTo(1, 6);
+      expect(computeStrideScale(0.6, REFERENCE_VIEW_WIDTH)).toBeCloseTo(0.6 / 0.45, 6);
+      expect(computeStrideScale(0.6, REFERENCE_VIEW_WIDTH * 2)).toBeCloseTo(0.6 / 0.9, 6);
+      expect(computeStrideScale(0, REFERENCE_VIEW_WIDTH)).toBe(1);
+      expect(computeStrideScale(0.6, 0)).toBe(1);
+      expect(computeStrideScale(Number.NaN, REFERENCE_VIEW_WIDTH)).toBe(1);
+      expect(computeStrideScale(100, REFERENCE_VIEW_WIDTH)).toBe(10);
+      expect(computeStrideScale(0.001, REFERENCE_VIEW_WIDTH)).toBe(0.1);
+    });
+
+    it("setStrideScale(0.6) kéo dài effectiveStride 4/3 lần và làm gaitPhase tiến chậm lại đúng 3/4 lần cho cùng quãng đường", () => {
+      const animRef = useAvatarAnimation();
+      const animBig = useAvatarAnimation();
+      animBig.setStrideScale?.(0.6, REFERENCE_VIEW_WIDTH);
+
+      expect(animRef.getStrideScale?.()).toBeCloseTo(1, 6);
+      expect(animBig.getStrideScale?.()).toBeCloseTo(4 / 3, 6);
+
+      const dt = 1 / 120;
+      const step = WALK_SPEED * dt;
+      for (let i = 0; i < 30; i += 1) {
+        animRef.updateLocomotionStep?.(step, WALK_SPEED, false, dt);
+        animBig.updateLocomotionStep?.(step, WALK_SPEED, false, dt);
+      }
+
+      const wRef = animRef.getBlendspaceWeights!();
+      const wBig = animBig.getBlendspaceWeights!();
+      expect(wBig.effectiveStride / wRef.effectiveStride).toBeCloseTo(4 / 3, 5);
+      expect(animBig.getGaitPhase!() / animRef.getGaitPhase!()).toBeCloseTo(0.75, 5);
+
+      animBig.reset();
+      expect(animBig.getStrideScale?.()).toBe(1);
     });
   });
 });

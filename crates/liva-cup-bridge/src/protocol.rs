@@ -320,4 +320,20 @@ mod tests {
         assert!(!dbg.contains("SECRET_BASE64"));
         assert!(dbg.contains("has_result: true"));
     }
+
+    #[test]
+    fn mic_status_blocked_from_web_relay_in_both_directions() {
+        let mic_status_raw = RawFrame::new(
+            FrameType::MicStatus,
+            10,
+            Bytes::from_static(br#"{"mic_muted":false,"seq":1}"#),
+        )
+        .encode()
+        .expect("encode mic_status");
+        assert!(
+            validate_relay_frame(&mic_status_raw, true).is_err(),
+            "trang web tuyệt đối không được tự phát khung MIC_STATUS giả mạo trạng thái phần cứng"
+        );
+        assert!(validate_relay_frame(&mic_status_raw, false).is_err());
+    }
 }

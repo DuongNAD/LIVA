@@ -4,8 +4,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  binarySupportsFlag,
   browserOpenSpec,
   buildDemoUrl,
+  buildSimArgs,
   buildWsUpgradeRequest,
   encodeWsClientFrame,
   extractCupSessionToken,
@@ -173,4 +175,58 @@ test('resolveBinaryPaths & formatReadyBanner: tôn trọng CARGO_TARGET_DIR và 
     /CUP_DEMO_READY url=http:\/\/127\.0\.0\.1:9444\/cup\.html sim_addr=127\.0\.0\.1:45123 bridge_addr=127\.0\.0\.1:9444 paired=true profile=default fp_prefix=abcdef012345/
   );
   assert.equal(banner.includes(fullFp), false);
+});
+
+test('buildSimArgs & binarySupportsFlag: tự thêm --print-pin cho liva-sim hậu SEC-CUP-06 và giữ tương thích bản cũ', () => {
+  const withFlag = buildSimArgs({ simPort: 0, wav: null, visemes: null }, { supportsPrintPin: true });
+  assert.deepEqual(withFlag, ['--bind', '127.0.0.1:0', '--tls', '--pair', '--print-pin']);
+
+  const withWav = buildSimArgs(
+    { simPort: 9443, wav: '/tmp/a.wav', visemes: '/tmp/a.json' },
+    { supportsPrintPin: true }
+  );
+  assert.deepEqual(withWav, [
+    '--bind',
+    '127.0.0.1:9443',
+    '--tls',
+    '--pair',
+    '--print-pin',
+    '--wav',
+    '/tmp/a.wav',
+    '--visemes',
+    '/tmp/a.json',
+  ]);
+
+  const legacy = buildSimArgs({ simPort: 0, wav: null, visemes: null }, { supportsPrintPin: false });
+  assert.deepEqual(legacy, ['--bind', '127.0.0.1:0', '--tls', '--pair']);
+  assert.equal(legacy.includes('--print-pin'), false);
+
+  assert.equal(
+    binarySupportsFlag('/bin/liva-sim', '--print-pin', () => 'Usage: liva-sim\n  --print-pin  In mã PIN'),
+    true
+  );
+  assert.equal(
+    binarySupportsFlag('/bin/liva-sim', '--print-pin', () => 'Usage: liva-sim\n  --tls\n  --pair'),
+    false
+  );
+  assert.equal(
+    binarySupportsFlag('/bin/liva-sim', '--print-pin', () => {
+      const err = new Error('exit 2');
+      err.stderr = 'options: --print-pin';
+      throw err;
+    }),
+    true
+  );
+  assert.equal(
+    binarySupportsFlag('/bin/missing', '--print-pin', () => {
+      throw new Error('ENOENT');
+    }),
+    false
+  );
+
+  // Xác minh parseSimOutputLine đọc đúng dòng stderr SEC-CUP-06 [DEV-SIM-ONLY]
+  const parsed = parseSimOutputLine(
+    '[DEV-SIM-ONLY] pairing_code=654-321 ttl_secs=120 qr_uri=liva-cup://pair?host=127.0.0.1&port=49123&fp=abc&code=654321'
+  );
+  assert.equal(parsed.pairingCode, '654-321');
 });

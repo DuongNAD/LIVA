@@ -17,7 +17,9 @@
 //   node scripts/e2e-live-models.mjs                     # binary debug, cwd repo
 //   node scripts/e2e-live-models.mjs --release           # binary release
 //   node scripts/e2e-live-models.mjs --bin <exe> --cwd <thư mục chứa models+data>
-//   node scripts/e2e-live-models.mjs --json              # in thêm JSON tổng kết
+//   node scripts/e2e-live-models.mjs --vision-expect purple,cyan  # ghi đè từ khoá vision (tiện chạy NC)
+//   node scripts/e2e-live-models.mjs --require-live               # trượt nếu TTS hoặc vision bị bỏ qua do thiếu model
+//   node scripts/e2e-live-models.mjs --json                       # in thêm JSON tổng kết
 //
 // Thoát 1 nếu có phép kiểm ĐÃ CHẠY nào trượt. Thoát 0 nếu mọi phép đã chạy đều
 // đạt (kể cả khi một hoặc cả hai phần bị bỏ qua do thiếu model).
@@ -58,6 +60,47 @@ export const DEFAULT_VISION_KEYWORDS = [
     pattern: /\b(?:yellow|gold|amber)\b|(?<![\p{L}\p{N}])vàng(?![\p{L}\p{N}])/iu,
   },
 ]
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Phân tích danh sách từ khoá vision truyền qua `--vision-expect k1,k2,...`
+ * thành các nhóm kiểm khớp theo ranh giới chữ/số Unicode (tiện kiểm thử NC
+ * mà không cần sửa mã nguồn). Trả `DEFAULT_VISION_KEYWORDS` nếu đầu vào rỗng.
+ */
+export function parseVisionExpectGroups(raw) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return DEFAULT_VISION_KEYWORDS
+  }
+  const tokens = String(raw)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (tokens.length === 0) {
+    throw new Error('--vision-expect không chứa từ khoá hợp lệ nào')
+  }
+  return tokens.map((token) => ({
+    name: token,
+    pattern: new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(token)}(?![\\p{L}\\p{N}])`, 'iu'),
+  }))
+}
+
+/**
+ * Kiểm tra điều kiện `--require-live`: trả danh sách lỗi nếu TTS hoặc vision bị bỏ qua.
+ */
+export function evaluateRequireLive(summary, requireLive = false) {
+  if (!requireLive) return []
+  const errors = []
+  if (summary?.tts?.status !== 'passed') {
+    errors.push(`TTS chưa đạt với model thật (status=${summary?.tts?.status ?? 'unknown'})`)
+  }
+  if (summary?.vision?.status !== 'passed') {
+    errors.push(`Vision chưa đạt với model thật (status=${summary?.vision?.status ?? 'unknown'})`)
+  }
+  return errors
+}
 
 const VISION_REJECT_RE =
   /Simulated response|You are LIVA|No model loaded|No mmproj|cannot view images|unable to see/i
@@ -582,6 +625,25 @@ async function main() {
   const TTS_TEXT = lay('--tts-text') || DEFAULT_TTS_TEXT
   const TIMEOUT_MS = Number(lay('--timeout-ms') || 180000)
   const EMIT_JSON = argv.includes('--json')
+  const REQUIRE_LIVE = argv.includes('--require-live')
+  const VISION_EXPECT_RAW = lay('--vision-expect')
+  const VISION_IMAGE_PATH = lay('--vision-image')
+  let expectedVisionGroups
+  try {
+    expectedVisionGroups = parseVisionExpectGroups(VISION_EXPECT_RAW)
+  } catch (err) {
+    console.error(String(err?.message ?? err))
+    process.exit(1)
+  }
+  let customVisionImageBuf = null
+  if (VISION_IMAGE_PATH) {
+    const resolvedImg = path.resolve(WORKDIR, VISION_IMAGE_PATH)
+    if (!fs.existsSync(resolvedImg)) {
+      console.error(`Không thấy ảnh --vision-image: ${resolvedImg}`)
+      process.exit(1)
+    }
+    customVisionImageBuf = fs.readFileSync(resolvedImg)
+  }
 
   if (!fs.existsSync(BIN)) {
     console.error(`Không thấy binary: ${BIN}`)
@@ -827,7 +889,7 @@ async function main() {
     console.log(`⏭️  bỏ qua vision: ${visionAvail.reason}`)
     summary.vision = { status: 'skipped', reason: visionAvail.reason }
   } else {
-    const pngBuf = buildRedYellowTestPng(256, 256)
+    const pngBuf = customVisionImageBuf ?? buildRedYellowTestPng(256, 256)
     const tVis = Date.now()
     const vis = await goi(
       'vision:ask',
@@ -843,15 +905,16 @@ async function main() {
     const answerText = String(vis?.data?.text ?? '')
     const rpcOk = vis.status === 'ok' && answerText.trim().length > 0
     ghi(
-      'vision:ask trên PNG 256x256 cố định trả câu trả lời thật',
+      'vision:ask trên ảnh cố định trả câu trả lời thật',
       rpcOk,
       rpcOk
         ? `${dtVis} ms — ${JSON.stringify(answerText.replace(/\s+/g, ' ').slice(0, 100))}`
         : `${dtVis} ms — lỗi: ${loi(vis)}`,
     )
-    const evalRes = evaluateVisionAnswer(answerText)
+    const evalRes = evaluateVisionAnswer(answerText, expectedVisionGroups)
+    const expectNames = expectedVisionGroups.map((g) => g.name).join(' + ')
     ghi(
-      'vision:ask nhận đúng hai màu cố định (đỏ/red + vàng/yellow)',
+      `vision:ask khớp đủ từ khoá mong đợi (${expectNames})`,
       rpcOk && evalRes.ok,
       evalRes.ok
         ? `khớp=[${evalRes.matchedGroups.join(', ')}]`
@@ -861,6 +924,7 @@ async function main() {
       status: rpcOk && evalRes.ok ? 'passed' : 'failed',
       elapsedMs: dtVis,
       pngBytes: pngBuf.length,
+      expectedGroups: expectedVisionGroups.map((g) => g.name),
       answer: answerText.trim(),
       matchedGroups: evalRes.matchedGroups,
       missingGroups: evalRes.missingGroups,
@@ -869,7 +933,17 @@ async function main() {
     }
   }
 
-  // 4. Không panic trong suốt phiên.
+  // 4. Kiểm cờ --require-live (nếu bật, không cho phép bỏ qua do thiếu model).
+  if (REQUIRE_LIVE) {
+    const liveErrors = evaluateRequireLive(summary, true)
+    ghi(
+      'Cả TTS và vision đều chạy đạt với model thật (--require-live)',
+      liveErrors.length === 0,
+      liveErrors.join('; '),
+    )
+  }
+
+  // 5. Không panic trong suốt phiên.
   const panics = stripAnsi(stderr)
     .split('\n')
     .filter((l) => /panicked at|Cannot block the current thread/.test(l))

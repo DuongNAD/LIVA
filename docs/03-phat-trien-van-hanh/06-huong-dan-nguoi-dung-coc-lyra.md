@@ -30,7 +30,7 @@ covers:
 
 Tài liệu này hướng dẫn người dùng cuối vận hành **Cốc Lyra** ("Lyra trong cốc") trên máy để bàn Raspberry Pi 5 kết nối với LIVA trên máy tính cá nhân qua mạng LAN nội bộ: từ ghép đôi bằng mã PIN 6 chữ số, đọc ý nghĩa màn hình và vòng đèn LED, cho tới cách tắt và xoá dữ liệu quan sát thụ động U20.
 
-> Mọi mô tả dưới đây bám đúng mã nguồn hiện có trên nhánh chính (`main`) và ghi rõ những điểm đang được nối dây tiếp ở các bản cập nhật sau. Phần cài đặt phần cứng, flash thẻ nhớ và dựng dịch vụ trên Raspberry Pi 5 xem tại [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md).
+> Mọi mô tả dưới đây bám đúng mã nguồn hiện có trên nhánh chính (`main`) và ghi rõ những điểm đang được nối dây tiếp ở các bản cập nhật sau. Phần cài đặt phần cứng, flash thẻ nhớ và dựng dịch vụ trên Raspberry Pi 5 xem tại [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) và bản in 1 trang [deploy/cup/BRINGUP-CHECKLIST.md](../../deploy/cup/BRINGUP-CHECKLIST.md).
 
 ---
 
@@ -212,6 +212,7 @@ Tính năng quan sát thụ động (bộ nhớ thị giác chỉ-chữ U20) ghi
 
 - [deploy/cup/README.md](../../deploy/cup/README.md) — đóng gói, cài đặt và gỡ bỏ `liva-cup-bridge` trên Raspberry Pi 5
 - [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) — sổ tay chuẩn bị phần cứng Raspberry Pi 5, XVF3800, màn hình AMOLED và vòng LED WLED
+- [deploy/cup/BRINGUP-CHECKLIST.md](../../deploy/cup/BRINGUP-CHECKLIST.md) — giấy nghiệm thu 1 trang in ra được cho ngày lắp đặt Cốc Lyra trên Raspberry Pi 5
 - [05-sao-luu-va-xu-ly-su-co.md](05-sao-luu-va-xu-ly-su-co.md) — vị trí database SQLite, sao lưu/khôi phục và xử lý sự cố
 - [04-ke-hoach/10-body-link-spec.md](../04-ke-hoach/10-body-link-spec.md) — đặc tả giao thức Body Link v1 và ghép đôi SPAKE2
 - [02-thanh-phan/08-liva-ui.md](../02-thanh-phan/08-liva-ui.md) — kiến trúc giao diện Vue 3 và các màn hình Dashboard / Cốc

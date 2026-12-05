@@ -149,14 +149,15 @@ test('WebSocket handshake & RFC 6455 frame encode/decode: kiểm soát subprotoc
 });
 
 test('resolveBinaryPaths & formatReadyBanner: tôn trọng CARGO_TARGET_DIR và không lộ bí mật', () => {
+  const expectedTarget = path.resolve('/repo', '/custom/target');
   const bins = resolveBinaryPaths(
     { release: true, simBin: null, bridgeBin: null },
     { CARGO_TARGET_DIR: '/custom/target' },
     '/repo',
     'win32'
   );
-  assert.equal(bins.simBin, path.join('/custom/target', 'release', 'liva-sim.exe'));
-  assert.equal(bins.bridgeBin, path.join('/custom/target', 'release', 'liva-cup-bridge.exe'));
+  assert.equal(bins.simBin, path.join(expectedTarget, 'release', 'liva-sim.exe'));
+  assert.equal(bins.bridgeBin, path.join(expectedTarget, 'release', 'liva-cup-bridge.exe'));
 
   const fullFp = 'abcdef0123456789'.repeat(4);
   const banner = formatReadyBanner({

@@ -844,7 +844,7 @@ async function runCupDemo(opts) {
     const onBridgeOut = (chunk) => {
       const text = stripAnsi(chunk.toString('utf8'));
       for (const line of text.split(/\r?\n/)) {
-        if (/\bERROR\b/i.test(line)) {
+        if (/\bERROR\b/i.test(line) && !line.includes('liva-token')) {
           bridgeErrors.push(line);
           if (bridgeErrors.length > 5) bridgeErrors.shift();
         }

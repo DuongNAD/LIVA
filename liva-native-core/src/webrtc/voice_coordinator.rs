@@ -391,6 +391,11 @@ impl VoiceCoordinator {
                         }
                     });
                 }
+                TurnAudioAction::SpeechResumed => {
+                    if let Err(e) = self.pipeline_handle.on_cancel_prefill_ahead() {
+                        error!("Failed on_cancel_prefill_ahead: {e}");
+                    }
+                }
                 TurnAudioAction::SilenceProbe {
                     consecutive_silence_frames,
                     audio,

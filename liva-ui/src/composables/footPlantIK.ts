@@ -158,6 +158,18 @@ export class FootPlantIK {
     this.lockTime += safeDelta;
     const lockedPoint = point(this.lockedSide);
     const candidatePoint = point(candidate);
+    const minFootY = Math.min(frame.leftFoot.y, frame.rightFoot.y);
+    // D56 (H4): Trong trạng thái `run`, cả hai bàn chân cùng rời sàn ở pha bay (flight phase).
+    // Không kéo tụt `hips.y` xuống sàn để ép chân đang vung trên không cọ lê trên mặt sàn,
+    // và không nâng `groundY` theo chân đang bay.
+    const inRunFlightPhase =
+      frame.state === "run" && minFootY > this.groundY + this.liftThreshold;
+    const runAwareTargetY = (footY: number): number => {
+      if (inRunFlightPhase) return 0;
+      const raw = this.groundY! - footY;
+      // Ở `run`, chỉ đẩy lên khi chân lún dưới sàn; không kéo tụt xuống khi chân đang nhấc khỏi sàn.
+      return frame.state === "run" ? Math.max(0, raw) : raw;
+    };
 
     if (
       candidate !== this.lockedSide &&
@@ -165,16 +177,18 @@ export class FootPlantIK {
       lockedPoint.y - candidatePoint.y > this.liftThreshold
     ) {
       // U33: giữ mặt phẳng tham chiếu `groundY` liên tục thay vì kéo đích đột ngột về ZERO(),
-      // chỉ trượt nhẹ mặt phẳng sàn về chân mới trong khi lò xo giảm chấn hãm vận tốc hông.
+      // chỉ trượt nhẹ mặt phẳng sàn về chân mới khi chân mới thực sự gần sàn (không đang bay).
       this.lockedSide = candidate;
       this.anchor = { ...candidatePoint };
       this.lockTime = 0;
-      const planeBlend = 1 - Math.exp(-3 * safeDelta);
-      this.groundY = this.groundY + (candidatePoint.y - this.groundY) * planeBlend;
+      if (!inRunFlightPhase) {
+        const planeBlend = 1 - Math.exp(-3 * safeDelta);
+        this.groundY = this.groundY + (candidatePoint.y - this.groundY) * planeBlend;
+      }
       return this.dampCorrection(
         {
           x: 0,
-          y: clamp(this.groundY - candidatePoint.y),
+          y: clamp(runAwareTargetY(candidatePoint.y)),
           z: 0,
         },
         safeDelta,
@@ -184,7 +198,7 @@ export class FootPlantIK {
     return this.dampCorrection(
       {
         x: 0,
-        y: clamp(this.groundY - lockedPoint.y),
+        y: clamp(runAwareTargetY(lockedPoint.y)),
         z: 0,
       },
       safeDelta,

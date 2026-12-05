@@ -97,9 +97,16 @@ if [[ -z "$OUT_FILE" ]]; then
   OUT_FILE="/var/tmp/liva-cup-logs-${TIMESTAMP}.tar.gz"
 fi
 
-# Chuẩn hoá bỏ dấu '/' dư ở cuối STATE_DIR (trừ '/').
-if [[ "$STATE_DIR" != "/" ]]; then
-  STATE_DIR="${STATE_DIR%/}"
+# Chuẩn hoá bỏ dấu '/' dư ở cuối STATE_DIR và từ chối '/' (tránh che toàn bộ ký tự '/' trong log).
+if [[ "$STATE_DIR" == "/" ]]; then
+  die "Giá trị --state-dir không được là '/'."
+fi
+STATE_DIR="${STATE_DIR%/}"
+if [[ -z "$STATE_DIR" ]]; then
+  die "Giá trị --state-dir không hợp lệ."
+fi
+if [[ -d "$OUT_FILE" ]]; then
+  die "Đường dẫn --out là thư mục đã tồn tại, vui lòng truyền đường dẫn tệp .tar.gz: ${OUT_FILE}"
 fi
 
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/liva-cup-collect.XXXXXX")"
@@ -221,7 +228,7 @@ if [[ -d "$SOAK_DIR" ]]; then
 fi
 
 if [[ -n "$LATEST_SOAK" ]]; then
-  cp -- "$LATEST_SOAK" "${BUNDLE_DIR}/08-soak-latest.csv"
+  cp -P -- "$LATEST_SOAK" "${BUNDLE_DIR}/08-soak-latest.csv"
   chmod 0600 "${BUNDLE_DIR}/08-soak-latest.csv"
 else
   echo "(chưa có tệp liva-cup-soak-*.csv trong ${SOAK_DIR})" >"${BUNDLE_DIR}/08-soak-latest.txt"
@@ -248,34 +255,43 @@ RE_PEM = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----",
     re.MULTILINE,
 )
-# 2. Bearer token
+# 2. URI ghép đôi QR của LIVA (liva-pair://v1?host=...&fp=...&code=XXX-XXX)
+RE_PAIR_URI = re.compile(r"""(?i)\bliva-pair://[^\s"'<>`,;)}\]]+""")
+# 3. Thẻ meta chứa token cục bộ của Cốc (<meta name="liva-cup-token" content="...">)
+RE_META_TOKEN_A = re.compile(
+    r"""(?i)(<meta\b[^>]*\bname\s*=\s*["']liva-cup-token["'][^>]*\bcontent\s*=\s*["'])([^"']*)(["'])"""
+)
+RE_META_TOKEN_B = re.compile(
+    r"""(?i)(<meta\b[^>]*\bcontent\s*=\s*["'])([^"']*)(["'][^>]*\bname\s*=\s*["']liva-cup-token["'])"""
+)
+# 4. Bearer token
 RE_BEARER = re.compile(r"(?i)\b(Bearer)[ \t]+([^\s\"'<>`,;]+)")
-# 3. Subprotocol token của cầu nối cục bộ
+# 5. Subprotocol token của cầu nối cục bộ
 RE_LIVA_TOKEN = re.compile(r"(?i)\bliva-token\.([^\s\"'<>`,;]+)")
-# 4. Mã PIN 6 chữ số (dạng 123456 hoặc 123-456 / 123 456) đứng sau chữ PIN
+# 6. Mã PIN 6 chữ số (123456, 123-456, 123 456) sau PIN / pair_code / code (cả JSON lẫn ngoặc kép/đơn)
 RE_PIN = re.compile(
-    r"(?i)\b(PIN(?:[ _-]?code)?)\b([ \t:=#-]*)([0-9]{3}[- ]?[0-9]{3})(?![0-9])"
+    r"""(?i)\b(PIN(?:[ _-]?code)?|pair(?:ing)?[_-]?code|code)\b(["']?[ \t:=#-]*["']?)([0-9]{3}[- ]?[0-9]{3})(?![0-9])"""
 )
-# 5. Cặp khoá-giá trị bí mật thường gặp (Wi-Fi psk, password, token, secret, api_key; cả dạng có ngoặc kép/đơn)
+# 7. Cặp khoá-giá trị bí mật thường gặp (Wi-Fi psk, password, token, secret, api_key; cả JSON, query ?token=, ngoặc kép/đơn)
 RE_KV_SECRET = re.compile(
-    r"""(?i)\b(psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret)\b([ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;)}\]]+)"""
+    r"""(?i)\b(psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|token)\b(["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;&)}\]]+)"""
 )
-# 6. Đường dẫn state dir (cả mặc định /var/lib/liva-cup-bridge lẫn --state-dir tuỳ chỉnh)
+# 8. Đường dẫn state dir (cả mặc định /var/lib/liva-cup-bridge lẫn --state-dir tuỳ chỉnh)
 state_patterns = [re.escape("/var/lib/liva-cup-bridge")]
 if state_dir and state_dir != "/var/lib/liva-cup-bridge":
     state_patterns.append(re.escape(state_dir))
 RE_STATE_PATH = re.compile(
     r"(?:" + "|".join(state_patterns) + r")(?:/[^\s\"'<>`,;)}\]]*)?"
 )
-# 7. Tên tệp bí mật tuyệt đối không để lọt (kể cả đứng riêng lẻ trong log)
+# 9. Tên tệp bí mật tuyệt đối không để lọt (kể cả đứng riêng lẻ trong log)
 RE_SECRET_FILE = re.compile(
     r"(?i)\b(?:session\.token|cup_trust\.enc|paired_server\.json|cup_identity\.json|wpa_supplicant\.conf|id_ed25519|id_rsa)\b"
 )
-# 8. Chuỗi hex >= 32 ký tự
+# 10. Chuỗi hex >= 32 ký tự
 RE_HEX = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])")
-# 9. Chuỗi base64 / base64url >= 32 ký tự (bỏ qua đường dẫn hệ thống an toàn như /usr/local/bin/...)
+# 11. Chuỗi base64 / base64url >= 32 ký tự (bỏ qua đường dẫn hệ thống an toàn như /usr/local/bin/...)
 RE_B64 = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/_-]{32,}={0,2})(?![A-Za-z0-9+/=_-])")
-# 10. Từng phân đoạn không chứa '/' dài >= 32 ký tự mang hình thái base64/token
+# 12. Từng phân đoạn không chứa '/' dài >= 32 ký tự mang hình thái base64/token
 RE_SEG_TOKEN = re.compile(r"(?<![A-Za-z0-9+_-])([A-Za-z0-9+_-]{32,}={0,2})(?![A-Za-z0-9+_-])")
 
 def replace_b64(m: re.Match) -> str:
@@ -293,6 +309,9 @@ def replace_seg(m: re.Match) -> str:
 
 def redact_text(text: str) -> str:
     text = RE_PEM.sub("[REDACTED_PEM]", text)
+    text = RE_PAIR_URI.sub("liva-pair://[REDACTED_PAIR_URI]", text)
+    text = RE_META_TOKEN_A.sub(r"\1[REDACTED_TOKEN]\3", text)
+    text = RE_META_TOKEN_B.sub(r"\1[REDACTED_TOKEN]\3", text)
     text = RE_BEARER.sub(r"\1 [REDACTED_TOKEN]", text)
     text = RE_LIVA_TOKEN.sub("liva-token.[REDACTED_TOKEN]", text)
     text = RE_PIN.sub(r"\1\2[REDACTED_PIN]", text)
@@ -322,17 +341,21 @@ PY
       perl -0777 -i -pe '
         my $sd = $ENV{LIVA_REDACT_STATE_DIR} // "/var/lib/liva-cup-bridge";
         s/-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----/[REDACTED_PEM]/gs;
+        s/\bliva-pair:\/\/[^\s"\x27<>`,;)}\]]+/liva-pair:\/\/[REDACTED_PAIR_URI]/gi;
+        s/(<meta\b[^>]*\bname\s*=\s*["\x27]liva-cup-token["\x27][^>]*\bcontent\s*=\s*["\x27])([^"\x27]*)(["\x27])/$1[REDACTED_TOKEN]$3/gi;
+        s/(<meta\b[^>]*\bcontent\s*=\s*["\x27])([^"\x27]*)(["\x27][^>]*\bname\s*=\s*["\x27]liva-cup-token["\x27])/$1[REDACTED_TOKEN]$3/gi;
         s/\b(Bearer)[ \t]+[^\s"\x27<>`,;]+/$1 [REDACTED_TOKEN]/gi;
         s/\bliva-token\.[^\s"\x27<>`,;]+/liva-token.[REDACTED_TOKEN]/gi;
-        s/\b(PIN(?:[ _-]?code)?)\b([ \t:=#-]*)[0-9]{3}[- ]?[0-9]{3}(?![0-9])/$1$2[REDACTED_PIN]/gi;
-        s/\b(psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret)\b([ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\s"\x27,;)}\]]+)/$1$2[REDACTED_SECRET]/gi;
-        s{\Q/var/lib/liva-cup-bridge\E(?:/[^\s"\x27<>`,;)}\]]*)?}{[REDACTED_STATE_DIR]}g;
+        s/\b(PIN(?:[ _-]?code)?|pair(?:ing)?[_-]?code|code)\b(["\x27]?[ \t:=#-]*["\x27]?)[0-9]{3}[- ]?[0-9]{3}(?![0-9])/$1$2[REDACTED_PIN]/gi;
+        s/\b(psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|token)\b(["\x27]?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\s"\x27,;&)}\]]+)/$1$2[REDACTED_SECRET]/gi;
+        s!\Q/var/lib/liva-cup-bridge\E(?:/[^\s"\x27<>`,;)}\]]*)?![REDACTED_STATE_DIR]!g;
         if (length($sd) && $sd ne "/var/lib/liva-cup-bridge") {
-          s{\Q$sd\E(?:/[^\s"\x27<>`,;)}\]]*)?}{[REDACTED_STATE_DIR]}g;
+          s!\Q$sd\E(?:/[^\s"\x27<>`,;)}\]]*)?![REDACTED_STATE_DIR]!g;
         }
         s/\b(?:session\.token|cup_trust\.enc|paired_server\.json|cup_identity\.json|wpa_supplicant\.conf|id_ed25519|id_rsa)\b/[REDACTED_SECRET_FILE]/gi;
         s/(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])/[REDACTED_TOKEN]/g;
         s/(?<![A-Za-z0-9+\/=_-])(?!(?:\/(?:usr|etc|opt|lib|bin|sbin|sys|dev|proc|run|boot|mnt|media)\/))[A-Za-z0-9+\/_-]{32,}={0,2}(?![A-Za-z0-9+\/=_-])/[REDACTED_TOKEN]/g;
+        s/(?<![A-Za-z0-9+_-])([A-Za-z0-9+_-]{32,}={0,2})(?![A-Za-z0-9+_-])/$1 =~ m{\A[a-z]+(?:-[a-z]+)+\z} ? $1 : "[REDACTED_TOKEN]"/ge;
       ' "$f"
       chmod 0600 "$f"
     done

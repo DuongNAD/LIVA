@@ -150,6 +150,12 @@ impl AheadScheduler {
     }
 }
 
+impl Drop for AheadScheduler {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +231,18 @@ mod tests {
         s.cancel();
         assert!(b.load(Ordering::SeqCst));
         assert_eq!(s.last_started(), None);
+    }
+
+    #[test]
+    fn drop_scheduler_huy_tac_vu_dang_chay() {
+        let mut s = AheadScheduler::default();
+        let active = s.begin("câu tạm khi phiên sắp ngắt");
+        assert!(!active.load(Ordering::SeqCst));
+        drop(s);
+        assert!(
+            active.load(Ordering::SeqCst),
+            "drop AheadScheduler phải bật cờ huỷ để không rò tác vụ spawn_blocking"
+        );
     }
 
     #[test]

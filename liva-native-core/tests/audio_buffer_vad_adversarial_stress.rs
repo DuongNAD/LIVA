@@ -56,7 +56,8 @@ fn challenge_continuous_noise_60s_sample_continuity_and_termination() {
                 TurnAudioAction::Started => started_count += 1,
                 TurnAudioAction::Ended(audio) => ended_turns.push(audio),
                 TurnAudioAction::SilenceProbe { .. }
-                | TurnAudioAction::SpeculativePrefill { .. } => {}
+                | TurnAudioAction::SpeculativePrefill { .. }
+                | TurnAudioAction::SpeechResumed => {}
             }
         }
     }
@@ -213,7 +214,8 @@ fn challenge_continuous_noise_with_vad_state_machine_60s() {
                 TurnAudioAction::Started => started_count += 1,
                 TurnAudioAction::Ended(audio) => ended_turns.push(audio),
                 TurnAudioAction::SilenceProbe { .. }
-                | TurnAudioAction::SpeculativePrefill { .. } => {}
+                | TurnAudioAction::SpeculativePrefill { .. }
+                | TurnAudioAction::SpeechResumed => {}
             }
         }
     }
@@ -351,7 +353,8 @@ fn challenge_intra_chunk_rapid_oscillation_500_cycles() {
                     );
                 }
                 TurnAudioAction::SilenceProbe { .. }
-                | TurnAudioAction::SpeculativePrefill { .. } => {}
+                | TurnAudioAction::SpeculativePrefill { .. }
+                | TurnAudioAction::SpeechResumed => {}
             }
         }
     }
@@ -478,7 +481,8 @@ fn challenge_continuous_noise_100s_stress_and_bounded_memory() {
                 TurnAudioAction::Started => started_count += 1,
                 TurnAudioAction::Ended(audio) => ended_turns.push(audio),
                 TurnAudioAction::SilenceProbe { .. }
-                | TurnAudioAction::SpeculativePrefill { .. } => {}
+                | TurnAudioAction::SpeculativePrefill { .. }
+                | TurnAudioAction::SpeechResumed => {}
             }
         }
     }
@@ -588,7 +592,8 @@ fn challenge_continuous_noise_100s_small_frames_256_samples() {
                 TurnAudioAction::Started => started_count += 1,
                 TurnAudioAction::Ended(audio) => ended_turns.push(audio),
                 TurnAudioAction::SilenceProbe { .. }
-                | TurnAudioAction::SpeculativePrefill { .. } => {}
+                | TurnAudioAction::SpeculativePrefill { .. }
+                | TurnAudioAction::SpeechResumed => {}
             }
         }
     }

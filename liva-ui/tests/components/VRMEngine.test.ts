@@ -102,12 +102,11 @@ describe('VRMEngine.vue', () => {
         modelConfig: { filename: 'avatar.vrm' },
       },
     });
+    await flushPromises();
 
     expect(wrapper.exists()).toBe(true);
     expect(initRendererMock).toHaveBeenCalled();
     expect(loadModelMock).toHaveBeenCalledWith('/models/vrm/avatar.vrm');
-
-    await flushPromises();
     expect(loadAnimationClipsMock).toHaveBeenCalledTimes(1);
     expect(startRenderLoopMock).toHaveBeenCalled();
     expect(startAutoBlinkMock).toHaveBeenCalled();
@@ -137,27 +136,30 @@ describe('VRMEngine.vue', () => {
   });
 
   it('should resolve absolute/url modelConfig path', async () => {
-    const wrapper = mount(VRMEngine, {
+    mount(VRMEngine, {
       props: {
         modelConfig: { filename: 'http://example.com/avatar.vrm' },
       },
     });
+    await flushPromises();
     expect(loadModelMock).toHaveBeenCalledWith('http://example.com/avatar.vrm');
   });
 
   it('should resolve windows absolute paths', async () => {
-    const wrapper = mount(VRMEngine, {
+    mount(VRMEngine, {
       props: {
         modelConfig: { filename: 'C:\\models\\my-avatar.vrm' },
       },
     });
+    await flushPromises();
     expect(loadModelMock).toHaveBeenCalledWith('file:///C:/models/my-avatar.vrm');
   });
 
-  it('should expose start/stop lip sync APIs', () => {
+  it('should expose start/stop lip sync APIs', async () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     wrapper.vm.startLipSync();
     expect(startLipSyncMock).toHaveBeenCalled();
@@ -166,10 +168,11 @@ describe('VRMEngine.vue', () => {
     expect(stopLipSyncMock).toHaveBeenCalled();
   });
 
-  it('should expose audio lip sync APIs', () => {
+  it('should expose audio lip sync APIs', async () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     // Engine chỉ ĐỌC analyser do useSpeakerPlayback sở hữu; nó không được nhận
     // AudioContext hay source, vì nhận là mở lại cửa cho việc tự nối đồ thị âm
@@ -183,19 +186,21 @@ describe('VRMEngine.vue', () => {
     expect(stopAudioDrivenLipSyncMock).toHaveBeenCalled();
   });
 
-  it('should expose onBargeIn and forward to use3DModel', () => {
+  it('should expose onBargeIn and forward to use3DModel', async () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     wrapper.vm.onBargeIn();
     expect(onBargeInMock).toHaveBeenCalled();
   });
 
-  it('should expose persistent inspection focus and clear it back to the user', () => {
+  it('should expose persistent inspection focus and clear it back to the user', async () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     wrapper.vm.inspectScreenPoint(0.2, 0.6);
     expect(setInspectingMock).toHaveBeenCalledWith(true);
@@ -214,6 +219,7 @@ describe('VRMEngine.vue', () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     // Initial state: camera off
     expect(wrapper.vm.isCameraOn).toBe(false);
@@ -250,10 +256,11 @@ describe('VRMEngine.vue', () => {
     spyRaf.mockRestore();
   });
 
-  it('setExpression đưa đúng cảm xúc xuống renderer, không phải một chuyển động ngẫu nhiên', () => {
+  it('setExpression đưa đúng cảm xúc xuống renderer, không phải một chuyển động ngẫu nhiên', async () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
     triggerMotionMock.mockClear();
 
     wrapper.vm.setExpression('sad');
@@ -275,10 +282,11 @@ describe('VRMEngine.vue', () => {
     expect(captureFrameMock).toHaveBeenCalled();
   });
 
-  it('should clean up on unmount', () => {
+  it('should clean up on unmount', async () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     wrapper.unmount();
     expect(setFrameUpdateMock).toHaveBeenLastCalledWith(null);
@@ -289,6 +297,7 @@ describe('VRMEngine.vue', () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     const canvas = wrapper.find('canvas');
 
@@ -314,6 +323,7 @@ describe('VRMEngine.vue', () => {
     const wrapper = mount(VRMEngine, {
       props: { modelConfig: { filename: 'avatar.vrm' } },
     });
+    await flushPromises();
 
     const canvas = wrapper.find('canvas');
     await canvas.trigger('dblclick');

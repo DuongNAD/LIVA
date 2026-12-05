@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn người dùng Cốc Lyra"
 updated: 2026-12-05
-commit: cdfcd57b
+commit: 9986dd41
 status: living
 covers:
   - liva-ui/src/cup/CupApp.vue
@@ -10,15 +10,20 @@ covers:
   - liva-ui/src/cup/cupConnectionState.ts
   - liva-ui/src/cup/cupInfoPanel.ts
   - liva-ui/src/cup/cupMcpDelegate.ts
+  - liva-ui/src/cup/cupRenderProfile.ts
   - liva-ui/src/cup/cupScreenDimmer.ts
   - liva-ui/src/cup/cupTalkButton.ts
   - liva-ui/src/composables/useAvatarRimState.ts
+  - liva-ui/src/components/dashboard/CupView.vue
   - liva-ui/src/components/dashboard/ObservationConsentPanel.vue
   - liva-native-core/src/consent.rs
   - liva-native-core/src/commands/consent.rs
+  - liva-native-core/src/commands/cup.rs
+  - liva-native-core/src/cup/server.rs
   - liva-native-core/src/visual_memory/policy.rs
   - liva-native-core/src/visual_memory/store.rs
   - crates/liva-body-link/src/pairing.rs
+  - crates/liva-cup-bridge/src/health.rs
   - crates/liva-cup-bridge/src/mute.rs
   - crates/liva-cup-bridge/src/protocol.rs
   - crates/liva-cup-bridge/src/store.rs
@@ -42,10 +47,10 @@ Cốc Lyra gồm hai phần chạy cục bộ trong mạng LAN nội bộ, khôn
 - **Trên Cốc (Raspberry Pi 5):** dịch vụ cầu nối `liva-cup-bridge` lắng nghe cục bộ trên loopback (`127.0.0.1:9444`, xem `crates/liva-cup-bridge/src/main.rs`) phục vụ trang web `cup.html` (`liva-ui/src/cup/CupApp.vue`) chạy toàn màn hình dọc `1080×2400` trên Chromium kiosk, đồng thời giữ kênh TLS 1.3 Body Link tới máy tính chạy LIVA.
 - **Trên máy tính cá nhân (LIVA Desktop):** lõi `liva-native-core` xử lý giọng nói, LLM, bộ nhớ, công cụ MCP và điều phối quyền riêng tư (`liva-ui/src/components/dashboard/ObservationConsentPanel.vue`).
 
-Trạng thái tích hợp hiện có trên nhánh `main`:
+Trạng thái tích hợp hiện có trên nhánh `main` (đối chiếu tại `9986dd41`):
 
-- **Đã có sẵn [OK / MỘT PHẦN]:** mật mã ghép đôi SPAKE2 (`crates/liva-cup-bridge/src/store.rs` và `crates/liva-body-link/src/pairing.rs#PairingWindow::open`), dịch vụ cầu nối `liva-cup-bridge`, giao diện màn hình Cốc (`liva-ui/src/cup/CupApp.vue`), hộp thoại thông tin (`liva-ui/src/cup/CupInfoOverlay.vue`), bộ lọc 4 lớp và hàm xoá U20 (`liva-native-core/src/visual_memory/store.rs#purge_all_observations`), cùng công tắc đồng ý trong Dashboard (`liva-ui/src/components/dashboard/ObservationConsentPanel.vue`).
-- **Đang nối tiếp ở các bản tích hợp kế tiếp:** màn hình bấm mở cửa sổ ghép đôi ngay trong Dashboard máy tính, máy chủ Body Link trên `liva-native-core`, và nối nút thống kê / tự động xoá dữ liệu U20 khi thu hồi quyền trực tiếp từ Dashboard. Các hành vi tương ứng dưới đây chỉ rõ ranh giới giữa phần đã chạy trên `main` và phần giao thức/hợp đồng chờ nối hoàn chỉnh.
+- **Đã có sẵn `[OK]`:** máy chủ Body Link TLS 1.3 trên `liva-native-core` (`liva-native-core/src/cup/server.rs#CupServer::start`, mặc định tắt cho tới khi đặt `LIVA_CUP_ENABLE=1`), miền lệnh IPC `cup:*` chỉ cấp cho Dashboard (`liva-native-core/src/commands/cup.rs#handle`), màn hình ghép đôi & quản lý Cốc trong Dashboard (`liva-ui/src/components/dashboard/CupView.vue`), định tuyến âm thanh tự tắt mic máy tính khi Cốc đang nối (`liva-native-core/src/cup/server.rs#CupHandle::voice_route_controller`), dịch vụ cầu nối `liva-cup-bridge` kèm kiểm tra sức khoẻ chỉ-đọc `--health` (`crates/liva-cup-bridge/src/health.rs#run_health_check`), nút tắt mic vật lý `GPIO17`, giao diện màn hình Cốc (`liva-ui/src/cup/CupApp.vue`) kèm hồ sơ nhẹ `?profile=pi` (`liva-ui/src/cup/cupRenderProfile.ts#PI_AVATAR_RENDER_PROFILE`) và bộ chống lưu ảnh AMOLED (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`), hộp thoại thông tin (`liva-ui/src/cup/CupInfoOverlay.vue`), cùng toàn bộ chuỗi quan sát thụ động U20 (thu thập chỉ-chữ UIA, bộ lọc 4 lớp, thống kê dung lượng `consent:stats`, thu hồi fail-closed kèm xoá byte `liva-native-core/src/commands/consent.rs#revoke_and_purge_at_with_runtime`).
+- **Đang hoàn thiện tiếp `[MỘT PHẦN]`:** đồng bộ hiển thị trạng thái nút tắt mic Cốc trên Dashboard (`QD-BODYLINK-MUTED`), trình hướng dẫn thiết lập 5 bước trên Dashboard (đi kèm chốt mạng `Private` trên Windows), và kiểm chứng trực tiếp trên phần cứng Raspberry Pi 5 thật.
 
 ---
 
@@ -61,11 +66,11 @@ Trạng thái tích hợp hiện có trên nhánh `main`:
 
 LIVA ghép đôi Cốc theo giao thức trao đổi khoá SPAKE2 hai vòng, ràng buộc dấu vân tay chứng chỉ TLS của cả hai phía (`crates/liva-body-link/src/pairing.rs`):
 
-1. **Mở cửa sổ ghép đôi trên máy tính LIVA:** LIVA tạo ngẫu nhiên mã PIN 6 chữ số dạng `XXX-XXX` có hiệu lực ngắn trong `120 giây` (`crates/liva-body-link/src/pairing.rs#PairingWindow::open`). Mỗi mã chỉ cho phép thử **đúng một lần**; dù nhập sai một lần mã cũng bị khoá ngay (`crates/liva-body-link/src/pairing.rs#PairingWindow::claim_attempt`) và bạn phải tạo mã mới trên LIVA để chống dò mã.
+1. **Mở cửa sổ ghép đôi trên máy tính LIVA:** Bật máy chủ Body Link (`LIVA_CUP_ENABLE=1`, cấu hình `LIVA_CUP_BIND` và `LIVA_CUP_ADVERTISE_HOST` theo [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) mục 5.1), vào **Dashboard → Cốc Lyra** (`liva-ui/src/components/dashboard/CupView.vue`) và bấm mở ghép đôi (`cup:pair_start` gọi `liva-native-core/src/cup/server.rs#CupHandle::pair_start`). LIVA tạo ngẫu nhiên mã PIN 6 chữ số dạng `XXX-XXX` (kèm mã QR) có hiệu lực ngắn trong `120 giây` (`crates/liva-body-link/src/pairing.rs#PairingWindow::open`). Mỗi mã chỉ cho phép thử **đúng một lần**; dù nhập sai một lần mã cũng bị khoá ngay (`crates/liva-body-link/src/pairing.rs#PairingWindow::claim_attempt`) và bạn phải tạo mã mới trên LIVA để chống dò mã.
 2. **Nhập mã từ phía Cốc:** Cốc nhận dạng cả chuỗi `XXX-XXX` lẫn `XXXXXX` (`crates/liva-body-link/src/pairing.rs#normalize_pairing_code`) và gửi thông điệp ghép đôi (`PairSubmit` trong `crates/liva-cup-bridge/src/protocol.rs:77-90`). Mã PIN không bao giờ được truyền thô qua mạng — hai bên chỉ trao đổi bản tin SPAKE2 (`crates/liva-body-link/src/pairing.rs#ClientPairingSession::start` và `crates/liva-body-link/src/pairing.rs#ServerPairingSession::respond`).
-3. **Lưu chứng thư & khôi phục tự động:** Khi xác nhận khớp, Cốc lưu địa chỉ máy chủ LIVA, dấu vân tay chứng chỉ TLS đã ghim (`server_fp`) và `device_token` vào `paired_server.json` trong `/var/lib/liva-cup-bridge` (`crates/liva-cup-bridge/src/store.rs#BridgeStore::save_paired_server`). Những lần bật máy sau, Cốc tự kết nối lại bằng thông tin đã ghim mà không cần nhập lại mã PIN.
+3. **Lưu chứng thư & khôi phục tự động:** Khi xác nhận khớp, LIVA Desktop lưu thông tin thiết bị tin cậy vào `<data_dir>/cup_trust.enc`, còn Cốc lưu địa chỉ máy chủ LIVA, dấu vân tay chứng chỉ TLS đã ghim (`server_fp`) và `device_token` vào `paired_server.json` trong `/var/lib/liva-cup-bridge` (`crates/liva-cup-bridge/src/store.rs#BridgeStore::save_paired_server`). Những lần bật máy sau, Cốc tự kết nối lại bằng thông tin đã ghim mà không cần nhập lại mã PIN; trong lúc Cốc đang nối, LIVA Desktop tự tắt micro cục bộ để chuyển sang nghe qua Cốc (`liva-native-core/src/cup/server.rs#CupHandle::voice_route_controller`).
 
-> **Lưu ý hiện trạng trên `main`:** Lõi mật mã SPAKE2 (`crates/liva-body-link/src/pairing.rs`) và kênh điều khiển `pair_begin` / `pair_submit` / `pair_cancel` / `unpair` phía Cốc (`crates/liva-cup-bridge/src/protocol.rs#BridgeControlEvent`) đã có sẵn; màn hình Dashboard ghép đôi trên LIVA Desktop và máy chủ Body Link lắng nghe cổng LAN nằm ở nhánh tích hợp tiếp theo (xem đặc tả giao thức tại [10-body-link-spec.md](../04-ke-hoach/10-body-link-spec.md)).
+> **Tham chiếu giao thức:** Đặc tả đầy đủ khung Body Link v1 và ghép đôi SPAKE2 xem tại [10-body-link-spec.md](../04-ke-hoach/10-body-link-spec.md).
 
 ### 2.3 Kiểm tra trạng thái ghép đôi trên màn hình Cốc
 
@@ -77,7 +82,8 @@ Bạn có thể xem nhanh địa chỉ IP máy chủ LIVA, địa chỉ Cốc, d
 
 ### 2.4 Huỷ ghép đôi hoặc xoá cấu hình đã lưu trên Cốc
 
-- Lệnh điều khiển cục bộ có sẵn `unpair` (`crates/liva-cup-bridge/src/protocol.rs:77-90`) gọi `crates/liva-cup-bridge/src/store.rs#BridgeStore::delete_paired_server` để xoá `paired_server.json`.
+- **Từ Dashboard máy tính LIVA:** Vào **Dashboard → Cốc Lyra** (`liva-ui/src/components/dashboard/CupView.vue`) để gỡ từng thiết bị đã ghép hoặc gỡ toàn bộ (`cup:unpair` gọi `liva-native-core/src/cup/server.rs#CupHandle::unpair_async`), đồng thời ngắt ngay phiên Body Link đang hoạt động của thiết bị đó.
+- **Từ phía Cốc:** Lệnh điều khiển cục bộ `unpair` (`crates/liva-cup-bridge/src/protocol.rs:77-90`) gọi `crates/liva-cup-bridge/src/store.rs#BridgeStore::delete_paired_server` để xoá `paired_server.json`.
 - Khi cần xoá sạch toàn bộ trạng thái ghép đôi trực tiếp trên Raspberry Pi 5 (chuyển máy khác hoặc reset Cốc), chạy script gỡ có cờ `--purge-state` như hướng dẫn ở [deploy/cup/README.md](../../deploy/cup/README.md):
   ```bash
   sudo ./deploy/cup/uninstall.sh --purge-state
@@ -141,7 +147,10 @@ Bộ điều khiển độ sáng (`liva-ui/src/cup/cupScreenDimmer.ts#CupScreenD
 | Sau **`30 giây`** (`DEFAULT_AWAY_DIM_START_MS`) | `dimming` (`48%`) | Bắt đầu tối nhẹ để dịu mắt |
 | Sau **`60 giây`** (`DEFAULT_AWAY_DEEP_DIM_MS`) | `dimmed` (`18%`) | Tối sâu kèm dòng nhắc *"Vắng người · chạm màn hình hoặc tiến lại gần để sáng lại"* |
 
-Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả lời (`speaking`), màn hình lập tức trở về mức sáng `bright` (`100%`) (`liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DIM_START_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DEEP_DIM_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DIM_LEVEL_BRIGHTNESS`). Để chống lưu ảnh (burn-in) trên màn hình AMOLED DFR1262, trang Cốc tự dịch toàn khung theo vòng tròn nhỏ bán kính `3 px` (kẹp trần `4 px`) mỗi `3 phút`, làm mờ thanh trạng thái/nút tĩnh sau `5 phút` không tương tác (sáng lại ngay khi chạm hoặc đổi trạng thái), và giữ nền đen thật `#000000` ở hồ sơ `?profile=pi` (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`).
+Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả lời (`speaking`), màn hình lập tức trở về mức sáng `bright` (`100%`) (`liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DIM_START_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DEEP_DIM_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DIM_LEVEL_BRIGHTNESS`).
+
+- **Chống lưu ảnh AMOLED (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`):** Để chống lưu ảnh (burn-in) trên màn hình AMOLED DFR1262, trang Cốc tự dịch toàn khung theo vòng tròn nhỏ bán kính `3 px` (kẹp trần `4 px`) mỗi `3 phút`, làm mờ thanh trạng thái/nút tĩnh sau `5 phút` không tương tác (sáng lại ngay khi chạm hoặc đổi trạng thái), và giữ nền đen thật `#000000` ở hồ sơ `?profile=pi`.
+- **Hồ sơ hiển thị nhẹ cho Raspberry Pi 5 (`liva-ui/src/cup/cupRenderProfile.ts#PI_AVATAR_RENDER_PROFILE`):** Script `kiosk-autostart.sh` mặc định mở `cup.html?profile=pi` với trần tỉ lệ điểm ảnh `0,75`, trần `30 FPS`, tắt WebGL MSAA, bóng tiếp xúc dưới chân, quét hộp bao click-through và `backdrop-filter: blur` nhằm giữ nhiệt độ/FPS ổn định trên Pi 5 mà không làm đổi cấu hình desktop (`liva-ui/src/cup/cupRenderProfile.ts#DEFAULT_AVATAR_RENDER_PROFILE`).
 
 ### 3.5 Vòng đèn LED phần cứng (WLED trên ESP32)
 
@@ -181,20 +190,21 @@ Tính năng quan sát thụ động (bộ nhớ thị giác chỉ-chữ U20) ghi
 - **Mặc định tắt hoàn toàn:** Trạng thái đồng ý (`liva-native-core/src/consent.rs#ObservationConsent::is_capture_allowed`) lưu tại `data/consent.json` (`liva-native-core/src/consent.rs#consent_file_path`). Hàm đọc `liva-native-core/src/consent.rs#load_from` luôn trả `granted = false` nếu tệp chưa tồn tại, bị hỏng hoặc không đọc được.
 - **4 tầng lọc trước khi lưu (`liva-native-core/src/visual_memory/policy.rs`):** chặn theo tiến trình nhạy cảm như trình quản lý mật khẩu / cửa sổ ẩn danh (`liva-native-core/src/visual_memory/policy.rs#DEFAULT_BLOCKED_PROCESSES`), chặn theo từ khoá tiêu đề như `password`, `otp`, `bank`, `incognito` (`liva-native-core/src/visual_memory/policy.rs#DEFAULT_BLOCKED_TITLE_KEYWORDS`), lọc trường nhập liệu nhạy cảm / mật khẩu (`liva-native-core/src/visual_memory/policy.rs#SENSITIVE_NODE_KEYWORDS` và `liva-native-core/src/visual_memory/policy.rs#is_sensitive_node`), và chỉ giữ dữ liệu trong hạn mức cục bộ (`liva-native-core/src/visual_memory/store.rs#prune_expired_and_enforce_quota`).
 
-### 4.2 Cách tắt ngay từ Dashboard LIVA
+### 4.2 Cách tắt, xem dung lượng và xoá lịch sử ngay từ Dashboard LIVA
 
-1. Mở ứng dụng LIVA trên máy tính, vào bảng điều khiển **Dashboard**, tìm thẻ **"Quan sát thụ động"** (`🔒`, `liva-ui/src/components/dashboard/ObservationConsentPanel.vue`).
-2. Kiểm tra hai chỉ báo ngay trên thẻ:
+1. Mở ứng dụng LIVA trên máy tính, vào bảng điều khiển **Dashboard**, tìm thẻ **"Quan sát thụ động (chỉ chữ UIA)"** (`🔒`, `liva-ui/src/components/dashboard/ObservationConsentPanel.vue`).
+2. Kiểm tra trạng thái hoạt động và dung lượng ngay trên thẻ (tự đọc qua `consent:stats`):
    - Huy hiệu trạng thái: **`ĐÃ CHO PHÉP`** (xanh) hoặc **`ĐANG TẮT`**.
-   - Chỉ báo hoạt động bên dưới: **`Đang ghi`** hoặc **`Không có gì đang được ghi`**.
-3. Nếu đang bật, nhấn nút đỏ **"Thu hồi cho phép"** (`⛔`). Giao diện gửi lệnh `consent:revoke` xuống `liva-native-core/src/commands/consent.rs#handle` → gọi `liva-native-core/src/consent.rs#revoke` ghi ngay `"granted": false` kèm dấu thời gian vào `data/consent.json`.
+   - Chỉ báo hoạt động thực tế gồm 3 trạng thái: **`Đang ghi`** (`active = true`), **tạm dừng khi chơi game/máy bận** (`granted = true`, `pausedReason = "game_mode"`), hoặc **`Không có gì đang được ghi`** (`active = false`).
+   - Thanh hạn mức lưu trữ: số bản ghi đã mã hoá AES-256-GCM trên trần `20 000` bản ghi và dung lượng trên trần `50 MB` (giữ tối đa 7 ngày).
+3. Nếu chỉ muốn dọn lịch sử mà giữ nguyên lựa chọn hiện tại, nhấn nút **"Xoá lịch sử"** (`consent:purge`).
+4. Nếu muốn tắt hẳn, nhấn nút đỏ **"Thu hồi cho phép"** (`⛔`). Giao diện gửi lệnh `consent:revoke` xuống `liva-native-core/src/commands/consent.rs#handle` → gọi `liva-native-core/src/commands/consent.rs#revoke_and_purge_at_with_runtime` dừng thu thập ngay lập tức và xoá sạch toàn bộ dữ liệu đã lưu ở mức byte.
 
-### 4.3 Trạng thái hiện tại & cách xoá sạch dữ liệu đã lưu
+### 4.3 Cơ chế thu hồi fail-closed & xoá sạch ở mức byte
 
-- **Trạng thái ghi trên `main`:** Hàm `liva-native-core/src/consent.rs#is_capture_active` trên nhánh `main` hiện luôn trả `false` — vòng thu thập nền chưa bật, đúng như thông báo *"Chức năng thu thập CHƯA tồn tại"* trong `liva-ui/src/components/dashboard/ObservationConsentPanel.vue`.
-- **Hàm xoá sạch trong lõi lưu trữ:** Lõi đã có hàm `liva-native-core/src/visual_memory/store.rs#purge_all_observations` thực hiện xoá toàn bộ hàng quan sát trong bảng SQLite và chạy `PRAGMA wal_checkpoint(TRUNCATE)` để thu hồi dung lượng tệp `-wal` trên đĩa ngay lập tức.
-- **Lưu ý nối dây Dashboard khi thu hồi & xoá:** trên nhánh `main` hiện tại, lệnh `consent:revoke` trong `liva-native-core/src/commands/consent.rs#handle` mới ghi lại trạng thái `granted: false`; việc gắn thu thập nền thật, tự động gọi `purge_all_observations` khi thu hồi quyền và nút xoá trực tiếp trên Dashboard đang hoàn tất ở đợt tích hợp U20 kế tiếp.
-- **Xoá thủ công trên đĩa (khi cần dọn trắng trong lúc chờ bản tích hợp):** đóng hẳn ứng dụng LIVA, kiểm tra tệp `data/consent.json` có `"granted": false`, và xoá hoặc sao lưu trước `structured_memory.sqlite` (cùng `-wal`/`-shm` nếu có) theo vị trí thư mục dữ liệu nêu tại [05-sao-luu-va-xu-ly-su-co.md](05-sao-luu-va-xu-ly-su-co.md).
+- **Trạng thái ghi thực tế trên `main`:** Hàm `liva-native-core/src/consent.rs#is_capture_active` phản ánh trạng thái thật của vòng thu thập Windows UIAutomation (tắt fail-closed mặc định, tự tạm dừng khi vào chế độ game, và dừng tức thì ngay khi gọi thu hồi).
+- **Thu hồi fail-closed 3 lớp & tự động xoá sạch (`liva-native-core/src/commands/consent.rs#revoke_and_purge_at_with_runtime`):** Khi người dùng bấm thu hồi, lõi lập tức đặt chốt thu hồi trong RAM (`active = false`), ghi bền vững theo chuỗi 3 lớp (`consent.json` tại đường dẫn đã ghim lúc boot → tệp đánh dấu `.revoked.pending` → bảng SQLite `visual_consent_guard`, hiện cảnh báo `diskWarning` trên UI nếu ghi đĩa lỗi), và **luôn** gọi `liva-native-core/src/visual_memory/store.rs#purge_all_observations` xoá toàn bộ bảng `visual_observations` ở mức byte (`PRAGMA secure_delete = ON` + `PRAGMA wal_checkpoint(TRUNCATE)`) để thu hồi ngay dung lượng `-wal` trên đĩa.
+- **Dọn thủ công trên đĩa (tuỳ chọn khi muốn sao lưu/xoá toàn bộ cơ sở dữ liệu bộ nhớ):** đóng hẳn ứng dụng LIVA, kiểm tra tệp `data/consent.json` có `"granted": false`, và xoá hoặc sao lưu trước `structured_memory.sqlite` (cùng `-wal`/`-shm` nếu có) theo vị trí thư mục dữ liệu nêu tại [05-sao-luu-va-xu-ly-su-co.md](05-sao-luu-va-xu-ly-su-co.md).
 
 ---
 
@@ -202,7 +212,7 @@ Tính năng quan sát thụ động (bộ nhớ thị giác chỉ-chữ U20) ghi
 
 | Hiện tượng | Cách kiểm tra & xử lý nhanh |
 |---|---|
-| Cốc kẹt ở **`Chưa ghép đôi`** hoặc **`Đang nối lại…`** | Kiểm tra máy tính LIVA và Pi 5 có chung mạng LAN không; mở trang thông tin nhỏ (`CupInfoOverlay.vue`, chạm 3 lần thanh trên hoặc bấm `I`) xem IP máy chủ và nhãn ghép đôi; kiểm tra `systemctl is-active liva-cup-bridge.service` trên Pi 5 (`deploy/cup/RUNBOOK.md`). |
+| Cốc kẹt ở **`Chưa ghép đôi`** hoặc **`Đang nối lại…`** | Kiểm tra máy tính LIVA và Pi 5 có chung mạng LAN không (trên Windows bật `LIVA_CUP_ENABLE=1`); mở trang thông tin nhỏ (`CupInfoOverlay.vue`, chạm 3 lần thanh trên hoặc bấm `I`) xem IP máy chủ và nhãn ghép đôi; trên Pi 5 chạy `liva-cup-bridge --health` (`crates/liva-cup-bridge/src/health.rs#run_health_check`, chỉ đọc, không lộ bí mật), `liva-cup-selftest` hoặc `systemctl is-active liva-cup-bridge.service` (`deploy/cup/RUNBOOK.md`). |
 | Màn hình Cốc tự tối dần khi không thao tác | Do bộ làm tối vắng mặt (`30 giây` tối nhẹ `48%`, `60 giây` tối sâu `18%`). Chạm nhẹ vào màn hình hoặc bấm phím bất kỳ để sáng lại `100%` ngay (`liva-ui/src/cup/cupScreenDimmer.ts#CupScreenDimmerController`). |
 | Bấm nói nhưng không nghe thấy thu âm, nút ghi **`Mic đang tắt`** | Bạn đã bật khoá mic bằng **nút trên đế cốc** (biểu ngữ đỏ *"Mic đang tắt — Đã khoá bằng nút trên đế"*, LED vòng đỏ tĩnh) hoặc lỡ giữ nút màn hình/`Space` quá **`650 ms`**. Bấm lại nút trên đế (nếu khoá phần cứng) hoặc nhấn giữ lại **`≥ 650 ms`** trên màn hình; nếu vẫn mất tiếng trên Pi 5, chạy `liva-cup-check-audio` kiểm tra thiết bị USB XVF3800 (`deploy/cup/README.md`). |
 | Muốn chắc chắn máy tính không ghi ngầm màn hình | Mở Dashboard → thẻ **"Quan sát thụ động"**: kiểm tra nhãn là **`ĐANG TẮT`** và dòng dưới cùng ghi **`Không có gì đang được ghi`** (`liva-ui/src/components/dashboard/ObservationConsentPanel.vue`). |

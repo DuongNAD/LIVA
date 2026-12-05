@@ -70,6 +70,7 @@ export interface CupControlStatusInbound {
   server_fp?: string | null;
   attempt?: number;
   backoff_ms?: number;
+  mic_muted?: boolean;
 }
 
 export interface CupControlPairingResultInbound {
@@ -218,7 +219,11 @@ export function isCupControlInbound(value: unknown): value is CupControlInbound 
   const obj = value as Record<string, unknown>;
   switch (obj.type) {
     case 'status':
-      return typeof obj.connection === 'string' && typeof obj.paired === 'boolean';
+      return (
+        typeof obj.connection === 'string' &&
+        typeof obj.paired === 'boolean' &&
+        (obj.mic_muted === undefined || typeof obj.mic_muted === 'boolean')
+      );
     case 'pairing_result':
       return typeof obj.ok === 'boolean';
     case 'error':

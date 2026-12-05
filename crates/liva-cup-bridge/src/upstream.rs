@@ -1,6 +1,7 @@
 //! Quản lý kết nối TLS 1.3 mTLS ghim vân tay, ghép đôi SPAKE2 và tự nối lại backoff tới LIVA.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -17,11 +18,14 @@ use rand::rngs::OsRng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::error::BridgeError;
+use crate::mcp::{CUP_MCP_CAPABILITY, CupMcpServer};
+use crate::mute::{MicMuteState, should_block_relay_frame};
 use crate::protocol::{
     BridgeControlEvent, ConnectionState, is_allowed_liva_to_web, validate_relay_frame,
 };
@@ -67,10 +71,13 @@ pub struct UpstreamConfig {
 }
 
 /// Chạy vòng điều phối chính của kết nối chiều ra LIVA tới khi nhận tín hiệu tắt.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_upstream_manager(
     cfg: UpstreamConfig,
     store: BridgeStore,
     identity: SelfSignedIdentity,
+    mcp_server: Arc<CupMcpServer>,
+    mic_mute: Arc<MicMuteState>,
     mut cmd_rx: mpsc::Receiver<UpstreamCommand>,
     status_tx: watch::Sender<BridgeControlEvent>,
     downstream_tx: broadcast::Sender<DownstreamPacket>,
@@ -96,6 +103,7 @@ pub async fn run_upstream_manager(
     let mut attempt: u32 = 0;
     let mut next_backoff = cfg.initial_backoff;
     let mut manual_pair_mode = false;
+    let mut in_reconnect_loop = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -108,7 +116,15 @@ pub async fn run_upstream_manager(
             } else {
                 ConnectionState::Unpaired
             };
-            publish_status(&status_tx, &downstream_tx, state, paired.as_ref(), 0, 0);
+            publish_status(
+                &status_tx,
+                &downstream_tx,
+                state,
+                paired.as_ref(),
+                0,
+                0,
+                &mic_mute,
+            );
 
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -136,6 +152,7 @@ pub async fn run_upstream_manager(
                                 paired.as_ref(),
                                 0,
                                 0,
+                                &mic_mute,
                             );
                             match execute_pairing(
                                 &identity,
@@ -155,6 +172,7 @@ pub async fn run_upstream_manager(
                                         paired = Some(new_rec);
                                         attempt = 0;
                                         next_backoff = cfg.initial_backoff;
+                                        in_reconnect_loop = false;
                                         emit_control(
                                             &downstream_tx,
                                             BridgeControlEvent::PairingResult {
@@ -180,11 +198,13 @@ pub async fn run_upstream_manager(
                             paired = None;
                             attempt = 0;
                             next_backoff = cfg.initial_backoff;
+                            in_reconnect_loop = false;
                         }
                         UpstreamCommand::Reconnect => {
                             manual_pair_mode = false;
                             attempt = 0;
                             next_backoff = cfg.initial_backoff;
+                            in_reconnect_loop = false;
                         }
                         UpstreamCommand::RelayFromWeb(_) => {
                             emit_control(
@@ -207,19 +227,29 @@ pub async fn run_upstream_manager(
         };
 
         attempt = attempt.saturating_add(1);
+        // Trong vòng thử nối lại sau khi mất kết nối, giữ nguyên `Reconnecting`
+        // để `cup.html` không nhấp nháy về `Connecting` (làm tỉnh nhân vật giữa mỗi nhịp backoff).
+        let dial_state = if in_reconnect_loop {
+            ConnectionState::Reconnecting
+        } else {
+            ConnectionState::Connecting
+        };
         publish_status(
             &status_tx,
             &downstream_tx,
-            ConnectionState::Connecting,
+            dial_state,
             Some(&rec),
             attempt,
             0,
+            &mic_mute,
         );
 
         let session_outcome = run_pinned_session(
             &rec,
             &identity,
             &cfg.device_name,
+            &mcp_server,
+            &mic_mute,
             &mut cmd_rx,
             &status_tx,
             &downstream_tx,
@@ -232,6 +262,7 @@ pub async fn run_upstream_manager(
             SessionOutcome::ResetProgressReconnect => {
                 attempt = 0;
                 next_backoff = cfg.initial_backoff;
+                in_reconnect_loop = false;
             }
             SessionOutcome::ResetAndUnpair | SessionOutcome::UnpairedByServer { .. } => {
                 if let SessionOutcome::UnpairedByServer { ref reason } = session_outcome {
@@ -244,9 +275,11 @@ pub async fn run_upstream_manager(
                 attempt = 0;
                 next_backoff = cfg.initial_backoff;
                 manual_pair_mode = false;
+                in_reconnect_loop = false;
             }
             SessionOutcome::EnterPairing => {
                 manual_pair_mode = true;
+                in_reconnect_loop = false;
             }
             SessionOutcome::ImmediatePairSubmit {
                 host,
@@ -262,6 +295,7 @@ pub async fn run_upstream_manager(
                     paired.as_ref(),
                     0,
                     0,
+                    &mic_mute,
                 );
                 match execute_pairing(
                     &identity,
@@ -283,6 +317,7 @@ pub async fn run_upstream_manager(
                             paired = Some(new_rec);
                             attempt = 0;
                             next_backoff = cfg.initial_backoff;
+                            in_reconnect_loop = false;
                             emit_control(
                                 &downstream_tx,
                                 BridgeControlEvent::PairingResult {
@@ -305,6 +340,7 @@ pub async fn run_upstream_manager(
                 fatal,
                 reason,
             } => {
+                in_reconnect_loop = true;
                 warn!(attempt, fatal, reason = %reason, "mất kết nối Body Link tới LIVA");
                 if had_handshake && !fatal {
                     attempt = 0;
@@ -323,6 +359,7 @@ pub async fn run_upstream_manager(
                     Some(&rec),
                     attempt,
                     wait.as_millis() as u64,
+                    &mic_mute,
                 );
 
                 let sleep = tokio::time::sleep(wait);
@@ -339,16 +376,21 @@ pub async fn run_upstream_manager(
                             break;
                         };
                         match cmd {
-                            UpstreamCommand::PairBegin => manual_pair_mode = true,
+                            UpstreamCommand::PairBegin => {
+                                manual_pair_mode = true;
+                                in_reconnect_loop = false;
+                            }
                             UpstreamCommand::Unpair => {
                                 let _ = store.delete_paired_server();
                                 paired = None;
                                 attempt = 0;
                                 next_backoff = cfg.initial_backoff;
+                                in_reconnect_loop = false;
                             }
                             UpstreamCommand::Reconnect => {
                                 attempt = 0;
                                 next_backoff = cfg.initial_backoff;
+                                in_reconnect_loop = false;
                             }
                             UpstreamCommand::PairSubmit { host, port, code, server_fp } => {
                                 publish_status(
@@ -358,6 +400,7 @@ pub async fn run_upstream_manager(
                                     paired.as_ref(),
                                     0,
                                     0,
+                                    &mic_mute,
                                 );
                                 match execute_pairing(
                                     &identity,
@@ -377,6 +420,7 @@ pub async fn run_upstream_manager(
                                             paired = Some(new_rec);
                                             attempt = 0;
                                             next_backoff = cfg.initial_backoff;
+                                            in_reconnect_loop = false;
                                             emit_control(
                                                 &downstream_tx,
                                                 BridgeControlEvent::PairingResult {
@@ -424,10 +468,13 @@ enum SessionOutcome {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pinned_session(
     rec: &PairedServerRecord,
     identity: &SelfSignedIdentity,
     device_name: &str,
+    mcp_server: &Arc<CupMcpServer>,
+    mic_mute: &Arc<MicMuteState>,
     cmd_rx: &mut mpsc::Receiver<UpstreamCommand>,
     status_tx: &watch::Sender<BridgeControlEvent>,
     downstream_tx: &broadcast::Sender<DownstreamPacket>,
@@ -490,7 +537,12 @@ async fn run_pinned_session(
         device_id: rec.device_id.clone(),
         device_name: device_name.to_string(),
         auth_token: rec.auth_token.to_string(),
-        capabilities: vec!["mic_in".into(), "speaker_out".into(), "viseme".into()],
+        capabilities: vec![
+            "mic_in".into(),
+            "speaker_out".into(),
+            "viseme".into(),
+            CUP_MCP_CAPABILITY.into(),
+        ],
     });
     if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &hello).await {
         return SessionOutcome::Disconnected {
@@ -593,6 +645,7 @@ async fn run_pinned_session(
         Some(rec),
         0,
         0,
+        mic_mute,
     );
 
     let mut ping_ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -601,6 +654,8 @@ async fn run_pinned_session(
     ping_ticker.tick().await;
     let mut last_activity = Instant::now();
     let mut ping_nonce: u64 = 1;
+    let (mcp_reply_tx, mut mcp_reply_rx) = mpsc::channel::<BodyLinkMessage>(64);
+    let mut mcp_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -610,6 +665,16 @@ async fn run_pinned_session(
                     return SessionOutcome::Shutdown;
                 }
             }
+            Some(mcp_reply) = mcp_reply_rx.recv() => {
+                if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &mcp_reply).await {
+                    return SessionOutcome::Disconnected {
+                        had_handshake: true,
+                        fatal: false,
+                        reason: err.to_string(),
+                    };
+                }
+            }
+            Some(_) = mcp_tasks.join_next(), if !mcp_tasks.is_empty() => {}
             _ = ping_ticker.tick() => {
                 if last_activity.elapsed() > HEARTBEAT_MISS_TIMEOUT {
                     let _ = tls_write.shutdown().await;
@@ -639,9 +704,19 @@ async fn run_pinned_session(
                 };
                 match cmd {
                     UpstreamCommand::RelayFromWeb(raw_bytes) => {
-                        if let Err(err) = validate_relay_frame(&raw_bytes, true) {
-                            debug!(error = %err, "bỏ qua khung web->liva không hợp lệ");
-                            continue;
+                        match validate_relay_frame(&raw_bytes, true) {
+                            Ok(frame_type) => {
+                                if should_block_relay_frame(frame_type, mic_mute.is_muted()) {
+                                    debug!(
+                                        "chặn khung MIC_IN tại biên TLS upstream vì mic đang tắt"
+                                    );
+                                    continue;
+                                }
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "bỏ qua khung web->liva không hợp lệ");
+                                continue;
+                            }
                         }
                         if let Err(err) = tls_write.write_all(&raw_bytes).await {
                             return SessionOutcome::Disconnected {
@@ -696,6 +771,13 @@ async fn run_pinned_session(
                                 }
                             }
                             FrameType::Pong => {}
+                            FrameType::McpMessage => {
+                                mcp_server.handle_raw_frame(
+                                    raw_frame.payload,
+                                    mcp_reply_tx.clone(),
+                                    &mut mcp_tasks,
+                                );
+                            }
                             ft if is_allowed_liva_to_web(ft) => {
                                 let mut fatal_reason: Option<String> = None;
                                 if ft == FrameType::Error {
@@ -981,6 +1063,7 @@ fn publish_status(
     paired: Option<&PairedServerRecord>,
     attempt: u32,
     backoff_ms: u64,
+    mic_mute: &MicMuteState,
 ) {
     let event = BridgeControlEvent::Status {
         connection,
@@ -990,6 +1073,7 @@ fn publish_status(
         server_fp: paired.map(|p| p.server_fp_hex.clone()),
         attempt,
         backoff_ms,
+        mic_muted: mic_mute.is_muted(),
     };
     let _ = status_tx.send(event.clone());
     let _ = downstream_tx.send(DownstreamPacket::Control(event));

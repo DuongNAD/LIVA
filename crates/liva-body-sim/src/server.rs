@@ -118,13 +118,14 @@ struct ServerShared {
     active_session: Mutex<Option<ActiveSessionHandle>>,
     next_session_id: AtomicU64,
     pending_mcp: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    conn_handles: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 /// Server giả lập LIVA lắng nghe trên một cổng TCP duy nhất (loopback dev hoặc TLS 1.3 mTLS).
 pub struct SimServer {
     local_addr: SocketAddr,
     shared: Arc<ServerShared>,
-    accept_handle: JoinHandle<()>,
+    accept_handle: Option<JoinHandle<()>>,
 }
 
 impl SimServer {
@@ -141,6 +142,7 @@ impl SimServer {
             active_session: Mutex::new(None),
             next_session_id: AtomicU64::new(1),
             pending_mcp: Mutex::new(HashMap::new()),
+            conn_handles: Mutex::new(Vec::new()),
         })
     }
 
@@ -175,13 +177,19 @@ impl SimServer {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
                         let conn_shared = Arc::clone(&accept_shared);
-                        tokio::spawn(async move {
+                        let h = tokio::spawn(async move {
                             if let Err(err) =
                                 handle_connection(stream, peer_addr, None, conn_shared).await
                             {
                                 warn!(%peer_addr, "phiên liva-sim kết thúc: {err}");
                             }
                         });
+                        let mut guard = accept_shared
+                            .conn_handles
+                            .lock()
+                            .expect("conn_handles mutex");
+                        guard.retain(|existing| !existing.is_finished());
+                        guard.push(h.abort_handle());
                     }
                     Err(e) => {
                         warn!("accept loop liva-sim lỗi: {e}");
@@ -195,7 +203,7 @@ impl SimServer {
         Ok(Self {
             local_addr,
             shared,
-            accept_handle,
+            accept_handle: Some(accept_handle),
         })
     }
 
@@ -226,7 +234,7 @@ impl SimServer {
                         let _ = stream.set_nodelay(true);
                         let conn_acceptor = acceptor.clone();
                         let conn_shared = Arc::clone(&accept_shared);
-                        tokio::spawn(async move {
+                        let h = tokio::spawn(async move {
                             let tls_stream = match conn_acceptor.accept(stream).await {
                                 Ok(s) => s,
                                 Err(e) => {
@@ -250,6 +258,12 @@ impl SimServer {
                                 warn!(%peer_addr, "phiên TLS liva-sim kết thúc: {err}");
                             }
                         });
+                        let mut guard = accept_shared
+                            .conn_handles
+                            .lock()
+                            .expect("conn_handles mutex");
+                        guard.retain(|existing| !existing.is_finished());
+                        guard.push(h.abort_handle());
                     }
                     Err(e) => {
                         warn!("accept loop TLS liva-sim lỗi: {e}");
@@ -263,7 +277,7 @@ impl SimServer {
         Ok(Self {
             local_addr,
             shared,
-            accept_handle,
+            accept_handle: Some(accept_handle),
         })
     }
 
@@ -401,14 +415,34 @@ impl SimServer {
         }
     }
 
-    pub fn shutdown(self) {
-        self.accept_handle.abort();
+    pub fn shutdown(mut self) {
+        if let Some(h) = self.accept_handle.take() {
+            h.abort();
+        }
+    }
+
+    /// Dừng hẳn listener lẫn mọi kết nối đang mở và chờ giải phóng cổng TCP để mở lại cùng địa chỉ.
+    pub async fn stop(mut self) {
+        if let Some(h) = self.accept_handle.take() {
+            h.abort();
+            let _ = h.await;
+        }
+        let handles: Vec<_> = {
+            let mut guard = self.shared.conn_handles.lock().expect("conn_handles mutex");
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            h.abort();
+        }
+        tokio::task::yield_now().await;
     }
 }
 
 impl Drop for SimServer {
     fn drop(&mut self) {
-        self.accept_handle.abort();
+        if let Some(h) = self.accept_handle.take() {
+            h.abort();
+        }
     }
 }
 

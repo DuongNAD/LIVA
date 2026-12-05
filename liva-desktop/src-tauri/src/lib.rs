@@ -13,6 +13,8 @@ struct NativeCoreState(Arc<AppState>);
 #[derive(Clone)]
 pub struct VoiceCoordinatorState(pub Arc<tokio::sync::Mutex<Option<Arc<VoiceCoordinator>>>>);
 
+static VOICE_ROUTE_WATCHER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+
 /// [Phase 5.1] LIVA Tauri Host — Multi-Window Desktop Shell (Optimized)
 /// =========================================================
 /// Architecture: Tauri (Rust) → WebView (liva-ui Vue.js)
@@ -569,6 +571,23 @@ fn authorize_tauri_principal(
     Ok(principal)
 }
 
+fn route_changed_event(route: &liva_native_core::cup::ActiveVoiceRoute) -> VoiceIpcEvent {
+    let payload = match route {
+        liva_native_core::cup::ActiveVoiceRoute::Desktop => serde_json::json!({
+            "active": "desktop",
+            "device_id": serde_json::Value::Null,
+        }),
+        liva_native_core::cup::ActiveVoiceRoute::Cup { device_id, .. } => serde_json::json!({
+            "active": "cup",
+            "device_id": device_id,
+        }),
+    };
+    VoiceIpcEvent::TextEvent {
+        event: "voice:route_changed".to_string(),
+        payload,
+    }
+}
+
 #[tauri::command]
 async fn voice_subscribe(
     window: tauri::Window,
@@ -593,11 +612,38 @@ async fn voice_subscribe(
             new_coord
         }
     };
+    let forward_channel = channel.clone();
     coordinator.subscribe(Arc::new(move |evt| {
-        if let Err(err) = channel.send(evt) {
+        if let Err(err) = forward_channel.send(evt) {
             tracing::debug!("Voice IPC channel send skipped (receiver closed or dropped): {err}");
         }
     }));
+
+    let mut route_rx = liva_native_core::cup::subscribe_voice_route();
+    let route_coord = coordinator.clone();
+    let watcher_handle = tauri::async_runtime::spawn(async move {
+        let initial = route_rx.borrow_and_update().clone();
+        if matches!(initial, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+            let _ = route_coord.interrupt();
+            if channel.send(route_changed_event(&initial)).is_err() {
+                return;
+            }
+        }
+        while route_rx.changed().await.is_ok() {
+            let current = route_rx.borrow().clone();
+            if matches!(current, liva_native_core::cup::ActiveVoiceRoute::Cup { .. }) {
+                let _ = route_coord.interrupt();
+            }
+            if channel.send(route_changed_event(&current)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Ok(mut watcher_guard) = VOICE_ROUTE_WATCHER.lock() {
+        if let Some(prev) = watcher_guard.replace(watcher_handle) {
+            prev.abort();
+        }
+    }
     Ok(())
 }
 
@@ -610,6 +656,9 @@ async fn voice_mic_chunk(
 ) -> Result<(), String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gửi audio chunk".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(());
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -627,6 +676,15 @@ async fn voice_wake_probe(
 ) -> Result<WakeProbeResponse, String> {
     if window.label() != "widget" {
         return Err("Chỉ cửa sổ widget được gọi wake probe".to_string());
+    }
+    if liva_native_core::cup::is_cup_route_active() {
+        return Ok(WakeProbeResponse {
+            matched: false,
+            score: None,
+            transcript: String::new(),
+            tier: "cup_route_active".to_string(),
+            seq_id,
+        });
     }
     let guard = coordinator_state.0.lock().await;
     let coordinator = guard
@@ -727,9 +785,12 @@ pub fn post_ipc_consent_broadcast_payload(
     match command {
         "consent:purge" => Some(res.clone()),
         "consent:revoke" => Some(serde_json::json!({
+            "stateSeq": res.get("stateSeq").cloned().unwrap_or(serde_json::Value::Null),
             "purgedRows": res.get("purgedRows").cloned().unwrap_or(serde_json::Value::Null),
             "walTruncated": res.get("walTruncated").cloned().unwrap_or(serde_json::Value::Null),
             "diskPersisted": res.get("diskPersisted").cloned().unwrap_or(serde_json::Value::Null),
+            "markerPersisted": res.get("markerPersisted").cloned().unwrap_or(serde_json::Value::Null),
+            "dbBackupPersisted": res.get("dbBackupPersisted").cloned().unwrap_or(serde_json::Value::Null),
             "diskWarning": res.get("diskWarning").cloned().unwrap_or(serde_json::Value::Null),
         })),
         _ => None,
@@ -759,6 +820,7 @@ pub fn capture_state_event_to_json(
     ev: &liva_native_core::consent::CaptureStateEvent,
 ) -> serde_json::Value {
     serde_json::json!({
+        "stateSeq": ev.state_seq,
         "granted": ev.granted,
         "active": ev.active,
         "pausedReason": ev.paused_reason,
@@ -813,11 +875,52 @@ fn emit_post_ipc_consent_update(app: &tauri::AppHandle, command: &str, res: &ser
     }
 }
 
+/// Chụp ảnh trạng thái consent dùng cho nhánh hồi phục `RecvError::Lagged`.
+///
+/// **Bất biến chống race `stateSeq`:** luôn chụp `state_seq = runtime.state_seq()` (Acquire)
+/// **TRƯỚC** khi đọc tệp đĩa và các cờ `active`/`paused`/`disk_warning` — và tuyệt đối không
+/// tự nâng `state_seq` vượt quá `runtime.state_seq()`. Nhờ đó, nếu một chuyển đổi `active: false -> true`
+/// (`state_seq = N+1`) diễn ra xen giữa, ảnh chụp vẫn chỉ mang `N` và sự kiện thật `N+1` trên kênh
+/// broadcast sẽ đi qua kế tiếp mà không bao giờ bị gạt nhầm.
+pub fn build_lagged_recovery_snapshot_with_hook<F>(
+    runtime: &liva_native_core::consent::ConsentRuntimeState,
+    consent_path: Option<&std::path::Path>,
+    after_seq_hook: F,
+) -> liva_native_core::consent::CaptureStateEvent
+where
+    F: FnOnce(),
+{
+    let snapshot_seq = runtime.state_seq();
+    after_seq_hook();
+    let state = consent_path
+        .map(|p| liva_native_core::consent::load_effective_from(p, runtime))
+        .unwrap_or_default();
+    let active = consent_path
+        .is_some_and(|p| liva_native_core::consent::is_capture_active_for_with_runtime(p, runtime));
+    liva_native_core::consent::CaptureStateEvent {
+        state_seq: snapshot_seq,
+        granted: state.granted,
+        active,
+        paused_reason: if state.granted && runtime.is_paused_game_mode() {
+            Some("game_mode".to_string())
+        } else {
+            None
+        },
+        disk_warning: runtime
+            .disk_warning()
+            .or_else(|| consent_path.and_then(liva_native_core::consent::pending_disk_warning)),
+    }
+}
+
 /// Chuyển tiếp có thể kiểm thử mọi [`liva_native_core::consent::CaptureStateEvent`] từ một
 /// `ConsentRuntimeState` ra hàm phát `emit_fn` theo đúng thứ tự FIFO (kèm khôi phục khi `Lagged`).
+///
+/// Khi kênh broadcast tràn (`RecvError::Lagged`), forwarder đăng ký lại ở đuôi kênh TRƯỚC khi
+/// chụp `state_seq` và trạng thái hiện tại để không phát lại các sự kiện cũ trong hàng đợi và
+/// không bao giờ làm rớt chuyển đổi thật mới hơn đến xen giữa.
 pub fn spawn_consent_state_forwarder_with<F>(
     runtime: Arc<liva_native_core::consent::ConsentRuntimeState>,
-    consent_path: std::path::PathBuf,
+    consent_path: Option<std::path::PathBuf>,
     emit_fn: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -825,33 +928,30 @@ where
 {
     let mut rx = runtime.subscribe_capture_state();
     tokio::spawn(async move {
+        let mut last_emitted_seq: u64 = 0;
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    if ev.state_seq <= last_emitted_seq {
+                        continue;
+                    }
+                    last_emitted_seq = ev.state_seq;
                     emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(
                         "Kênh {CONSENT_CHANGED_EVENT} trễ {skipped} sự kiện — phát lại ảnh chụp trạng thái hiện tại"
                     );
-                    let state =
-                        liva_native_core::consent::load_effective_from(&consent_path, &runtime);
-                    let ev = liva_native_core::consent::CaptureStateEvent {
-                        granted: state.granted,
-                        active: liva_native_core::consent::is_capture_active_for_with_runtime(
-                            &consent_path,
-                            &runtime,
-                        ),
-                        paused_reason: if state.granted && runtime.is_paused_game_mode() {
-                            Some("game_mode".to_string())
-                        } else {
-                            None
-                        },
-                        disk_warning: liva_native_core::consent::pending_disk_warning(
-                            &consent_path,
-                        ),
-                    };
-                    emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
+                    rx = runtime.subscribe_capture_state();
+                    let ev = build_lagged_recovery_snapshot_with_hook(
+                        &runtime,
+                        consent_path.as_deref(),
+                        || {},
+                    );
+                    if ev.state_seq > last_emitted_seq {
+                        last_emitted_seq = ev.state_seq;
+                        emit_fn(CONSENT_CHANGED_EVENT, capture_state_event_to_json(&ev));
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1417,6 +1517,31 @@ mod h2_migration_tests {
     }
 
     #[test]
+    fn route_changed_event_dinh_dang_dung_cho_desktop_va_cup() {
+        let cup_evt = super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Cup {
+            device_id: "cup-1".to_string(),
+            session_id: 7,
+        });
+        assert_eq!(
+            cup_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "cup", "device_id": "cup-1" }),
+            }
+        );
+
+        let desktop_evt =
+            super::route_changed_event(&liva_native_core::cup::ActiveVoiceRoute::Desktop);
+        assert_eq!(
+            desktop_evt,
+            liva_native_core::VoiceIpcEvent::TextEvent {
+                event: "voice:route_changed".to_string(),
+                payload: serde_json::json!({ "active": "desktop", "device_id": serde_json::Value::Null }),
+            }
+        );
+    }
+
+    #[test]
     fn vault_commands_deu_goi_authorize_vault_window() {
         let source = include_str!("lib.rs");
         for handler in [
@@ -1463,22 +1588,28 @@ mod h2_migration_tests {
             ),
             None
         );
-        // `consent:revoke` chỉ phát thống kê xoá + cảnh báo đĩa (không mang `granted`/`active`).
+        // `consent:revoke` chỉ phát thống kê xoá + cảnh báo đĩa + `stateSeq` (không mang `granted`/`active`).
         let rev_payload = super::post_ipc_consent_broadcast_payload(
             "consent:revoke",
             &serde_json::json!({
+                "stateSeq": 7,
                 "granted": false,
                 "active": false,
                 "purgedRows": 5,
                 "walTruncated": true,
                 "diskPersisted": false,
+                "markerPersisted": false,
+                "dbBackupPersisted": true,
                 "diskWarning": "chỉ-đọc"
             }),
         )
         .expect("revoke phải trả payload thống kê");
         assert!(rev_payload.get("active").is_none());
         assert!(rev_payload.get("granted").is_none());
+        assert_eq!(rev_payload["stateSeq"].as_u64(), Some(7));
         assert_eq!(rev_payload["purgedRows"].as_i64(), Some(5));
+        assert_eq!(rev_payload["markerPersisted"].as_bool(), Some(false));
+        assert_eq!(rev_payload["dbBackupPersisted"].as_bool(), Some(true));
         assert_eq!(rev_payload["diskWarning"].as_str(), Some("chỉ-đọc"));
     }
 
@@ -1574,7 +1705,7 @@ mod h2_migration_tests {
             tokio::sync::mpsc::unbounded_channel::<(&'static str, serde_json::Value)>();
         let fwd = super::spawn_consent_state_forwarder_with(
             std::sync::Arc::clone(&rt),
-            tmp_consent.clone(),
+            Some(tmp_consent.clone()),
             move |event, payload| {
                 let _ = tx.send((event, payload));
             },
@@ -1600,10 +1731,24 @@ mod h2_migration_tests {
         fwd.abort();
         let _ = std::fs::remove_file(&tmp_consent);
 
+        let seqs: Vec<u64> = events
+            .iter()
+            .map(|(_, payload)| {
+                payload["stateSeq"]
+                    .as_u64()
+                    .expect("mỗi sự kiện consent:changed phải mang stateSeq")
+            })
+            .collect();
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "stateSeq phải tăng nghiêm ngặt theo thứ tự FIFO: {seqs:?}"
+        );
+
         assert_eq!(events[0].0, super::CONSENT_CHANGED_EVENT);
         assert_eq!(
             events[0].1,
             serde_json::json!({
+                "stateSeq": seqs[0],
                 "granted": true,
                 "active": false,
                 "pausedReason": null,
@@ -1613,6 +1758,7 @@ mod h2_migration_tests {
         assert_eq!(
             events[1].1,
             serde_json::json!({
+                "stateSeq": seqs[1],
                 "granted": true,
                 "active": true,
                 "pausedReason": null,
@@ -1622,6 +1768,7 @@ mod h2_migration_tests {
         assert_eq!(
             events[2].1,
             serde_json::json!({
+                "stateSeq": seqs[2],
                 "granted": true,
                 "active": false,
                 "pausedReason": "game_mode",
@@ -1631,11 +1778,132 @@ mod h2_migration_tests {
         assert_eq!(
             events[3].1,
             serde_json::json!({
+                "stateSeq": seqs[3],
                 "granted": false,
                 "active": false,
                 "pausedReason": null,
                 "diskWarning": null,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn consent_state_forwarder_phuc_hoi_snapshot_moi_nhat_khi_kenh_bi_lagged() {
+        let rt = std::sync::Arc::new(liva_native_core::consent::ConsentRuntimeState::new());
+        let tmp_consent = std::env::temp_dir().join(format!(
+            "liva_desktop_fwd_lagged_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, serde_json::Value)>();
+        let fwd = super::spawn_consent_state_forwarder_with(
+            std::sync::Arc::clone(&rt),
+            Some(tmp_consent.clone()),
+            move |event, payload| {
+                let _ = tx.send((event, payload));
+            },
+        );
+
+        // Đẩy > 32 chuyển đổi liên tiếp TRƯỚC khi nhường runtime để chắc chắn gây `RecvError::Lagged`.
+        liva_native_core::consent::grant_at_with_runtime(&tmp_consent, &rt).unwrap();
+        for i in 0..40u32 {
+            let active = i % 2 == 0;
+            rt.update_capture_flags(true, active, !active);
+        }
+        // Khoá chỉ-đọc rồi thu hồi để trạng thái cuối cùng là fail-closed + có diskWarning.
+        let mut perms = std::fs::metadata(&tmp_consent).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&tmp_consent, perms).unwrap();
+        let rev = liva_native_core::consent::revoke_at_with_runtime(&tmp_consent, &rt);
+        assert!(!rev.disk_persisted);
+        let expected_seq = rt.state_seq();
+
+        // Forwarder phải phục hồi từ `Lagged` bằng ảnh chụp trạng thái cuối cùng, KHÔNG phát lại các gói cũ.
+        let (event, snapshot) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("forwarder phải phát ảnh chụp khôi phục sau Lagged")
+            .expect("kênh forwarder không được đóng");
+        assert_eq!(event, super::CONSENT_CHANGED_EVENT);
+        assert_eq!(snapshot["stateSeq"].as_u64(), Some(expected_seq));
+        assert_eq!(snapshot["granted"].as_bool(), Some(false));
+        assert_eq!(snapshot["active"].as_bool(), Some(false));
+        assert_eq!(snapshot["pausedReason"], serde_json::Value::Null);
+        assert!(
+            snapshot["diskWarning"]
+                .as_str()
+                .is_some_and(|w| !w.is_empty()),
+            "snapshot khôi phục Lagged phải giữ nguyên diskWarning: {snapshot}"
+        );
+
+        // Đảm bảo không phát thêm các sự kiện cũ (<= expected_seq) bị bỏ sót trong buffer cũ.
+        let extra = tokio::time::timeout(std::time::Duration::from_millis(80), rx.recv()).await;
+        assert!(
+            extra.is_err(),
+            "không được phát lại sự kiện cũ sau khi đã khôi phục Lagged: {extra:?}"
+        );
+
+        // Một chuyển đổi mới sau Lagged vẫn phải tiếp tục đi qua bình thường với stateSeq > expected_seq.
+        let mut rw = std::fs::metadata(&tmp_consent).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        std::fs::set_permissions(&tmp_consent, rw).unwrap();
+        liva_native_core::consent::grant_at_with_runtime(&tmp_consent, &rt).unwrap();
+        let (_, next_ev) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("sau Lagged vẫn phải tiếp nhận sự kiện mới")
+            .expect("kênh không được đóng");
+        assert!(next_ev["stateSeq"].as_u64().unwrap_or(0) > expected_seq);
+        assert_eq!(next_ev["granted"].as_bool(), Some(true));
+        assert_eq!(next_ev["diskWarning"], serde_json::Value::Null);
+
+        fwd.abort();
+        let _ = std::fs::remove_file(&tmp_consent);
+        let _ = std::fs::remove_file(liva_native_core::consent::pending_revoke_marker_path(
+            &tmp_consent,
+        ));
+    }
+
+    #[test]
+    fn lagged_recovery_snapshot_khong_gan_seq_tuong_lai_va_khong_vut_su_kien_active_true() {
+        let rt = std::sync::Arc::new(liva_native_core::consent::ConsentRuntimeState::new());
+        let tmp_consent = std::env::temp_dir().join(format!(
+            "liva_desktop_lagged_race_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        liva_native_core::consent::grant_at_with_runtime(&tmp_consent, &rt).unwrap();
+        let mut rx = rt.subscribe_capture_state();
+        let seq_before = rt.state_seq();
+
+        // Mô phỏng đúng Probe 2: collector chuyển `active: false -> true` (seq_after = seq_before + 1)
+        // xen giữa lúc nhánh `Lagged` chụp ảnh trạng thái.
+        // Vì `build_lagged_recovery_snapshot_with_hook` đọc `state_seq` TRƯỚC khi đọc state,
+        // snapshot vẫn chỉ mang `seq_before`, nên sự kiện thật `ev_real (active=true, seq_after)`
+        // trên kênh broadcast có `ev_real.state_seq > snapshot.state_seq` và KHÔNG BAO GIỜ bị gạt bỏ.
+        let snapshot = super::build_lagged_recovery_snapshot_with_hook(
+            &rt,
+            Some(tmp_consent.as_path()),
+            || {
+                rt.update_capture_flags(true, true, false);
+            },
+        );
+        let ev_real = rx
+            .try_recv()
+            .expect("chuyển đổi active=true xen giữa phải nằm trên kênh broadcast");
+        assert!(ev_real.active);
+        assert_eq!(snapshot.state_seq, seq_before);
+        assert!(
+            ev_real.state_seq > snapshot.state_seq,
+            "sự kiện thật (seq={}) phải lớn hơn snapshot (seq={}) để forwarder không vứt bỏ",
+            ev_real.state_seq,
+            snapshot.state_seq
+        );
+
+        let _ = std::fs::remove_file(&tmp_consent);
     }
 }

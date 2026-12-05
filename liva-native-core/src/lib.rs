@@ -7,6 +7,7 @@ pub mod cognitive;
 pub mod commands;
 pub mod consent;
 pub mod crypto;
+pub mod cup;
 pub mod db;
 pub mod db_actor;
 pub mod eval;
@@ -47,7 +48,7 @@ pub use webrtc::voice_coordinator::{VoiceCoordinator, VoiceIpcEvent, WakeProbeRe
 
 pub use artifact_trust::{
     embedded_file_hash, embedded_model_hash, embedded_runtime_artifact_hash, verify_model_artifact,
-    verify_trusted_file,
+    verify_model_artifact_async, verify_trusted_file,
 };
 pub use authorization::{
     CapabilityGrant, CapabilityToken, CommandPrincipal, DelegationStep, DynamicToolPruner,
@@ -428,26 +429,29 @@ pub async fn load_configured_router_model(state: Arc<AppState>, force: bool) {
         return;
     };
     let models_dir = configured_models_dir();
-    let model_path = match verify_model_artifact(&models_dir, &model_path) {
+    let model_path = match verify_model_artifact_async(models_dir.clone(), model_path.clone()).await
+    {
         Ok(path) => path,
         Err(error) => {
             tracing::error!("Từ chối nạp router model {:?}: {}", model_path, error);
             return;
         }
     };
+    let mmproj_path = match configured_mmproj_path() {
+        Some(path) => match verify_model_artifact_async(models_dir.clone(), path.clone()).await {
+            Ok(verified) => Some(verified),
+            Err(error) => {
+                tracing::error!("Từ chối nạp mmproj {:?}: {}", path, error);
+                None
+            }
+        },
+        None => None,
+    };
     // Khoá sở hữu (owned) để giữ engine liên tục từ lúc nạp tới hết bước làm nóng,
     // vốn phải chạy trên luồng blocking.
     let mut llm_manager = Arc::clone(router).lock_owned().await;
     // Keep the vision projector path current so `vision:ask` can lazily build
     // the multimodal context for a VL model.
-    let mmproj_path =
-        configured_mmproj_path().and_then(|path| match verify_model_artifact(&models_dir, &path) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                tracing::error!("Từ chối nạp mmproj {:?}: {}", path, error);
-                None
-            }
-        });
     llm_manager.set_mmproj_path(mmproj_path);
     if llm_manager.engine.is_some() && (!force || llm_manager.current_model_path == model_path) {
         return;
@@ -999,6 +1003,10 @@ pub async fn handle_command(
     // CUA desktop automation monitoring and control
     if let Some(verb) = command.strip_prefix("cua:") {
         return commands::cua::handle(state, verb, payload).await;
+    }
+    // Body Link v1 ("Lyra trong cốc") — vòng đời, ghép đôi & trạng thái
+    if let Some(verb) = command.strip_prefix("cup:") {
+        return commands::cup::handle(state, verb, payload).await;
     }
     if command == "audio_play_started" || command == "audio_play_finished" {
         return Ok(serde_json::json!({ "status": "ok" }));

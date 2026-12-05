@@ -60,6 +60,9 @@ jobs:
     - name: Voice turn latency aggregator tests
       run: npm run test:voice-turn
 
+    - name: Conflict marker gate tests
+      run: npm run test:conflict-markers
+
     - name: ESLint
       working-directory: liva-ui
       run: npx eslint . --max-warnings 0 --no-warn-ignored
@@ -160,6 +163,12 @@ jobs:
     - name: Compile-check experimental modules
       working-directory: liva-native-core
       run: cargo check --all-targets --features experimental
+
+    - name: Clippy (Cup audio route test-voice-hooks)
+      run: cargo clippy -p liva-native-core --features test-voice-hooks --all-targets -j 2 -- -D warnings
+
+    - name: Test Cup audio route E2E (test-voice-hooks)
+      run: cargo test -p liva-native-core --features test-voice-hooks --test cup_audio_route -j 2 -- --test-threads 2
 
   native-core-and-tauri:
     name: Native Core & Tauri Desktop (Windows)

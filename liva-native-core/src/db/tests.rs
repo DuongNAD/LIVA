@@ -1688,11 +1688,11 @@ mod tests {
     fn turn_ledger_db_moi_co_bang_va_version_13() {
         let pool = DatabasePool::new_in_memory().expect("db");
         let conn = pool.writer.get().unwrap();
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 16);
+        assert_eq!(v, 17);
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_ledger'",

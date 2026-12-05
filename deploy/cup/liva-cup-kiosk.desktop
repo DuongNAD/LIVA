@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LIVA Cup Kiosk
+Comment=Khởi động giao diện LIVA trong cốc ở chế độ toàn màn hình Wayland (180°)
+Exec=/usr/local/bin/liva-cup-kiosk
+Terminal=false
+Categories=AudioVideo;
+X-GNOME-Autostart-enabled=true

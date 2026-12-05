@@ -257,6 +257,7 @@ const pipelineError = voice.pipelineError;
 const pipelineErrorKind = voice.pipelineErrorKind;
 const showDiagnostics = ref(false);
 const isListening = computed(() => voice.state.value === 'ACTIVE');
+const isCupRouteActive = computed(() => voice.voiceRoute?.value === 'cup');
 const isSpeaking = ref(false);
 
 // Silence TS unused variable check for diagnosticsPanelRef (used in Vue template ref)
@@ -334,6 +335,7 @@ const handleWakeWordDetection = () => {
 voice.onWakeWordDetected(handleWakeWordDetection);
 
 const forceTriggerWakeWord = async () => {
+  if (isCupRouteActive.value) return;
   if (voice.state.value === 'OFF') {
     try {
       await voice.startPipeline();
@@ -762,6 +764,21 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       }
     } else if (data.event === 'vision_inspect_clear') {
       engineRef.value?.clearInspection?.();
+    } else if (data.event === 'voice:route_changed') {
+      // D22: cốc đang giữ tuyến thoại thì tắt hẳn track micro trên máy tính (tắt đèn OS)
+      // và xả loa desktop; khi cốc rời đi thì mở lại mic nếu trước đó đang thu.
+      const nextRoute = data.payload?.active === 'cup' ? 'cup' : 'desktop';
+      const deviceId = typeof data.payload?.device_id === 'string' ? data.payload.device_id : null;
+      if (nextRoute === 'cup') {
+        speaker.flush();
+      }
+      void Promise.resolve(voice.setVoiceRoute?.(nextRoute, deviceId)).catch((err: unknown) => {
+        logger.warn(
+          '[Widget]',
+          'Failed to update voice route:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
     } else if (data.event === 'ai_audio_chunk') {
       if (speaker.isBlocked()) return;
       try {
@@ -806,6 +823,7 @@ const {
     void (async () => {
       await voice.startPipeline(socket);
       if (
+        !isCupRouteActive.value &&
         !voice.isReady.value &&
         !voice.pipelineError.value
       ) {
@@ -1110,6 +1128,10 @@ const handleKeydown = async (e: KeyboardEvent) => {
 //  When PTT stops → restart wake word ("Hey Liva" listens again)
 // ═══════════════════════════════════════════════════════
 const toggleVoice = () => {
+  if (isCupRouteActive.value) {
+    logger.info('[Widget]', 'Desktop microphone paused while Cup owns the voice route.');
+    return;
+  }
   if (voice.state.value === 'OFF') {
     logger.info('[Widget]', 'Manually starting voice pipeline...');
     voice
@@ -1673,6 +1695,23 @@ onDeactivated(() => {
         </div>
       </div>
 
+      <!-- D22: chỉ báo rõ khi cốc đang giữ tuyến thoại và mic máy tính đã tắt -->
+      <div
+        v-if="isCupRouteActive"
+        data-testid="cup-route-indicator"
+        role="status"
+        aria-live="polite"
+        class="inline-flex items-center gap-1.5 self-end mb-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border backdrop-blur-md"
+        :class="
+          isLightMode
+            ? 'bg-cyan-500/15 border-cyan-600/30 text-cyan-900'
+            : 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200'
+        "
+      >
+        <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" aria-hidden="true"></span>
+        <span>{{ t('wg_listening_via_cup') }}</span>
+      </div>
+
       <!-- Full Chat Bar State -->
       <div
         v-if="!isCollapsed"
@@ -1867,11 +1906,14 @@ onDeactivated(() => {
 
           <!-- Voice button (mic toggle) - Focal Point -->
           <button
+            data-testid="desktop-mic-btn"
+            :disabled="isCupRouteActive && !isThinking"
             @click="isThinking ? interruptLIVA() : toggleVoice()"
             :class="[
               'w-9 h-9 rounded-full flex justify-center items-center transition-all relative',
               snapPosition === 'left' ? 'mr-1' : 'ml-1',
               isThinking ? 'animate-pulse' : '',
+              isCupRouteActive && !isThinking ? 'opacity-40 cursor-not-allowed' : '',
               isListening
                 ? isLightMode
                   ? 'bg-indigo-400/60 text-white shadow-[0_0_15px_rgba(129,140,248,0.5)]'
@@ -1879,7 +1921,13 @@ onDeactivated(() => {
                 : 'mic-btn',
             ]"
             :title="
-              isThinking ? t('wg_interrupt') : isListening ? t('wg_stop_mic') : t('wg_start_mic')
+              isThinking
+                ? t('wg_interrupt')
+                : isCupRouteActive
+                  ? t('wg_listening_via_cup')
+                  : isListening
+                    ? t('wg_stop_mic')
+                    : t('wg_start_mic')
             "
           >
             <!-- Volume ring (when recording) -->

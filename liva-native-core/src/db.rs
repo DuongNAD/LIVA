@@ -628,7 +628,7 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1124,6 +1124,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX IF NOT EXISTS idx_visual_observations_ts
              ON visual_observations(ts_unix);",
+    ),
+    // Bảng dự phòng chốt thu hồi U20 (U20-FU): bảo đảm thu hồi vẫn giữ hiệu lực fail-closed
+    // qua khởi động lại ngay cả khi cả `consent.json` lẫn tệp đánh dấu cùng thư mục không ghi được.
+    (
+        17,
+        "CREATE TABLE IF NOT EXISTS visual_consent_guard (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             pending_revoke INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL,
+             reason TEXT
+         );",
     ),
 ];
 

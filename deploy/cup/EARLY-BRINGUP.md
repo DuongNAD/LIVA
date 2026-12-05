@@ -46,11 +46,13 @@
    - Cắm thẻ nhớ microSD vào khe dưới đáy Pi 5.
    - Cắm **cáp micro-HDMI 1,5 m** vào cổng **HDMI0** (cổng nằm sát cạnh cổng nguồn USB-C — lưu ý đầu micro-HDMI hình thang có **cạnh rộng quay lên trên**), đầu còn lại nối vào **màn hình HDMI thường**.
    - Cắm **nguồn chính hãng 27 W USB-C PD (`5 V / 5 A`)**. Chờ ~60–90 giây cho Pi khởi động lần đầu.
-2. **Tìm IP máy Windows chạy LIVA** (mở PowerShell trên Windows):
+2. **Tìm IP LAN Private thật của máy Windows chạy LIVA** (mở PowerShell trên Windows — lệnh dưới đây tự lọc sạch các card ảo WSL/VMware/Docker/VPN mà `ipconfig` hay dễ làm nhìn nhầm):
    ```powershell
-   ipconfig
+   Get-NetConnectionProfile | Where-Object NetworkCategory -eq Private | ForEach-Object {
+     Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 | Select-Object InterfaceAlias, IPAddress
+   }
    ```
-   Lấy dòng `IPv4 Address` của card **Wi-Fi** hoặc **Ethernet** thật nối cùng router (bỏ qua các card ảo `vEthernet` của WSL/Docker). Ghi vào ô `<IP_WINDOWS_LIVA>` ở đầu trang.
+   *(Nếu lệnh không in dòng nào thì Wi-Fi/Ethernet hiện đang ở chế độ `Public` — xem Bước 6A để đổi sang `Private`, hoặc dùng dự phòng `ipconfig` và chọn đúng card Wi-Fi/Ethernet nối cùng router.)* Ghi địa chỉ `IPAddress` vào ô `<IP_WINDOWS_LIVA>` ở đầu trang.
 3. **SSH từ máy tính vào Pi 5** (không cần bàn phím Pi; nếu `lyra-cup.local` chưa phân giải được, tra IP của `lyra-cup` trên trang quản trị router rồi thay vào):
    ```bash
    ssh <USER>@lyra-cup.local
@@ -218,30 +220,40 @@ vcgencmd measure_temp && vcgencmd measure_temp pmic && vcgencmd measure_clock v3
 Bước này chạy **đầy đủ 100% như bản chính thức** (vì chỉ cần Pi 5, Wi-Fi 5 GHz và máy Windows chạy LIVA).
 
 ### 6A. Phía máy Windows chạy LIVA (PowerShell)
-1. **Kiểm tra mạng đang là `Private`** *(chính sách bảo mật C22 của LIVA từ chối mở cổng LAN trên mạng `Public`)*:
+1. **Kiểm tra mạng đang là `Private` và lấy IPv4 LAN thật** *(chính sách bảo mật C22 của LIVA từ chối mở cổng LAN trên mạng `Public` và tự lọc card ảo)*:
    ```powershell
    Get-NetConnectionProfile
+   Get-NetConnectionProfile | Where-Object NetworkCategory -eq Private | ForEach-Object {
+     Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 | Select-Object InterfaceAlias, IPAddress
+   }
    ```
    - Phải thấy **`NetworkCategory : Private`** ở card Wi-Fi/Ethernet nối cùng router với Pi 5.
-   - Nếu đang là `Public`, vào **Settings → Network & internet → Wi-Fi (hoặc Ethernet) → Properties → Network profile type → chọn `Private`** (hoặc chạy PowerShell Administrator: `Set-NetConnectionProfile -InterfaceAlias "<TEN_CARD>" -NetworkCategory Private`).
-2. **Đặt biến môi trường và mở LIVA từ cùng cửa sổ PowerShell** *(thay `<IP_WINDOWS_LIVA>` bằng IPv4 LAN thật đã lấy ở Bước 2)*:
+   - Nếu đang là `Public`, cách gọn nhất là vào **Settings → Network & internet → Wi-Fi (hoặc Ethernet) → Network profile type → chọn `Private`** *(lệnh `Set-NetConnectionProfile -InterfaceAlias "<TEN_CARD>" -NetworkCategory Private` đòi mở PowerShell bằng **Run as Administrator**)*.
+2. **Đặt biến môi trường và mở LIVA từ CÙNG cửa sổ PowerShell đó** *(thay `<IP_WINDOWS_LIVA>` bằng IPv4 Private vừa in ở trên)*:
    ```powershell
    $env:LIVA_CUP_ENABLE = "1"
-   # Dùng "lan:9443" để tự chọn card mạng Private duy nhất.
-   # Nếu máy có >= 2 card Private (ví dụ cả Wi-Fi và Ethernet), đặt rõ "<IP_WINDOWS_LIVA>:9443":
+   # Ưu tiên "lan:9443" (tự lọc sạch card ảo VMware/WSL/VPN và chọn đúng card Private duy nhất).
+   # Chỉ ghi rõ "<IP_WINDOWS_LIVA>:9443" nếu máy có >= 2 card Private vật lý cùng lúc (VD Wi-Fi + Ethernet):
    $env:LIVA_CUP_BIND = "lan:9443"
    $env:LIVA_CUP_ADVERTISE_HOST = "<IP_WINDOWS_LIVA>"
+
+   # BẮT BUỘC mở LIVA ngay trong cửa sổ PowerShell này (thay đường dẫn đúng vị trí cài thật trên máy):
+   # - Cài per-user : & "$env:LOCALAPPDATA\Programs\LIVA\liva-desktop.exe"
+   # - Cài per-machine: & "C:\Program Files\LIVA\liva-desktop.exe"
    ```
-   > **Cảnh báo:** Trên Windows **KHÔNG** đặt `$env:LIVA_CUP_BIND = "0.0.0.0:9443"` — LIVA cố tình từ chối (fail-closed) để không làm lộ cổng ra mạng Public.
-3. **Khởi động LIVA** từ chính cửa sổ PowerShell đó (ví dụ gọi file `.exe` của LIVA hoặc lệnh dev của bạn). Khi LIVA mở cổng LAN lần đầu, Windows sẽ hiện hộp thoại **UAC 1 lần** để LIVA tự tạo quy tắc tường lửa chỉ cho mạng Private (`LIVA Body Link (Private LAN)`). Bấm **Yes**.
+   > **Hai cảnh báo quan trọng trên Windows / PowerShell:**
+   > 1. Biến `$env:LIVA_CUP_*` **chỉ sống trong đúng cửa sổ PowerShell vừa gán** — **KHÔNG** bấm biểu tượng LIVA ngoài Desktop hay Start Menu vì tiến trình mới sẽ không nhận các biến này!
+   > 2. Trên Windows **KHÔNG** đặt `$env:LIVA_CUP_BIND = "0.0.0.0:9443"` — LIVA cố tình từ chối (fail-closed) để không làm lộ cổng ra mạng Public.
+3. **Xác nhận quy tắc tường lửa Private (UAC 1 lần):** Khi LIVA mở cổng LAN lần đầu, Windows sẽ hiện hộp thoại **UAC 1 lần** để LIVA tự tạo quy tắc tường lửa chỉ cho mạng Private (`LIVA Body Link (Private LAN)`). Bấm **Yes**.
 4. **Kiểm tra quy tắc Firewall (chỉ đọc, không cần UAC):**
    ```powershell
    netsh advfirewall firewall show rule name="LIVA Body Link (Private LAN)" verbose
    ```
-   *(Nếu lỡ bấm Cancel ở hộp thoại UAC, mở PowerShell bằng **Run as Administrator** và chạy lệnh thủ công, thay `<DUONG_DAN_LIVA_EXE>` bằng đường dẫn `.exe` thật của LIVA:)*
-   ```powershell
-   netsh advfirewall firewall add rule name="LIVA Body Link (Private LAN)" dir=in action=allow protocol=TCP localport=9443 profile=private remoteip=localsubnet edge=no program="<DUONG_DAN_LIVA_EXE>"
-   ```
+   - *(Lưu ý: trước lần khởi động LIVA LAN đầu tiên, lệnh trên in `No rules match the specified criteria.` và thoát mã `1` — đây là bình thường. Sau khi bấm Yes ở UAC, lệnh phải in đúng 1 quy tắc `Enabled: Yes`, `Profiles: Private`, `LocalPort: 9443`, `RemoteIP: LocalSubnet`, `Edge traversal: No`.)*
+   - *(Dự phòng nếu lỡ bấm Cancel ở UAC: mở **PowerShell (Run as Administrator)** — chạy ở cửa sổ thường sẽ báo `The requested operation requires elevation` — và truyền `program="..."` khớp đúng đường dẫn cài `.exe` thật (`%LOCALAPPDATA%\Programs\LIVA\liva-desktop.exe` hoặc `C:\Program Files\LIVA\liva-desktop.exe`), nếu lệch đường dẫn LIVA sẽ báo `Mismatched` và hiện lại UAC:)*
+     ```powershell
+     netsh advfirewall firewall add rule name="LIVA Body Link (Private LAN)" dir=in action=allow protocol=TCP localport=9443 profile=private remoteip=localsubnet edge=no program="<DUONG_DAN_LIVA_EXE>"
+     ```
 5. Trong **LIVA Dashboard** (mục **Cốc Lyra** / Trình hướng dẫn thiết lập), kiểm trạng thái máy chủ đang bật (`running: true`, đúng `<IP_WINDOWS_LIVA>:9443`), rồi bấm **Tạo mã ghép đôi** (`cup:pair_start`) để nhận **mã 6 chữ số** *(hiệu lực `120 giây`, nhập sai 1 lần sẽ tự khoá `ErrPairLocked` và cần tạo mã mới)*.
 
 ### 6B. Phía Raspberry Pi 5 (kiểm cổng & nhập mã PIN 6 số không cần bàn phím Pi)

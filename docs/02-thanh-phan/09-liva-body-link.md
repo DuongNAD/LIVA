@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-body-link và liva-body-sim: giao thức Body Link v1"
 updated: 2026-12-05
-commit: b9a0bef5
+commit: ae9936c7
 status: living
 covers:
   - crates/liva-body-link/Cargo.toml
@@ -16,7 +16,6 @@ covers:
   - crates/liva-body-sim/src/main.rs
   - crates/liva-body-sim/src/server.rs
   - crates/liva-body-sim/src/client.rs
-stale-ok: e539499c
 ---
 
 # Crate `liva-body-link` và `liva-body-sim`: giao thức Body Link v1
@@ -110,7 +109,8 @@ Bản cài đặt sẵn trong crate chỉ là `UnsupportedPlatform` (`crates/liv
 |---|---|---|
 | `--bind <ADDR>` | `127.0.0.1:9443` | Địa chỉ lắng nghe |
 | `--tls` | `false` | Bật TLS 1.3 mTLS + SPAKE2 (không dùng chung với `--insecure-loopback-dev`) |
-| `--pair` | `false` | Tự mở cửa sổ ghép đôi 120 s khi bật `--tls` và in mã `XXX-XXX` |
+| `--pair` | `false` | Tự mở cửa sổ ghép đôi 120 s khi bật `--tls` (không in mã PIN ra `info!` mặc định, `SEC-CUP-06`) |
+| `--print-pin` | `false` | Cờ opt-in in `[DEV-SIM-ONLY] pairing_code=... qr_uri=...` ra `stderr` khi dùng cùng `--tls --pair` (`SEC-CUP-06`) |
 | `--insecure-loopback-dev` | `false` | Chạy TCP thuần chỉ trên loopback để phát triển (`QD-BODYLINK` Q5) |
 | `--token <STR>` | `dev-sim-token` | Token xác thực phát triển cho chế độ `--insecure-loopback-dev` |
 | `--wav <PATH>` | *(nhúng sẵn)* | Tệp WAV PCM16 mono thay cho mẫu `testdata/sample_reply.wav` |

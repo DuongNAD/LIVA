@@ -16,7 +16,7 @@
  *   npm run cup:demo -- --manual-pair
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -693,12 +693,38 @@ function pairViaLoopbackWs({ bridgePort, token, simPort, pairingCode, serverFp, 
   });
 }
 
+/** Dò xem binary CLI có hỗ trợ cờ cho trước hay không (dùng để tương thích cả trước và sau SEC-CUP-06 `--print-pin`). */
+export function binarySupportsFlag(binPath, flag, execSyncFn = execFileSync) {
+  try {
+    const out = execSyncFn(binPath, ['--help'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    return String(out ?? '').includes(flag);
+  } catch (err) {
+    const combined = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}`;
+    return combined.includes(flag);
+  }
+}
+
+/** Dựng danh sách đối số cho `liva-sim --tls --pair` (tự bật `--print-pin` khi binary hỗ trợ, SEC-CUP-06). */
+export function buildSimArgs(opts, { supportsPrintPin = true } = {}) {
+  const args = ['--bind', `${LOOPBACK_HOST}:${opts.simPort}`, '--tls', '--pair'];
+  if (supportsPrintPin) {
+    args.push('--print-pin');
+  }
+  if (opts.wav && opts.visemes) {
+    args.push('--wav', opts.wav, '--visemes', opts.visemes);
+  }
+  return args;
+}
+
 function spawnSimAndWaitReady(simBin, opts, env) {
   return new Promise((resolve, reject) => {
-    const args = ['--bind', `${LOOPBACK_HOST}:${opts.simPort}`, '--tls', '--pair'];
-    if (opts.wav && opts.visemes) {
-      args.push('--wav', opts.wav, '--visemes', opts.visemes);
-    }
+    const args = buildSimArgs(opts, {
+      supportsPrintPin: binarySupportsFlag(simBin, '--print-pin'),
+    });
 
     const child = spawn(simBin, args, {
       cwd: ROOT,

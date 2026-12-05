@@ -73,6 +73,30 @@ export const STRIDE_LENGTH: Record<LocomotionState, number> = {
   dangle: 0,
 };
 
+/** H1 (D56): Tỉ lệ avatar & bề rộng khung nhìn tham chiếu (16:9, fov=30°, z=5.8) nơi STRIDE_LENGTH được hiệu chỉnh. */
+export const REFERENCE_AVATAR_SCALE = 0.45;
+export const REFERENCE_VIEW_WIDTH = 2 * 5.8 * Math.tan((30 * Math.PI) / 360) * (16 / 9);
+
+/**
+ * H1 (D56): Quy đổi hệ số độ dài bước theo `avatarScale` và bề rộng khung nhìn world `viewWidthWorld`
+ * để tốc độ phát clip luôn khớp vận tốc gốc ở mọi tỉ lệ hiển thị.
+ */
+export function computeStrideScale(
+  avatarScale: number,
+  viewWidthWorld = REFERENCE_VIEW_WIDTH,
+): number {
+  if (
+    !Number.isFinite(avatarScale) ||
+    avatarScale <= 0 ||
+    !Number.isFinite(viewWidthWorld) ||
+    viewWidthWorld <= 0
+  ) {
+    return 1;
+  }
+  const raw = (avatarScale / REFERENCE_AVATAR_SCALE) * (REFERENCE_VIEW_WIDTH / viewWidthWorld);
+  return Math.min(Math.max(raw, 0.1), 10);
+}
+
 /** Thời gian chuyển mượt giữa hai trạng thái (giây) */
 const CROSSFADE_SECONDS = 0.28;
 
@@ -109,14 +133,18 @@ function lerp(a: number, b: number, t: number): number {
 /**
  * Tính trọng số blendspace 1D và độ dài bước hiệu dụng theo vận tốc thực `speed`.
  */
-export function computeBlendspaceWeights(speed: number): BlendspaceWeights {
+export function computeBlendspaceWeights(speed: number, strideScale = 1): BlendspaceWeights {
   const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 0;
+  const safeStrideScale =
+    Number.isFinite(strideScale) && strideScale > 0
+      ? Math.min(Math.max(strideScale, 0.1), 10)
+      : 1;
   const walkWeight = safeSpeed <= WALK_SPEED ? smoothstep01(safeSpeed / WALK_SPEED) : 1;
   const runWeight = safeSpeed <= WALK_SPEED
     ? 0
     : smoothstep01((safeSpeed - WALK_SPEED) / (RUN_SPEED - WALK_SPEED));
 
-  const effectiveStride = lerp(STRIDE_LENGTH.walk, STRIDE_LENGTH.run, runWeight);
+  const effectiveStride = lerp(STRIDE_LENGTH.walk, STRIDE_LENGTH.run, runWeight) * safeStrideScale;
   return { walkWeight, runWeight, effectiveStride };
 }
 
@@ -171,6 +199,9 @@ export interface AvatarAnimationApi {
     airborne: boolean,
     fixedDelta: number,
   ) => void;
+  /** H1 (D56): Cập nhật hệ số độ dài bước theo `avatarScale` và bề rộng khung nhìn world. */
+  setStrideScale?: (avatarScale: number, viewWidthWorld?: number) => void;
+  getStrideScale?: () => number;
   getMotionWeight: () => number;
   getStridePhase: () => number;
   getGaitPhase?: () => number;
@@ -392,6 +423,7 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
   let motionWeight = 1;
 
   let drivenByFixedStep = false;
+  let strideScale = 1;
   let lastBlendWeights: BlendspaceWeights = computeBlendspaceWeights(0);
   let walkPhaseOffset = 0;
   let runPhaseOffset = 0;
@@ -449,6 +481,10 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     motionWeight = Math.min(1, Math.max(0, safe));
   }
 
+  function setStrideScale(avatarScale: number, viewWidthWorld = REFERENCE_VIEW_WIDTH) {
+    strideScale = computeStrideScale(avatarScale, viewWidthWorld);
+  }
+
   function updateLocomotionStep(
     stepDistance: number,
     speed: number,
@@ -457,7 +493,7 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     drivenByFixedStep = true;
     const safeStep = Number.isFinite(stepDistance) && stepDistance > 0 ? stepDistance : 0;
     const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 0;
-    const weights = computeBlendspaceWeights(safeSpeed);
+    const weights = computeBlendspaceWeights(safeSpeed, strideScale);
     lastBlendWeights = weights;
 
     if (state === "dangle") return;
@@ -691,11 +727,11 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
           : 0;
 
       const currentSpeed = nominalSpeed * motionWeight;
-      lastBlendWeights = computeBlendspaceWeights(currentSpeed);
+      lastBlendWeights = computeBlendspaceWeights(currentSpeed, strideScale);
 
       if (activeStrideLength > 0 && currentSpeed > 0 && safeDelta > 0) {
         const deltaDistance = currentSpeed * safeDelta;
-        gaitPhase = (gaitPhase + deltaDistance / activeStrideLength) % 1;
+        gaitPhase = (gaitPhase + deltaDistance / (activeStrideLength * strideScale)) % 1;
         stridePhase = gaitPhase * Math.PI * 2;
       }
     }
@@ -743,7 +779,7 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
       const phaseSyncedSample = (poseState: LocomotionState, time: number): SampledPose => {
         if (poseState === "walk" || poseState === "run") {
           const speedForState = LOCOMOTION_SPEED[poseState] * motionWeight;
-          const weights = computeBlendspaceWeights(speedForState);
+          const weights = computeBlendspaceWeights(speedForState, strideScale);
           if (poseState === "walk") {
             const walkSample = sampleClipAtPhase("walk");
             return weights.walkWeight >= 1
@@ -859,6 +895,7 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     previousStateTime = 0;
     motionWeight = 1;
     drivenByFixedStep = false;
+    strideScale = 1;
     lastBlendWeights = computeBlendspaceWeights(0);
     gesture = null;
     gestureTime = 0;
@@ -877,6 +914,8 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     setState,
     setMotionWeight,
     updateLocomotionStep,
+    setStrideScale,
+    getStrideScale: () => strideScale,
     getMotionWeight: () => motionWeight,
     getStridePhase: () => stridePhase,
     getGaitPhase: () => gaitPhase,

@@ -1042,6 +1042,9 @@ export function useAvatarWorkerBridge(
       attachFootPlantSync();
       attachEcoModeSync();
 
+      if (avatarScale !== 0.45) {
+        postToWorker({ type: 'SET_SCALE', scale: avatarScale });
+      }
       if (currentRimState !== 'idle') {
         postToWorker({ type: 'SET_RIM_STATE', state: currentRimState });
       }

@@ -16,6 +16,7 @@ const {
   loadMixamoAnimationSetMock,
   animationSetStateMock,
   animationSetMotionWeightMock,
+  animationSetStrideScaleMock,
   animationSetThinkingMock,
   animationUpdateMock,
   animationGetStateMock,
@@ -29,6 +30,7 @@ const {
   loadMixamoAnimationSetMock: vi.fn(),
   animationSetStateMock: vi.fn(),
   animationSetMotionWeightMock: vi.fn(),
+  animationSetStrideScaleMock: vi.fn(),
   animationSetThinkingMock: vi.fn(),
   animationUpdateMock: vi.fn(),
   animationGetStateMock: vi.fn(() => 'idle'),
@@ -59,6 +61,7 @@ vi.mock('../../src/composables/useAvatarAnimation', () => ({
       animationSetMotionWeightMock(w);
       animationGetMotionWeightMock.mockReturnValue(w);
     },
+    setStrideScale: animationSetStrideScaleMock,
     getState: animationGetStateMock,
     getMotionWeight: animationGetMotionWeightMock,
     getStridePhase: animationGetStridePhaseMock,
@@ -1668,6 +1671,20 @@ describe('use3DModel', () => {
       desktopModel.stopRenderLoop();
       desktopModel.dispose();
       rafSpy.mockRestore();
+    });
+
+    it('D56 H1: setScale và resize trên đường dự phòng use3DModel đồng bộ setStrideScale theo scale và bề rộng world', () => {
+      animationSetStrideScaleMock.mockClear();
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 960, 540);
+
+      model.setScale(0.6);
+      expect(animationSetStrideScaleMock).toHaveBeenLastCalledWith(0.6, expect.closeTo(5.5257, 3));
+
+      model.resize(1080, 1080);
+      expect(animationSetStrideScaleMock).toHaveBeenLastCalledWith(0.6, expect.closeTo(3.1082, 3));
+
+      model.dispose();
     });
   });
 });

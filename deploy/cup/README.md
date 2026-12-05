@@ -85,3 +85,26 @@ sudo ./deploy/cup/uninstall.sh --purge-state # Xoá sạch cả dữ liệu ghé
 5. **Đo nhiệt độ & FPS thực tế:**
    - Mặc định `kiosk-autostart.sh` mở `http://127.0.0.1:9444/cup.html?profile=pi` (hồ sơ nhẹ cho Pi 5: trần render scale `0.75`, trần `30 FPS`, tắt WebGL MSAA, bóng tiếp xúc, quét hộp bao click-through và `backdrop-filter: blur`; có thể ghi đè qua biến môi trường `LIVA_CUP_URL`).
    - Theo dõi nhiệt độ SoC (`vcgencmd measure_temp`) và FPS WebGL/VRM của Chromium kiosk khi chạy liên tục 30 phút.
+
+## 5. Thử "Cốc Lyra ảo" trên máy tính không cần Raspberry Pi (`npm run cup:demo`, K14)
+
+Nếu chưa có phần cứng Pi 5 (hoặc muốn kiểm thử nhanh giao diện `cup.html` + đường truyền Body Link v1 trên macOS / Windows / Linux), chạy đúng **một lệnh** từ gốc repository (sau `npm install`):
+
+```bash
+npm run cup:demo
+```
+
+Lệnh `scripts/cup-demo.mjs` tự động thực hiện trọn gói:
+1. Build `liva-ui/dist/cup.html` (`npm run build:ui`) và hai binary Rust `liva-sim` + `liva-cup-bridge` (`cargo build -j 2 -p liva-body-sim -p liva-cup-bridge`) nếu chưa có sẵn (tôn trọng `CARGO_TARGET_DIR`).
+2. Khởi chạy `liva-sim --tls --pair` trên một cổng loopback trống (TLS 1.3 mTLS + SPAKE2 thật, không dùng `--insecure-loopback-dev`) và `liva-cup-bridge` tại `http://127.0.0.1:9444` với thư mục state tạm quyền `0700`.
+3. Tự ghép đôi SPAKE2 cục bộ qua WebSocket `/ws` (không in mã PIN hay token phiên ra terminal), rồi mở trình duyệt tới `http://127.0.0.1:9444/cup.html` ở trạng thái **Đã nối LIVA · Đã ghép đôi**.
+4. Nhấn nút nói (hoặc phím `Space`) để gửi âm thanh mẫu tới `liva-sim` và xem Lyra phản hồi + nhép môi; bấm phím `I`/`F1` (hoặc chạm 3 lần thanh trạng thái) để mở bảng thông tin; nhấn `Ctrl+C` để dừng sạch cả hai tiến trình và xoá thư mục state tạm. *(Lưu ý: checkout sạch không kèm tệp mô hình nặng `liva-ui/public/models/vrm/Liva.vrm`; kết nối, âm thanh và giao diện điều khiển vẫn hoạt động đầy đủ, đặt thêm tệp VRM trước khi build nếu muốn hiện hình đại diện 3D.)*
+
+Một số cờ hữu ích:
+
+```bash
+npm run cup:demo -- --profile pi     # Mở giao diện với hồ sơ tối ưu nhẹ cho Pi (?profile=pi)
+npm run cup:demo -- --no-open        # Chỉ dựng dịch vụ và in URL, không tự mở trình duyệt
+npm run cup:demo -- --manual-pair    # Giữ trạng thái "Chưa ghép đôi" để kiểm thử màn hình chờ
+npm run cup:demo -- --smoke          # Tự ghép đôi, xác nhận connected rồi tắt sạch và thoát 0
+```

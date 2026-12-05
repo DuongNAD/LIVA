@@ -12,6 +12,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -76,16 +77,32 @@ pub trait MuteButtonReader: Send + 'static {
     fn next_event(&mut self, timeout: Duration) -> Result<ButtonPoll, String>;
 }
 
+/// Ảnh chụp bất biến trạng thái tắt mic kèm số thứ tự đơn điệu (`seq >= 1`, M38).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuteSnapshot {
+    pub muted: bool,
+    pub seq: u64,
+}
+
 /// Trạng thái tắt mic dùng chung giữa vòng nút GPIO, WS cục bộ, TLS upstream và MCP server.
 #[derive(Debug)]
 pub struct MicMuteState {
     muted: AtomicBool,
+    snapshot: Mutex<MuteSnapshot>,
+    watch_tx: watch::Sender<MuteSnapshot>,
 }
 
 impl MicMuteState {
     pub fn new(initial_muted: bool) -> Self {
+        let initial = MuteSnapshot {
+            muted: initial_muted,
+            seq: 1,
+        };
+        let (watch_tx, _) = watch::channel(initial);
         Self {
             muted: AtomicBool::new(initial_muted),
+            snapshot: Mutex::new(initial),
+            watch_tx,
         }
     }
 
@@ -93,8 +110,31 @@ impl MicMuteState {
         self.muted.load(Ordering::SeqCst)
     }
 
+    /// Lấy ảnh chụp đồng nhất `(muted, seq)` hiện tại để gửi khung `0x22 MIC_STATUS`.
+    pub fn snapshot(&self) -> MuteSnapshot {
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Đăng ký nhận thông báo mỗi khi trạng thái tắt mic đổi kèm số thứ tự `seq` tăng đơn điệu.
+    pub fn subscribe(&self) -> watch::Receiver<MuteSnapshot> {
+        self.watch_tx.subscribe()
+    }
+
     pub fn set_muted(&self, muted: bool) {
+        let mut guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = MuteSnapshot {
+            muted,
+            seq: guard.seq.saturating_add(1).max(1),
+        };
+        *guard = next;
         self.muted.store(muted, Ordering::SeqCst);
+        let _ = self.watch_tx.send(next);
     }
 }
 

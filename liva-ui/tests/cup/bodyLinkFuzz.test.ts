@@ -3,11 +3,11 @@
  * `liva-ui/src/cup/bodyLinkCodec.ts` (không thêm gói npm).
  *
  * Ba tính chất bắt buộc giống phía Rust (`crates/liva-body-link/tests/proptest_codec.rs`):
- * 1. Round-trip đủ 17 loại khung + giải mã luồng nhiều khung cắt mảnh tuỳ ý.
+ * 1. Round-trip đủ 18 loại khung + giải mã luồng nhiều khung cắt mảnh tuỳ ý.
  * 2. Đầu vào đối nghịch (byte ngẫu nhiên, khung cắt cụt, payload_len khai gian tới 4 GiB,
  *    version sai, flags != 0, opcode lạ gồm 0x05, payload ngẫu nhiên dưới header hợp lệ):
  *    trả lỗi có cấu trúc, không throw ngoại lệ lạ, không cấp phát theo length khai gian.
- * 3. Giới hạn kích thước khung được tôn trọng sát biên `max` và `max + 1` trên cả 17 opcode.
+ * 3. Giới hạn kích thước khung được tôn trọng sát biên `max` và `max + 1` trên cả 18 opcode.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -51,6 +51,7 @@ const ALL_OPCODES: readonly FrameTypeCode[] = [
   FrameType.PAIR_RESULT,
   FrameType.STATE,
   FrameType.PRESENCE,
+  FrameType.MIC_STATUS,
   FrameType.MCP_MESSAGE,
 ];
 
@@ -243,6 +244,14 @@ function randomMessageForOpcode(rng: Rng, op: FrameTypeCode): BodyLinkMessage {
           timestamp_ms: rng.int(0, 1_000_000_000),
         },
       };
+    case FrameType.MIC_STATUS:
+      return {
+        type: 'mic_status',
+        data: {
+          mic_muted: rng.int(0, 1) === 1,
+          seq: rng.int(1, 1_000_000),
+        },
+      };
     case FrameType.MCP_MESSAGE:
       return {
         type: 'mcp_message',
@@ -259,7 +268,7 @@ function randomMessageForOpcode(rng: Rng, op: FrameTypeCode): BodyLinkMessage {
 }
 
 describe('Body Link v1 codec seeded fuzz & property tests (C45)', () => {
-  it('round-trips 340 seeded random envelopes across all 17 opcodes', () => {
+  it('round-trips 360 seeded random envelopes across all 18 opcodes', () => {
     const rng = makeRng(SEED);
     for (const op of ALL_OPCODES) {
       for (let i = 0; i < 20; i += 1) {
@@ -408,7 +417,7 @@ describe('Body Link v1 codec seeded fuzz & property tests (C45)', () => {
     }
   });
 
-  it('enforces exact max payload size caps on all 17 opcodes', () => {
+  it('enforces exact max payload size caps on all 18 opcodes', () => {
     for (const op of ALL_OPCODES) {
       const max = maxPayloadBytesForFrameType(op);
       expect(max).toBeLessThanOrEqual(MAX_PAYLOAD_BYTES);

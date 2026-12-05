@@ -84,10 +84,10 @@ jobs:
       - name: Add Linux ARM64 target
         run: rustup target add aarch64-unknown-linux-gnu
 
-      - name: Install ARM64 C cross-compiler (for ring build script)
+      - name: Install ARM64 C cross-compiler and libc headers (for ring build script)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Cache Cargo registry and git db
         uses: actions/cache@v4

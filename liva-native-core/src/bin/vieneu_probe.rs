@@ -1,26 +1,25 @@
-//! VieNeu-TTS smoke test: load the native Rust engine, synthesize a Vietnamese
-//! and a vi/en code-switch line, write 48 kHz WAVs, and report RTF. Lets the
-//! user judge quality by ear (Claude can't hear audio).
+//! CLI khảo sát hiệu năng & round-trip cho VieNeu-TTS v3 Turbo.
 //!
-//! Run:  cargo run --bin vieneu_probe        (after `cargo build`)
-//! Env:  LIVA_VIENEU_MODEL_DIR (default models/vieneu), LIVA_VIENEU_VOICE,
-//!       LIVA_VIENEU_SEED, LIVA_VIENEU_THREADS.
+//! Chế độ tổng hợp (mặc định):
+//!   cargo run --release --bin vieneu_probe
+//!   cargo run --release --bin vieneu_probe -- "câu 1" "câu 2"
 //!
-//! Truyền câu riêng để đo: `vieneu_probe "câu một" "câu hai"` — mỗi tham số là
-//! một ca đo, ghi ra `…/rust_out_arg{N}.wav`. Dùng để kiểm tra RTF có tuyến
-//! tính theo độ dài câu hay không: KV-cache bị `clone()` mỗi lớp mỗi bước nên
-//! khối lượng sao chép về lý thuyết là O(T²) — câu ngắn có thể che mất điều đó.
-//!
-//! **Đo RTF phải chạy ở build RELEASE.** Ở debug, ONNX Runtime và vòng lặp
-//! decode chậm hơn nhiều lần; con số debug không dùng để kết luận được.
+//! Chế độ round-trip MOSS + enrollment probe (`U17b`):
+//!   cargo run --release --bin vieneu_probe -- --roundtrip-wav in.wav [--model-dir dir] [--out out.wav] [--enroll-check]
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use liva_native_core::tts::vieneu::VieNeuVoice;
+use liva_native_core::tts::vieneu::enroll::{
+    denoise_audio_with_onnx, extract_speaker_embedding, read_wav_file, roundtrip_moss_wav,
+    write_wav_pcm16,
+};
 
-fn resolve_dir() -> PathBuf {
+fn resolve_dir(override_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return PathBuf::from(dir);
+    }
     let rel =
         std::env::var("LIVA_VIENEU_MODEL_DIR").unwrap_or_else(|_| "models/vieneu".to_string());
     for prefix in ["", "..", "../.."] {
@@ -32,42 +31,119 @@ fn resolve_dir() -> PathBuf {
     PathBuf::from(rel)
 }
 
-fn write_wav(path: &str, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(parent)?;
+fn run_roundtrip_cli(args: &[String]) -> i32 {
+    let mut wav_in: Option<String> = None;
+    let mut wav_out = "m30_roundtrip_out.wav".to_string();
+    let mut model_override: Option<String> = None;
+    let mut enroll_check = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--roundtrip-wav" => {
+                i += 1;
+                wav_in = args.get(i).cloned();
+            }
+            "--out" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    wav_out = v.clone();
+                }
+            }
+            "--model-dir" => {
+                i += 1;
+                model_override = args.get(i).cloned();
+            }
+            "--enroll-check" => enroll_check = true,
+            other => {
+                eprintln!("Unknown flag in --roundtrip-wav mode: {other}");
+                return 2;
+            }
+        }
+        i += 1;
     }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    let n = samples.len() as u32;
-    let byte_rate = sample_rate * 2;
-    let data_bytes = n * 2;
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data_bytes).to_le_bytes())?;
-    f.write_all(b"WAVE")?;
-    f.write_all(b"fmt ")?;
-    f.write_all(&16u32.to_le_bytes())?; // PCM chunk size
-    f.write_all(&1u16.to_le_bytes())?; // PCM
-    f.write_all(&1u16.to_le_bytes())?; // mono
-    f.write_all(&sample_rate.to_le_bytes())?;
-    f.write_all(&byte_rate.to_le_bytes())?;
-    f.write_all(&2u16.to_le_bytes())?; // block align
-    f.write_all(&16u16.to_le_bytes())?; // bits per sample
-    f.write_all(b"data")?;
-    f.write_all(&data_bytes.to_le_bytes())?;
-    for &s in samples {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-        f.write_all(&v.to_le_bytes())?;
+
+    let Some(in_path) = wav_in else {
+        eprintln!("--roundtrip-wav requires an input WAV path");
+        return 2;
+    };
+    let dir = resolve_dir(model_override.as_deref());
+    let in_p = Path::new(&in_path);
+    let out_p = Path::new(&wav_out);
+
+    match roundtrip_moss_wav(&dir, in_p, out_p, 2) {
+        Ok(stats) => {
+            println!(
+                "ROUNDTRIP OK: in={:.2}s out={:.2}s frames={} (raw_enc={}) encode={:.1}ms decode={:.1}ms rms={:.4} peak={:.4} -> {}",
+                stats.input_secs,
+                stats.output_secs,
+                stats.n_frames,
+                stats.raw_encoder_frames,
+                stats.encode_ms,
+                stats.decode_ms,
+                stats.rms,
+                stats.peak,
+                out_p.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("ROUNDTRIP FAILED: {e}");
+            return 1;
+        }
     }
-    f.flush()?;
-    Ok(())
+
+    if enroll_check {
+        let decoded = match read_wav_file(in_p) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("ENROLL READ FAILED: {e}");
+                return 1;
+            }
+        };
+        let t_den = Instant::now();
+        let clean = match denoise_audio_with_onnx(&dir, &decoded.samples, decoded.sample_rate, 2) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("DENOISER FAILED: {e}");
+                return 1;
+            }
+        };
+        let den_ms = t_den.elapsed().as_secs_f32() * 1000.0;
+        let t_spk = Instant::now();
+        match extract_speaker_embedding(&dir, &clean.samples, clean.sample_rate, 2) {
+            Ok(emb) => {
+                let spk_ms = t_spk.elapsed().as_secs_f32() * 1000.0;
+                let l2: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+                println!(
+                    "ENROLL CHECK OK: denoise={:.1}ms speaker_enc={:.1}ms emb_dim={} l2_norm={:.4} first4={:?}",
+                    den_ms,
+                    spk_ms,
+                    emb.len(),
+                    l2,
+                    &emb[..4.min(emb.len())]
+                );
+            }
+            Err(e) => {
+                eprintln!("SPEAKER ENCODER FAILED: {e}");
+                return 1;
+            }
+        }
+    }
+
+    0
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--roundtrip-wav") {
+        std::process::exit(run_roundtrip_cli(&args));
+    }
+
     if std::env::var("LIVA_VIENEU_SEED").is_err() {
-        // Deterministic by default so repeated probe runs are comparable.
         unsafe { std::env::set_var("LIVA_VIENEU_SEED", "42") };
     }
 
-    let dir = resolve_dir();
+    let dir = resolve_dir(None);
     println!("Loading VieNeu-TTS from {:?} ...", dir);
     let voice = std::env::var("LIVA_VIENEU_VOICE").ok();
     let t0 = Instant::now();
@@ -85,9 +161,6 @@ fn main() {
         engine.sample_rate()
     );
 
-    // Không có tham số -> hai ca mặc định để nghe thử chất lượng. Có tham số ->
-    // mỗi tham số là một câu cần đo (dùng để khảo sát RTF theo độ dài).
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let default_cases = vec![
         (
             "vi".to_string(),
@@ -127,7 +200,7 @@ fn main() {
                 let dur = samples.len() as f32 / sr as f32;
                 let wall = t.elapsed().as_secs_f32();
                 let rtf = if dur > 0.0 { wall / dur } else { f32::NAN };
-                match write_wav(&out, &samples, sr) {
+                match write_wav_pcm16(Path::new(&out), &samples, sr) {
                     Ok(()) => println!(
                         "[{}] {} ky tu, {} samples, {:.2}s audio, {:.2}s wall, RTF {:.3} -> {}",
                         tag,

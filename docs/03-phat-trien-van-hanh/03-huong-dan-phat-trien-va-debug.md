@@ -87,7 +87,7 @@ npm run build:ui
 cargo run -p liva-native-core --bin liva-native-core -j 2
 ```
 
-Phải ghi `--bin` vì gói `liva-native-core` có bảy binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-173`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`). Hai công cụ đo KV cần model thật: `cargo run -p liva-native-core --bin kv_snapshot_probe` (N27a–N27d, chụp KV so với warm-up lại) và `cargo run -p liva-native-core --bin kv_side_call_probe -- --model <file.gguf> [--n-ctx 4096]` (N27g, ba kịch bản A/B/C: lượt chat sau lời gọi phụ có và không có `with_kv_snapshot`; in số token dùng lại, `prompt_tokens` và `prefill_ms`). Đối số đầy đủ của `kv_snapshot_probe` (có `--repeat`, `--no-check`) xem đầu file nguồn của nó.
+Phải ghi `--bin` vì gói `liva-native-core` có tám binary (`liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval`, `vieneu_probe`), đặt `autobins = false` và không có `default-run` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-177`). Binary này nói JSON lines qua stdin/stdout và thoát khi stdin đóng; log đi ra stderr (`liva-native-core/src/main.rs#async_main`). Hai công cụ đo KV cần model thật: `cargo run -p liva-native-core --bin kv_snapshot_probe` (N27a–N27d, chụp KV so với warm-up lại) và `cargo run -p liva-native-core --bin kv_side_call_probe -- --model <file.gguf> [--n-ctx 4096]` (N27g, ba kịch bản A/B/C: lượt chat sau lời gọi phụ có và không có `with_kv_snapshot`; in số token dùng lại, `prompt_tokens` và `prefill_ms`). Đối số đầy đủ của `kv_snapshot_probe` (có `--repeat`, `--no-check`) xem đầu file nguồn của nó.
 
 ## 4. Kiểm tra máy
 
@@ -139,7 +139,7 @@ cargo run -p liva-native-core --bin liva-native-core 2> core.log
 ## 7. Hạn chế đã biết
 
 - **[THIẾU]** `npm run test:e2e` gọi `scripts/e2e-test-suite.mjs`, script này vẫn quay số tới gateway WebSocket đã bị xoá ở `f041c08` (`scripts/e2e-test-suite.mjs:94`). Kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`, chạy `scripts/e2e-gateway-ci.mjs` qua stdin.
-- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có bảy `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-173`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
+- **[THIẾU]** `npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`), nhưng `wakeword_benchmark` không được khai báo là binary: gói đặt `autobins = false` và chỉ có tám `[[bin]]` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-177`). Lệnh báo lỗi không tìm thấy binary. Các tệp khác trong `liva-native-core/src/bin/` cũng không được build vì cùng lý do.
 - **[MỘT PHẦN]** `npm run dev` và `scripts/start_all.ps1` chỉ chạy được trên Windows (PowerShell, `npm.cmd`, `Get-NetTCPConnection`). Trên hệ điều hành khác phải chạy liva-ui và `tauri dev` bằng tay như mục 3.2.
 
 ## Liên quan

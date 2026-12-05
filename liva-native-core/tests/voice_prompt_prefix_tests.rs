@@ -94,3 +94,67 @@ fn thoai_khong_co_tin_user_thi_khong_doi_gi() {
     assert!(!inject_memory_into_latest_user(&mut msgs, "ký ức"));
     assert_eq!(msgs.len(), 1);
 }
+
+#[test]
+fn luot_n_cong_1_thoai_co_ket_qua_cong_cu_da_cat_tran_van_giu_tien_to() {
+    use liva_native_core::agent::state::trim_messages;
+    use liva_native_core::llm::prompt::chat_prompt::{
+        MAX_TOOL_RESULT_CHARS, TOOL_RESULT_TRUNCATED_MARK, cap_tool_result,
+    };
+    use serde_json::{Value, json};
+
+    // N26 × N10c: dùng chung đường dựng prompt tiền tố của N10 (DynamicPromptAssembler +
+    // compile_gemma_prompt) khi lịch sử chứa kết quả công cụ dài đã bị cắt trần lúc chèn
+    // và không có lần cắt bậc nào giữa lượt N và lượt N+1.
+    let raw_tool_output = "Tiếng Việt đa byte ệ€😀 ".repeat(MAX_TOOL_RESULT_CHARS);
+    let capped = cap_tool_result(&raw_tool_output);
+    assert!(capped.ends_with(TOOL_RESULT_TRUNCATED_MARK));
+
+    let mut history: Vec<Value> = vec![
+        json!({"role": "system", "content": "PERSONA"}),
+        json!({"role": "user", "content": "đọc ghi chú kiến trúc"}),
+        json!({"role": "tool", "content": capped}),
+    ];
+    trim_messages(&mut history);
+    let to_chat = |h: &[Value]| -> Vec<ChatMessage> {
+        h.iter()
+            .map(|m| msg(m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect()
+    };
+
+    let prompt_n = build(&to_chat(&history), None);
+
+    history.push(json!({"role": "assistant", "content": "Đã tóm tắt ghi chú."}));
+    history.push(json!({"role": "user", "content": "mục hai nói gì?"}));
+    trim_messages(&mut history);
+
+    let prompt_n1 = build(&to_chat(&history), None);
+    assert!(
+        prompt_n1.starts_with(&prompt_n),
+        "không cắt bậc thì prompt lượt N+1 qua đường N10 phải bắt đầu bằng trọn prompt lượt N"
+    );
+
+    // Khi tin `tool` đã nằm trong lịch sử trước lượt N+1, kể cả lượt N+1 và N+2 có ký ức
+    // hồi tưởng khác nhau (gắn vào cuối tin user mới nhất theo N10d), phần tiền tố chung vẫn
+    // kéo qua trọn tin `tool` đã cắt trần, `assistant` và câu `user` của lượt N+1.
+    let prompt_n1_mem = build(&to_chat(&history), Some("ký ức lượt N+1"));
+    history.push(json!({"role": "assistant", "content": "Mục hai trình bày giao thức Body Link."}));
+    history.push(json!({"role": "user", "content": "cảm ơn nhé"}));
+    trim_messages(&mut history);
+    let prompt_n2_mem = build(&to_chat(&history), Some("ký ức lượt N+2 hoàn toàn khác"));
+
+    let common_bytes: usize = prompt_n1_mem
+        .chars()
+        .zip(prompt_n2_mem.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let tool_end = prompt_n1_mem
+        .find(TOOL_RESULT_TRUNCATED_MARK)
+        .expect("dấu cắt phải nằm trong prompt lượt N+1")
+        + TOOL_RESULT_TRUNCATED_MARK.len();
+    assert!(
+        common_bytes >= tool_end,
+        "phần tiền tố chung ({common_bytes} byte) phải đi qua hết tin tool đã cắt ({tool_end} byte)"
+    );
+}

@@ -11,10 +11,9 @@
  */
 import { ref, type Ref } from "vue";
 import { logger } from "../utils/logger";
-import {
-  FaceLandmarker,
-  FilesetResolver,
-  type FaceLandmarkerResult,
+import type {
+  FaceLandmarker as FaceLandmarkerInstance,
+  FaceLandmarkerResult,
 } from "@mediapipe/tasks-vision";
 
 // ═══════════════════════════════════════════════════════
@@ -185,7 +184,7 @@ export function useFaceTracking(): UseFaceTrackingReturn {
   const isTracking = ref(false);
   const isCameraReady = ref(false);
 
-  let faceLandmarker: FaceLandmarker | null = null;
+  let faceLandmarker: FaceLandmarkerInstance | null = null;
   let worker: Worker | null = null;
   let workerBusy = false;
   let videoStream: MediaStream | null = null;
@@ -230,8 +229,9 @@ export function useFaceTracking(): UseFaceTrackingReturn {
     }
   }
 
-  // ─── Init MediaPipe (Fallback) ───
+  // ─── Init MediaPipe (Fallback — lazy-loaded so cup.html / widget.html skip vendor-ai on startup) ───
   async function initFaceLandmarker() {
+    const { FaceLandmarker, FilesetResolver } = await import("@mediapipe/tasks-vision");
     const vision = await FilesetResolver.forVisionTasks(
       "/assets/wasm"
     );

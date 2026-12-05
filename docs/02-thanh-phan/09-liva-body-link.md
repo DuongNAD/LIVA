@@ -1,7 +1,7 @@
 ---
 title: "Crate liva-body-link và liva-body-sim: giao thức Body Link v1"
 updated: 2026-12-05
-commit: ef3607db
+commit: 73adfb85
 status: living
 covers:
   - crates/liva-body-link/Cargo.toml
@@ -20,7 +20,7 @@ covers:
 
 # Crate `liva-body-link` và `liva-body-sim`: giao thức Body Link v1
 
-`crates/liva-body-link` là thư viện thuần Rust (edition 2024, 0 `unsafe`, không phụ thuộc OS) định nghĩa giao thức dây dẫn **Body Link v1**, mã hoá khung nhị phân 12 byte, xác thực TLS 1.3 mTLS ghim vân tay SHA-256, ghép đôi mật mã SPAKE2, và các trait ranh giới hệ điều hành giữa lõi LIVA và phần cứng ngoài ("Lyra trong cốc"). `crates/liva-body-sim` (binary `liva-sim`) là máy chủ/khách giả lập xây trực tiếp trên `liva-body-link` dùng cho kiểm thử E2E và phát triển cục bộ không cần phần cứng Pi. Tài liệu này mô tả hiện trạng tại commit `ef3607db` (đặc tả gốc nằm tại [10-body-link-spec.md](../04-ke-hoach/10-body-link-spec.md)).
+`crates/liva-body-link` là thư viện thuần Rust (edition 2024, 0 `unsafe`, không phụ thuộc OS) định nghĩa giao thức dây dẫn **Body Link v1**, mã hoá khung nhị phân 12 byte, xác thực TLS 1.3 mTLS ghim vân tay SHA-256, ghép đôi mật mã SPAKE2, và các trait ranh giới hệ điều hành giữa lõi LIVA và phần cứng ngoài ("Lyra trong cốc"). `crates/liva-body-sim` (binary `liva-sim`) là máy chủ/khách giả lập xây trực tiếp trên `liva-body-link` dùng cho kiểm thử E2E và phát triển cục bộ không cần phần cứng Pi. Tài liệu này mô tả hiện trạng tại commit `73adfb85`, đã gồm phần gia cố máy chủ Body Link M27 (`4a3dc6b7`) và bộ proptest C45 (`82c59484`) vào `main` sau bản viết đầu ở `ef3607db` (đặc tả gốc nằm tại [10-body-link-spec.md](../04-ke-hoach/10-body-link-spec.md)).
 
 ## 1. Vai trò và vị trí trong workspace
 
@@ -62,7 +62,7 @@ Byte 12..    : payload (payload_len byte)
 | Ghép đôi | `0x15` | `PAIR_START` | `PairStart` (JSON: `device_name`, thông điệp SPAKE2 khách) | `262_144` B |
 | Ghép đôi | `0x16` | `PAIR_CHALLENGE` | `PairChallenge` (JSON: thông điệp SPAKE2 chủ + nonce) | `262_144` B |
 | Ghép đôi | `0x17` | `PAIR_CONFIRM` | `PairConfirm` (JSON: HMAC xác nhận khoá chung) | `262_144` B |
-| Ghép đôi | `0x18` | `PAIR_RESULT` | `PairResult` (JSON: `ok`, `device_id`, `auth_token`, HMAC máy chủ) | `262_144` B |
+| Ghép đôi | `0x18` | `PAIR_RESULT` | `PairResult` (JSON: `accepted`, `device_id`, `device_token`, `pinned_cert_sha256`, `server_confirm` là HMAC máy chủ) | `262_144` B |
 | Trạng thái | `0x20` | `STATE` | `StatePayload` (JSON: `BrainState`, `turn_epoch`, `detail`) | `262_144` B |
 | Trạng thái | `0x21` | `PRESENCE` | `PresencePayload` (JSON: `PresenceState`, `PresenceSource`, `confidence`) | `262_144` B |
 | Mở rộng | `0x30` | `MCP_MESSAGE` | `McpMessage` (JSON-RPC 2.0 bọc trong đường truyền Body Link) | `262_144` B |
@@ -87,6 +87,8 @@ Hàm đóng/mở cấp cao: `crates/liva-body-link/src/message.rs#encode_envelop
    - Máy chủ gọi `ServerPairingSession::respond` (ràng buộc cả vân tay TLS chủ và khách) → trả `PAIR_CHALLENGE` (`0x16`);
    - Khách gọi `ClientPairingSession::handle_challenge` → gửi `PAIR_CONFIRM` (`0x17`);
    - Máy chủ gọi `ServerPairingSession::verify_confirm` → cấp `device_token` (`generate_device_token`, lưu băm SHA-256 `hash_auth_token` / kiểm hằng thời gian `verify_auth_token`) và trả `PAIR_RESULT` (`0x18`); khách xác minh chữ ký máy chủ bằng `ClientPairingSession::verify_result`. **[OK]**
+3. `device_id` được kiểm ở cả hai đầu ghép đôi (`ClientPairingSession::start`, `ServerPairingSession::respond`) và lúc kiểm khung `HELLO`, `PAIR_START`, `PAIR_RESULT`, cùng một hàm `crates/liva-body-link/src/message.rs#validate_device_id`: không rỗng, tối đa `MAX_DEVICE_ID_LEN` = 64 byte, không chứa ký tự điều khiển. Sai thì ghép đôi trả `PairingError::InvalidMessage`, còn giải mã khung trả `CodecError::InvalidPayload`. **[OK]**
+4. Bí mật không lộ qua `Debug`: `Hello` che `auth_token`, `PairResult` và `PairedCredentials` che `device_token`, `PairingWindow` che mã ghép đôi (đều in `[REDACTED]`). Hai giá trị xác nhận HMAC của phiên ghép đôi và byte khoá riêng PKCS#8 của `SelfSignedIdentity` nằm trong `Zeroizing` (xoá khi giải phóng); `SelfSignedIdentity::private_key_pkcs8_der_bytes` trả tham chiếu tới byte đó, không nhân bản. **[OK]**
 
 ## 4. Ranh giới trait hệ điều hành (`platform.rs`)
 
@@ -116,7 +118,8 @@ Bản cài đặt sẵn trong crate chỉ là `UnsupportedPlatform` (`crates/liv
 ## 6. Kiểm thử có sẵn
 
 - **`crates/liva-body-link/tests/fixtures.rs`:** đối chiếu toàn bộ 17 fixture hợp lệ (`valid_*.bin`/`.json`) và 9 fixture sai định dạng (`invalid_version`, `invalid_flags`, `invalid_opcode`, `invalid_reserved_opcode_0x05`, `invalid_length_over_max`, `invalid_odd_pcm_length`, `invalid_flush_length`, `invalid_truncated_header`, `invalid_truncated_payload`) trong `crates/liva-body-link/testdata/`. **[OK]**
-- **Unit test nội bộ** trong `frame.rs`, `message.rs`, `pairing.rs`, `tls.rs`, `transport.rs` (kiểm mã hoá/giải mã, vòng đời SPAKE2, từ chối mã sai/hết hạn, ghim vân tay TLS, chặn địa chỉ không phải loopback). **[OK]**
+- **Unit test nội bộ** trong `frame.rs`, `message.rs`, `pairing.rs`, `tls.rs`, `transport.rs` (kiểm mã hoá/giải mã, vòng đời SPAKE2, từ chối mã sai/hết hạn, ghim vân tay TLS, chặn địa chỉ không phải loopback). Từ M27 có thêm `crates/liva-body-link/src/message.rs#hello_and_pair_result_debug_redact_tokens`, `crates/liva-body-link/src/message.rs#device_id_length_boundary_enforced`, `crates/liva-body-link/src/pairing.rs#pairing_window_and_credentials_debug_redact_secrets` và `crates/liva-body-link/src/pairing.rs#pairing_rejects_oversized_device_id`. **[OK]**
+- **`crates/liva-body-link/tests/proptest_codec.rs`** (C45, dev-dependency `proptest`): 9 test thuộc tính. Gồm: round-trip đủ 17 loại khung, kể cả luồng byte bị cắt thành mảnh tuỳ ý; byte ngẫu nhiên, khung cắt cụt, `payload_len` khai gian tới `u32::MAX`, phiên bản/opcode/cờ sai và payload ngẫu nhiên dưới header hợp lệ đều không `panic!`, không cấp phát theo độ dài bên gửi khai, giữ nguyên buffer khi khung chưa đủ byte; chuyển đổi PCM an toàn với mọi giá trị; và biên `max`/`max + 1` của cả 17 opcode ở hai chiều `encode`/`decode`. Bản TypeScript tương ứng là `liva-ui/tests/cup/bodyLinkFuzz.test.ts` (seed cố định). **[OK]**
 - **`crates/liva-body-sim/tests/e2e.rs`** và **`crates/liva-body-sim/tests/e2e_tls_pairing.rs`:** kiểm vòng đầy đủ `SimClient` ↔ `SimServer` ở cả chế độ loopback dev và TLS 1.3 mTLS + SPAKE2. **[OK]**
 - CI chạy qua job `Body Link & Cup Bridge` trên 3 hệ điều hành (Ubuntu, Windows, macOS).
 

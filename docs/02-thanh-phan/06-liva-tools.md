@@ -1,6 +1,6 @@
 ---
 title: "Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá"
-updated: 2026-12-06
+updated: 2026-12-05
 commit: 052b164f
 status: living
 covers:

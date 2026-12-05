@@ -321,6 +321,7 @@ async fn post_llm_ngat_loi_n35_stop_sau_k_menh_de_dong_bo_checkpoint_va_turn_led
     let (outcome, err_kind, partial_reply) =
         wait_for_ledger_outcome(&state_shared.db, turn_id, "aborted").await;
     assert_eq!(outcome, "aborted");
+    // Lệnh dừng N35 đi qua `handle_interrupted` ⇒ `VoiceCancelReason::SessionCancelled` (N13j).
     assert_eq!(err_kind.as_deref(), Some("session_cancelled"));
     let enc = partial_reply.expect("partial_reply phải được ghi khi k=1");
     assert!(
@@ -402,7 +403,8 @@ async fn post_llm_ngat_loi_n24_sustained_khi_k_bang_0_go_tin_assistant_chua_nghe
     let (outcome, err_kind, partial_reply) =
         wait_for_ledger_outcome(&state_shared.db, turn_id, "aborted").await;
     assert_eq!(outcome, "aborted");
-    assert_eq!(err_kind.as_deref(), Some("session_cancelled"));
+    // Ngắt lời bằng giọng lúc `TtsSpeaking` ⇒ `VoiceCancelReason::BargeIn` ⇒ `barge_in` (N13j).
+    assert_eq!(err_kind.as_deref(), Some("barge_in"));
     assert!(partial_reply.is_none(), "k = 0 giữ partial_reply = NULL");
 
     actor_task.abort();

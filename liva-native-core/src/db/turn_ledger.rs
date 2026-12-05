@@ -49,12 +49,14 @@ pub struct TurnClose {
 }
 
 /// Tập đóng các lý do huỷ ghi vào `err_kind` của lượt `aborted`:
-/// đổi phiên, người dùng/ngắt lời bằng giọng (`request_cancel`), và bị huỷ
-/// trước khi bắt đầu sinh.
-pub const ABORT_ERR_KINDS: [&str; 3] = [
+/// đổi phiên (`session_cancelled`), người dùng huỷ (`user_cancelled` qua
+/// `request_cancel`), bị huỷ trước khi bắt đầu sinh
+/// (`cancelled_before_generation`), và ngắt lời bằng giọng (`barge_in`).
+pub const ABORT_ERR_KINDS: [&str; 4] = [
     "session_cancelled",
     "user_cancelled",
     "cancelled_before_generation",
+    "barge_in",
 ];
 
 /// Mở một lượt mới (`ended_at` NULL).

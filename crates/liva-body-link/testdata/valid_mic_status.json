@@ -1,0 +1,13 @@
+{
+  "name": "valid_mic_status",
+  "valid": true,
+  "seq_id": 18,
+  "frame_type": "MIC_STATUS",
+  "message": {
+    "type": "mic_status",
+    "data": {
+      "mic_muted": true,
+      "seq": 1
+    }
+  }
+}

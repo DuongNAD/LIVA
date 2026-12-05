@@ -362,9 +362,63 @@ fn vieneu_settings() -> (bool, Option<String>) {
     (enabled, voice)
 }
 
+/// Đường dẫn tệp lưu giọng VieNeu tự tạo (`LIVA_VIENEU_CUSTOM_VOICES_PATH` thắng `<data_dir>/vieneu_custom_voices.json`).
+pub fn vieneu_custom_voices_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("LIVA_VIENEU_CUSTOM_VOICES_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    crate::data_dir().join("vieneu_custom_voices.json")
+}
+
+/// Trạng thái tải nhóm model nhân bản giọng (`tts-voice-clone`) trong `vieneu_model_dir()`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CloneModelsStatus {
+    pub ready: bool,
+    pub core_ready: bool,
+    pub denoiser_ready: bool,
+    pub missing: Vec<String>,
+}
+
+const CLONE_CORE_FILES: &[&str] = &[
+    "moss_audio_tokenizer_encode.onnx",
+    "moss_audio_tokenizer_encode.data",
+    "speaker_encoder.onnx",
+];
+const CLONE_DENOISER_FILE: &str = "denoiser.onnx";
+
+/// Kiểm tra nhanh 4 tệp ONNX/data của nhóm `tts-voice-clone` trên đĩa.
+pub fn vieneu_clone_models_status() -> CloneModelsStatus {
+    let dir = vieneu_model_dir();
+    let mut missing = Vec::new();
+    let mut core_ready = true;
+    for name in CLONE_CORE_FILES {
+        if !dir.join(name).is_file() {
+            core_ready = false;
+            missing.push((*name).to_string());
+        }
+    }
+    let denoiser_ready = dir.join(CLONE_DENOISER_FILE).is_file();
+    if !denoiser_ready {
+        missing.push(CLONE_DENOISER_FILE.to_string());
+    }
+    CloneModelsStatus {
+        ready: core_ready && denoiser_ready,
+        core_ready,
+        denoiser_ready,
+        missing,
+    }
+}
+
 /// Nạp engine VieNeu. **Nặng** (~500 MB, ~2 s) — gọi trong `spawn_blocking`.
 pub fn load_vieneu_engine(voice: Option<&str>) -> Result<Arc<Mutex<vieneu::VieNeuVoice>>, String> {
-    let v = vieneu::VieNeuVoice::load(&vieneu_model_dir(), voice)?;
+    let v = vieneu::VieNeuVoice::load_with_custom(
+        &vieneu_model_dir(),
+        &vieneu_custom_voices_path(),
+        voice,
+    )?;
     tracing::info!(
         "VieNeu-TTS premium tier enabled (voice '{}')",
         v.voice_name()
@@ -372,9 +426,45 @@ pub fn load_vieneu_engine(voice: Option<&str>) -> Result<Arc<Mutex<vieneu::VieNe
     Ok(Arc::new(Mutex::new(v)))
 }
 
-/// Danh mục giọng preset. Rẻ — chỉ đọc JSON, không đụng ONNX.
+/// Danh mục giọng (cả preset gốc lẫn giọng tự tạo, không lộ embedding/codes).
 pub fn list_vieneu_voices() -> Result<Vec<vieneu::VoiceInfo>, String> {
-    vieneu::list_voices(&vieneu_model_dir())
+    vieneu::list_voices_with_custom(&vieneu_model_dir(), &vieneu_custom_voices_path())
+}
+
+/// Nhân bản giọng cục bộ từ bytes WAV (`consent_confirmed == true` bắt buộc) và lưu riêng.
+pub fn enroll_vieneu_voice(
+    name: &str,
+    description: &str,
+    wav_bytes: &[u8],
+    consent_confirmed: bool,
+    denoise: bool,
+) -> Result<vieneu::VoiceInfo, String> {
+    vieneu::enroll_voice_from_wav(
+        &vieneu_model_dir(),
+        &vieneu_custom_voices_path(),
+        name,
+        description,
+        wav_bytes,
+        consent_confirmed,
+        denoise,
+    )
+}
+
+/// Xoá một giọng tự tạo (từ chối xoá nếu tên trùng giọng preset gốc).
+pub fn delete_vieneu_custom_voice(name: &str) -> Result<(), String> {
+    let valid = vieneu::enroll::validate_voice_name(name)?;
+    let presets_path = vieneu_model_dir().join("voices_v3_turbo.json");
+    if presets_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&presets_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && val
+            .get("presets")
+            .and_then(|p| p.as_object())
+            .is_some_and(|m| m.contains_key(&valid))
+    {
+        return Err(format!("không thể xoá giọng preset gốc '{valid}'"));
+    }
+    vieneu::delete_custom_voice(&vieneu_custom_voices_path(), &valid)
 }
 
 impl TtsManager {
@@ -443,7 +533,18 @@ impl TtsManager {
         let mut guard = engine
             .lock()
             .map_err(|_| "VieNeu TTS mutex poisoned".to_string())?;
-        guard.set_voice(name)
+        guard.set_voice_from_custom_store(name, &vieneu_custom_voices_path())
+    }
+
+    /// Nếu giọng đang chạy vừa bị xoá khỏi store tự tạo, chuyển engine về giọng preset mặc định.
+    pub fn reset_vieneu_voice_if_active(&mut self, deleted_name: &str) -> Option<String> {
+        let engine = self.vieneu.as_ref()?;
+        let mut guard = engine.lock().ok()?;
+        if guard.voice_name() == deleted_name {
+            guard.reset_to_default_preset_voice().ok()
+        } else {
+            None
+        }
     }
 
     /// Gắn (hoặc gỡ) engine VieNeu lúc chạy, để bật/tắt được từ giao diện mà

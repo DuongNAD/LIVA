@@ -966,4 +966,27 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[cfg(not(feature = "test-voice-hooks"))]
+    #[tokio::test]
+    async fn stdin_default_build_tu_choi_cup_pair_start() {
+        let input = "{\"id\":\"cup1\",\"command\":\"cup:pair_start\",\"payload\":{}}\n";
+        let (tx, mut rx) = mpsc::channel::<String>(4);
+        run_stdin_loop(
+            tokio::io::BufReader::new(std::io::Cursor::new(input)),
+            test_state(),
+            tx,
+            MAX_STDIN_LINE_BYTES,
+            MAX_CONCURRENT_IPC_COMMANDS,
+        )
+        .await;
+
+        let msg = rx
+            .recv()
+            .await
+            .expect("expected error response for cup:pair_start");
+        let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(val["id"], "cup1");
+        assert_eq!(val["status"], "error");
+    }
 }

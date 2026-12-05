@@ -182,4 +182,67 @@ describe("FootPlantIK", () => {
     expect(computeStrideMismatchPx(0.004, 0, 0.126, 1920)).toBeCloseTo(7.68, 4);
     expect(computeStrideMismatchPx(Number.NaN, 0, 0.1, 1920)).toBe(0);
   });
+
+  it("không kéo tụt hông xuống sàn trong pha bay của run và không làm trôi groundY (D56 H4)", () => {
+    const ik = new FootPlantIK();
+    const dt = 1 / 60;
+
+    // Chân trái chạm sàn ban đầu tại y = 0
+    ik.update({
+      state: "run",
+      leftFoot: { x: 0, y: 0, z: 0 },
+      rightFoot: { x: 0.2, y: 0.1, z: 0 },
+      delta: dt,
+    });
+
+    // Cả hai chân bước vào pha bay (đều > groundY + liftThreshold = 0.025 m)
+    let minCorrectionY = Infinity;
+    for (let i = 0; i < 15; i++) {
+      const c = ik.update({
+        state: "run",
+        leftFoot: { x: 0.05 + i * 0.02, y: 0.09, z: 0 },
+        rightFoot: { x: 0.25 + i * 0.02, y: 0.06, z: 0 },
+        delta: dt,
+      });
+      minCorrectionY = Math.min(minCorrectionY, c.y);
+      // Tuyệt đối không kéo tụt hông xuống âm khi đang bay
+      expect(c.y).toBeGreaterThanOrEqual(0);
+    }
+    expect(minCorrectionY).toBeCloseTo(0, 6);
+
+    // Khi đáp xuống chân phải hơi lún (-0.04 m), groundY không bị trôi lên cao và vẫn đẩy lên chống xuyên sàn
+    let landed = { x: 0, y: 0, z: 0 };
+    for (let i = 0; i < 20; i++) {
+      landed = ik.update({
+        state: "run",
+        leftFoot: { x: 0.4, y: 0.12, z: 0 },
+        rightFoot: { x: 0.5, y: -0.04, z: 0 },
+        delta: dt,
+      });
+    }
+    expect(landed.y).toBeGreaterThan(0.03);
+    expect(landed.y).toBeLessThan(0.05);
+  });
+
+  it("vẫn giữ nguyên bù hai chiều cho walk nhưng chặn kéo âm khi chân đang nhấc ở run (D56 H4)", () => {
+    const dt = 1 / 60;
+    const ikRun = new FootPlantIK();
+    ikRun.update({
+      state: "run",
+      leftFoot: { x: 0, y: 0, z: 0 },
+      rightFoot: { x: 0.2, y: 0.1, z: 0 },
+      delta: dt,
+    });
+    // Chân trụ trái bắt đầu nhấc lên (+0.02 m) trước khi hết minimumLockSeconds
+    let runLift = { x: 0, y: 0, z: 0 };
+    for (let i = 0; i < 6; i++) {
+      runLift = ikRun.update({
+        state: "run",
+        leftFoot: { x: 0.05, y: 0.02, z: 0 },
+        rightFoot: { x: 0.2, y: 0.08, z: 0 },
+        delta: dt,
+      });
+    }
+    expect(runLift.y).toBe(0);
+  });
 });

@@ -1,8 +1,7 @@
 ---
 title: "Harness LLM và system prompt của trợ lý"
-updated: 2026-12-03
-commit: 79af845c
-stale-ok: 5b5cbed1
+updated: 2026-12-05
+commit: 49a8b3eb
 status: living
 covers:
   - liva-native-core/src/webrtc/prefill_ahead.rs
@@ -92,7 +91,7 @@ Các bước, theo code:
 5. `SmartHome` (thiết bị + hành động) → `tool_exec`.
 6. `Chat` — phân loại `DoKho` (`liva-native-core/src/agent/graph/complexity.rs#phan_loai_do_kho_with_embedder`), rồi `liva-native-core/src/llm/tool_calling.rs#select_tool`; hàm này trả `None` ngay nếu `LIVA_TOOL_CALLING` tắt, nên mặc định đi thẳng `chat_completion`.
 
-Ba nhánh công cụ đều đẩy kết quả vào hội thoại dưới role `tool`; `chat_completion` sinh câu nói lại cho người dùng. `compile_prompt` bọc tin `tool` giữa hội thoại trong `<tool_result>…</tool_result>` (mục 7). Từ N26 (`c367280e`) mọi chỗ đẩy kết quả vào hội thoại cắt qua `liva-native-core/src/llm/prompt/chat_prompt.rs#cap_tool_result`: tối đa `MAX_TOOL_RESULT_CHARS` = 1 500 ký tự (cắt đúng ranh giới UTF-8, nối `TOOL_RESULT_TRUNCATED_MARK`); kết quả của các lượt trước chỉ bị rút xuống `TRIMMED_TOOL_RESULT_CHARS` = 300 ký tự lúc `trim_messages` cắt bậc (điểm 14 của mục 10). Hai trần chọn tay, chưa đo.
+Ba nhánh công cụ đều đẩy kết quả vào hội thoại dưới role `tool`; `chat_completion` sinh câu nói lại cho người dùng. `compile_prompt` bọc tin `tool` giữa hội thoại trong `<tool_result>…</tool_result>` (mục 7). Từ N26 (`c367280e`) mọi chỗ đẩy kết quả vào hội thoại cắt qua `liva-native-core/src/llm/prompt/chat_prompt.rs#cap_tool_result`: tối đa `MAX_TOOL_RESULT_CHARS` = 1 500 ký tự (cắt đúng ranh giới UTF-8, nối `TOOL_RESULT_TRUNCATED_MARK`); kết quả của các lượt trước chỉ bị rút xuống `TRIMMED_TOOL_RESULT_CHARS` = 300 ký tự lúc `trim_messages` cắt bậc (điểm 14 của mục 10). Hai trần đã được chốt bằng số đo ở K7 (hàng N26 của [lộ trình](../04-ke-hoach/01-lo-trinh.md)): 101 lần gọi `NativeMcpServer` thật, đếm bằng tokenizer `gemma-4-E4B`, `n_ctx` 4096; một kết quả 1 500 ký tự tối đa 687 token, một kết quả cũ 300 ký tự tối đa 172 token (comment của hai hằng ghi đủ số). Test `liva-native-core/tests/tool_result_cap_tests.rs#cat_dung_ranh_gioi_utf8_1_2_3_4_byte_va_idempotent_khi_rut_nhieu_lan` kiểm cắt đúng ranh giới UTF-8 1–4 byte; `liva-native-core/tests/voice_prompt_prefix_tests.rs#luot_n_cong_1_thoai_co_ket_qua_cong_cu_da_cat_tran_van_giu_tien_to` kiểm tiền tố N10 vẫn giữ trên đường thoại.
 
 ## 4. Truy hồi ký ức
 

@@ -1,0 +1,141 @@
+name: E2E Live Models (G3.7)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Cargo build profile cho liva-native-core'
+        type: choice
+        default: release
+        options:
+          - release
+          - debug
+      runner:
+        description: 'Runner thực thi (windows-latest không có model sẽ bỏ qua sạch; self-hosted cho máy có model)'
+        type: choice
+        default: windows-latest
+        options:
+          - windows-latest
+          - self-hosted
+      models_workdir:
+        description: 'Thư mục làm việc chứa models/ và data/ (mặc định là gốc repo)'
+        type: string
+        default: '.'
+      require_live:
+        description: 'Trượt job nếu TTS hoặc vision bị bỏ qua do thiếu model (chỉ bật trên runner có model)'
+        type: boolean
+        default: false
+      vision_expect:
+        description: 'Ghi đè danh sách từ khoá vision phân tách dấu phẩy (để trống dùng mặc định đỏ/vàng; dùng cho NC)'
+        type: string
+        default: ''
+  schedule:
+    # 04:00 UTC thứ Hai hằng tuần (= 11:00 VN, sau release.yml 1 giờ).
+    # Không chạy trên pull_request/push để CI thường không bị buộc có model weights.
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e-live-models:
+    name: Live Models E2E (embed + TTS + vision)
+    runs-on: ${{ inputs.runner || 'windows-latest' }}
+    timeout-minutes: 90
+    env:
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.8
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: 'sccache'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Unit tests for e2e-live-models (no model required)
+        run: npm run test:e2e-live-models
+
+      - name: Cache Cargo Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-live-${{ inputs.profile || 'release' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-live-${{ inputs.profile || 'release' }}-
+
+      - name: Install LLVM (Windows hosted runner)
+        if: runner.os == 'Windows' && (inputs.runner || 'windows-latest') == 'windows-latest'
+        run: choco install llvm -y
+
+      - name: Build liva-native-core binary
+        shell: pwsh
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release' }}
+        run: |
+          if ($env:BUILD_PROFILE -eq 'release') {
+            cargo build --release --bin liva-native-core -j 2
+          } else {
+            cargo build --bin liva-native-core -j 2
+          }
+
+      - name: Run E2E Gateway & Embedding Check
+        shell: pwsh
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release' }}
+          MODELS_WORKDIR: ${{ inputs.models_workdir || '.' }}
+        run: |
+          if ($env:MODELS_WORKDIR -and $env:MODELS_WORKDIR -ne '.') {
+            $embedDir = Join-Path $env:MODELS_WORKDIR 'models/embedding'
+            if (Test-Path $embedDir) { $env:LIVA_EMBEDDING_MODEL_DIR = $embedDir }
+          }
+          $argsList = @('scripts/e2e-gateway-ci.mjs')
+          if ($env:BUILD_PROFILE -eq 'release') { $argsList += '--release' }
+          node @argsList
+
+      - name: Run E2E Live Models Check (TTS + Vision)
+        shell: pwsh
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'release' }}
+          MODELS_WORKDIR: ${{ inputs.models_workdir || '.' }}
+          REQUIRE_LIVE: ${{ inputs.require_live && '1' || '0' }}
+          VISION_EXPECT: ${{ inputs.vision_expect || '' }}
+        run: |
+          $argsList = @('scripts/e2e-live-models.mjs', '--json')
+          if ($env:BUILD_PROFILE -eq 'release') { $argsList += '--release' }
+          if ($env:MODELS_WORKDIR -and $env:MODELS_WORKDIR -ne '.') {
+            $argsList += @('--cwd', $env:MODELS_WORKDIR)
+          }
+          if ($env:REQUIRE_LIVE -eq '1') { $argsList += '--require-live' }
+          if ($env:VISION_EXPECT) { $argsList += @('--vision-expect', $env:VISION_EXPECT) }
+          New-Item -ItemType Directory -Force -Path target/e2e-live-models | Out-Null
+          node @argsList 2>&1 | Tee-Object -FilePath target/e2e-live-models/e2e-live-models.log
+          exit $LASTEXITCODE
+
+      - name: Upload Live Models E2E Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-live-models-log
+          if-no-files-found: warn
+          path: target/e2e-live-models/e2e-live-models.log

@@ -100,6 +100,14 @@ pub fn partial_reply_for_ledger(crypto: &EncryptionEngine, text: &str) -> Option
 struct TrackerInner {
     clauses: Vec<SpokenClause>,
     played_upto: Option<u32>,
+    /// Luồng TTS đã tổng hợp và phát hết toàn bộ mệnh đề của lượt.
+    tts_finished: bool,
+    /// Nút `chat_completion` (hoặc `vision`) đã trả `Ok` và lưu bản trả lời
+    /// đầy đủ vào checkpoint; dùng để đồng bộ lại nếu người dùng ngắt lời trong
+    /// lúc TTS vẫn đang phát sau khi LLM đã sinh xong (N23 post-LLM).
+    full_reply_saved: bool,
+    completed_turn_id: Option<String>,
+    completed_turn_close: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Bộ ghi dùng chung giữa nơi phát (đường thoại) và đồ thị: nơi phát ghi
@@ -142,6 +150,171 @@ impl SpokenTracker {
         let (clauses, played) = self.snapshot();
         heard_assistant_message(&clauses, played)
     }
+
+    /// Đánh dấu luồng TTS đã tổng hợp xong toàn bộ mệnh đề của lượt.
+    pub fn mark_tts_finished(&self) {
+        self.lock().tts_finished = true;
+    }
+
+    /// Ghi nhận đồ thị đã hoàn tất nút sinh và lưu bản trả lời đầy đủ vào checkpoint.
+    pub fn record_turn_completed(
+        &self,
+        turn_id: Option<String>,
+        close_handle: Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let mut g = self.lock();
+        g.full_reply_saved = true;
+        g.completed_turn_id = turn_id;
+        g.completed_turn_close = close_handle;
+    }
+
+    /// Trả `true` nếu lượt này đã hoàn tất nút sinh (và lưu bản trả lời đầy đủ vào checkpoint).
+    pub fn was_full_reply_saved(&self) -> bool {
+        self.lock().full_reply_saved
+    }
+
+    /// Trả `true` chỉ khi TTS đã phát xong toàn bộ mệnh đề VÀ mọi mệnh đề không
+    /// rỗng đều đã có `last_seq_id <= played_upto`.
+    pub fn all_clauses_heard(&self) -> bool {
+        let g = self.lock();
+        if !g.tts_finished {
+            return false;
+        }
+        let non_empty_count = g
+            .clauses
+            .iter()
+            .filter(|c| !c.text.trim().is_empty())
+            .count();
+        if non_empty_count == 0 {
+            return false;
+        }
+        heard_parts(&g.clauses, g.played_upto).len() == non_empty_count
+    }
+
+    /// Lấy một lần `turn_id` và `JoinHandle` đóng sổ của lượt đã hoàn tất nút sinh.
+    pub(crate) fn take_completed_turn_meta(
+        &self,
+    ) -> (Option<String>, Option<tokio::task::JoinHandle<()>>) {
+        let mut g = self.lock();
+        (g.completed_turn_id.take(), g.completed_turn_close.take())
+    }
+}
+
+/// Hàm thuần (N23 post-LLM): đồng bộ lại `AgentState` đã lưu checkpoint khi LLM
+/// sinh xong sớm nhưng người dùng ngắt lời lúc TTS vẫn đang phát.
+///
+/// - Nếu người dùng đã nghe đủ mọi mệnh đề (`all_clauses_heard`) hoặc nút sinh
+///   chưa từng lưu bản đầy đủ (`!was_full_reply_saved`): giữ nguyên, trả `false`.
+/// - Nếu đã nghe `k >= 1` mệnh đề: thay tin `assistant` cuối bằng đúng `k` mệnh
+///   đề đã nghe và gắn `context["interrupted_turn"] = {"clauses": k}` (không thêm
+///   chữ đánh dấu vào `content`).
+/// - Nếu `k == 0`: gỡ tin `assistant` chưa nghe khỏi cuối `messages` và xoá cờ
+///   `interrupted_turn`.
+pub fn reconcile_interrupted_state(state: &mut AgentState, tracker: &SpokenTracker) -> bool {
+    if !tracker.was_full_reply_saved() || tracker.all_clauses_heard() {
+        return false;
+    }
+
+    let last_is_assistant = state
+        .messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("assistant");
+
+    match (last_is_assistant, tracker.heard_reply()) {
+        (true, Some(heard)) => {
+            if let Some(last) = state.messages.last_mut() {
+                *last = heard.message;
+            }
+            state.context.insert(
+                INTERRUPTED_TURN_KEY.to_string(),
+                json!({ "clauses": heard.clauses }),
+            );
+            state.trim_history();
+            state.current_node = "__END__".to_string();
+            true
+        }
+        (true, None) => {
+            state.messages.pop();
+            state.context.remove(INTERRUPTED_TURN_KEY);
+            state.current_node = "__END__".to_string();
+            true
+        }
+        (false, Some(heard)) => {
+            state.messages.push(heard.message);
+            state.context.insert(
+                INTERRUPTED_TURN_KEY.to_string(),
+                json!({ "clauses": heard.clauses }),
+            );
+            state.trim_history();
+            state.current_node = "__END__".to_string();
+            true
+        }
+        (false, None) => false,
+    }
+}
+
+/// Tải checkpoint của `thread_id`, áp [`reconcile_interrupted_state`] và lưu lại
+/// nếu có thay đổi.
+pub async fn reconcile_interrupted_checkpoint(
+    cp: &super::super::memory::SqliteCheckpointer,
+    thread_id: &str,
+    tracker: &SpokenTracker,
+) -> Result<bool, String> {
+    if !tracker.was_full_reply_saved() || tracker.all_clauses_heard() {
+        return Ok(false);
+    }
+    let Some(mut saved) = cp.load_checkpoint(thread_id).await? else {
+        return Ok(false);
+    };
+    if !reconcile_interrupted_state(&mut saved, tracker) {
+        return Ok(false);
+    }
+    cp.save_checkpoint(thread_id, &saved).await?;
+    Ok(true)
+}
+
+/// Đồng bộ cả checkpoint hội thoại lẫn dòng `turn_ledger` (với `partial_reply`
+/// cắt độ dài và mã hoá) khi lượt bị ngắt lời trong lúc TTS phát sau khi LLM đã
+/// sinh xong.
+pub async fn reconcile_interrupted_turn(
+    state_shared: &crate::AppState,
+    thread_id: &str,
+    tracker: &SpokenTracker,
+) -> Result<bool, String> {
+    if !tracker.was_full_reply_saved() || tracker.all_clauses_heard() {
+        return Ok(false);
+    }
+    let cp = super::super::memory::SqliteCheckpointer::new(
+        Arc::new(state_shared.db.clone()),
+        state_shared.crypto.clone(),
+    );
+    let cp_updated = reconcile_interrupted_checkpoint(&cp, thread_id, tracker).await?;
+
+    let (turn_id, close_handle) = tracker.take_completed_turn_meta();
+    let ledger_updated = if let Some(tid) = turn_id {
+        let partial_encrypted = tracker
+            .heard_reply()
+            .and_then(|h| {
+                h.message
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string)
+            })
+            .and_then(|text| partial_reply_for_ledger(&state_shared.crypto, &text));
+        super::turn_record::reconcile_completed_turn_interrupted(
+            &state_shared.db,
+            &tid,
+            close_handle,
+            partial_encrypted,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    Ok(cp_updated || ledger_updated)
 }
 
 /// Móc phục hồi cho `StateGraph::set_error_recovery`: nút trả `Err` (lượt bị
@@ -208,5 +381,100 @@ mod tests {
         let plain = crypto.try_decrypt(&enc).expect("giải mã được");
         assert_eq!(plain.chars().count(), MAX_PARTIAL_REPLY_CHARS);
         assert!(partial_reply_for_ledger(&crypto, "  ").is_none());
+    }
+
+    #[test]
+    fn reconcile_state_cat_ve_dung_k_menh_de_va_go_khi_k_bang_0() {
+        let mut st = AgentState {
+            messages: vec![
+                json!({"role": "user", "content": "kể chuyện cổ tích"}),
+                json!({"role": "assistant", "content": "Câu một. Câu hai. Câu ba."}),
+            ],
+            current_node: "__END__".to_string(),
+            context: Default::default(),
+        };
+
+        // Chưa lưu bản đầy đủ -> no-op
+        let unsaved = SpokenTracker::new();
+        unsaved.record_clause("Câu một.", Some(1));
+        assert!(!reconcile_interrupted_state(&mut st, &unsaved));
+        assert_eq!(st.messages[1]["content"], "Câu một. Câu hai. Câu ba.");
+
+        // Đã lưu bản đầy đủ, TTS đã tổng hợp 3 mệnh đề, người dùng mới nghe 1 mệnh đề (k=1)
+        let t_k1 = SpokenTracker::new();
+        t_k1.record_clause("Câu một.", Some(1));
+        t_k1.record_clause("Câu hai.", Some(4));
+        t_k1.record_clause("Câu ba.", Some(8));
+        t_k1.mark_tts_finished();
+        t_k1.mark_played(1);
+        t_k1.record_turn_completed(None, None);
+        assert!(!t_k1.all_clauses_heard());
+        assert!(reconcile_interrupted_state(&mut st, &t_k1));
+        assert_eq!(st.messages.len(), 2);
+        assert_eq!(st.messages[1]["content"], "Câu một.");
+        assert_eq!(st.context[INTERRUPTED_TURN_KEY]["clauses"], 1);
+        assert!(st.messages[1].get("interrupted").is_none());
+
+        // k = 0 -> gỡ tin assistant chưa nghe và bỏ cờ interrupted_turn
+        let mut st_k0 = AgentState {
+            messages: vec![
+                json!({"role": "user", "content": "kể chuyện"}),
+                json!({"role": "assistant", "content": "Câu một. Câu hai."}),
+            ],
+            current_node: "__END__".to_string(),
+            context: Default::default(),
+        };
+        let t_k0 = SpokenTracker::new();
+        t_k0.record_clause("Câu một.", Some(1));
+        t_k0.record_turn_completed(None, None);
+        assert!(reconcile_interrupted_state(&mut st_k0, &t_k0));
+        assert_eq!(st_k0.messages.len(), 1);
+        assert_eq!(st_k0.messages[0]["role"], "user");
+        assert!(!st_k0.context.contains_key(INTERRUPTED_TURN_KEY));
+    }
+
+    #[test]
+    fn reconcile_state_giu_nguyen_khi_da_nghe_du_va_cat_khi_tts_chua_xong() {
+        // TTS chưa kết thúc mệnh đề cuối -> dù đã ack 2 mệnh đề đầu vẫn phải cắt (chưa nghe hết)
+        let t_partial_tts = SpokenTracker::new();
+        t_partial_tts.record_clause("Câu một.", Some(1));
+        t_partial_tts.record_clause("Câu hai.", Some(4));
+        t_partial_tts.mark_played(4);
+        t_partial_tts.record_turn_completed(None, None);
+        assert!(!t_partial_tts.all_clauses_heard());
+
+        let mut st = AgentState {
+            messages: vec![
+                json!({"role": "user", "content": "kể tiếp"}),
+                json!({"role": "assistant", "content": "Câu một. Câu hai. Câu ba."}),
+            ],
+            current_node: "__END__".to_string(),
+            context: Default::default(),
+        };
+        assert!(reconcile_interrupted_state(&mut st, &t_partial_tts));
+        assert_eq!(st.messages[1]["content"], "Câu một. Câu hai.");
+        assert_eq!(st.context[INTERRUPTED_TURN_KEY]["clauses"], 2);
+
+        // TTS đã kết thúc đủ 3 mệnh đề và client đã ack tới seq cuối -> giữ nguyên toàn bộ
+        let t_all = SpokenTracker::new();
+        t_all.record_clause("Câu một.", Some(1));
+        t_all.record_clause("Câu hai.", Some(4));
+        t_all.record_clause("Câu ba.", Some(8));
+        t_all.mark_tts_finished();
+        t_all.mark_played(8);
+        t_all.record_turn_completed(None, None);
+        assert!(t_all.all_clauses_heard());
+
+        let mut st_full = AgentState {
+            messages: vec![
+                json!({"role": "user", "content": "kể tiếp"}),
+                json!({"role": "assistant", "content": "Câu một. Câu hai. Câu ba."}),
+            ],
+            current_node: "__END__".to_string(),
+            context: Default::default(),
+        };
+        assert!(!reconcile_interrupted_state(&mut st_full, &t_all));
+        assert_eq!(st_full.messages[1]["content"], "Câu một. Câu hai. Câu ba.");
+        assert!(!st_full.context.contains_key(INTERRUPTED_TURN_KEY));
     }
 }

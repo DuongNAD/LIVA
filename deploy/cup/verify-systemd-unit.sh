@@ -6,7 +6,7 @@ set -euo pipefail
 #   ./deploy/cup/verify-systemd-unit.sh [repo_root]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${1:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+REPO_ROOT="$(cd "${1:-$SCRIPT_DIR/../..}" && pwd)"
 CANONICAL_UNIT="$REPO_ROOT/deploy/cup/liva-cup-bridge.service"
 STALE_DUPLICATE="$REPO_ROOT/crates/liva-cup-bridge/deploy/liva-cup-bridge.service"
 
@@ -53,15 +53,17 @@ REQUIRED_DIRECTIVES=(
   "SystemCallArchitectures=native"
 )
 
+UNIT_CONTENT="$(tr -d '\r' < "$CANONICAL_UNIT")"
+
 MISSING=0
 for directive in "${REQUIRED_DIRECTIVES[@]}"; do
-  if ! grep -Fxq "$directive" "$CANONICAL_UNIT"; then
+  if ! printf '%s\n' "$UNIT_CONTENT" | grep -Fxq "$directive"; then
     echo "[FAIL] Thiếu chỉ thị hardening trong $CANONICAL_UNIT: $directive" >&2
     MISSING=1
   fi
 done
 
-if grep -Fxq "PrivateDevices=true" "$CANONICAL_UNIT"; then
+if printf '%s\n' "$UNIT_CONTENT" | grep -Fxq "PrivateDevices=true"; then
   echo "[FAIL] Không bật PrivateDevices=true vì sẽ chặn truy cập /dev/gpiochip* của nút tắt mic (M34)" >&2
   exit 1
 fi

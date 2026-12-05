@@ -178,6 +178,10 @@ path = "src/bin/smart_turn_eval.rs"
 name = "vieneu_probe"
 path = "src/bin/vieneu_probe.rs"
 
+[[bin]]
+name = "voice_turn_replay"
+path = "src/bin/voice_turn_replay.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

@@ -25,11 +25,11 @@ stale-ok: e539499c
 
 ## 1. Vai trò và vị trí trong workspace
 
-- **`liva-body-link`** (`crates/liva-body-link/Cargo.toml:1-25`) dùng chung bởi cả ba đầu mút:
+- **`liva-body-link`** (`crates/liva-body-link/Cargo.toml:1-29`) dùng chung bởi cả ba đầu mút:
   1. máy chủ Body Link trong lõi (`liva-native-core/src/cup/server.rs#CupServer::start`) — **[MỘT PHẦN]**: tắt mặc định, chỉ mở khi đặt `LIVA_CUP_ENABLE`;
   2. cầu nối trên cốc (`crates/liva-cup-bridge/src/lib.rs#BridgeServer::start`) — **[OK]** (xem [10-liva-cup-bridge.md](./10-liva-cup-bridge.md));
   3. bộ giả lập kiểm thử (`crates/liva-body-sim/src/server.rs#SimServer::bind_tls`, `crates/liva-body-sim/src/client.rs#SimClient::connect_tls_pinned`) — **[OK]**.
-- **Phụ thuộc mật mã gọn và thuần Rust:** `rustls 0.23.46` (`default-features = false`, chỉ bật `ring` + `std`), `rcgen 0.14` (`crypto`, `ring`, `zeroize`), `spake2 0.4`, `hmac 0.13`, `sha2`, `subtle 2`, `zeroize 1` (`crates/liva-body-link/Cargo.toml:8-22`).
+- **Phụ thuộc mật mã gọn và thuần Rust:** `rustls 0.23.46` (`default-features = false`, chỉ bật `ring` + `std`), `rcgen 0.14` (`crypto`, `ring`, `zeroize`), `spake2 0.4`, `hmac 0.13`, `sha2`, `subtle 2`, `zeroize 1` (`crates/liva-body-link/Cargo.toml:8-22`), kèm `[dev-dependencies]` `proptest 1` (`MIT OR Apache-2.0`) cho bộ kiểm thử fuzz codec.
 - **Tương thích biên mã phía web:** bộ mã hoá TypeScript tại `liva-ui/src/cup/bodyLinkCodec.ts` bám cùng 18 opcode (từ M38 có `0x22 MIC_STATUS`) và bộ test vector dùng chung trong `crates/liva-body-link/testdata/`.
 
 ## 2. Khung nhị phân 12 byte và 18 loại khung (Body Link v1)
@@ -69,13 +69,13 @@ Byte 12..    : payload (payload_len byte)
 | Trạng thái | `0x22` | `MIC_STATUS` | `MicStatusPayload` (JSON: `mic_muted`, `seq` ≥ 1, bỏ qua trường lạ; chỉ chiều Cốc → LIVA, chỉ gửi khi cả hai phía quảng bá khả năng `mic_status_v1` = `CAPABILITY_MIC_STATUS` trong `HELLO`/`HELLO_ACK`, M38) | `262_144` B |
 | Mở rộng | `0x30` | `MCP_MESSAGE` | `McpMessage` (JSON-RPC 2.0 bọc trong đường truyền Body Link) | `262_144` B |
 
-Hàm đóng/mở cấp cao: `crates/liva-body-link/src/message.rs#encode_envelope`, `crates/liva-body-link/src/message.rs#decode_envelope`, và chuyển đổi PCM `crates/liva-body-link/src/message.rs#pcm_i16_to_f32` / `crates/liva-body-link/src/message.rs#pcm_f32_to_i16`. **[OK]**
+Hàm đóng/mở cấp cao: `crates/liva-body-link/src/message.rs#encode_envelope`, `crates/liva-body-link/src/message.rs#decode_envelope`, kiểm tra `device_id` (`crates/liva-body-link/src/message.rs#MAX_DEVICE_ID_LEN` = 64 byte, `crates/liva-body-link/src/message.rs#validate_device_id` chặn rỗng, quá dài và ký tự điều khiển; `fmt::Debug` của `Hello` và `PairResult` che `[REDACTED]` cho token), và chuyển đổi PCM `crates/liva-body-link/src/message.rs#pcm_i16_to_f32` / `crates/liva-body-link/src/message.rs#pcm_f32_to_i16`. **[OK]**
 
 ## 3. TLS 1.3 mTLS và ghép đôi SPAKE2
 
 ### 3.1. TLS 1.3 & ghim vân tay (`tls.rs`)
 
-- Mỗi bên tự sinh cặp khoá Ed25519 / chứng chỉ X.509 tự ký qua `crates/liva-body-link/src/tls.rs#SelfSignedIdentity::generate` (`IdentityRole::Server` hoặc `IdentityRole::Client`), tái nạp từ DER bằng `SelfSignedIdentity::from_der`.
+- Mỗi bên tự sinh cặp khoá Ed25519 / chứng chỉ X.509 tự ký qua `crates/liva-body-link/src/tls.rs#SelfSignedIdentity::generate` (`IdentityRole::Server` hoặc `IdentityRole::Client`), tái nạp từ DER bằng `SelfSignedIdentity::from_der` (bọc `Zeroizing` cho khoá PKCS#8 ngay khi vào hàm và truy cập không sao chép qua `crates/liva-body-link/src/tls.rs#SelfSignedIdentity::private_key_pkcs8_der_bytes`).
 - Cấu hình TLS (`crates/liva-body-link/src/tls.rs#build_server_config`, `crates/liva-body-link/src/tls.rs#build_client_config`) ép **chỉ TLS 1.3**, ALPN `b"liva-body-link/1"`, SNI cố định `BODY_LINK_SNI = "liva.body-link.local"`, và so vân tay SHA-256 ở thời gian hằng (`crates/liva-body-link/src/tls.rs#ct_eq_32`):
   - `ServerCertPolicy`: `Pinned(CertFingerprint)` (ghim vân tay chứng chỉ máy chủ).
   - `ClientCertPolicy`: yêu cầu chứng chỉ khách (mTLS) khớp danh sách vân tay đã ghép, hoặc chấp nhận tạm trong cửa sổ ghép đôi để ràng buộc vào bản ghi SPAKE2 (`extract_peer_fingerprint`).
@@ -120,7 +120,7 @@ Bản cài đặt sẵn trong crate chỉ là `UnsupportedPlatform` (`crates/liv
 ## 6. Kiểm thử có sẵn
 
 - **`crates/liva-body-link/tests/fixtures.rs`:** đối chiếu toàn bộ 18 fixture hợp lệ (`valid_*.bin`/`.json`, gồm `valid_mic_status` từ M38) và 9 fixture sai định dạng (`invalid_version`, `invalid_flags`, `invalid_opcode`, `invalid_reserved_opcode_0x05`, `invalid_length_over_max`, `invalid_odd_pcm_length`, `invalid_flush_length`, `invalid_truncated_header`, `invalid_truncated_payload`) trong `crates/liva-body-link/testdata/`. **[OK]**
-- **Unit test nội bộ** trong `frame.rs`, `message.rs`, `pairing.rs`, `tls.rs`, `transport.rs` (kiểm mã hoá/giải mã, vòng đời SPAKE2, từ chối mã sai/hết hạn, ghim vân tay TLS, chặn địa chỉ không phải loopback). Từ M27 có thêm `crates/liva-body-link/src/message.rs#hello_and_pair_result_debug_redact_tokens`, `crates/liva-body-link/src/message.rs#device_id_length_boundary_enforced`, `crates/liva-body-link/src/pairing.rs#pairing_window_and_credentials_debug_redact_secrets` và `crates/liva-body-link/src/pairing.rs#pairing_rejects_oversized_device_id`. **[OK]**
+- **Unit test nội bộ** trong `frame.rs`, `message.rs`, `pairing.rs`, `tls.rs`, `transport.rs` (kiểm mã hoá/giải mã, vòng đời SPAKE2, từ chối mã sai/hết hạn, che bí mật trong `Debug`, từ chối `device_id` quá dài, ghim vân tay TLS, chặn địa chỉ không phải loopback). Từ M27 có thêm `crates/liva-body-link/src/message.rs#hello_and_pair_result_debug_redact_tokens`, `crates/liva-body-link/src/message.rs#device_id_length_boundary_enforced`, `crates/liva-body-link/src/pairing.rs#pairing_window_and_credentials_debug_redact_secrets` và `crates/liva-body-link/src/pairing.rs#pairing_rejects_oversized_device_id`. **[OK]**
 - **`crates/liva-body-link/tests/proptest_codec.rs`** (C45, dev-dependency `proptest`): 9 test thuộc tính. Gồm: round-trip 17 loại khung, kể cả luồng byte bị cắt thành mảnh tuỳ ý (bộ sinh `arb_body_link_message` viết trước M38 nên chưa sinh `MIC_STATUS`); byte ngẫu nhiên, khung cắt cụt, `payload_len` khai gian tới `u32::MAX`, phiên bản/opcode/cờ sai và payload ngẫu nhiên dưới header hợp lệ đều không `panic!`, không cấp phát theo độ dài bên gửi khai, giữ nguyên buffer khi khung chưa đủ byte; chuyển đổi PCM an toàn với mọi giá trị; và biên `max`/`max + 1` của mọi opcode trong `FrameType::ALL` (18 từ M38) ở hai chiều `encode`/`decode`. Bản TypeScript tương ứng là `liva-ui/tests/cup/bodyLinkFuzz.test.ts` (seed cố định). **[OK]**
 - **`crates/liva-body-sim/tests/e2e.rs`** và **`crates/liva-body-sim/tests/e2e_tls_pairing.rs`:** kiểm vòng đầy đủ `SimClient` ↔ `SimServer` ở cả chế độ loopback dev và TLS 1.3 mTLS + SPAKE2. **[OK]**
 - CI chạy qua job `Body Link & Cup Bridge` trên 3 hệ điều hành (Ubuntu, Windows, macOS).

@@ -1,5 +1,7 @@
 //! Các thông điệp có kiểu của Body Link v1 và hàm đóng/mở khung đầy đủ.
 
+use std::fmt;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -9,6 +11,9 @@ use crate::frame::{
     FrameType, MAX_MIC_IN_PAYLOAD_BYTES, MAX_SPEAKER_OUT_PAYLOAD_BYTES, PROTOCOL_VERSION_MAJOR,
     RawFrame,
 };
+
+/// Độ dài tối đa cho `device_id` trên dây dẫn và lưu trữ (ký tự/byte UTF-8).
+pub const MAX_DEVICE_ID_LEN: usize = 64;
 
 const PCM_I16_MAX_NEG: f32 = 32768.0;
 const PCM_I16_MAX_POS: f32 = 32767.0;
@@ -33,6 +38,27 @@ fn validate_non_empty(op: FrameType, field: &str, val: &str) -> Result<(), Codec
         });
     }
     Ok(())
+}
+
+/// Kiểm tra hợp lệ `device_id`: không rỗng, không vượt `MAX_DEVICE_ID_LEN` byte, không chứa ký tự điều khiển.
+pub fn validate_device_id(val: &str) -> Result<(), &'static str> {
+    if val.trim().is_empty() {
+        return Err("trường 'device_id' không được rỗng");
+    }
+    if val.len() > MAX_DEVICE_ID_LEN {
+        return Err("trường 'device_id' vượt quá độ dài tối đa 64 byte");
+    }
+    if val.chars().any(char::is_control) {
+        return Err("trường 'device_id' không được chứa ký tự điều khiển");
+    }
+    Ok(())
+}
+
+fn validate_frame_device_id(op: FrameType, val: &str) -> Result<(), CodecError> {
+    validate_device_id(val).map_err(|reason| CodecError::InvalidPayload {
+        frame_type: op as u8,
+        reason: reason.to_string(),
+    })
 }
 
 /// Chuyển PCM `i16 LE` chuẩn Body Link v1 sang `f32` chuẩn `liva-native-core`.
@@ -379,8 +405,8 @@ impl Viseme {
     }
 }
 
-/// `0x10 HELLO`: khung mở phiên đầu tiên sau TLS 1.3.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `0x10 HELLO`: khung mở phiên đầu tiên sau TLS 1.3 (`Debug` che `auth_token` để chống rò log).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol_major: u8,
     pub protocol_minor: u16,
@@ -391,13 +417,26 @@ pub struct Hello {
     pub capabilities: Vec<String>,
 }
 
+impl fmt::Debug for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hello")
+            .field("protocol_major", &self.protocol_major)
+            .field("protocol_minor", &self.protocol_minor)
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("auth_token", &"[REDACTED]")
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
 impl Hello {
     pub fn validate(&self) -> Result<(), CodecError> {
         let op = FrameType::Hello;
         if self.protocol_major != PROTOCOL_VERSION_MAJOR {
             return Err(CodecError::UnsupportedVersion(self.protocol_major));
         }
-        validate_non_empty(op, "device_id", &self.device_id)
+        validate_frame_device_id(op, &self.device_id)
     }
 }
 
@@ -497,7 +536,7 @@ impl PairStart {
         if self.protocol_major != PROTOCOL_VERSION_MAJOR {
             return Err(CodecError::UnsupportedVersion(self.protocol_major));
         }
-        validate_non_empty(op, "device_id", &self.device_id)?;
+        validate_frame_device_id(op, &self.device_id)?;
         if !is_valid_hex(&self.spake_msg_a, None) {
             return Err(CodecError::InvalidPayload {
                 frame_type: op as u8,
@@ -546,14 +585,26 @@ impl PairConfirm {
     }
 }
 
-/// `0x18 PAIR_RESULT`: kết quả ghép đôi & cấp `device_token`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `0x18 PAIR_RESULT`: kết quả ghép đôi & cấp `device_token` (`Debug` che `device_token` để chống rò log).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairResult {
     pub accepted: bool,
     pub device_id: String,
     pub device_token: String,
     pub pinned_cert_sha256: String,
     pub server_confirm: String,
+}
+
+impl fmt::Debug for PairResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairResult")
+            .field("accepted", &self.accepted)
+            .field("device_id", &self.device_id)
+            .field("device_token", &"[REDACTED]")
+            .field("pinned_cert_sha256", &self.pinned_cert_sha256)
+            .field("server_confirm", &self.server_confirm)
+            .finish()
+    }
 }
 
 impl PairResult {
@@ -572,7 +623,7 @@ impl PairResult {
             });
         }
         if self.accepted {
-            validate_non_empty(op, "device_id", &self.device_id)?;
+            validate_frame_device_id(op, &self.device_id)?;
             if !is_valid_hex(&self.device_token, Some(64)) {
                 return Err(CodecError::InvalidPayload {
                     frame_type: op as u8,
@@ -647,6 +698,28 @@ impl PresencePayload {
     }
 }
 
+/// `0x22 MIC_STATUS`: trạng thái tắt mic phần cứng từ Cốc báo về LIVA (chỉ 1 chiều Cốc → LIVA, M38).
+///
+/// Lõi chỉ hiển thị trạng thái này và không có bất kỳ lệnh nào điều khiển ngược mic của cốc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicStatusPayload {
+    pub mic_muted: bool,
+    /// Số thứ tự tăng đơn điệu (`>= 1`) để lõi loại bỏ bản tin cũ hoặc trùng lặp.
+    pub seq: u64,
+}
+
+impl MicStatusPayload {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        if self.seq == 0 {
+            return Err(CodecError::InvalidPayload {
+                frame_type: FrameType::MicStatus as u8,
+                reason: "seq trong MIC_STATUS phải >= 1".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// `0x30 MCP_MESSAGE`: một bản tin JSON-RPC 2.0 đơn (không dùng batch array ở v1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpMessage {
@@ -693,6 +766,7 @@ pub enum BodyLinkMessage {
     PairResult(PairResult),
     State(StatePayload),
     Presence(PresencePayload),
+    MicStatus(MicStatusPayload),
     McpMessage(McpMessage),
 }
 
@@ -741,6 +815,7 @@ impl BodyLinkMessage {
             Self::PairResult(_) => FrameType::PairResult,
             Self::State(_) => FrameType::State,
             Self::Presence(_) => FrameType::Presence,
+            Self::MicStatus(_) => FrameType::MicStatus,
             Self::McpMessage(_) => FrameType::McpMessage,
         }
     }
@@ -787,6 +862,10 @@ impl BodyLinkMessage {
             Self::Presence(m) => {
                 m.validate()?;
                 encode_json_payload(FrameType::Presence, m)?
+            }
+            Self::MicStatus(m) => {
+                m.validate()?;
+                encode_json_payload(FrameType::MicStatus, m)?
             }
             Self::McpMessage(m) => {
                 m.validate()?;
@@ -860,6 +939,11 @@ impl BodyLinkMessage {
                 p.validate()?;
                 Ok(Self::Presence(p))
             }
+            FrameType::MicStatus => {
+                let m: MicStatusPayload = decode_json_payload(FrameType::MicStatus, payload)?;
+                m.validate()?;
+                Ok(Self::MicStatus(m))
+            }
             FrameType::McpMessage => {
                 let val: Value = decode_json_payload(FrameType::McpMessage, payload)?;
                 let msg = McpMessage { payload: val };
@@ -885,4 +969,97 @@ pub fn decode_envelope(src: &mut BytesMut) -> Result<Option<Envelope>, CodecErro
     let seq_id = raw.seq_id;
     let message = BodyLinkMessage::from_raw(&raw)?;
     Ok(Some(Envelope { seq_id, message }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_and_pair_result_debug_redact_tokens() {
+        let secret_auth = "ab".repeat(32);
+        let secret_device = "cd".repeat(32);
+
+        let hello = Hello {
+            protocol_major: PROTOCOL_VERSION_MAJOR,
+            protocol_minor: 0,
+            device_id: "cup-debug-1".to_string(),
+            device_name: "Debug Cup".to_string(),
+            auth_token: secret_auth.clone(),
+            capabilities: vec!["audio_v1".to_string()],
+        };
+        let hello_dbg = format!("{hello:?}");
+        assert!(hello_dbg.contains("[REDACTED]"), "{hello_dbg}");
+        assert!(!hello_dbg.contains(&secret_auth), "{hello_dbg}");
+
+        let msg_hello_dbg = format!("{:?}", BodyLinkMessage::Hello(hello));
+        assert!(msg_hello_dbg.contains("[REDACTED]"), "{msg_hello_dbg}");
+        assert!(!msg_hello_dbg.contains(&secret_auth), "{msg_hello_dbg}");
+
+        let pair_res = PairResult {
+            accepted: true,
+            device_id: "cup-debug-1".to_string(),
+            device_token: secret_device.clone(),
+            pinned_cert_sha256: "11".repeat(32),
+            server_confirm: "22".repeat(32),
+        };
+        let pair_dbg = format!("{pair_res:?}");
+        assert!(pair_dbg.contains("[REDACTED]"), "{pair_dbg}");
+        assert!(!pair_dbg.contains(&secret_device), "{pair_dbg}");
+
+        let msg_pair_dbg = format!("{:?}", BodyLinkMessage::PairResult(pair_res));
+        assert!(msg_pair_dbg.contains("[REDACTED]"), "{msg_pair_dbg}");
+        assert!(!msg_pair_dbg.contains(&secret_device), "{msg_pair_dbg}");
+    }
+
+    #[test]
+    fn device_id_length_boundary_enforced() {
+        let max_id = "c".repeat(MAX_DEVICE_ID_LEN);
+        let over_id = "c".repeat(MAX_DEVICE_ID_LEN + 1);
+        let ctrl_id = "cup-ctrl\n1".to_string();
+
+        let hello_ok = Hello {
+            protocol_major: PROTOCOL_VERSION_MAJOR,
+            protocol_minor: 0,
+            device_id: max_id.clone(),
+            device_name: "Cup".to_string(),
+            auth_token: "aa".repeat(32),
+            capabilities: Vec::new(),
+        };
+        assert!(hello_ok.validate().is_ok());
+
+        for bad_id in [&over_id, &ctrl_id, &"   ".to_string()] {
+            let hello_bad = Hello {
+                device_id: bad_id.clone(),
+                ..hello_ok.clone()
+            };
+            assert!(matches!(
+                hello_bad.validate(),
+                Err(CodecError::InvalidPayload { .. })
+            ));
+
+            let start_bad = PairStart {
+                protocol_major: PROTOCOL_VERSION_MAJOR,
+                device_id: bad_id.clone(),
+                device_name: "Cup".to_string(),
+                spake_msg_a: "aa".repeat(32),
+            };
+            assert!(matches!(
+                start_bad.validate(),
+                Err(CodecError::InvalidPayload { .. })
+            ));
+
+            let res_bad = PairResult {
+                accepted: true,
+                device_id: bad_id.clone(),
+                device_token: "bb".repeat(32),
+                pinned_cert_sha256: "11".repeat(32),
+                server_confirm: "22".repeat(32),
+            };
+            assert!(matches!(
+                res_bad.validate(),
+                Err(CodecError::InvalidPayload { .. })
+            ));
+        }
+    }
 }

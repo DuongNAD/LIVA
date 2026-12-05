@@ -61,6 +61,10 @@ const WIDGET_COMMANDS: &[&str] = &[
     "message:pending",
     "messenger:status",
     "telemetry:summary",
+    // U20 Passive Observation (Read-Only Status & One-Way Emergency Revoke/Purge Only;
+    // granting consent remains strictly Dashboard-only)
+    "consent:get",
+    "consent:revoke",
     // CUA Subsystem (Read-Only Inspection & One-Way Emergency Halt Only)
     "cua:list_windows",
     "cua:emergency_stop",
@@ -74,6 +78,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "reports:list",
     "reports:mark_read",
     "reports:refresh_learning",
+    "reports:export_daily_summary",
     "ping",
     "echo",
     "status",
@@ -97,6 +102,8 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "consent:get",
     "consent:grant",
     "consent:revoke",
+    "consent:stats",
+    "consent:purge",
     "integrations:list",
     "llm:embed",
     "llm:health_check",
@@ -222,6 +229,7 @@ mod tests {
             "reports:list",
             "reports:mark_read",
             "reports:refresh_learning",
+            "reports:export_daily_summary",
         ] {
             assert!(authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok());
             assert!(authorize_command(CommandPrincipal::TauriWidget, cmd).is_err());

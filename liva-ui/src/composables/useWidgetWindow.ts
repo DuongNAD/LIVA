@@ -12,6 +12,7 @@ export interface UseWidgetWindowOptions {
   chatContainer: Ref<HTMLElement | null>;
   miniIconsRef: Ref<HTMLElement | null>;
   toolPanelZoneRef: Ref<HTMLElement | null>;
+  extraZoneRefs?: Ref<HTMLElement | null>[];
   engineRef: Ref<AvatarEngineApi | null>;
   platform: IPlatformAdapter | null | undefined;
 }
@@ -25,6 +26,7 @@ export function useWidgetWindow(options: UseWidgetWindowOptions) {
     chatContainer,
     miniIconsRef,
     toolPanelZoneRef,
+    extraZoneRefs = [],
     engineRef,
     platform,
   } = options;
@@ -156,6 +158,19 @@ export function useWidgetWindow(options: UseWidgetWindowOptions) {
 
     if (toolPanel.value && toolPanelZoneRef.value) {
       const rect = toolPanelZoneRef.value.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        zones.push({
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        });
+      }
+    }
+
+    for (const extraRef of extraZoneRefs) {
+      if (!extraRef.value) continue;
+      const rect = extraRef.value.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         zones.push({
           x: Math.round(rect.left),

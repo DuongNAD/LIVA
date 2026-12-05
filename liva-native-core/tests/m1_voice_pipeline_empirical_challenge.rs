@@ -159,10 +159,11 @@ fn challenge_espeak_single_clause_adversarial_strings() {
 #[test]
 fn challenge_espeak_daemon_desynchronization_bug() {
     skip_without_espeak!("challenge_espeak_daemon_desynchronization_bug");
-    // Demonstration of CRITICAL BUG in EspeakDaemon:
-    // When an input contains commas or clauses, espeak-ng outputs multiple lines.
-    // EspeakDaemon::phonemize only reads ONE line via `read_line()`.
-    // The unread lines remain in stdout buffer, corrupting subsequent queries!
+    // Regression guard for C29 (ESPEAK-MULTILINE):
+    // Previously, `EspeakDaemon::phonemize` only called `recv_timeout` once,
+    // dropping every clause after the first comma/punctuation and leaving
+    // unread lines in stdout. With sentinel framing, multi-clause queries must
+    // return ALL clauses and subsequent queries must remain synchronized.
 
     // Ensure daemon is active
     let _ = espeak_under_test::espeak_ipa("vi", "khởi động luồng");
@@ -170,35 +171,38 @@ fn challenge_espeak_daemon_desynchronization_bug() {
     // Input 1 has two clauses separated by a comma
     let multi_clause_text = "xin chào việt nam, hôm nay trời rất đẹp.";
     let res1 = espeak_under_test::espeak_ipa("vi", multi_clause_text).expect("query 1");
-    println!("Query 1 multi-clause result: {:?}", res1);
+    let clause1_gt = espeak_under_test::espeak_ipa("vi", "xin chào việt nam").expect("clause 1");
+    let clause2_gt = espeak_under_test::espeak_ipa("vi", "hôm nay trời rất đẹp").expect("clause 2");
+    assert!(
+        res1.contains(clause1_gt.trim()) && res1.contains(clause2_gt.trim()),
+        "Multi-clause query must return both clauses; got={:?}, c1={:?}, c2={:?}",
+        res1,
+        clause1_gt,
+        clause2_gt
+    );
 
-    // Input 2 is a completely distinct single word: "mặt trời"
+    // Input 2 is a completely distinct phrase: "mặt trời"
     let single_word = "mặt trời";
     let res2 = espeak_under_test::espeak_ipa("vi", single_word).expect("query 2");
-    println!("Query 2 result (for 'mặt trời'): {:?}", res2);
 
-    // Expected ground truth for "mặt trời" when evaluated standalone
-    let output = espeak_under_test::espeak_command()
-        .args(["-q", "--ipa", "-v", "vi", "--", "mặt trời"])
-        .output()
+    // Expected ground truth for "mặt trời" via standalone UTF-8 stdin
+    // (not Windows ANSI argv, which corrupts Vietnamese diacritics).
+    use std::io::Write as _;
+    let mut child = espeak_under_test::espeak_command()
+        .args(["-q", "--ipa", "-v", "vi"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .expect("oneshot espeak-ng");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "mặt trời");
+    }
+    let output = child.wait_with_output().expect("wait oneshot espeak-ng");
     let standalone_mat_troi = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    println!(
-        "True standalone IPA for 'mặt trời': {:?}",
-        standalone_mat_troi
-    );
 
-    // EMPIRICAL BUG CONFIRMATION:
-    // Query 2 does NOT match standalone_mat_troi!
-    // Instead, it matches the second clause of Query 1 ("hôm nay trời rất đẹp")!
-    let desynchronized = res2 != standalone_mat_troi;
-    println!(
-        "CRITICAL BUG OBSERVATION: Daemon output desynchronized = {} (received {:?} instead of {:?})",
-        desynchronized, res2, standalone_mat_troi
-    );
-    assert!(
-        desynchronized,
-        "Empirical challenger confirms the daemon desynchronization bug occurs!"
+    assert_eq!(
+        res2, standalone_mat_troi,
+        "Daemon output must remain synchronized after multi-clause query"
     );
 }
 
@@ -312,22 +316,15 @@ fn challenge_espeak_daemon_fault_recovery() {
     let res1 = espeak_under_test::espeak_ipa("vi", phrase1);
     assert!(res1.is_ok(), "Initial daemon query should succeed");
 
-    // 2. Simulate daemon crash by externally terminating espeak-ng.exe process
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", "espeak-ng.exe"])
-            .output();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("pkill")
-            .args(["-9", "espeak-ng"])
-            .output();
-    }
+    // 2. Simulate daemon crash by terminating ONLY this shared daemon's child
+    // process (by OS handle/PID — never by image name like `taskkill /IM` or
+    // `pkill espeak-ng`, which kills concurrent `EspeakDaemon` instances in
+    // sibling test threads and causes sporadic EOF flakes).
+    let killed_pid = espeak_under_test::kill_shared_daemon_child_by_pid_for_test("vi")
+        .expect("Failed to terminate shared espeak daemon child by PID");
 
     // 3. Immediately query again: phonemize on next call must catch broken pipe,
-    // clear the broken daemon, and transparently fall back to oneshot execution
+    // clear the broken daemon, and transparently respawn or fall back to oneshot
     let phrase2 = "kiểm thử sau khi daemon bị crash";
     let res2 = espeak_under_test::espeak_ipa("vi", phrase2);
     assert!(
@@ -336,10 +333,15 @@ fn challenge_espeak_daemon_fault_recovery() {
         res2.err()
     );
 
-    // 4. Subsequent query must re-spawn a fresh daemon and succeed
+    // 4. Subsequent query must use a fresh daemon (not the killed PID) and succeed
     let phrase3 = "kiểm thử daemon đã hồi phục tự động";
     let res3 = espeak_under_test::espeak_ipa("vi", phrase3);
     assert!(res3.is_ok(), "Subsequent query must re-spawn daemon");
+    assert_ne!(
+        espeak_under_test::shared_daemon_pid_for_test(),
+        Some(killed_pid),
+        "Recovered shared daemon must not retain the killed PID"
+    );
 }
 
 // =========================================================================

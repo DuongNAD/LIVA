@@ -90,6 +90,12 @@
       "broken": "LIVA_TTS_VIENEU=1 sẽ log lỗi rồi rơi xuống Piper.",
       "note": "Tự hồi quy, RTF ~1,75 trên CPU — chậm hơn realtime, dùng như tier chất lượng."
     },
+    "tts-voice-clone": {
+      "name": "Nhân bản giọng cục bộ VieNeu (tuỳ chọn)",
+      "required": false,
+      "broken": "Chỉ tắt tính năng tự tạo giọng mới từ WAV; giọng preset VieNeu vẫn chạy bình thường.",
+      "note": "Chỉ tải khi mở tính năng Clone giọng (+116 MB). Giấy phép: MOSS encode Apache-2.0, CAM++ speaker encoder Apache-2.0, resemble-enhance denoiser MIT."
+    },
     "rag": {
       "name": "Bộ nhớ dài hạn (RAG)",
       "required": true,
@@ -115,10 +121,10 @@
       "note": "Bật bằng LIVA_TURN_SHADOW_ENABLED=1."
     },
     "wake": {
-      "name": "Wake-word (\"hey LIVA\")",
+      "name": "Wake-word (\"Hey Lyra\" / \"hey LIVA\")",
       "required": false,
-      "broken": "LIVA_WAKE_MODE=trained_model sẽ không chạy. Chế độ asr_prefix vẫn dùng được.",
-      "note": "Với tiếng Việt nên dùng LIVA_WAKE_MODE=asr_prefix — model vi tự train FPPH 19,4, chưa đủ tốt."
+      "broken": "Khi thiếu file classifier cục bộ, LIVA_WAKE_MODE=trained_model/hybrid tự lùi về asr_prefix (STT) kèm dòng WARN nêu tên file thiếu.",
+      "note": "Khuyến nghị LIVA_WAKE_MODE=asr_prefix cho tiếng Việt và môi trường nhiều nhạc nền. Classifier mặc định vẫn là wake_liva_en_v3.onnx (ngưỡng 0,58). Model tuỳ chọn C28c (opt-in qua LIVA_WAKE_MODEL_PATHS, phải đặt tay LIVA_WAKE_THRESHOLD=0.85) wake_lyra_best_medium.onnx train cục bộ với đặc trưng ACAV100M (CC-BY-NC-SA, url: null, không phân phối công khai); C28c đo được 0,00 FPPH trên tiếng Việt (4,889 h) và 1,00 FPPH trên nhạc nền musan_music ở 0,85 (vẫn trên đích 0,50 nên chưa đưa làm mặc định)."
     },
     "stt-vi-hq": {
       "name": "STT tiếng Việt chất lượng cao (Parakeet)",
@@ -331,6 +337,38 @@
       "sha256": "1495588cabe23376400239625b8c020666d894de5d6c5b67e1d93207441de440"
     },
     {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/moss_audio_tokenizer_encode.onnx",
+      "url": "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/moss_audio_tokenizer_encode.onnx",
+      "bytes": 815775,
+      "sha256": "eadea4a645abdcf98714c7aead122ee2ce7da6e080f9f80b977cd1ca8e19473a"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/moss_audio_tokenizer_encode.data",
+      "url": "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae/moss_audio_tokenizer_encode.data",
+      "bytes": 44507136,
+      "sha256": "aa751265b2bab2887eac224484546b194875aa7494b607115439b3dc6b228a2c"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/speaker_encoder.onnx",
+      "url": "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/speaker_encoder.onnx",
+      "bytes": 28303423,
+      "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"
+    },
+    {
+      "group": "tts-voice-clone",
+      "profile": "full",
+      "dest": "models/vieneu/denoiser.onnx",
+      "url": "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/61b85e3d937fbbacb387714180e8182823512523/denoiser.onnx",
+      "bytes": 42661414,
+      "sha256": "b7621953291cfe05e695a9c0ff4255aa2f93239fc17c26627e18b7b6b8f72f0b"
+    },
+    {
       "group": "rag",
       "profile": "minimal",
       "dest": "models/embedding/model.onnx",
@@ -385,6 +423,15 @@
       "url": "https://github.com/livekit/rust-sdks/raw/06371a336d485cf6b51c75a3fee3d208f8f2eedb/livekit-wakeword/onnx/embedding_model.onnx",
       "bytes": 1326578,
       "sha256": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"
+    },
+    {
+      "group": "wake",
+      "profile": "full",
+      "dest": "models/wake_lyra_best_medium.onnx",
+      "url": null,
+      "bytes": 958691,
+      "sha256": "c0c702cdd057d29db934a81c6778961c311d690e0c494aa7772b9c322cb38f9b",
+      "manual": "Tuỳ chọn (opt-in qua LIVA_WAKE_MODEL_PATHS=models/wake_lyra_best_medium.onnx và đặt tay LIVA_WAKE_THRESHOLD=0.85 — KHÔNG bật làm mặc định, ngưỡng không tự đổi). Tự train cục bộ C28c (2026-12-03, openWakeWord medium cho 'Hey Lyra' bổ sung hard-negative nhạc MUSAN shard 1–3, QD-C28C). Đo held-out 8,192 h (6.893 tệp) ở ngưỡng 0,85: ALL_VIETNAMESE (4,889 h) 0,00 FPPH, musan_speech (1,000 h) 0,00 FPPH, C28 holdout (1,301 h) 0,00 FPPH, musan_music shard 0 (1,002 h) 1,00 FPPH (giảm từ 23,96 FPPH của C28 cũ; vẫn trên đích 0,50 nên giữ opt-in), T1 EN 10/14 (en_hey_lyra 9/9), hybrid EN 14/14, C12 hard-neg 0/20. Nguồn dữ liệu chứa đặc trưng ACAV100M của livekit-wakeword/openWakeWord (CC-BY-NC-SA): CHỈ DÙNG CỤC BỘ phi thương mại, TUYỆT ĐỐI KHÔNG PHÂN PHỐI CÔNG KHAI (url: null, QD-C17)."
     },
     {
       "group": "wake",

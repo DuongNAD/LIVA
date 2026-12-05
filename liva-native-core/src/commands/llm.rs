@@ -20,7 +20,7 @@
 
 use crate::{
     AppState, agent, configured_models_dir, handle_chat_completion_scoped, llm,
-    verify_model_artifact,
+    verify_model_artifact_async,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -85,7 +85,7 @@ async fn swap_model(state: Arc<AppState>, payload: Value) -> Result<Value, Strin
     // C2: chỉ cho nạp .gguf trong thư mục model đã cấu hình — không phải
     // đường dẫn tuỳ ý vào parser C++ của llama.cpp.
     let models_dir = configured_models_dir();
-    let model_path = verify_model_artifact(&models_dir, model_path)?;
+    let model_path = verify_model_artifact_async(models_dir, model_path.to_path_buf()).await?;
 
     let n_ctx = payload["n_ctx"].as_u64().map(|v| v as usize);
     let n_gpu_layers = payload["n_gpu_layers"].as_u64().map(|v| v as u32);

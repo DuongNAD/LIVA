@@ -6,13 +6,15 @@ on:
     paths:
       - 'crates/liva-body-link/**'
       - 'crates/liva-body-sim/**'
+      - 'crates/liva-cup-bridge/**'
       - '.github/workflows/body-link.yml'
   pull_request:
     # Không khoá branches để các PR xếp chồng (vd. B4 trên B3, B5 trên B4) vẫn chạy đủ CI 3 OS;
-    # bộ lọc paths đảm bảo workflow chỉ kích hoạt khi đổi crate Body Link/sim hoặc chính file này.
+    # bộ lọc paths đảm bảo workflow chỉ kích hoạt khi đổi crate Body Link/sim/bridge hoặc chính file này.
     paths:
       - 'crates/liva-body-link/**'
       - 'crates/liva-body-sim/**'
+      - 'crates/liva-cup-bridge/**'
       - '.github/workflows/body-link.yml'
   workflow_dispatch:
 
@@ -49,18 +51,57 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ runner.arch }}-body-link-cargo-${{ hashFiles('Cargo.lock', 'crates/liva-body-link/Cargo.toml', 'crates/liva-body-sim/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-body-link-cargo-${{ hashFiles('Cargo.lock', 'crates/liva-body-link/Cargo.toml', 'crates/liva-body-sim/Cargo.toml', 'crates/liva-cup-bridge/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-body-link-cargo-
 
       - name: Check formatting (rustfmt)
-        run: cargo fmt -p liva-body-link -p liva-body-sim -- --check
+        run: cargo fmt -p liva-body-link -p liva-body-sim -p liva-cup-bridge -- --check
 
       - name: Lint with Clippy (-D warnings)
-        run: cargo clippy -p liva-body-link -p liva-body-sim --all-targets -j 2 -- -D warnings
+        run: cargo clippy -p liva-body-link -p liva-body-sim -p liva-cup-bridge --all-targets -j 2 -- -D warnings
 
       - name: Run unit, fixture, and E2E tests
-        run: cargo test -p liva-body-link -p liva-body-sim -j 2 -- --test-threads 2
+        run: cargo test -p liva-body-link -p liva-body-sim -p liva-cup-bridge -j 2 -- --test-threads 2
 
-      - name: Verify liva-sim CLI help
-        run: cargo run -p liva-body-sim --bin liva-sim -j 2 -- --help
+      - name: Verify liva-sim and liva-cup-bridge CLI help
+        run: |
+          cargo run -p liva-body-sim --bin liva-sim -j 2 -- --help
+          cargo run -p liva-cup-bridge --bin liva-cup-bridge -j 2 -- --help
+
+  cup-bridge-arm64:
+    name: Body Link (linux/arm64 check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Linux ARM64 target
+        run: rustup target add aarch64-unknown-linux-gnu
+
+      - name: Install ARM64 C cross-compiler and libc headers (for ring build script)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Cache Cargo registry and git db
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-aarch64-body-link-cargo-${{ hashFiles('Cargo.lock', 'crates/liva-body-link/Cargo.toml', 'crates/liva-body-sim/Cargo.toml', 'crates/liva-cup-bridge/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-aarch64-body-link-cargo-
+
+      - name: Cross-check liva-cup-bridge for aarch64-unknown-linux-gnu
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo check --target aarch64-unknown-linux-gnu -p liva-cup-bridge --all-targets -j 2

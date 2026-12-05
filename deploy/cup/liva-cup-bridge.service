@@ -1,0 +1,40 @@
+[Unit]
+Description=LIVA Cup Bridge (Body Link v1 TLS 1.3 + localhost WS/HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=liva
+Group=liva
+UMask=0077
+StateDirectory=liva-cup-bridge
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/liva-cup-bridge \
+  --ws-bind 127.0.0.1:9444 \
+  --state-dir /var/lib/liva-cup-bridge \
+  --web-dir /opt/liva-cup/web \
+  --session-token-file /var/lib/liva-cup-bridge/session.token
+Restart=on-failure
+RestartSec=2
+
+# Systemd hardening (M24 CUP-PI-PACKAGE + M43 SEC-CUP-02)
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/liva-cup-bridge
+ReadOnlyPaths=/opt/liva-cup/web
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,8 @@
  */
 import { useI18n } from "../../composables/useI18n";
 
+defineOptions({ name: "DashboardSidebar" });
+
 const emit = defineEmits<{
   (e: 'navigate', page: string): void;
 }>();

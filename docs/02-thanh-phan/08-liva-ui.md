@@ -2,7 +2,7 @@
 title: "Thành phần liva-ui: giao diện Vue 3"
 updated: 2026-12-05
 commit: cbd1020
-stale-ok: 6a4e4658
+stale-ok: 65db3f7d
 status: living
 covers:
   - liva-ui/package.json
@@ -20,6 +20,7 @@ covers:
   - liva-ui/src/platform/IPlatformAdapter.ts
   - liva-ui/src/platform/TauriAdapter.ts
   - liva-ui/src/platform/MockWebAdapter.ts
+  - liva-ui/src/composables/consentStateSync.ts
   - liva-ui/src/composables/useGateway.ts
   - liva-ui/src/composables/useWidgetTransport.ts
 ---
@@ -79,7 +80,7 @@ Nguồn: `liva-ui/src/platform/TauriAdapter.ts#TauriAdapter`, `liva-ui/src/platf
 `liva-ui/src/composables/useGateway.ts#useGateway` giữ trạng thái trong các `ref` ở cấp module, nên mọi component trong **cùng một cửa sổ** dùng chung một bản. Widget và dashboard là hai webview riêng nên không chia sẻ trạng thái; muốn đồng bộ thì phải đi qua lõi (ví dụ cấu hình).
 
 - **Gửi trong Tauri** (`liva-ui/src/composables/useGateway.ts#sendMsg`). Payload có `stream: true` thì chuyển sang `liva-ui/src/composables/useGateway.ts#handleTauriStream` (giao thức ở [IPC mục 4](../01-kien-truc/04-giao-thuc-ipc-tauri-v2.md#4-gọi-lệnh-và-luồng-mảnh-trả-lời)); còn lại gọi `invoke('native_ipc_call', { command, payload })` và đưa kết quả vào `liva-ui/src/composables/useGateway.ts#mapTauriResponse`, một `switch` theo tên lệnh ghi vào các `ref` hoặc gọi callback. Lệnh không có nhánh trong `switch` đó thì kết quả bị bỏ. Lỗi chỉ được ghi log, trừ `vision:ask` được đưa vào `visionError` (`liva-ui/src/composables/useGateway.ts:567-572`).
-- **Khởi động trong Tauri** (`liva-ui/src/composables/useGateway.ts#connect`). Đặt `isConnected = true` ngay, không hỏi lõi, rồi gửi một lượt lệnh nạp dữ liệu theo loại cửa sổ: `liva-ui/src/composables/useGateway.ts#gatewayPrincipalForPath` đổi `widget.html` (hoặc đường dẫn rỗng) thành `widget`, `dashboard.html` thành `dashboard`, còn lại là `remote` (không nạp gì). Widget nạp 8 lệnh trong `liva-ui/src/composables/useGateway.ts#WIDGET_BOOTSTRAP_COMMANDS` (thêm `consent:get` từ U20 PR 3); dashboard nạp thêm `get_skills_list`, `get_tasks`, `get_memory_data`, `consent:stats` (`liva-ui/src/composables/useGateway.ts#DASHBOARD_BOOTSTRAP_COMMANDS`). Đồng thời đăng ký nghe sự kiện Tauri `consent:changed` (trước khi đọc `consent:get` trên widget, và huỷ nghe khi unmount/`destroy()`) để cập nhật tức thì `observationConsent` (`liva-ui/src/composables/useGateway.ts#ObservationConsentState`, gồm cả `diskWarning` hiển thị cảnh báo trong `ObservationConsentPanel.vue`) giữa `widget` và `dashboard` cả khi gọi `consent:grant`/`consent:revoke`/`consent:purge` lẫn khi collector nền đổi trạng thái `active`/`pausedReason`. Chỉ gửi một lần, không thử lại.
+- **Khởi động trong Tauri** (`liva-ui/src/composables/useGateway.ts#connect`). Đặt `isConnected = true` ngay, không hỏi lõi, rồi gửi một lượt lệnh nạp dữ liệu theo loại cửa sổ: `liva-ui/src/composables/useGateway.ts#gatewayPrincipalForPath` đổi `widget.html` (hoặc đường dẫn rỗng) thành `widget`, `dashboard.html` thành `dashboard`, còn lại là `remote` (không nạp gì). Widget nạp 8 lệnh trong `liva-ui/src/composables/useGateway.ts#WIDGET_BOOTSTRAP_COMMANDS` (thêm `consent:get` từ U20 PR 3); dashboard nạp thêm `get_skills_list`, `get_tasks`, `get_memory_data`, `consent:stats` (`liva-ui/src/composables/useGateway.ts#DASHBOARD_BOOTSTRAP_COMMANDS`). Cả `useGateway.ts` lẫn `WidgetApp.vue` đều đăng ký xong sự kiện Tauri `consent:changed` **trước** khi gửi `consent:get`/`consent:stats` (huỷ nghe khi unmount/`destroy()`) và đi qua bộ điều phối đơn điệu dùng chung `liva-ui/src/composables/consentStateSync.ts#createConsentStateSync` (`liva-ui/src/composables/consentStateSync.ts#ObservationConsentState`, gồm cả `diskWarning` hiển thị cảnh báo trong `ObservationConsentPanel.vue`) để loại bỏ phản hồi IPC hoặc sự kiện cũ hơn theo số thứ tự lõi (`stateSeq`/`consentEpoch`) và thứ tự nhân quả cục bộ. Chỉ gửi một lần, không thử lại.
 - **Luồng mảnh.** **[MỘT PHẦN]** `handleTauriStream` chỉ đổi mảnh thành callback `onTaskPlanReply` và tự huỷ nghe sau 300 000 ms (`liva-ui/src/composables/useGateway.ts#TAURI_STREAM_SAFETY_TIMEOUT_MS`). Không lời gọi nào trong `liva-ui/src` truyền `stream: true` vào `sendMsg` của `useGateway`, nên trong mã Vue nhánh này chỉ chạy trong test. Chat của widget không đi qua nhánh này: `useWidgetTransport` tự gọi `native_ipc_call_stream` (mục 3.3); ngoài nó, lệnh đó chỉ được `public/setup.js` dùng.
 - **Ngoài Tauri.** Từ N4 (`d86015b2`, theo `QD-N4`), nhánh mở `ws://<host>:8002/ws` và vòng thử lại 3000 ms đã bị gỡ hoàn toàn khỏi `liva-ui/src/composables/useGateway.ts#connect`: ngoài Tauri `connect` đặt `isConnected = false`, nhả `isProfileLoading = false`, `sendMsg` trả `false`, và `getRawWs()` luôn trả `null`.
 

@@ -1,8 +1,7 @@
 ---
 title: "Crate liva-native-core"
 updated: 2026-12-05
-commit: d887c150
-stale-ok: e8a6db5c
+commit: c348dd86
 status: living
 covers:
   - liva-native-core/Cargo.toml
@@ -118,7 +117,7 @@ Tần số lấy mẫu 16 kHz. Mỗi thành phần chỉ bật khi có file mode
 ## 8. Hạn chế đã biết
 
 - Hàng đợi ưu tiên `liva-llm` không được dùng trên đường chạy mặc định; các lệnh cần model xếp hàng trên một `Mutex` engine, không có ngắt theo mức ưu tiên. Huỷ một lượt đang sinh chỉ qua `llm:cancel`, gọi `liva-native-core/src/llm/engine.rs#request_cancel`; từ N11 (`92850962`) lệnh này huỷ theo vé của từng lượt (mọi lượt đã cấp vé tới lúc đó, kể cả lượt đang chờ khoá), không còn là cờ toàn cục bị xoá khi vào lượt mới.
-- Đường stdin không xác thực bên gọi: tiến trình nào giữ stdin cũng có đúng quyền của `CommandPrincipal::LocalCli`, tức mọi lệnh trừ nhóm `cup:*` (nhóm này bị chặn để bảo vệ mã ghép đôi và cặp khoá tin cậy, `liva-native-core/src/authorization/mod.rs#authorize_command`); ngoài ra chỉ có trần 16 MiB/dòng và 32 lệnh đồng thời (mục 1).
+- Đường stdin không xác thực bên gọi: tiến trình nào giữ stdin cũng có đúng quyền của `CommandPrincipal::LocalCli`, tức mọi lệnh trừ nhóm `cup:*` (nhóm này bị chặn để bảo vệ mã ghép đôi và cặp khoá tin cậy, `liva-native-core/src/authorization/mod.rs#authorize_command`). Ngoại lệ duy nhất chỉ có ở bản build kiểm thử: khi bật feature `test-voice-hooks` và chạy với cờ `--cup-e2e-dashboard`, lệnh `cup:*` trên stdin đi với quyền `CommandPrincipal::TauriDashboard` (`liva-native-core/src/main.rs#run_stdin_loop`, PR #121, dùng cho `scripts/e2e-cup-local.mjs`); ngoài ra chỉ có trần 16 MiB/dòng và 32 lệnh đồng thời (mục 1).
 - Sidecar Job Object và `SessionActor` là code mồ côi (mục 7).
 - Mốc `T_gate ≤ 225 ms` chưa có số đo. Commit `2772cf35` thêm bộ đo bốn mốc mỗi lượt thoại (`liva-native-core/src/webrtc/pipeline.rs#TurnMilestone::fire`), nhưng chưa có kết quả đo được ghi lại.
 

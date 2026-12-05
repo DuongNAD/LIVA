@@ -316,22 +316,15 @@ fn challenge_espeak_daemon_fault_recovery() {
     let res1 = espeak_under_test::espeak_ipa("vi", phrase1);
     assert!(res1.is_ok(), "Initial daemon query should succeed");
 
-    // 2. Simulate daemon crash by externally terminating espeak-ng.exe process
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", "espeak-ng.exe"])
-            .output();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("pkill")
-            .args(["-9", "espeak-ng"])
-            .output();
-    }
+    // 2. Simulate daemon crash by terminating ONLY this shared daemon's child
+    // process (by OS handle/PID — never by image name like `taskkill /IM` or
+    // `pkill espeak-ng`, which kills concurrent `EspeakDaemon` instances in
+    // sibling test threads and causes sporadic EOF flakes).
+    let killed_pid = espeak_under_test::kill_shared_daemon_child_by_pid_for_test("vi")
+        .expect("Failed to terminate shared espeak daemon child by PID");
 
     // 3. Immediately query again: phonemize on next call must catch broken pipe,
-    // clear the broken daemon, and transparently fall back to oneshot execution
+    // clear the broken daemon, and transparently respawn or fall back to oneshot
     let phrase2 = "kiểm thử sau khi daemon bị crash";
     let res2 = espeak_under_test::espeak_ipa("vi", phrase2);
     assert!(
@@ -340,10 +333,15 @@ fn challenge_espeak_daemon_fault_recovery() {
         res2.err()
     );
 
-    // 4. Subsequent query must re-spawn a fresh daemon and succeed
+    // 4. Subsequent query must use a fresh daemon (not the killed PID) and succeed
     let phrase3 = "kiểm thử daemon đã hồi phục tự động";
     let res3 = espeak_under_test::espeak_ipa("vi", phrase3);
     assert!(res3.is_ok(), "Subsequent query must re-spawn daemon");
+    assert_ne!(
+        espeak_under_test::shared_daemon_pid_for_test(),
+        Some(killed_pid),
+        "Recovered shared daemon must not retain the killed PID"
+    );
 }
 
 // =========================================================================

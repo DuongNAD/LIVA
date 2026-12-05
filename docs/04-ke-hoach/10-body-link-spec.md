@@ -1,6 +1,6 @@
 ---
 title: "Đặc tả giao thức Body Link v1 (Lyra trong cốc — giai đoạn 2)"
-updated: 2026-12-02
+updated: 2026-12-05
 commit: 497ba586
 status: living
 covers:
@@ -86,7 +86,7 @@ Bên gửi (cả LIVA và cốc) phải dùng bộ lập lịch gửi theo **3 m
 
 1. **Mức 1 — Điều khiển khẩn (cao nhất):** `FLUSH`, `PING`, `PONG`, `ERROR`. Không bao giờ bị nghẽn sau hàng đợi PCM hay JSON-RPC lớn.
 2. **Mức 2 — Thời gian thực (thoại):** `MIC_IN`, `VISEME`, `SPEAKER_OUT`, `ACK_PLAYING`. Bắt buộc giữ nguyên thứ tự FIFO giữa `VISEME` và `SPEAKER_OUT` trong cùng `turn_epoch`. Khi hàng đợi mức 2 đầy ở phía phát, ngắt lượt và phát `ERR_BACKPRESSURE` hoặc `FLUSH` thay vì để trễ tích luỹ nhiều giây.
-3. **Mức 3 — Trạng thái & MCP:** `HELLO`, `HELLO_ACK`, `PAIR_START`, `PAIR_CHALLENGE`, `PAIR_CONFIRM`, `PAIR_RESULT`, `STATE`, `PRESENCE`, `MCP_MESSAGE`.
+3. **Mức 3 — Trạng thái & MCP:** `HELLO`, `HELLO_ACK`, `PAIR_START`, `PAIR_CHALLENGE`, `PAIR_CONFIRM`, `PAIR_RESULT`, `STATE`, `PRESENCE`, `MIC_STATUS`, `MCP_MESSAGE`.
 
 ---
 
@@ -129,7 +129,7 @@ Mọi thông điệp trên Body Link đều được bọc trong cấu trúc **F
   - `FLUSH`: cố định **đúng `5` byte**.
   - `ACK_PLAYING`: cố định **đúng `8` byte**.
   - `PING`, `PONG`: cố định **đúng `16` byte**.
-  - Các khung JSON (`VISEME`, `HELLO`, `HELLO_ACK`, `ERROR`, `PAIR_START`, `PAIR_CHALLENGE`, `PAIR_CONFIRM`, `PAIR_RESULT`, `STATE`, `PRESENCE`, `MCP_MESSAGE`): `2..=262_144` byte và phải là JSON hợp lệ.
+  - Các khung JSON (`VISEME`, `HELLO`, `HELLO_ACK`, `ERROR`, `PAIR_START`, `PAIR_CHALLENGE`, `PAIR_CONFIRM`, `PAIR_RESULT`, `STATE`, `PRESENCE`, `MIC_STATUS`, `MCP_MESSAGE`): `2..=262_144` byte và phải là JSON hợp lệ.
 - **Bất biến bộ giải mã (Decoder invariants):**
   1. **Khung cụt không được ăn buffer:** Khi buffer có `< 12` byte hoặc `< 12 + payload_len` byte, `decode` phải trả `Ok(None)` và giữ nguyên vị trí đọc của buffer (đúng bất biến trong `liva-native-core/src/webrtc/frame.rs#VoiceFrame::decode`).
   2. **Kiểm tra độ dài và trường header trước khi cấp phát:** Nếu `payload_len > MAX_PAYLOAD_BYTES` (hoặc vượt trần riêng của `frame_type`), từ chối **trước** khi sao chép/cấp phát payload.
@@ -169,6 +169,7 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
 | `0x18` | `PAIR_RESULT` | LIVA → Cốc | JSON UTF-8 | Kết quả ghép đôi, `server_confirm` & cấp `device_token` |
 | `0x20` | `STATE` | LIVA → Cốc | JSON UTF-8 | `liva-native-core/src/webrtc/pipeline.rs#PipelineState` |
 | `0x21` | `PRESENCE` | Cốc → LIVA | JSON UTF-8 | Cảm biến có người / người rời đi trên cốc |
+| `0x22` | `MIC_STATUS` | Cốc → LIVA | JSON UTF-8 | Trạng thái nút tắt mic phần cứng từ cốc (bật bằng capability `"mic_status_v1"`, M38) |
 | `0x30` | `MCP_MESSAGE` | Hai chiều | JSON UTF-8 (JSON-RPC 2.0) | `liva-native-core/src/mcp/protocol.rs#JsonRpcRequest::new` |
 
 ---
@@ -352,6 +353,25 @@ Bảng tổng hợp tất cả `frame_type` của Body Link v1:
 - **Hành vi phía LIVA (`QD-BODYLINK` Q3 — đã chốt):** `PRESENCE` chỉ cập nhật trạng thái hiện diện và mức sẵn sàng của đường mic/VAD; **tuyệt đối không** tự kích một lượt LLM hay phát âm thanh chào chủ động (lời chào chủ động thuộc vòng lặp chủ động U29 làm sau).
 - **Quy tắc chống nhiễu phía cốc `[Đề xuất]`:** Cốc phải khử rung (debounce) cảm biến trước khi bắn gói qua Wi-Fi: chuyển `away → present` sau **500 ms** xác nhận ổn định; chuyển `present → away` sau **15 000 ms (15 s)** liên tục không thấy người (tránh người ngồi yên đọc sách bị báo `away` rồi `present` liên tục).
 - `source` thuộc một trong `{"mmwave", "pir", "vision", "manual"}`; `confidence` (`0.0..=1.0`) là tuỳ chọn.
+
+### 4.10a `0x22` `MIC_STATUS` (trạng thái tắt mic phần cứng trên cốc — `QD-BODYLINK-MUTED`)
+
+- **Chiều:** **Chỉ một chiều Cốc → LIVA** (cầu nối `liva-cup-bridge` phát trực tiếp từ `MicMuteState`; tuyệt đối không cho trang web `cup.html` giả mạo qua `local_ws` và lõi LIVA không có bất kỳ lệnh nào bật lại mic từ xa).
+- **Thương lượng tương thích ngược (§3.3):** Giữ `protocol_major = 1`, `protocol_minor = 0`. Hai bên quảng bá capability `"mic_status_v1"` (`crates/liva-body-link/src/frame.rs#CAPABILITY_MIC_STATUS`) trong `HELLO` và `HELLO_ACK`:
+  - **Cầu nối mới ↔ Lõi cũ** (không có `"mic_status_v1"` trong `HELLO_ACK`): cầu nối bỏ qua việc gửi `0x22`, giữ nguyên kết nối và vẫn chặn `MIC_IN` cục bộ khi nút tắt mic bật.
+  - **Cầu nối cũ ↔ Lõi mới** (không gửi `0x22`): lõi khởi tạo `MicMuteTracker` ở `None` (`micMuted: null` = "không rõ", tuyệt đối không giả định `false` là "đang bật").
+- **Payload JSON UTF-8 (`crates/liva-body-link/src/message.rs#MicStatusPayload::validate`):**
+  ```json
+  {
+    "mic_muted": true,
+    "seq": 1
+  }
+  ```
+- **Quy tắc thứ tự & chu kỳ gửi:**
+  - `seq` là số nguyên dương (`u64 >= 1`) tăng đơn điệu trên cầu nối; `seq == 0` bị từ chối ở lớp giải mã.
+  - Cầu nối gửi một khung `MIC_STATUS` ngay sau `HELLO_ACK` và mỗi khi nút tắt mic đổi trạng thái.
+  - Lõi (`liva-native-core/src/cup/server.rs#MicMuteTracker::apply`) bỏ qua mọi bản tin có `seq <= last_seq`, chỉ chấp nhận `seq > last_seq`, và đặt lại `micMuted: null` khi phiên ngắt kết nối.
+  - Mỗi lần cập nhật hợp lệ, lõi phát sự kiện Tauri IPC `"cup:status"` (`liva-desktop/src-tauri/src/lib.rs#CUP_STATUS_EVENT`) với ảnh chụp `CupStatus` (`micMuted`, `micMuteSeq`, `statusSeq`).
 
 ### 4.11 `0x30` `MCP_MESSAGE` (kênh MCP lồng trong kết nối)
 

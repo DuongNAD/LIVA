@@ -192,7 +192,8 @@ describe("useAvatarWorkerBridge full coverage", () => {
     const onError = vi.fn();
     const canvas = document.createElement("canvas");
 
-    // 1. forceFallback delegates EVERY method cleanly to use3DModel fallback
+    // 1. forceFallback delegates EVERY method cleanly to lazy-loaded use3DModel fallback:
+    // ops called before import('./use3DModel') resolves are queued and replayed in FIFO order.
     const fb = useAvatarWorkerBridge({ forceFallback: true, width: ref(640), height: ref(480) });
     expect(fb.initBridge(canvas)).toBe(false);
     fb.initRenderer(canvas, 640, 480);
@@ -205,6 +206,19 @@ describe("useAvatarWorkerBridge full coverage", () => {
     fb.playGesture("wave");
     fb.setInspecting(true);
     fb.setThinking(true);
+    // Settling the lazy dynamic import flushes all queued ops above in FIFO order
+    await fb.loadModel("m.vrm");
+    expect(fallbackMock.initRenderer).toHaveBeenCalledWith(canvas, 640, 480);
+    expect(fallbackMock.resize).toHaveBeenCalledWith(320, 240);
+    expect(fallbackMock.setScreenPosition).toHaveBeenCalledWith(0.3, 0.4);
+    expect(fallbackMock.setScale).toHaveBeenCalledWith(0.9);
+    expect(fallbackMock.setFacing).toHaveBeenCalledWith(-1, true);
+    expect(fallbackMock.setLocomotionState).toHaveBeenCalledWith("walk", 0.6);
+    expect(fallbackMock.setDangleState).toHaveBeenCalledWith(true, 12);
+    expect(fallbackMock.playGesture).toHaveBeenCalledWith("wave");
+    expect(fallbackMock.setInspecting).toHaveBeenCalledWith(true);
+    expect(fallbackMock.setThinking).toHaveBeenCalledWith(true);
+    // Once lazy fallback is loaded, synchronous getters & methods delegate directly
     expect(fb.lookAtScreenPoint(0.2, 0.3)).toEqual({ direction: 1, yaw: 5, pitch: -2 });
     expect(fb.lookAtScreenPoint(0.2, 0.3, { x: 0.1, y: 0.1 })).toEqual({ direction: 1, yaw: 5, pitch: -2 });
     expect(fb.getScreenPosition()).toEqual({ x: 0.25, y: 0.75 });
@@ -226,7 +240,6 @@ describe("useAvatarWorkerBridge full coverage", () => {
     expect(fb.getSaccadeOffset()).toEqual({ yaw: 0.3, pitch: -0.2 });
     fb.setSaccadesEnabled(false);
     fb.triggerSaccade(0.1, 0.2);
-    await fb.loadModel("m.vrm");
     await fb.loadModel("m.vrm", vi.fn());
     await fb.loadAnimationClips();
     await fb.loadAnimationClips({ walk: "w.fbx" });
@@ -235,9 +248,19 @@ describe("useAvatarWorkerBridge full coverage", () => {
     expect(fb.currentModelFormat.value).toBe("vrm");
     fb.dispose();
 
-    expect(fallbackMock.initRenderer).toHaveBeenCalledWith(canvas, 640, 480);
+    expect(fallbackMock.initRenderer).toHaveBeenCalledTimes(1);
     expect(fallbackMock.loadModel).toHaveBeenCalledTimes(2);
     expect(fallbackMock.loadAnimationClips).toHaveBeenCalledTimes(2);
+    expect(fallbackMock.dispose).toHaveBeenCalledTimes(1);
+
+    // 1b. dispose() while lazy import('./use3DModel') is still pending disposes without replaying stale ops
+    fallbackMock.initRenderer.mockClear();
+    fallbackMock.dispose.mockClear();
+    const fbDisposedEarly = useAvatarWorkerBridge({ forceFallback: true });
+    fbDisposedEarly.initRenderer(canvas, 320, 240);
+    fbDisposedEarly.dispose();
+    await vi.dynamicImportSettled();
+    expect(fallbackMock.initRenderer).not.toHaveBeenCalled();
     expect(fallbackMock.dispose).toHaveBeenCalledTimes(1);
 
     // 2. Null canvas and workerFactory throwing & transferControlToOffscreen throwing

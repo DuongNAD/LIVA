@@ -18,6 +18,7 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 | `51-liva-xvf3800-default.lua` | `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` | Quy tắc WirePlumber `0.4.13` (Pi OS Bookworm) tự ưu tiên ReSpeaker XVF3800 USB làm Audio Sink (`2500`) & Source (`3000`) mặc định (chưa chạy trên Pi 5 thật) |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva` (thêm vào nhóm `gpio` nếu có), cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
+| `update.sh` | Chạy trên Mac / Linux / Windows (Git Bash) | Cập nhật từ xa binary + gói web qua `ssh`/`scp`, kiểm `sha256`, sao lưu `.prev`, chờ `liva-cup-bridge --health` trong 30 giây và **tự động quay lui** về `.prev` nếu lỗi; hỗ trợ `--rollback` thủ công |
 | `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |
 
 ## 2. Build & kiểm thử "Pi giả lập" trên máy Mac Apple Silicon (không cần cài cross-toolchain lên host)
@@ -59,6 +60,24 @@ sudo ./deploy/cup/uninstall.sh              # Giữ lại pairing tại /var/lib
 sudo ./deploy/cup/uninstall.sh --purge-state # Xoá sạch cả dữ liệu ghép đôi
 ```
 
+### 3.1 Cập nhật từ xa từ máy tính & quay lui (`.prev`, M40)
+
+Sau lần cài đầu, có thể đẩy bản mới `liva-cup-bridge` và `liva-ui/dist` trực tiếp từ macOS, Linux hoặc Windows (Git Bash) mà không lưu mật khẩu hay khoá SSH (dùng SSH agent hoặc `--identity`):
+
+```bash
+./deploy/cup/update.sh \
+  --host lyra-cup.local \
+  --user liva-admin \
+  --bin /tmp/cup-arm64-out/liva-cup-bridge \
+  --web-dir ./liva-ui/dist
+```
+
+Script tự chép vào thư mục tạm qua `scp`, đối chiếu `sha256`, lưu bản cũ sang `.prev`, thay bản mới, khởi động lại `liva-cup-bridge.service`, rồi kiểm tra `liva-cup-bridge --health` trong tối đa 30 giây. Nếu dịch vụ hoặc `--health` thất bại, script **tự động quay lui** về `.prev` và thoát mã khác `0`. Khi cần quay lui thủ công:
+
+```bash
+./deploy/cup/update.sh --host lyra-cup.local --user liva-admin --rollback
+```
+
 ## 4. Checklist các bước còn lại trên Raspberry Pi 5 thật (khi phần cứng về ~11/12)
 
 > Phần mềm trong `deploy/cup/` đã được kiểm chứng trên container Debian Bookworm `arm64` (`systemd-analyze verify`, cài/gỡ hai lần, bridge trả `cup.html` kèm token `0600`). Các bước phần cứng dưới đây thực hiện trực tiếp khi nhận Pi 5 + DFR1262 + XVF3800:
@@ -85,3 +104,26 @@ sudo ./deploy/cup/uninstall.sh --purge-state # Xoá sạch cả dữ liệu ghé
 5. **Đo nhiệt độ & FPS thực tế:**
    - Mặc định `kiosk-autostart.sh` mở `http://127.0.0.1:9444/cup.html?profile=pi` (hồ sơ nhẹ cho Pi 5: trần render scale `0.75`, trần `30 FPS`, tắt WebGL MSAA, bóng tiếp xúc, quét hộp bao click-through và `backdrop-filter: blur`; có thể ghi đè qua biến môi trường `LIVA_CUP_URL`).
    - Theo dõi nhiệt độ SoC (`vcgencmd measure_temp`) và FPS WebGL/VRM của Chromium kiosk khi chạy liên tục 30 phút.
+
+## 5. Thử "Cốc Lyra ảo" trên máy tính không cần Raspberry Pi (`npm run cup:demo`, K14)
+
+Nếu chưa có phần cứng Pi 5 (hoặc muốn kiểm thử nhanh giao diện `cup.html` + đường truyền Body Link v1 trên macOS / Windows / Linux), chạy đúng **một lệnh** từ gốc repository (sau `npm install`):
+
+```bash
+npm run cup:demo
+```
+
+Lệnh `scripts/cup-demo.mjs` tự động thực hiện trọn gói:
+1. Build `liva-ui/dist/cup.html` (`npm run build:ui`) và hai binary Rust `liva-sim` + `liva-cup-bridge` (`cargo build -j 2 -p liva-body-sim -p liva-cup-bridge`) nếu chưa có sẵn (tôn trọng `CARGO_TARGET_DIR`).
+2. Khởi chạy `liva-sim --tls --pair` trên một cổng loopback trống (TLS 1.3 mTLS + SPAKE2 thật, không dùng `--insecure-loopback-dev`) và `liva-cup-bridge` tại `http://127.0.0.1:9444` với thư mục state tạm quyền `0700`.
+3. Tự ghép đôi SPAKE2 cục bộ qua WebSocket `/ws` (không in mã PIN hay token phiên ra terminal), rồi mở trình duyệt tới `http://127.0.0.1:9444/cup.html` ở trạng thái **Đã nối LIVA · Đã ghép đôi**.
+4. Nhấn nút nói (hoặc phím `Space`) để gửi âm thanh mẫu tới `liva-sim` và xem Lyra phản hồi + nhép môi; bấm phím `I`/`F1` (hoặc chạm 3 lần thanh trạng thái) để mở bảng thông tin; nhấn `Ctrl+C` để dừng sạch cả hai tiến trình và xoá thư mục state tạm. *(Lưu ý: checkout sạch không kèm tệp mô hình nặng `liva-ui/public/models/vrm/Liva.vrm`; kết nối, âm thanh và giao diện điều khiển vẫn hoạt động đầy đủ, đặt thêm tệp VRM trước khi build nếu muốn hiện hình đại diện 3D.)*
+
+Một số cờ hữu ích:
+
+```bash
+npm run cup:demo -- --profile pi     # Mở giao diện với hồ sơ tối ưu nhẹ cho Pi (?profile=pi)
+npm run cup:demo -- --no-open        # Chỉ dựng dịch vụ và in URL, không tự mở trình duyệt
+npm run cup:demo -- --manual-pair    # Giữ trạng thái "Chưa ghép đôi" để kiểm thử màn hình chờ
+npm run cup:demo -- --smoke          # Tự ghép đôi, xác nhận connected rồi tắt sạch và thoát 0
+```

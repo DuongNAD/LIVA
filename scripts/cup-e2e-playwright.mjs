@@ -241,19 +241,20 @@ export function resolveChromiumExecutable({
     return playwrightExecutablePath;
   }
 
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const cacheRoots = [];
   if (env.PLAYWRIGHT_BROWSERS_PATH && env.PLAYWRIGHT_BROWSERS_PATH !== '0') {
     cacheRoots.push(env.PLAYWRIGHT_BROWSERS_PATH);
   }
   if (platform === 'darwin') {
-    cacheRoots.push(path.join(homeDir, 'Library', 'Caches', 'ms-playwright'));
+    cacheRoots.push(pathApi.join(homeDir, 'Library', 'Caches', 'ms-playwright'));
   } else if (platform === 'win32') {
     if (env.LOCALAPPDATA) {
-      cacheRoots.push(path.join(env.LOCALAPPDATA, 'ms-playwright'));
+      cacheRoots.push(pathApi.join(env.LOCALAPPDATA, 'ms-playwright'));
     }
-    cacheRoots.push(path.join(homeDir, 'AppData', 'Local', 'ms-playwright'));
+    cacheRoots.push(pathApi.join(homeDir, 'AppData', 'Local', 'ms-playwright'));
   } else {
-    cacheRoots.push(path.join(homeDir, '.cache', 'ms-playwright'));
+    cacheRoots.push(pathApi.join(homeDir, '.cache', 'ms-playwright'));
   }
 
   for (const root of cacheRoots) {
@@ -266,28 +267,28 @@ export function resolveChromiumExecutable({
     }
     for (const entry of entries) {
       if (!entry.startsWith('chromium')) continue;
-      const base = path.join(root, entry);
+      const base = pathApi.join(root, entry);
       const relCandidates =
         platform === 'darwin'
           ? [
-              path.join('chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
-              path.join('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
-              path.join('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
-              path.join('chrome-headless-shell-mac', 'chrome-headless-shell'),
+              pathApi.join('chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+              pathApi.join('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+              pathApi.join('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+              pathApi.join('chrome-headless-shell-mac', 'chrome-headless-shell'),
             ]
           : platform === 'win32'
             ? [
-                path.join('chrome-win', 'chrome.exe'),
-                path.join('chrome-win64', 'chrome.exe'),
-                path.join('chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
+                pathApi.join('chrome-win', 'chrome.exe'),
+                pathApi.join('chrome-win64', 'chrome.exe'),
+                pathApi.join('chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
               ]
             : [
-                path.join('chrome-linux', 'chrome'),
-                path.join('chrome-linux64', 'chrome'),
-                path.join('chrome-headless-shell-linux64', 'chrome-headless-shell'),
+                pathApi.join('chrome-linux', 'chrome'),
+                pathApi.join('chrome-linux64', 'chrome'),
+                pathApi.join('chrome-headless-shell-linux64', 'chrome-headless-shell'),
               ];
       for (const rel of relCandidates) {
-        const full = path.join(base, rel);
+        const full = pathApi.join(base, rel);
         if (existsSync(full)) {
           return full;
         }
@@ -981,7 +982,13 @@ export async function runCupE2e(opts) {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function isSameEntryPath(a, b, platform = process.platform) {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+const isMain = process.argv[1] && isSameEntryPath(process.argv[1], fileURLToPath(import.meta.url));
 if (isMain) {
   try {
     const opts = parseArgs(process.argv.slice(2));

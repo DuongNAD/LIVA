@@ -118,7 +118,7 @@ test('resolveChromiumExecutable ưu tiên ENV rồi Playwright mặc định r�
 
   const cachedMac =
     '/Users/demo/Library/Caches/ms-playwright/chromium-1234/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
-  const fromCache = resolveChromiumExecutable({
+  const fromCacheMac = resolveChromiumExecutable({
     env: {},
     platform: 'darwin',
     homeDir: '/Users/demo',
@@ -126,5 +126,27 @@ test('resolveChromiumExecutable ưu tiên ENV rồi Playwright mặc định r�
     existsSync: (p) => p === '/Users/demo/Library/Caches/ms-playwright' || p === cachedMac,
     readdirSync: () => ['chromium-1234'],
   });
-  assert.equal(fromCache, cachedMac);
+  assert.equal(fromCacheMac, cachedMac);
+
+  const cachedWin = 'C:\\Users\\demo\\AppData\\Local\\ms-playwright\\chromium-1223\\chrome-win64\\chrome.exe';
+  const fromCacheWin = resolveChromiumExecutable({
+    env: { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' },
+    platform: 'win32',
+    homeDir: 'C:\\Users\\demo',
+    playwrightExecutablePath: 'C:\\pw\\missing\\chrome.exe',
+    existsSync: (p) => p === 'C:\\Users\\demo\\AppData\\Local\\ms-playwright' || p === cachedWin,
+    readdirSync: () => ['chromium-1223'],
+  });
+  assert.equal(fromCacheWin, cachedWin);
+
+  const cachedLinux = '/home/demo/.cache/ms-playwright/chromium-1223/chrome-linux64/chrome';
+  const fromCacheLinux = resolveChromiumExecutable({
+    env: {},
+    platform: 'linux',
+    homeDir: '/home/demo',
+    playwrightExecutablePath: '/pw/missing',
+    existsSync: (p) => p === '/home/demo/.cache/ms-playwright' || p === cachedLinux,
+    readdirSync: () => ['chromium-1223'],
+  });
+  assert.equal(fromCacheLinux, cachedLinux);
 });

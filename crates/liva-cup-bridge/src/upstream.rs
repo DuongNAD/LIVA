@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use liva_body_link::{
-    ALPN_PROTOCOL, BodyLinkMessage, CertFingerprint, ClientPairingSession,
+    ALPN_PROTOCOL, BodyLinkMessage, CAPABILITY_MIC_STATUS, CertFingerprint, ClientPairingSession,
     DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, FrameType, HEADER_BYTES, HeartbeatPacket, Hello,
-    MAX_PAYLOAD_BYTES, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, RawFrame,
+    MAX_PAYLOAD_BYTES, MicStatusPayload, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, RawFrame,
     SelfSignedIdentity, ServerCertPolicy, body_link_server_name, build_client_config,
     decode_envelope, encode_envelope, extract_peer_fingerprint, fingerprint_to_hex,
     parse_fingerprint_hex,
@@ -542,6 +542,7 @@ async fn run_pinned_session(
             "speaker_out".into(),
             "viseme".into(),
             CUP_MCP_CAPABILITY.into(),
+            CAPABILITY_MIC_STATUS.into(),
         ],
     });
     if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &hello).await {
@@ -552,7 +553,7 @@ async fn run_pinned_session(
         };
     }
 
-    match tokio::time::timeout(
+    let peer_supports_mic_status = match tokio::time::timeout(
         CONNECT_AND_HANDSHAKE_TIMEOUT,
         read_raw_frame(&mut tls_read, &mut read_buf),
     )
@@ -563,7 +564,16 @@ async fn run_pinned_session(
             match decode_envelope(&mut parse_buf) {
                 Ok(Some(env)) => match env.message {
                     BodyLinkMessage::HelloAck(ack) => {
-                        info!(server_id = %ack.server_id, "đã xác thực HELLO_ACK với LIVA (TLS 1.3 ghim vân tay)");
+                        let supports_mic_status = ack
+                            .capabilities
+                            .iter()
+                            .any(|cap| cap == CAPABILITY_MIC_STATUS);
+                        info!(
+                            server_id = %ack.server_id,
+                            supports_mic_status,
+                            "đã xác thực HELLO_ACK với LIVA (TLS 1.3 ghim vân tay)"
+                        );
+                        supports_mic_status
                     }
                     BodyLinkMessage::Error(err) => {
                         emit_control(
@@ -636,7 +646,7 @@ async fn run_pinned_session(
                 reason: "hết thời gian chờ HELLO_ACK".to_string(),
             };
         }
-    }
+    };
 
     publish_status(
         status_tx,
@@ -647,6 +657,29 @@ async fn run_pinned_session(
         0,
         mic_mute,
     );
+
+    // M38 (`QD-BODYLINK-MUTED`): đăng ký theo dõi nút tắt mic TRƯỚC khi gửi ảnh chụp ban đầu
+    // để không bỏ lỡ bất kỳ lần bấm nút nào. Chỉ gửi `0x22 MIC_STATUS` khi lõi quảng bá
+    // `CAPABILITY_MIC_STATUS` trong `HELLO_ACK` (tương thích ngược với lõi đời cũ).
+    let mut mute_rx = mic_mute.subscribe();
+    if peer_supports_mic_status {
+        let initial_mute = *mute_rx.borrow_and_update();
+        let initial_msg = BodyLinkMessage::MicStatus(MicStatusPayload {
+            mic_muted: initial_mute.muted,
+            seq: initial_mute.seq,
+        });
+        if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &initial_msg).await {
+            return SessionOutcome::Disconnected {
+                had_handshake: true,
+                fatal: false,
+                reason: err.to_string(),
+            };
+        }
+    } else {
+        debug!(
+            "lõi LIVA đời cũ không quảng bá capability {CAPABILITY_MIC_STATUS}; bỏ qua gửi khung MIC_STATUS để giữ tương thích ngược"
+        );
+    }
 
     let mut ping_ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -663,6 +696,22 @@ async fn run_pinned_session(
                 if *shutdown_rx.borrow() {
                     let _ = tls_write.shutdown().await;
                     return SessionOutcome::Shutdown;
+                }
+            }
+            mute_changed = mute_rx.changed(), if peer_supports_mic_status => {
+                if mute_changed.is_ok() {
+                    let snap = *mute_rx.borrow_and_update();
+                    let msg = BodyLinkMessage::MicStatus(MicStatusPayload {
+                        mic_muted: snap.muted,
+                        seq: snap.seq,
+                    });
+                    if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &msg).await {
+                        return SessionOutcome::Disconnected {
+                            had_handshake: true,
+                            fatal: false,
+                            reason: err.to_string(),
+                        };
+                    }
                 }
             }
             Some(mcp_reply) = mcp_reply_rx.recv() => {

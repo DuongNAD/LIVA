@@ -1,6 +1,6 @@
 ---
 title: "Crate liva-native-core"
-updated: 2026-12-04
+updated: 2026-12-05
 commit: 4d2a48ad
 stale-ok: 02ff1689
 status: living
@@ -74,7 +74,7 @@ Dịch vụ nền (`spawn_background_services`): chiếu event→vector; quét r
 | Thoại | tiền tố `voice:` | `liva-native-core/src/commands/voice.rs#handle` | `stt_start`, `stt_chunk`, `stt_flush`, `stt_stop`, `set_language`, `list_vieneu_voices`, `set_vieneu_voice`, `tts_speak`, `tts_stop` |
 | Đồng ý | tiền tố `consent:` | `liva-native-core/src/commands/consent.rs#handle` | `get`, `grant`, `revoke` (tắt + xoá byte-level `visual_observations`), `stats`, `purge`; chỉ cửa sổ dashboard (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) |
 | Chẩn đoán (R6-5, `64caa8c0`) | tiền tố `diagnostics:` | `liva-native-core/src/commands/diagnostics.rs#handle` | `log_info`: chỉ trả đường dẫn thư mục log, tên và dung lượng file; không đọc nội dung, không gửi đi đâu (mục 9) |
-| Body Link v1 (M19 B6a, `65aa7b80`) | tiền tố `cup:` | `liva-native-core/src/commands/cup.rs#handle` | `cup:pair_start`, `cup:pair_cancel`, `cup:status`, `cup:unpair` (`liva-native-core/src/cup/server.rs#CupHandle::unpair_async`: xoá chứng chỉ ghép đôi và ngắt phiên ngay, nhưng **giữ nguyên lịch sử hội thoại `cup-{device_id}`**, không tự xoá); chỉ cửa sổ dashboard (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`) |
+| Body Link v1 (M19 B6a, `65aa7b80`; mở rộng M38 `MIC_STATUS`) | tiền tố `cup:` | `liva-native-core/src/commands/cup.rs#handle` | `cup:pair_start`, `cup:pair_cancel`, `cup:status` (gồm `micMuted: bool \| null`, `micMuteSeq`, `statusSeq` từ `liva-native-core/src/cup/server.rs#MicMuteTracker::apply` và kênh `liva-native-core/src/cup/mod.rs#subscribe_cup_status`), `cup:unpair` (`liva-native-core/src/cup/server.rs#CupHandle::unpair_async`: xoá chứng chỉ ghép đôi và ngắt phiên ngay, nhưng **giữ nguyên lịch sử hội thoại `cup-{device_id}`**, không tự xoá); chỉ cửa sổ dashboard (`liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`), không có lệnh bật lại mic cốc từ xa |
 | CUA | tiền tố `cua:` | `liva-native-core/src/commands/cua.rs#handle` | `list_windows`, `execute_action`, `emergency_stop`, `inspect_ui_tree`, `list_devices`… |
 | Cấu hình, task, setup, tích hợp, nhắn tin, skill, MCP | danh sách `owns()` của từng module | `commands::{config, task, setup, integrations, messaging, skill_store, mcp}` | tên phẳng như `ping`, `get_config` |
 | LLM | `owns()` | `commands::llm` | `chat:completion`, `task_plan_chat`, `llm:swap_model`, `llm:cancel` |

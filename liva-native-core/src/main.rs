@@ -379,6 +379,9 @@ async fn run_stdin_loop<R>(
 ) where
     R: AsyncBufRead + Unpin,
 {
+    #[cfg(feature = "test-voice-hooks")]
+    let cup_e2e_dashboard = std::env::args().skip(1).any(|a| a == "--cup-e2e-dashboard");
+
     run_stdin_loop_with(
         reader,
         tx,
@@ -388,8 +391,16 @@ async fn run_stdin_loop<R>(
             let state_clone = Arc::clone(&state);
             async move {
                 let req_id = req.id;
+                #[cfg(feature = "test-voice-hooks")]
+                let principal = if cup_e2e_dashboard && req.command.starts_with("cup:") {
+                    CommandPrincipal::TauriDashboard
+                } else {
+                    CommandPrincipal::LocalCli
+                };
+                #[cfg(not(feature = "test-voice-hooks"))]
+                let principal = CommandPrincipal::LocalCli;
                 handle_command_as(
-                    CommandPrincipal::LocalCli,
+                    principal,
                     state_clone,
                     &req.command,
                     req.payload,

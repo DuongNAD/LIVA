@@ -465,14 +465,17 @@ pub fn build_pipeline_graph_with_tracker(
         let as_val = Arc::clone(&as3);
         let memory_scope = memory_scope_chat.clone();
         async move {
-            // Sổ lượt: mở ngay khi bắt đầu, đóng ở mọi lối ra bên dưới.
+            // Sổ lượt: mở ngay khi bắt đầu bằng guard RAII để mọi lối ra — kể cả
+            // `JoinHandle::abort()` khi ngắt lời lúc `k = 0` (C31c-2) — đều đóng
+            // sổ với `outcome` và `err_kind` hợp lệ.
             // Lấy (và bỏ) mã lượt do router cấp: mỗi mã chỉ mở một dòng sổ lượt.
             let turn_id = state
                 .context
                 .remove("turn_id")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(super::turn_record::next_turn_id);
-            let turn_opened = super::turn_record::spawn_open(&ss.db, turn_id.clone());
+            let turn_id_for_reconcile = turn_id.clone();
+            let turn_guard = super::turn_record::ChatTurnGuard::open_voice(&ss.db, turn_id);
 
             // Lớp 1 của F2: cắt cửa sổ TRƯỚC khi dựng prompt. compile_prompt
             // nhét toàn bộ messages vào, còn prune_kv_cache chỉ chạy khi sinh
@@ -539,7 +542,7 @@ pub fn build_pipeline_graph_with_tracker(
                                 "",
                                 super::turn_record::now_ms(),
                             );
-                            super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
+                            turn_guard.finish(close);
                             return Err(e);
                         }
                     };
@@ -619,12 +622,7 @@ pub fn build_pipeline_graph_with_tracker(
                                         super::turn_record::now_ms(),
                                         heard_partial_reply(&tracker, &ss.crypto),
                                     );
-                                    super::turn_record::spawn_close(
-                                        &ss.db,
-                                        turn_id,
-                                        turn_opened,
-                                        close,
-                                    );
+                                    turn_guard.finish(close);
                                     return Err(e);
                                 }
                             }
@@ -635,7 +633,7 @@ pub fn build_pipeline_graph_with_tracker(
 
             let latency_ms = start_instant.elapsed().as_millis() as i64;
             let model_id = model_rx.await.unwrap_or_default();
-            {
+            let turn_close_handle = {
                 let ledger_result = res
                     .as_ref()
                     .map(|(_, p, c)| super::turn_record::TurnTokens {
@@ -653,8 +651,8 @@ pub fn build_pipeline_graph_with_tracker(
                     super::turn_record::now_ms(),
                     partial,
                 );
-                super::turn_record::spawn_close(&ss.db, turn_id, turn_opened, close);
-            }
+                turn_guard.finish_returning_handle(close)
+            };
             let (final_text, prompt_tokens, completion_tokens, outcome, err_kind) = match &res {
                 Ok((text, p_tok, c_tok)) => {
                     (text.clone(), *p_tok as i64, *c_tok as i64, "ok", None)
@@ -709,6 +707,10 @@ pub fn build_pipeline_graph_with_tracker(
             // xuống `agent_checkpoints`, không cắt thì bảng phình vô hạn.
             state.trim_history();
             state.current_node = "__END__".to_string();
+            // Đánh dấu nút sinh đã lưu bản trả lời đầy đủ để nhánh ngắt lời hậu-LLM
+            // (khi TTS vẫn đang phát) có thể đồng bộ lại checkpoint & turn_ledger về
+            // đúng k mệnh đề người dùng đã nghe (N23).
+            tracker.record_turn_completed(Some(turn_id_for_reconcile), turn_close_handle);
 
             Ok(state)
         }
@@ -721,12 +723,14 @@ pub fn build_pipeline_graph_with_tracker(
     let ssv = Arc::clone(&state_shared);
     let txv = llm_chunk_tx.clone();
     let asv = Arc::clone(&active_session_id);
+    let tracker_vision_outer = tracker.clone();
     graph.add_node("vision", move |mut state: AgentState| {
         let ss = Arc::clone(&ssv);
         let tx = txv.clone();
         let tx_fb = txv.clone();
         let as_val = Arc::clone(&asv);
         let as_fallback = Arc::clone(&as_val);
+        let tracker_vision = tracker_vision_outer.clone();
         async move {
             let question = state
                 .messages
@@ -866,9 +870,14 @@ pub fn build_pipeline_graph_with_tracker(
             };
 
             state
+                .context
+                .remove(super::heard_reply::INTERRUPTED_TURN_KEY);
+            state
                 .messages
                 .push(json!({ "role": "assistant", "content": text }));
+            state.trim_history();
             state.current_node = "__END__".to_string();
+            tracker_vision.record_turn_completed(None, None);
             Ok(state)
         }
     });
@@ -979,6 +988,118 @@ mod tests {
         let enc = partial.expect("turn_ledger.partial_reply có giá trị");
         assert!(enc.starts_with("v2:"), "phải là bản mã, không plaintext");
         assert_eq!(state_shared.crypto.try_decrypt(&enc).unwrap(), "một");
+    }
+
+    /// C31c-2: khi ngắt lời lúc `k = 0` (`heard_reply().is_none()`), `WebRTCActor`
+    /// gọi `llm_handle.abort()` ngay lập tức. Guard RAII của `chat_completion` vẫn
+    /// phải đóng dòng `turn_ledger` thành `outcome = 'aborted'`, `err_kind = 'session_cancelled'`,
+    /// `ended_at IS NOT NULL` (không để lại hàng treo `outcome = NULL`).
+    ///
+    /// Negative Control (NC): trả `chat_completion` về `spawn_open` trần không có guard
+    /// Drop thì `h.abort()` làm hàng `turn_ledger` giữ `ended_at = NULL, outcome = NULL`
+    /// và test này FAIL.
+    #[tokio::test]
+    async fn do_thi_that_bi_abort_khi_k_bang_0_van_dong_turn_ledger() {
+        let state_shared = state_khong_co_embedder();
+        let scope = ConversationMemoryScope::new("test_user", "c31c_k0_conv").unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let active_id = Arc::new(AtomicU64::new(1));
+        let tracker = SpokenTracker::new(); // k = 0 (no heard clauses)
+
+        let router = state_shared
+            .llm
+            .require_router()
+            .expect("router available in test state");
+        // Hold router mutex so `chat_completion` opens `turn_ledger` and parks at lock.
+        let router_guard = router.lock().await;
+
+        let graph = build_pipeline_graph_with_tracker(
+            Arc::clone(&state_shared),
+            scope,
+            tx,
+            None,
+            1,
+            Arc::clone(&active_id),
+            tracker,
+        );
+        let mut init = AgentState::default();
+        init.messages.push(json!({
+            "role": "user",
+            "content": "Xin chào LIVA, kể cho tôi nghe một câu chuyện ngắn."
+        }));
+
+        let llm_handle = tokio::spawn(async move {
+            let _ = graph.run(init).await;
+        });
+
+        // Wait until `chat_completion` has inserted the open `turn_ledger` row.
+        // Poll through `spawn_writer` (serialized on the single writer actor) so
+        // shared-cache in-memory SQLite does not hit reader/writer table lock races.
+        let mut opened = false;
+        for _ in 0..80 {
+            let count: i64 = state_shared
+                .db
+                .spawn_writer(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM turn_ledger", [], |r| r.get(0))
+                })
+                .await
+                .unwrap_or(0);
+            if count > 0 {
+                opened = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(opened, "chat_completion must open a turn_ledger row");
+
+        // Mirror `webrtc/pipeline.rs:1212-1213` on k = 0 barge-in: advance epoch and abort task.
+        active_id.store(2, std::sync::atomic::Ordering::SeqCst);
+        llm_handle.abort();
+        let _ = llm_handle.await;
+        drop(router_guard);
+
+        // Verify the aborted row closes cleanly with outcome='aborted' and err_kind='session_cancelled'.
+        let mut closed_row: Option<(Option<i64>, Option<String>, Option<String>, Option<String>)> =
+            None;
+        for _ in 0..80 {
+            closed_row = state_shared
+                .db
+                .spawn_writer(|conn| {
+                    conn.query_row(
+                        "SELECT ended_at, outcome, err_kind, partial_reply \
+                         FROM turn_ledger ORDER BY rowid DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                })
+                .await
+                .ok();
+            if closed_row.as_ref().is_some_and(|r| r.0.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let (ended_at, outcome, err_kind, partial_reply) =
+            closed_row.expect("turn_ledger row must exist");
+        assert!(
+            ended_at.is_some(),
+            "aborted k=0 voice turn must not leave ended_at = NULL"
+        );
+        assert_eq!(
+            outcome.as_deref(),
+            Some("aborted"),
+            "aborted k=0 voice turn must record outcome='aborted'"
+        );
+        assert_eq!(
+            err_kind.as_deref(),
+            Some("session_cancelled"),
+            "aborted k=0 voice turn must record err_kind='session_cancelled'"
+        );
+        assert!(
+            partial_reply.is_none(),
+            "k=0 aborted turn must keep partial_reply = NULL"
+        );
     }
 
     #[tokio::test]

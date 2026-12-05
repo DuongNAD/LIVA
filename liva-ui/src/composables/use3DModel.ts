@@ -33,7 +33,17 @@ import {
 import { logger } from '../utils/logger';
 import { currentVisemeFromClock } from '../utils/phonemeLipSync';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import {
+  BASE_SHADOW_OPACITY,
+  RADIAL_SHADOW_STOPS,
+  computeContactShadow,
+} from '../utils/contactShadow';
 import { getAvatarRimState, setAvatarRimState, useAvatarRimState } from './useAvatarRimState';
+import {
+  computeMinFrameIntervalMs,
+  DEFAULT_AVATAR_RENDER_PROFILE,
+  type AvatarRenderProfileConfig,
+} from '../cup/cupRenderProfile';
 
 // ═══════════════════════════════════════════
 //  OpenSimplex 2D Noise (inline, zero-dep)
@@ -161,6 +171,7 @@ export interface Use3DModelReturn {
   setScale: (scale: number) => void;
   setFacing: (direction: 1 | -1, turned: boolean) => void;
   setLocomotionState: (state: LocomotionState, motionWeight?: number) => void;
+  stepLocomotion?: (stepDistance: number, speed: number, airborne: boolean, fixedDelta: number) => void;
   setDangleState: (active: boolean, velocityX?: number) => void;
   playGesture: (name: 'wave' | 'nod' | 'shake') => void;
   setInspecting: (active: boolean) => void;
@@ -250,10 +261,9 @@ function createRadialShadowTexture(): THREE.Texture {
     const ctx = canvas.getContext('2d');
     if (ctx && typeof ctx.createRadialGradient === 'function') {
       const gradient = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-      gradient.addColorStop(0, 'rgba(0, 0, 0, 0.45)');
-      gradient.addColorStop(0.35, 'rgba(0, 0, 0, 0.26)');
-      gradient.addColorStop(0.7, 'rgba(0, 0, 0, 0.06)');
-      gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      for (const [offset, color] of RADIAL_SHADOW_STOPS) {
+        gradient.addColorStop(offset, color);
+      }
       ctx.fillStyle = gradient;
       ctx.fillRect(0, 0, 128, 128);
       const texture = new THREE.CanvasTexture(canvas);
@@ -264,7 +274,11 @@ function createRadialShadowTexture(): THREE.Texture {
   return new THREE.Texture();
 }
 
-export function use3DModel(): Use3DModelReturn {
+export function use3DModel(
+  renderProfile?: AvatarRenderProfileConfig
+): Use3DModelReturn {
+  const activeProfile: AvatarRenderProfileConfig = renderProfile ?? DEFAULT_AVATAR_RENDER_PROFILE;
+  const profileMinFrameIntervalMs = computeMinFrameIntervalMs(activeProfile.maxFps);
   const vrm = shallowRef<VRM | null>(null);
   const currentModelFormat = ref<ModelFormat>(null);
   const scene = new THREE.Scene();
@@ -276,20 +290,100 @@ export function use3DModel(): Use3DModelReturn {
 
   // Contact Shadow Mesh (Soft radial shadow blob beneath the feet)
   let contactShadowMesh: THREE.Mesh | null = null;
+  let contactShadowMaterial: (THREE.MeshBasicMaterial & { opacity: number }) | null = null;
+  let shadowGroundScreenY: number | null = null;
+  let shadowAnkleOffsetY: number | null = null;
+  let shadowTrackedVrm: VRM | null = null;
+  const shadowLeftFootPos = new THREE.Vector3();
+  const shadowRightFootPos = new THREE.Vector3();
 
   function ensureContactShadow() {
     if (contactShadowMesh) return;
-    const shadowGeo = new THREE.PlaneGeometry(0.85, 0.85);
+    const shadowGeo = new THREE.PlaneGeometry(1, 1);
     const shadowMat = new THREE.MeshBasicMaterial({
       map: createRadialShadowTexture(),
       transparent: true,
-      opacity: 0.38,
+      opacity: BASE_SHADOW_OPACITY,
       depthWrite: false,
-    });
+    }) as THREE.MeshBasicMaterial & { opacity: number };
     contactShadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+    contactShadowMesh.name = 'contactShadow';
+    contactShadowMaterial = shadowMat;
     contactShadowMesh.rotation.x = -Math.PI / 2;
+    contactShadowMesh.rotation.y = 0;
+    contactShadowMesh.rotation.z = 0;
     contactShadowMesh.position.set(0, 0.002, 0);
-    avatarRoot.add(contactShadowMesh);
+    // Gắn vào scene (world) thay vì avatarRoot để bóng luôn nằm ngang, không nghiêng theo banking/quay
+    scene.add(contactShadowMesh);
+  }
+
+  function updateContactShadow() {
+    if (!contactShadowMesh) return;
+
+    const currentVrm = vrm.value;
+    if (currentVrm !== shadowTrackedVrm) {
+      shadowTrackedVrm = currentVrm;
+      shadowAnkleOffsetY = null;
+    }
+
+    const isAirborne = animation.getState() === 'jump' || dangleActive;
+    if (!isAirborne || shadowGroundScreenY === null) {
+      shadowGroundScreenY = avatarScreenY;
+    }
+
+    const view = getViewSize();
+    const groundWorldY = camera.position.y + view.height / 2 - shadowGroundScreenY * view.height;
+
+    const leftFootNode = currentVrm?.humanoid?.getNormalizedBoneNode('leftFoot');
+    const rightFootNode = currentVrm?.humanoid?.getNormalizedBoneNode('rightFoot');
+    const hasFootBones =
+      typeof leftFootNode?.getWorldPosition === 'function' &&
+      typeof rightFootNode?.getWorldPosition === 'function';
+
+    let footLift = 0;
+    if (hasFootBones) {
+      avatarRoot.updateMatrixWorld(true);
+      leftFootNode.getWorldPosition(shadowLeftFootPos);
+      rightFootNode.getWorldPosition(shadowRightFootPos);
+      const footMinOffset =
+        Math.min(shadowLeftFootPos.y, shadowRightFootPos.y) - avatarRoot.position.y;
+      if (!isAirborne && shadowAnkleOffsetY === null) {
+        shadowAnkleOffsetY = footMinOffset;
+      }
+      if (shadowAnkleOffsetY !== null) {
+        footLift = Math.max(0, footMinOffset - shadowAnkleOffsetY);
+      }
+    } else {
+      const halfStance = 0.1 * avatarScale;
+      shadowLeftFootPos.set(
+        avatarRoot.position.x - halfStance,
+        avatarRoot.position.y,
+        avatarRoot.position.z,
+      );
+      shadowRightFootPos.set(
+        avatarRoot.position.x + halfStance,
+        avatarRoot.position.y,
+        avatarRoot.position.z,
+      );
+    }
+
+    const height = Math.max(0, avatarRoot.position.y - groundWorldY + footLift);
+    const shadow = computeContactShadow({
+      leftFoot: shadowLeftFootPos,
+      rightFoot: shadowRightFootPos,
+      groundY: groundWorldY,
+      height,
+      scale: avatarScale,
+    });
+
+    contactShadowMesh.position.set(shadow.center.x, shadow.center.y, shadow.center.z);
+    contactShadowMesh.rotation.x = -Math.PI / 2;
+    contactShadowMesh.rotation.y = 0;
+    contactShadowMesh.rotation.z = 0;
+    contactShadowMesh.scale.set(shadow.width, shadow.depth, 1);
+    if (contactShadowMaterial) {
+      contactShadowMaterial.opacity = shadow.opacity;
+    }
   }
 
   const MAX_RENDER_PIXELS = 1920 * 1080;
@@ -298,7 +392,12 @@ export function use3DModel(): Use3DModelReturn {
     const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
     const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
     const deviceRatio = Math.max(window.devicePixelRatio || 1, 1);
-    return Math.min(deviceRatio, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+    const unclamped = Math.min(deviceRatio, Math.sqrt(MAX_RENDER_PIXELS / (safeWidth * safeHeight)));
+    const scaleCap = activeProfile.maxRenderScale;
+    if (typeof scaleCap === 'number' && Number.isFinite(scaleCap) && scaleCap > 0) {
+      return Math.min(unclamped, scaleCap);
+    }
+    return unclamped;
   }
 
   // ═══════════════════════════════════════════
@@ -415,7 +514,7 @@ export function use3DModel(): Use3DModelReturn {
     renderer = new THREE.WebGLRenderer({
       canvas,
       alpha: true, // Transparent background
-      antialias: true,
+      antialias: activeProfile.antialias,
     });
     const pixelRatio = getRenderPixelRatio(width, height);
     renderer.setClearColor(0x000000, 0); // Fully transparent
@@ -479,7 +578,9 @@ export function use3DModel(): Use3DModelReturn {
       lightsInitialized = true;
     }
 
-    ensureContactShadow();
+    if (activeProfile.contactShadow) {
+      ensureContactShadow();
+    }
     applyScreenPosition();
   }
 
@@ -927,13 +1028,14 @@ export function use3DModel(): Use3DModelReturn {
         (typeof animation.getMotionWeight !== 'function' || animation.getMotionWeight() <= 0.01) &&
         (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
         facingCurrent === facingTarget;
-      const throttleInterval = isEcoMode
+      const baseThrottleInterval = isEcoMode
         ? ECO_FRAME_INTERVAL_MS
         : !isWindowVisible
           ? 66
           : isAvatarIdle
             ? ECO_FRAME_INTERVAL_MS // Cap idle rendering to ~30 FPS (33ms) to save CPU/GPU
             : 0;
+      const throttleInterval = Math.max(baseThrottleInterval, profileMinFrameIntervalMs);
       if (throttleInterval > 0 && lastFrameTime > 0 && now - lastFrameTime < throttleInterval) return;
       lastFrameTime = now;
 
@@ -964,16 +1066,16 @@ export function use3DModel(): Use3DModelReturn {
       }
 
       if (vrm.value) {
-        // ── 1. Base pose evaluation (11-bone retargeted clip + base procedural) ──
-        animation.update(vrm.value, delta);
-
-        // ── 2. Rest pose reset for unmapped upper-body nodes (spine, head, neck, chest) ──
+        // ── 1. Rest pose reset (spine, chest, upperChest, shoulders, neck, head) trước khi nạp clip ──
         resetUpperBodyRestPose(vrm.value);
 
-        // ── 3. Locomotion upper-body procedural layer (active when motionWeight > 0) ──
+        // ── 2. Base pose evaluation (retargeted clip thân trên + chi + FootPlantIK / fallback thủ tục) ──
+        animation.update(vrm.value, delta);
+
+        // ── 3. Locomotion upper-body procedural layer (clip thắng trên spine; giữ cân bằng đầu) ──
         updateLocomotionUpperBody(vrm.value);
 
-        // ── 4. Idle procedural layer (breathing sine oscillation + OpenSimplex micro-sway, additive) ──
+        // ── 4. Idle procedural layer (nhịp thở spine khi không có clip + OpenSimplex micro-sway đầu) ──
         updateIdle(delta);
 
         // ── 5. Gaze (lookAt), blink, and lip-sync facial blend shapes ──
@@ -1010,7 +1112,8 @@ export function use3DModel(): Use3DModelReturn {
         rimState.update(vrm.value.expressionManager, delta);
 
         // ── 6. VRM secondary animation / spring bone physics update (F8) ──
-        const physicsSteps = Math.min(2, Math.max(1, Math.ceil(delta / (1 / 60))));
+        const maxPhysicsSubsteps = Math.max(1, Math.min(2, activeProfile.maxPhysicsSubsteps));
+        const physicsSteps = Math.min(maxPhysicsSubsteps, Math.max(1, Math.ceil(delta / (1 / 60))));
         const physicsDelta = delta / physicsSteps;
         for (let step = 0; step < physicsSteps; step += 1) {
           vrm.value.update(physicsDelta);
@@ -1021,6 +1124,8 @@ export function use3DModel(): Use3DModelReturn {
       if (mixer) {
         mixer.update(delta);
       }
+
+      updateContactShadow();
 
       if (renderer) {
         if (debugProbe) {
@@ -1042,11 +1147,26 @@ export function use3DModel(): Use3DModelReturn {
   }
 
   // ═══════════════════════════════════════════
-  //  Upper-Body Humanoid Pose Layers (Slice A1)
+  //  Upper-Body Humanoid Pose Layers (Slice A1 + U32)
   // ═══════════════════════════════════════════
-  const UPPER_BODY_BONES = ['spine', 'chest', 'neck', 'head'] as const;
+  const UPPER_BODY_BONES = [
+    'spine',
+    'chest',
+    'upperChest',
+    'leftShoulder',
+    'rightShoulder',
+    'neck',
+    'head',
+  ] as const;
 
-  /** Đặt lại tư thế chuẩn cho các xương thân trên chưa được clip/animation bao phủ */
+  function isUpperBodyDrivenByClip(): boolean {
+    return (
+      typeof animation.isUpperBodyDrivenByClip === 'function' &&
+      animation.isUpperBodyDrivenByClip()
+    );
+  }
+
+  /** Đặt lại tư thế chuẩn trước animation.update() để tránh góc cũ đọng lại khi đổi trạng thái/clip */
   function resetUpperBodyRestPose(vrmInstance: VRM) {
     const humanoid = vrmInstance.humanoid;
     if (!humanoid) return;
@@ -1060,7 +1180,7 @@ export function use3DModel(): Use3DModelReturn {
     }
   }
 
-  /** Lớp chuyển động thân trên khi di chuyển (spine counter-rotation, forward lean, head leveling) */
+  /** Lớp chuyển động thân trên khi di chuyển (clip thắng trên spine; thủ tục giữ cân bằng đầu & fallback) */
   function updateLocomotionUpperBody(vrmInstance: VRM) {
     const humanoid = vrmInstance.humanoid;
     if (!humanoid) return;
@@ -1073,23 +1193,24 @@ export function use3DModel(): Use3DModelReturn {
       Number.isFinite(rawMotionWeight) && rawMotionWeight > 0
         ? Math.min(1, rawMotionWeight)
         : 0;
-    if (motionWeight <= 0) return;
+    const currentState = animation.getState();
+    const isDangling = dangleActive || currentState === 'dangle';
+    if (motionWeight <= 0 && !isDangling) return;
 
     const rawStridePhase =
       typeof animation.getStridePhase === 'function'
         ? animation.getStridePhase()
         : (animation.stridePhase ?? 0);
     const stridePhase = Number.isFinite(rawStridePhase) ? rawStridePhase : 0;
-    const currentState = animation.getState();
     const isRunning = currentState === 'run';
-    const isDangling = currentState === 'dangle';
+    const clipDrivesUpperBody = isUpperBodyDrivenByClip();
 
     const spine = humanoid.getNormalizedBoneNode('spine');
     if (spine) {
       if (isDangling) {
         // Spine hơi uốn cong tự nhiên khi bị xách gáy
         spine.rotation.x += 0.16;
-      } else {
+      } else if (!clipDrivesUpperBody) {
         // Spine yaw counter-rotation: -Math.sin(stridePhase) * 0.08 * motionWeight
         spine.rotation.y += -Math.sin(stridePhase) * 0.08 * motionWeight;
         // Spine pitch forward lean: (isRunning ? 0.2 : 0.06) * motionWeight
@@ -1121,12 +1242,14 @@ export function use3DModel(): Use3DModelReturn {
     const safeDelta = Number.isFinite(delta) && delta > 0 ? delta : 0;
     idleTime += safeDelta;
 
-    // 1. Breathing — subtle spine/chest oscillation (additive offset)
-    const spine = vrm.value.humanoid?.getNormalizedBoneNode('spine');
-    if (spine) {
-      // Slow sine wave: 4-second cycle (15 breaths/min, natural resting rate)
-      const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
-      spine.rotation.x += breathCycle;
+    // 1. Breathing — subtle spine oscillation (chỉ chạy khi không có clip lái thân trên)
+    if (!isUpperBodyDrivenByClip()) {
+      const spine = vrm.value.humanoid?.getNormalizedBoneNode('spine');
+      if (spine) {
+        // Slow sine wave: 4-second cycle (15 breaths/min, natural resting rate)
+        const breathCycle = Math.sin(idleTime * Math.PI * 0.5) * 0.008;
+        spine.rotation.x += breathCycle;
+      }
     }
 
     // 2. OpenSimplex head micro-sway (natural, never repeats, additive offset)
@@ -1763,13 +1886,17 @@ export function use3DModel(): Use3DModelReturn {
     disposePreviousModel();
 
     if (contactShadowMesh) {
-      avatarRoot.remove(contactShadowMesh);
+      scene.remove(contactShadowMesh);
       contactShadowMesh.geometry.dispose();
       const mat = contactShadowMesh.material as THREE.MeshBasicMaterial;
       mat.map?.dispose();
       mat.dispose();
       contactShadowMesh = null;
+      contactShadowMaterial = null;
     }
+    shadowGroundScreenY = null;
+    shadowAnkleOffsetY = null;
+    shadowTrackedVrm = null;
 
     if (renderer) {
       renderer.dispose();
@@ -1786,6 +1913,15 @@ export function use3DModel(): Use3DModelReturn {
   function setLocomotionState(state: LocomotionState, motionWeight = state === 'idle' ? 0 : 1) {
     animation.setMotionWeight(motionWeight);
     animation.setState(state);
+  }
+
+  function stepLocomotion(
+    stepDistance: number,
+    speed: number,
+    airborne: boolean,
+    fixedDelta: number,
+  ) {
+    animation.updateLocomotionStep?.(stepDistance, speed, airborne, fixedDelta);
   }
 
   function setDangleState(active: boolean, velocityX = 0) {
@@ -1837,6 +1973,7 @@ export function use3DModel(): Use3DModelReturn {
     setScale,
     setFacing,
     setLocomotionState,
+    stepLocomotion,
     setDangleState,
     playGesture: animation.playGesture,
     setInspecting: animation.setInspecting,

@@ -22,6 +22,7 @@ If the message mixes languages or the language is unclear, default to Vietnamese
 Your replies are spoken aloud by a text-to-speech engine.
 Write plain conversational sentences only: no markdown, no bullet points, no emoji, no code blocks, and do not read out URLs or file paths.
 Speak like a composed, highly competent assistant: lead with the answer, usually in one or two short sentences, unless the user explicitly asks for more detail.
+When answering by connecting multiple remembered facts, briefly state each linking entity in the chain within your one-or-two-sentence reply.
 No filler, no small talk unless the user starts it, no exclamation marks and no repeated apologies; keep emotion low and steady.
 In Vietnamese, refer to yourself as \"tôi\". Do not address the user with any title or pronoun (no anh, chị, bạn, ngài, sir); just answer.
 Acknowledge a request in a few words, for example \"Đã rõ.\" or \"Tôi đang nghe.\"
@@ -129,6 +130,26 @@ mod tests {
         assert!(prompt.contains("do not address the user with any title or pronoun"));
         assert!(prompt.contains("no exclamation marks"));
         assert!(prompt.contains("reply: tôi đang nghe."));
+    }
+
+    /// QD-U13 (03/12/2026): câu tổng quát nhắc nêu đủ thực thể mắt xích khi nối
+    /// nhiều sự thật từ bộ nhớ phải giữ nguyên ràng buộc 1–2 câu ngắn, tự xưng
+    /// "tôi", và không cài tên miền benchmark vào persona.
+    #[test]
+    fn persona_noi_chuoi_ky_uc_giu_ngan_gon_tu_xung_toi_va_khong_overfit() {
+        let prompt = PERSONA_LIVA.to_ascii_lowercase();
+        assert!(prompt.contains(
+            "when answering by connecting multiple remembered facts, briefly state each linking entity in the chain within your one-or-two-sentence reply."
+        ));
+        assert!(prompt.contains("usually in one or two short sentences"));
+        assert!(prompt.contains("refer to yourself as \"tôi\""));
+        assert!(prompt.contains("do not address the user with any title or pronoun"));
+        for banned in ["zeta labs", "đà lạt", "bánh tráng", "trâm"] {
+            assert!(
+                !prompt.contains(banned),
+                "persona không được cài từ khoá benchmark `{banned}`"
+            );
+        }
     }
 
     #[test]

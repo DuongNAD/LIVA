@@ -140,12 +140,54 @@ impl CuaEngine {
         &self.driver
     }
 
-    /// List visible top-level windows, optionally filtered by PID.
+    /// Ensures a target HWND does not belong to LIVA's own process or windows before
+    /// inspecting UI trees or performing perception.
+    async fn ensure_not_self_window(&self, hwnd: u64) -> Result<(), CuaError> {
+        crate::security::ensure_hwnd_not_self_owned(hwnd)?;
+        if let Ok(WindowStateVerdict::Valid {
+            hwnd,
+            pid,
+            title,
+            bounds,
+            window_info,
+        }) = self.driver.inspect_window(hwnd).await
+        {
+            let info = window_info.unwrap_or_else(|| {
+                #[cfg(windows)]
+                let proc_name = crate::window::get_process_name(pid);
+                #[cfg(not(windows))]
+                let proc_name = None;
+                CuaWindowInfo {
+                    hwnd,
+                    pid,
+                    title,
+                    class_name: String::new(),
+                    process_name: proc_name,
+                    bounds,
+                    is_on_screen: true,
+                    is_minimized: false,
+                    z_index: 0,
+                    is_uwp_frame: false,
+                    uwp_app_pid: None,
+                }
+            });
+            self.security_governor.evaluate_self_window_target(&info)?;
+        }
+        Ok(())
+    }
+
+    /// List visible top-level windows, optionally filtered by PID (excluding LIVA's own windows).
     pub async fn list_windows(
         &self,
         filter_pid: Option<u32>,
     ) -> Result<Vec<CuaWindowInfo>, CuaError> {
-        self.driver.list_windows(filter_pid).await
+        let mut windows = self.driver.list_windows(filter_pid).await?;
+        windows.retain(|w| {
+            self.security_governor
+                .evaluate_self_window_target(w)
+                .is_ok()
+        });
+        Ok(windows)
     }
 
     /// Validates the state of a target window.
@@ -156,6 +198,7 @@ impl CuaEngine {
     /// Inspects and extracts the semantic UI element tree for a target window,
     /// indexed with Set-of-Mark (SoM) numbers [1..N].
     pub async fn inspect_ui_tree(&self, hwnd: u64) -> Result<UiTree, CuaError> {
+        self.ensure_not_self_window(hwnd).await?;
         let mut tree = self.driver.inspect_ui_tree(hwnd).await?;
         SoMIndexer::index_tree(&mut tree);
         Ok(tree)
@@ -168,6 +211,7 @@ impl CuaEngine {
         hwnd: u64,
         capturer: Option<&dyn ScreenCapturerTrait>,
     ) -> Result<PerceptionResult, CuaError> {
+        self.ensure_not_self_window(hwnd).await?;
         PerceptionEngine::new()
             .perceive(hwnd, self.driver.as_ref(), capturer)
             .await
@@ -266,6 +310,26 @@ impl CuaEngine {
 
         // 2. Standard Permission Mode Read-Only Check
         if let Err(err) = self.security_governor.evaluate_permission_mode(&action) {
+            self.audit_recorder.record(CuaAuditEvent {
+                event_id,
+                timestamp_unix_ms: current_unix_ms(),
+                session_id,
+                action_type,
+                target_app,
+                coordinates,
+                permission_mode,
+                security_verdict: SecurityVerdict::BlockedByPolicy,
+                policy_violation: Some(err.to_string()),
+                execution_delivery: delivery_mode,
+                action_effect: CuaActionEffect::Refused,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error_code: Some(err.error_code().to_string()),
+            });
+            return Err(err);
+        }
+
+        // 2b. Unconditional live self-HWND guard before window inspection/dispatch
+        if let Err(err) = crate::security::ensure_hwnd_not_self_owned(target_hwnd) {
             self.audit_recorder.record(CuaAuditEvent {
                 event_id,
                 timestamp_unix_ms: current_unix_ms(),
@@ -724,7 +788,8 @@ impl CuaDriverTrait for Win32CuaDriver {
 
     async fn dispatch_action(&self, action: CuaAction) -> Result<CuaActionResult, CuaError> {
         let start = Instant::now();
-        let _target_hwnd = CuaEngine::extract_hwnd(&action);
+        let target_hwnd = CuaEngine::extract_hwnd(&action);
+        crate::security::ensure_hwnd_not_self_owned(target_hwnd)?;
         let action_name = format!("{:?}", action);
 
         match action {
@@ -934,6 +999,7 @@ impl CuaDriverTrait for Win32CuaDriver {
     }
 
     async fn restore_window(&self, hwnd: u64) -> Result<(), CuaError> {
+        crate::security::ensure_hwnd_not_self_owned(hwnd)?;
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::Foundation::HWND;
@@ -951,6 +1017,7 @@ impl CuaDriverTrait for Win32CuaDriver {
         _delta_x: i32,
         delta_y: i32,
     ) -> Result<(), CuaError> {
+        crate::security::ensure_hwnd_not_self_owned(hwnd)?;
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -964,6 +1031,7 @@ impl CuaDriverTrait for Win32CuaDriver {
     }
 
     async fn inspect_ui_tree(&self, hwnd: u64) -> Result<crate::perception::UiTree, CuaError> {
+        crate::security::ensure_hwnd_not_self_owned(hwnd)?;
         #[cfg(windows)]
         {
             crate::perception::win32::extract_win32_ui_tree(hwnd)

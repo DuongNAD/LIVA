@@ -21,6 +21,8 @@ export type VoicePipelineErrorKind =
   | 'unsupported'
   | 'failure';
 
+export type VoiceRoute = 'desktop' | 'cup';
+
 export interface WakeProbeFeedback {
   outcome: 'idle' | 'accepted' | 'rejected';
   score: number | null;
@@ -68,6 +70,12 @@ export interface UseVoicePipelineReturn {
   activateWebSpeechFallback: () => void;
   deactivateWebSpeechFallback: () => void;
   webSpeechFallbackActive: Ref<boolean>;
+  /** Tuyến thoại hiện hoạt (`desktop` hay `cup` từ sự kiện `voice:route_changed`, D22). */
+  voiceRoute: Ref<VoiceRoute>;
+  /** `device_id` của cốc đang giữ tuyến thoại (nếu `voiceRoute === 'cup'`). */
+  cupRouteDeviceId: Ref<string | null>;
+  /** Chuyển tuyến thoại: sang `cup` thì dừng hẳn track mic OS, về `desktop` thì thu lại. */
+  setVoiceRoute: (route: VoiceRoute, deviceId?: string | null) => Promise<void>;
 }
 
 // Global worker to avoid reloading
@@ -308,6 +316,13 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
   let audioContext: AudioContext | null = null;
   let processor: AudioWorkletNode | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
+  // N4 / QD-N4: trong Tauri, âm thanh mic & wake probe đi hoàn toàn qua Tauri IPC
+  // (`voice_mic_chunk` / `voice_wake_probe`). `wsRef` chỉ dùng cho khung nhị phân
+  // trong unit test ngoài Tauri (không bao giờ gửi khung nhị phân vào transportWrapper Tauri).
+  const isTauriRuntime = (): boolean =>
+    typeof window !== 'undefined' &&
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ !== undefined;
+
   let wsRef: WebSocket | null = null;
 
   let recognition: SpeechRecognitionInstance | null = null;
@@ -444,17 +459,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     const seqId = wakeProbeSeqId;
     wakeProbeSeqId = (wakeProbeSeqId + 1) >>> 0;
 
-    if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
-      (wsRef as unknown as { send: (data: unknown) => void }).send(
-        serializeVoiceFrame(
-          OP_WAKE_PROBE,
-          seqId,
-          new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength)
-        )
-      );
-    }
-
-    if (typeof window !== 'undefined' && (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) {
+    if (isTauriRuntime()) {
       import('@tauri-apps/api/core')
         .then(({ invoke }) => {
           return invoke<{ matched: boolean; score: number; transcript: string }>('voice_wake_probe', {
@@ -500,6 +505,15 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
           }
         })
         .catch(() => {});
+    } else if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
+      // Chỉ dùng cho unit test giả lập WebSocket ngoài Tauri; không bao giờ chạy trong Tauri (N4).
+      (wsRef as unknown as { send: (data: unknown) => void }).send(
+        serializeVoiceFrame(
+          OP_WAKE_PROBE,
+          seqId,
+          new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength)
+        )
+      );
     }
   };
 
@@ -609,7 +623,20 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     }, 15000);
   }
 
+  const voiceRoute = ref<VoiceRoute>('desktop');
+  const cupRouteDeviceId = ref<string | null>(null);
+  const isCupRoute = () => voiceRoute.value === 'cup';
+  let resumeOnDesktopReturn = false;
+  let lastSocketRef: unknown = null;
+
   function startPipeline(ws?: unknown): Promise<void> {
+    if (ws !== undefined) lastSocketRef = ws;
+    if (voiceRoute.value === 'cup') {
+      // Quyền riêng tư (D22): tuyệt đối không mở getUserMedia khi cốc đang giữ tuyến thoại;
+      // ghi nhớ để tự thu lại ngay khi tuyến quay về desktop.
+      resumeOnDesktopReturn = true;
+      return Promise.resolve();
+    }
     if (state.value !== 'OFF') return Promise.resolve();
     if (startInFlight) return startInFlight;
 
@@ -628,7 +655,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
 
   async function startPipelineOnce(ws: unknown, generation: number) {
     wsRef = (ws as WebSocket) ?? null;
-    if (ws && typeof (ws as WebSocket).addEventListener === 'function') {
+    if (!isTauriRuntime() && ws && typeof (ws as WebSocket).addEventListener === 'function') {
       attachCoreListener(ws as WebSocket);
     }
     pipelineError.value = '';
@@ -682,6 +709,13 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
         throw err; // catch ngoài lo phần dọn tài nguyên, ở một chỗ duy nhất
       }
 
+      if (generation !== lifecycleGeneration || isCupRoute()) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStream = null;
+        wsRef = null;
+        return;
+      }
+
       const AudioCtx =
         globalThis.AudioContext ||
         ((globalThis as unknown as Record<string, unknown>)
@@ -696,7 +730,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
       await audioContext.audioWorklet.addModule(
         new URL('../worklets/mic-capture.worklet.js', import.meta.url)
       );
-      if (generation !== lifecycleGeneration) {
+      if (generation !== lifecycleGeneration || isCupRoute()) {
         await releaseAudioResources();
         wsRef = null;
         return;
@@ -709,9 +743,8 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
           frameSize: 256, // 16 ms at 16 kHz (2 Web Audio render quanta)
         },
       });
-      if (generation !== lifecycleGeneration) {
-        mediaStream.getTracks().forEach((track) => track.stop());
-        mediaStream = null;
+      if (generation !== lifecycleGeneration || isCupRoute()) {
+        await releaseAudioResources();
         wsRef = null;
         return;
       }
@@ -750,17 +783,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
           const seqId = micSeqId;
           micSeqId = (micSeqId + 1) >>> 0;
 
-          if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
-            (wsRef as unknown as { send: (data: unknown) => void }).send(
-              serializeVoiceFrame(
-                OP_MIC_IN,
-                seqId,
-                new Uint8Array(inputData.buffer, inputData.byteOffset, inputData.byteLength)
-              )
-            );
-          }
-
-          if (typeof window !== 'undefined' && (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) {
+          if (isTauriRuntime()) {
             import('@tauri-apps/api/core')
               .then(({ invoke }) => {
                 invoke('voice_mic_chunk', {
@@ -769,6 +792,15 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
                 }).catch(() => {});
               })
               .catch(() => {});
+          } else if (wsRef && (wsRef as unknown as { readyState?: number }).readyState === 1) {
+            // Chỉ dùng cho unit test giả lập WebSocket ngoài Tauri; không bao giờ chạy trong Tauri (N4).
+            (wsRef as unknown as { send: (data: unknown) => void }).send(
+              serializeVoiceFrame(
+                OP_MIC_IN,
+                seqId,
+                new Uint8Array(inputData.buffer, inputData.byteOffset, inputData.byteLength)
+              )
+            );
           }
 
           if (rms >= SILENCE_THRESHOLD) {
@@ -828,7 +860,7 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
       globalThis.document?.addEventListener('click', resumeContext);
       globalThis.document?.addEventListener('keydown', resumeContext);
 
-      if (generation !== lifecycleGeneration) {
+      if (generation !== lifecycleGeneration || isCupRoute()) {
         await releaseAudioResources();
         wsRef = null;
         return;
@@ -926,8 +958,12 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     volumeRAF = requestAnimationFrame(monitorVolume);
   }
 
-  async function stopPipeline() {
+  async function stopPipelineInternal(clearResumeFlag: boolean) {
     lifecycleGeneration += 1;
+    startInFlight = null;
+    if (clearResumeFlag) {
+      resumeOnDesktopReturn = false;
+    }
     state.value = 'OFF';
     isReady.value = false;
     pipelineError.value = '';
@@ -960,6 +996,42 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     detachCoreListener();
     wsRef = null;
     logger.info('[VoicePipeline]', 'Stopped entirely');
+  }
+
+  async function stopPipeline() {
+    await stopPipelineInternal(true);
+  }
+
+  async function setVoiceRoute(route: VoiceRoute, deviceId: string | null = null): Promise<void> {
+    if (route === 'cup') {
+      const wasActiveOrStarting = state.value !== 'OFF' || startInFlight !== null;
+      const savedSocket = wsRef ?? lastSocketRef;
+      voiceRoute.value = 'cup';
+      cupRouteDeviceId.value = deviceId ?? null;
+      if (wasActiveOrStarting) {
+        resumeOnDesktopReturn = true;
+      }
+      if (savedSocket !== null) {
+        lastSocketRef = savedSocket;
+      }
+      if (webSpeechFallbackActive.value) {
+        deactivateWebSpeechFallback();
+      }
+      if (wasActiveOrStarting || mediaStream !== null || audioContext !== null) {
+        await stopPipelineInternal(false);
+      }
+      logger.info('[VoicePipeline]', `Switched voice route to cup (${deviceId ?? 'unknown'}) — desktop mic tracks stopped`);
+      return;
+    }
+
+    const wasCup = voiceRoute.value === 'cup';
+    voiceRoute.value = 'desktop';
+    cupRouteDeviceId.value = null;
+    if (wasCup && resumeOnDesktopReturn) {
+      resumeOnDesktopReturn = false;
+      logger.info('[VoicePipeline]', 'Voice route returned to desktop — resuming desktop microphone capture');
+      await startPipeline(lastSocketRef ?? undefined);
+    }
   }
 
   function toggleVoice() {
@@ -1083,6 +1155,9 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     activateWebSpeechFallback,
     deactivateWebSpeechFallback,
     webSpeechFallbackActive,
+    voiceRoute,
+    cupRouteDeviceId,
+    setVoiceRoute,
   };
 }
 

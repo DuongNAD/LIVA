@@ -33,19 +33,62 @@ impl Drop for TempDbGuard {
 
 static M4_STRESS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Phân loại lỗi timeout khởi tạo pool `r2d2` tạm thời khi chạy song song trên đĩa CI Windows
+/// bị tranh chấp mạnh (`DatabasePool::new` dùng `connection_timeout(3s)` -> `r2d2::Error(None)`).
+fn is_transient_pool_init_timeout(display_msg: &str, debug_msg: &str) -> bool {
+    let lower = display_msg.to_ascii_lowercase();
+    lower.contains("timed out") || debug_msg.contains("Error(None)")
+}
+
+#[test]
+fn test_transient_pool_init_timeout_classifier() {
+    assert!(is_transient_pool_init_timeout(
+        "timed out waiting for connection",
+        "Error(None)"
+    ));
+    assert!(is_transient_pool_init_timeout("unknown", "Error(None)"));
+    assert!(!is_transient_pool_init_timeout(
+        "SQLITE_CORRUPT: malformed",
+        "SqliteFailure(Error { code: DatabaseCorrupt })"
+    ));
+}
+
 fn create_temp_wal_db() -> (Arc<DatabasePool>, TempDbGuard) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let counter = M4_STRESS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let rand_id = format!("{}_{}_{}", std::process::id(), nanos, counter);
-    let db_path = std::env::temp_dir().join(format!("liva_m4_stress_{rand_id}.sqlite"));
-    let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
-    let pool = DatabasePool::new(&db_path).expect("open on-disk database with WAL");
-    (Arc::new(pool), TempDbGuard(db_path))
+    const MAX_ATTEMPTS: usize = 4;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let counter = M4_STRESS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rand_id = format!("{}_{}_{}", std::process::id(), nanos, counter);
+        let db_path = std::env::temp_dir().join(format!("liva_m4_stress_{rand_id}.sqlite"));
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        match DatabasePool::new(&db_path) {
+            Ok(pool) => return (Arc::new(pool), TempDbGuard(db_path)),
+            Err(err) => {
+                let display_msg = err.to_string();
+                let debug_msg = format!("{err:?}");
+                let _ = std::fs::remove_file(&db_path);
+                let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+                if is_transient_pool_init_timeout(&display_msg, &debug_msg)
+                    && attempt < MAX_ATTEMPTS
+                {
+                    last_err = debug_msg;
+                    std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
+                    continue;
+                }
+                panic!(
+                    "open on-disk database with WAL (attempt {attempt}/{MAX_ATTEMPTS}): {err:?}"
+                );
+            }
+        }
+    }
+    panic!("open on-disk database with WAL exhausted retries: {last_err}");
 }
 
 // =========================================================================

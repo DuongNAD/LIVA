@@ -1,6 +1,11 @@
-import { ref, shallowRef } from "vue";
+import { ref } from "vue";
 import { logger } from "../utils/logger";
-import { unpack } from "msgpackr";
+import {
+  createConsentStateSync,
+  createInitialObservationConsentState,
+  type ConsentIpcToken,
+  type ObservationConsentState,
+} from "./consentStateSync";
 import type {
   LivaConfig,
   AIConfig,
@@ -11,12 +16,11 @@ import type {
   AvatarModelInfo,
   VoiceProfile,
   TaskPlanReplyPayload,
-  WSClientEvent,
+  IpcClientCommand,
 } from "liva-common";
 
-// State lưu trữ kết nối
+// State lưu trữ kết nối (chỉ chạy qua Tauri IPC sau N4 / QD-N4; không mở WebSocket)
 const isConnected = ref(false);
-const ws = shallowRef<WebSocket | null>(null); // [Audit C-3] shallowRef — no deep proxy on native object
 
 // State Dữ liệu toàn cục (Single Source of Truth cho Dashboard)
 // Typed from liva-common — compile-time safety across UI ↔ Gateway boundary
@@ -45,23 +49,23 @@ const vieneuEnabled = ref(false);
 /** Câu lõi trả về mô tả nó đã làm gì thật (đổi ngay / đã nạp / chỉ ghi cấu hình). */
 const vieneuNotice = ref('');
 
+export type { ObservationConsentState };
+
 /**
- * Cổng đồng ý quan sát thụ động (U20). `granted` mặc định `false` để khớp
- * fail-closed của lõi: cho tới khi có đáp ứng thật, giao diện coi như CHƯA bật.
+ * Cổng đồng ý quan sát thụ động (U20). `granted` và `active` mặc định `false`
+ * để khớp fail-closed của lõi: cho tới khi có đáp ứng thật, giao diện coi như CHƯA bật.
  */
-const observationConsent = ref<{ granted: boolean; active: boolean; updatedAt: number | null }>({
-  granted: false,
-  active: false,
-  updatedAt: null,
-});
-const applyConsentPayload = (payload: unknown) => {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-  const p = payload as { granted?: boolean; active?: boolean; updatedAt?: number | null };
-  observationConsent.value = {
-    granted: Boolean(p.granted),
-    active: Boolean(p.active),
-    updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : null,
-  };
+const consentSync = createConsentStateSync();
+const observationConsent = ref<ObservationConsentState>(createInitialObservationConsentState());
+
+const applyConsentEvent = (payload: unknown) => {
+  const { state } = consentSync.applyEvent(payload);
+  observationConsent.value = state;
+};
+
+const applyConsentIpcResponse = (token: ConsentIpcToken, payload: unknown) => {
+  const { state } = consentSync.applyIpcResponse(token, payload);
+  observationConsent.value = state;
 };
 
 const systemStatus = ref<Partial<SystemStatus>>({});
@@ -123,10 +127,6 @@ const finishVision = (text: string, err = '') => {
 // — `diff_region` TỪ CHỐI vùng vượt biên chứ không tự kẹp, mà CSS px của UI
 // lệch DPI so với px vật lý — và (2) mồi luôn baseline so sánh.
 const WATCH_REGION_ID = 'ui-watch';
-const WATCH_POLL_MS = 3000;
-/** Ngưỡng "có thay đổi": 2% điểm ảnh khác — đủ nhạy với cửa sổ bật lên,
- *  đủ lì với nhiễu con trỏ. */
-const WATCH_THRESHOLD = 0.02;
 
 export interface WatchEvent {
   time: string;       // HH:MM:SS cho danh sách trong UI
@@ -268,18 +268,6 @@ const emitTaskPlanReply = (payload: TaskPlanReplyPayload) => {
   });
 };
 
-const emitSkillCheckResult = (payload: unknown) => {
-  _skillCheckResultCallbacks.forEach((cb) => {
-    try { cb(payload); } catch (e) { logger.error('[useGateway] Error in skillCheckResult callback:', e); }
-  });
-};
-
-const emitAllSkillsCheckComplete = (payload: unknown) => {
-  _allSkillsCheckCompleteCallbacks.forEach((cb) => {
-    try { cb(payload); } catch (e) { logger.error('[useGateway] Error in allSkillsCheckComplete callback:', e); }
-  });
-};
-
 const emitMemoryResetResult = (payload: unknown) => {
   _memoryResetResultCallbacks.forEach((cb) => {
     try { cb(payload); } catch (e) { logger.error('[useGateway] Error in memoryResetResult callback:', e); }
@@ -302,12 +290,15 @@ const emitExpertSuggestion = (payload: ExpertSuggestionPayload) => {
 const userProfile = ref<Record<string, unknown> | null>(null);
 const isProfileLoading = ref<boolean>(true);
 
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let profileTimeout: ReturnType<typeof setTimeout> | null = null;
 let isTearingDown = false;
 
 // Gửi message
-const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
+const mapTauriResponse = (
+  event: string,
+  res: unknown,
+  payload: unknown,
+  consentToken?: ConsentIpcToken,
+) => {
   switch (event) {
     case 'get_config':
       applyConfigPayload(res);
@@ -344,7 +335,9 @@ const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
     case 'consent:get':
     case 'consent:grant':
     case 'consent:revoke':
-      applyConsentPayload(res);
+    case 'consent:stats':
+    case 'consent:purge':
+      applyConsentIpcResponse(consentToken ?? consentSync.beginIpcRequest(event), res);
       break;
     case 'get_system_status':
       systemStatus.value = (res as Partial<SystemStatus>) || {};
@@ -358,7 +351,6 @@ const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
     case 'get_user_profile':
       userProfile.value = (res as Record<string, unknown>) ?? {};
       isProfileLoading.value = false;
-      if (profileTimeout) { clearTimeout(profileTimeout); profileTimeout = null; }
       break;
     case 'update_user_profile':
       // Prevent { success: true } from wiping userProfile store
@@ -368,7 +360,6 @@ const mapTauriResponse = (event: string, res: unknown, payload: unknown) => {
         userProfile.value = { ...(userProfile.value ?? {}), ...(payload as Record<string, unknown>) };
       }
       isProfileLoading.value = false;
-      if (profileTimeout) { clearTimeout(profileTimeout); profileTimeout = null; }
       break;
     case 'get_tasks':
       tasksList.value = ((res as { tasks?: TaskItem[] })?.tasks || (res as TaskItem[]) || []) as TaskItem[];
@@ -422,10 +413,12 @@ const WIDGET_BOOTSTRAP_COMMANDS = [
   'get_system_status',
   'get_user_profile',
   'get_avatar_models',
+  'consent:get',
 ] as const;
 
 const DASHBOARD_BOOTSTRAP_COMMANDS = [
   ...WIDGET_BOOTSTRAP_COMMANDS,
+  'consent:stats',
   'get_skills_list',
   'get_tasks',
   'get_memory_data',
@@ -451,14 +444,59 @@ const gatewayPrincipal: GatewayPrincipal = isTauri
   ? gatewayPrincipalForPath(typeof window === 'undefined' ? '' : window.location.pathname)
   : 'remote';
 
-const requestBootstrapData = () => {
+const CONSENT_BOOTSTRAP_COMMANDS = new Set<string>(['consent:get', 'consent:stats']);
+
+const requestNonConsentBootstrapData = () => {
   for (const command of bootstrapCommandsForPrincipal(gatewayPrincipal)) {
-    sendMsg(command);
+    if (!CONSENT_BOOTSTRAP_COMMANDS.has(command)) {
+      sendMsg(command);
+    }
+  }
+};
+
+const requestConsentBootstrapData = () => {
+  for (const command of bootstrapCommandsForPrincipal(gatewayPrincipal)) {
+    if (CONSENT_BOOTSTRAP_COMMANDS.has(command)) {
+      sendMsg(command);
+    }
   }
 };
 
 // Track active stream unlisten callbacks to prevent memory leaks and support cleanup on destroy
 const activeStreamUnlistens = new Map<string, () => void>();
+let consentChangedUnlisten: (() => void) | null = null;
+let consentChangedPromise: Promise<void> | null = null;
+let consentListenEpoch = 0;
+
+const ensureConsentChangedListener = (): Promise<void> => {
+  if (!isTauri || consentChangedUnlisten) return Promise.resolve();
+  if (consentChangedPromise) return consentChangedPromise;
+  const epoch = consentListenEpoch;
+  const pending = import('@tauri-apps/api/event')
+    .then(({ listen }) =>
+      listen('consent:changed', (tauriEvent: { payload: unknown }) => {
+        if (epoch !== consentListenEpoch) return;
+        applyConsentEvent(tauriEvent.payload);
+      }),
+    )
+    .then((unlisten) => {
+      if (isTearingDown || epoch !== consentListenEpoch) {
+        unlisten();
+        return;
+      }
+      consentChangedUnlisten = unlisten;
+    })
+    .catch((err) => {
+      logger.warn('[useGateway] Failed to subscribe to consent:changed:', err);
+    })
+    .finally(() => {
+      if (consentChangedPromise === pending) {
+        consentChangedPromise = null;
+      }
+    });
+  consentChangedPromise = pending;
+  return pending;
+};
 
 // Safety timeout (5 minutes) for Tauri IPC streams. Complex LLM task planning
 // can stream tokens for several minutes, but any stream should conclude within 5m.
@@ -466,8 +504,16 @@ const activeStreamUnlistens = new Map<string, () => void>();
 const TAURI_STREAM_SAFETY_TIMEOUT_MS = 300_000;
 const activeStreamTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+let tauriCorePromise: Promise<typeof import('@tauri-apps/api/core')> | null = null;
+const loadTauriCore = () => {
+  if (!tauriCorePromise) {
+    tauriCorePromise = import('@tauri-apps/api/core');
+  }
+  return tauriCorePromise;
+};
+
 const handleTauriStream = async (
-  event: WSClientEvent | string,
+  event: IpcClientCommand | string,
   payload: Record<string, unknown>,
   reqId: string,
 ) => {
@@ -539,7 +585,7 @@ const handleTauriStream = async (
     }, TAURI_STREAM_SAFETY_TIMEOUT_MS);
     activeStreamTimers.set(reqId, timer);
 
-    const { invoke } = await import('@tauri-apps/api/core');
+    const { invoke } = await loadTauriCore();
     const res = await invoke('native_ipc_call_stream', { command: event, payload, reqId });
     logger.info(`[useGateway] Tauri IPC stream success: ${event}`, res);
     mapTauriResponse(event as string, res, payload);
@@ -558,305 +604,63 @@ const handleTauriStream = async (
   }
 };
 
-// Gửi message
-const sendMsg = (event: WSClientEvent | string, payload: unknown = {}): boolean => {
+// Gửi message qua Tauri IPC (không còn đường WebSocket sau N4 / QD-N4)
+const sendMsg = (event: IpcClientCommand | string, payload: unknown = {}): boolean => {
   logger.debug('[useGateway] Sending event:', event);
-  if (isTauri) {
-    const isStream = payload && typeof payload === 'object' && (payload as Record<string, unknown>).stream === true;
-    if (isStream) {
-      const req_id = `req_${Math.random().toString(36).substring(2, 9)}`;
-      handleTauriStream(event, payload as Record<string, unknown>, req_id);
-      return true;
-    }
-    import("@tauri-apps/api/core").then(({ invoke }) => {
-      invoke("native_ipc_call", { command: event, payload })
-        .then((res) => {
-          logger.info(`[useGateway] Tauri IPC success: ${event}`, res);
-          mapTauriResponse(event, res, payload);
-        })
-        .catch((err) => {
-          logger.error(`[useGateway] Tauri IPC error: ${event}`, err);
-          if (event === 'vision:ask') {
-            finishVision('', err instanceof Error ? err.message : String(err));
-          }
-        });
-    });
-    return true;
+  if (!isTauri) {
+    logger.warn('[useGateway]', `Cannot send '${event}' — Tauri IPC unavailable outside desktop shell (N4)`);
+    return false;
   }
 
-    if (ws.value && ws.value.readyState === WebSocket.OPEN) {
-      ws.value.send(JSON.stringify({ event, payload }));
-      return true;
-    }
-    logger.warn('[useGateway]', `Cannot send '${event}' — socket not open (state=${ws.value?.readyState ?? 'null'})`);
-    return false;
-  };
+  const isStream = payload && typeof payload === 'object' && (payload as Record<string, unknown>).stream === true;
+  if (isStream) {
+    const req_id = `req_${Math.random().toString(36).substring(2, 9)}`;
+    handleTauriStream(event, payload as Record<string, unknown>, req_id);
+    return true;
+  }
+  const consentToken =
+    typeof event === 'string' && event.startsWith('consent:')
+      ? consentSync.beginIpcRequest(event)
+      : undefined;
+  loadTauriCore().then(({ invoke }) => {
+    invoke("native_ipc_call", { command: event, payload })
+      .then((res) => {
+        logger.info(`[useGateway] Tauri IPC success: ${event}`, res);
+        mapTauriResponse(event, res, payload, consentToken);
+      })
+      .catch((err) => {
+        logger.error(`[useGateway] Tauri IPC error: ${event}`, err);
+        if (event === 'vision:ask') {
+          finishVision('', err instanceof Error ? err.message : String(err));
+        }
+      });
+  });
+  return true;
+};
 
 const connect = () => {
   isTearingDown = false;
   if (isTauri) {
     isConnected.value = true;
     isProfileLoading.value = false;
-    requestBootstrapData();
+    requestNonConsentBootstrapData();
+    // U20-FU: đăng ký xong listener `consent:changed` TRƯỚC khi gửi `consent:get` / `consent:stats`
+    // để không bỏ lỡ sự kiện chuyển trạng thái collector trong lúc bootstrap.
+    const epoch = consentListenEpoch;
+    void ensureConsentChangedListener().finally(() => {
+      if (!isTearingDown && epoch === consentListenEpoch) {
+        requestConsentBootstrapData();
+      }
+    });
     return;
   }
 
-  if (ws.value) return;
-
-  // Lấy IP host an toàn cho Tauri/Browser/localhost
-  const host = window.location.hostname;
-  const wsHost = !host || host === 'localhost' || host === '127.0.0.1' ? '127.0.0.1' : host;
-  const wsUrl = `ws://${wsHost}:8002/ws`;
-  const socket = new WebSocket(wsUrl);
-  socket.binaryType = "arraybuffer";
-
-  socket.onopen = () => {
-    logger.info('[useGateway]', 'Đã kết nối với LIVA Core Engine');
-    isConnected.value = true;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (profileTimeout) {
-      clearTimeout(profileTimeout);
-      profileTimeout = null;
-    }
-
-    // Yêu cầu đẩy dữ liệu khởi tạo
-    requestBootstrapData();
-
-    if (profileTimeout) clearTimeout(profileTimeout);
-    profileTimeout = setTimeout(() => {
-      if (isProfileLoading.value) {
-        logger.warn('[useGateway]', 'Profile timeout reached, releasing dashboard shell');
-        isProfileLoading.value = false;
-        if (!userProfile.value) userProfile.value = {};
-      }
-    }, 2500);
-  };
-
-  socket.onmessage = (event) => {
-    let data;
-    if (event.data instanceof ArrayBuffer) {
-      const arrayBuffer = event.data;
-      if (arrayBuffer.byteLength > 0) {
-        const view = new DataView(arrayBuffer);
-        const type = view.getUint8(0);
-        if (type === 0x02) {
-          try {
-            data = unpack(new Uint8Array(arrayBuffer, 1));
-          } catch (unpackErr) {
-            logger.error('[useGateway]', 'Lỗi unpack MsgPack:', unpackErr);
-            return;
-          }
-        } else {
-          return; // Skip audio or other types
-        }
-      } else {
-        return;
-      }
-    } else if (typeof event.data === "string") {
-      try {
-        data = JSON.parse(event.data);
-      } catch (e) {
-        logger.error('[useGateway]', 'Lỗi phân giải JSON:', e instanceof Error ? e.message : String(e));
-        return;
-      }
-    } else {
-      return;
-    }
-
-    try {
-      logger.debug('[useGateway] Received WS event:', data.event);
-
-      // Lõi trả `<lệnh>_error` khi handle_command thất bại. Bắt ở đây, TRƯỚC
-      // switch, để mọi lệnh đều có đường báo lỗi mà không phải thêm case thủ
-      // công cho từng cái. Không có nhánh này thì lệnh lỗi im lặng hoàn toàn
-      // và người dùng chỉ thấy màn hình chờ tới lúc hết giờ.
-      if (typeof data.event === 'string' && data.event.endsWith('_error')) {
-        const failed = (data.payload?.command as string) ?? data.event.slice(0, -'_error'.length);
-        const reason = (data.payload?.error as string) ?? 'Lỗi không rõ';
-        logger.warn('[useGateway] Lệnh thất bại:', failed, reason);
-        if (failed === 'vision:ask') finishVision('', reason);
-        // Canh chừng màn hình: lỗi ở bất kỳ mắt xích nào (capture / add_region /
-        // get_changed_regions) thì DỪNG hẳn thay vì poll tiếp vào lỗi lặp lại.
-        if (failed === 'vision:capture' || failed === 'vision:add_region' || failed === 'vision:get_changed_regions') {
-          stopWatchTimer();
-          watchActive.value = false;
-          watchStarting.value = false;
-          watchError.value = reason;
-        }
-        return;
-      }
-
-      switch (data.event) {
-        case 'user_profile':
-          userProfile.value = data.payload ?? {};
-          isProfileLoading.value = false;
-          if (profileTimeout) { clearTimeout(profileTimeout); profileTimeout = null; }
-          break;
-        case 'profile_updated_success':
-          userProfile.value = data.payload ?? {};
-          isProfileLoading.value = false;
-          if (profileTimeout) { clearTimeout(profileTimeout); profileTimeout = null; }
-          break;
-        case 'config_data':
-        case 'config_updated':
-          applyConfigPayload(data.payload);
-          break;
-        case 'ai_config':
-        case 'ai_config_updated':
-          applyAIConfigPayload(data.payload);
-          break;
-        case 'voice_status':
-          applyVoiceStatusPayload(data.payload);
-          break;
-        case 'voice_profiles':
-          voiceProfiles.value = data.payload?.profiles || data.payload || [];
-          break;
-        // Đường WebSocket trả `{lệnh}_response` qua nhánh mặc định của
-        // websocket.rs. Bắt cả hai để màn chọn giọng chạy được ở CẢ hai profile
-        // — vỏ Tauri lẫn trình duyệt thuần. Đúng bài học của U8: một tính năng
-        // chỉ sống ở một profile là một tính năng người dùng thật không thấy.
-        case 'voice:list_vieneu_voices_response':
-        case 'voice:set_vieneu_voice_response':
-          applyVieneuPayload(data.payload);
-          break;
-        case 'consent:get_response':
-        case 'consent:grant_response':
-        case 'consent:revoke_response':
-          applyConsentPayload(data.payload);
-          break;
-        case 'avatar_models_list':
-          avatarModels3D.value = (data.payload?.models3d as AvatarModelInfo[]) ?? [];
-          avatarModels2D.value = (data.payload?.models2d as AvatarModelInfo[]) ?? [];
-          break;
-        case 'system_status':
-          systemStatus.value = data.payload;
-          break;
-        case 'get_preflight_status_response':
-          applyPreflightPayload(data.payload);
-          break;
-        case 'skills_list':
-          skillsList.value = data.payload.skills || data.payload;
-          break;
-        case 'tasks_list':
-          tasksList.value = data.payload.tasks || data.payload;
-          break;
-        case 'memory_data':
-          memoryData.value = data.payload || { l0: [], l0_5: "", facts: [], events: [], vectors: [] };
-          break;
-        case 'consolidate_memory_response':
-          emitMemoryUpdated();
-          break;
-        case 'fact_deleted':
-          if (data.payload?.success) {
-            memoryData.value.facts = memoryData.value.facts.filter((f) => f.key !== data.payload.key);
-          }
-          break;
-        case 'task_plan_reply':
-          emitTaskPlanReply(data.payload);
-          break;
-        case 'skill_check_result':
-          emitSkillCheckResult(data.payload);
-          break;
-        case 'all_skills_check_complete':
-          emitAllSkillsCheckComplete(data.payload);
-          break;
-        case 'memory_reset_result':
-          emitMemoryResetResult(data.payload);
-          break;
-        case 'memory_updated':
-          emitMemoryUpdated();
-          break;
-        case 'ai_expert_suggestion':
-          expertSuggestion.value = (data.payload as ExpertSuggestionPayload) ?? { goi_y_expert: true, do_kho: 'kho' };
-          emitExpertSuggestion(expertSuggestion.value);
-          break;
-        case 'vision:ask_response':
-          finishVision(data.payload?.text ?? '');
-          break;
-        case 'vision:capture_response': {
-          // Chỉ dùng cho khởi động canh chừng: lấy kích thước khung VẬT LÝ rồi
-          // đăng ký vùng toàn màn hình. Payload có cả ảnh PNG (~1 MB) nhưng
-          // đây là một lần duy nhất lúc bật.
-          if (!watchStarting.value) break;
-          const w = data.payload?.width as number | undefined;
-          const h = data.payload?.height as number | undefined;
-          if (!Number.isInteger(w) || !Number.isInteger(h)) {
-            watchStarting.value = false;
-            watchError.value = 'vision:capture không trả kích thước khung';
-            break;
-          }
-          sendMsg('vision:add_region', {
-            id: WATCH_REGION_ID,
-            name: 'Toàn màn hình',
-            x: 0, y: 0, width: w, height: h,
-            threshold: WATCH_THRESHOLD,
-          });
-          break;
-        }
-        case 'vision:add_region_response':
-          if (!watchStarting.value) break;
-          watchStarting.value = false;
-          watchActive.value = true;
-          stopWatchTimer();
-          watchTimer = setInterval(() => { sendMsg('vision:get_changed_regions', {}); }, WATCH_POLL_MS);
-          break;
-        case 'vision:get_changed_regions_response': {
-          if (!watchActive.value) break;
-          const ket = Array.isArray(data.payload)
-            ? (data.payload as Array<{ region_id: string; difference: number; is_changed: boolean }>)
-                .find((r) => r.region_id === WATCH_REGION_ID)
-            : undefined;
-          if (!ket) break;
-          watchLastDiff.value = ket.difference;
-          if (ket.is_changed) {
-            watchEvents.value.unshift({
-              time: new Date().toLocaleTimeString('vi-VN', { hour12: false }),
-              difference: ket.difference,
-            });
-            // Giữ 20 sự kiện gần nhất — danh sách này để liếc, không phải nhật ký.
-            if (watchEvents.value.length > 20) watchEvents.value.length = 20;
-          }
-          break;
-        }
-        case 'gpu_setup_progress':
-          gpuSetupStatus.value = data.payload.status;
-          if (data.payload.status.includes('Hoàn tất') || data.payload.status.includes('thất bại') || 
-              data.payload.status.includes('Complete') || data.payload.status.includes('Failed')) {
-             setTimeout(() => { gpuSetupStatus.value = ''; }, 4000);
-          }
-          break;
-      }
-    } catch (e) {
-      logger.error('[useGateway]', 'Lỗi phân giải JSON:', e instanceof Error ? e.message : String(e));
-    }
-  };
-
-  socket.onclose = () => {
-    isConnected.value = false;
-    ws.value = null;
-    if (isTearingDown) return;
-    logger.warn('[useGateway]', 'Mất kết nối. Đang thử lại sau 3s...');
-
-    // Guard: clear any existing timer before scheduling a new one
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connect();
-    }, 3000);
-  };
-
-  socket.onerror = (e) => {
-    logger.error('[useGateway]', 'Lỗi mạng:', e instanceof Error ? e.message : String(e));
-    socket.close();
-  };
-
-  ws.value = socket;
+  // N4 / QD-N4: bỏ chế độ trình duyệt WebSocket (cổng cũ đã xoá ở f041c087).
+  // Ngoài Tauri không mở socket nào; nhả shell ngay để preview/test không kẹt loading.
+  isConnected.value = false;
+  isProfileLoading.value = false;
+  if (!userProfile.value) userProfile.value = {};
+  logger.info('[useGateway]', 'Ngoài Tauri: không mở kết nối WebSocket (chỉ hỗ trợ Tauri IPC)');
 };
 
 export function useGateway() {
@@ -866,15 +670,8 @@ export function useGateway() {
 
   const destroy = () => {
     isTearingDown = true;
+    isConnected.value = false;
     stopWatchTimer();
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (profileTimeout) {
-      clearTimeout(profileTimeout);
-      profileTimeout = null;
-    }
     if (visionTimeout) {
       clearTimeout(visionTimeout);
       visionTimeout = null;
@@ -891,13 +688,23 @@ export function useGateway() {
       }
     }
     activeStreamUnlistens.clear();
+    consentListenEpoch += 1;
+    if (consentChangedUnlisten) {
+      try {
+        consentChangedUnlisten();
+      } catch (err) {
+        logger.warn('[useGateway] Error unlistening consent:changed on destroy:', err);
+      }
+      consentChangedUnlisten = null;
+    }
+    consentChangedPromise = null;
+    consentSync.resetOrdering();
     _taskPlanReplyCallbacks.clear();
     _skillCheckResultCallbacks.clear();
     _allSkillsCheckCompleteCallbacks.clear();
     _memoryResetResultCallbacks.clear();
     _memoryUpdatedCallbacks.clear();
     _expertSuggestionCallbacks.clear();
-    if (ws.value) ws.value.close();
   };
 
   const updateConfig = (newConfig: Partial<LivaConfig>) => {
@@ -913,8 +720,8 @@ export function useGateway() {
     }
   };
 
-  /** [P5] Expose raw WebSocket for one-time event listeners (e.g., memory reset) */
-  const getRawWs = (): WebSocket | null => ws.value;
+  /** Giữ chữ ký tương thích ngược; luôn trả `null` sau khi gỡ đường WebSocket (N4). */
+  const getRawWs = (): null => null;
 
   /**
    * Ask the unified VL core (Qwen3-VL) about the screen via `vision:ask`.

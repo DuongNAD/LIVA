@@ -20,6 +20,10 @@ pub const MAX_SPEAKER_OUT_PAYLOAD_BYTES: usize = 131_072;
 
 pub const ALPN_PROTOCOL: &[u8] = b"liva-body-link/1";
 
+/// Khả năng mở rộng tương thích ngược trong `HELLO` / `HELLO_ACK` (đặc tả §3.3, M38):
+/// khi cả hai phía đều quảng bá `"mic_status_v1"`, cầu nối gửi khung `0x22 MIC_STATUS`.
+pub const CAPABILITY_MIC_STATUS: &str = "mic_status_v1";
+
 /// Mã loại gói (`frame_type`) được Body Link v1 chấp nhận.
 ///
 /// Giá trị `0x05` cố ý không nằm trong enum để đồng bộ vị trí với `OP_WAKE_PROBE`
@@ -43,12 +47,13 @@ pub enum FrameType {
     PairResult = 0x18,
     State = 0x20,
     Presence = 0x21,
+    MicStatus = 0x22,
     McpMessage = 0x30,
 }
 
 impl FrameType {
     /// Mọi `FrameType` hợp lệ theo đúng thứ tự đặc tả.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::MicIn,
         Self::SpeakerOut,
         Self::Flush,
@@ -65,6 +70,7 @@ impl FrameType {
         Self::PairResult,
         Self::State,
         Self::Presence,
+        Self::MicStatus,
         Self::McpMessage,
     ];
 
@@ -87,6 +93,7 @@ impl FrameType {
             Self::PairResult => "PAIR_RESULT",
             Self::State => "STATE",
             Self::Presence => "PRESENCE",
+            Self::MicStatus => "MIC_STATUS",
             Self::McpMessage => "MCP_MESSAGE",
         }
     }
@@ -125,6 +132,7 @@ impl TryFrom<u8> for FrameType {
             0x18 => Ok(Self::PairResult),
             0x20 => Ok(Self::State),
             0x21 => Ok(Self::Presence),
+            0x22 => Ok(Self::MicStatus),
             0x30 => Ok(Self::McpMessage),
             other => Err(CodecError::UnknownOpcode(other)),
         }

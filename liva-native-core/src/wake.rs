@@ -150,6 +150,37 @@ impl WakeGate {
         )
     }
 
+    /// Khởi tạo `WakeGate` từ cấu hình truyền tường minh (không đọc biến môi trường),
+    /// dùng cho kiểm thử đường đánh thức qua Cốc song song an toàn (`K9 CUP-WAKE-PATH`).
+    pub fn from_explicit_config(
+        requested_mode: WakeMode,
+        phrases_raw: &str,
+        window_secs: u64,
+        paths_raw: &str,
+        threshold: f32,
+    ) -> Self {
+        let phrases = if phrases_raw.trim().is_empty() {
+            DEFAULT_WAKE_PHRASES
+        } else {
+            phrases_raw
+        };
+        let default_candidate =
+            crate::resolve_resource_path(&format!("models/{}", DEFAULT_PROBE_MODEL));
+        Self::from_config(
+            requested_mode,
+            phrases,
+            window_secs,
+            paths_raw,
+            threshold,
+            &default_candidate,
+        )
+    }
+
+    /// Trả `true` nếu mô hình ONNX classifier đã nạp thật vào RAM (không bị lùi về `AsrPrefix`).
+    pub fn is_trained_detector_loaded(&self) -> bool {
+        self.trained_detector.is_some()
+    }
+
     fn from_config(
         requested_mode: WakeMode,
         phrases_raw: &str,

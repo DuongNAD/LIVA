@@ -240,6 +240,7 @@ pub use complexity::{
 pub use heard_reply::{
     HeardReply, INTERRUPTED_TURN_KEY, MAX_PARTIAL_REPLY_CHARS, SpokenClause, SpokenTracker,
     heard_assistant_message, interrupted_turn_recovery, partial_reply_for_ledger,
+    reconcile_interrupted_checkpoint, reconcile_interrupted_state, reconcile_interrupted_turn,
 };
 pub use intent::{Intent, route_intent};
 pub use memory_scope::{

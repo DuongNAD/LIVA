@@ -195,11 +195,14 @@ impl VadConfig {
                 None
             };
 
+        let sample_rate = std::env::var("LIVA_VAD_SAMPLE_RATE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(base.sample_rate);
+        let sample_rate_usize = usize::try_from(sample_rate).unwrap_or(16000);
+
         Self {
-            sample_rate: std::env::var("LIVA_VAD_SAMPLE_RATE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(base.sample_rate),
+            sample_rate,
             frame_size,
             threshold: get_f32("LIVA_VAD_THRESHOLD", base.threshold),
             speech_start_threshold: get_usize("LIVA_VAD_START_FRAMES", base.speech_start_threshold),
@@ -214,37 +217,58 @@ impl VadConfig {
             fast_start_enabled: get_bool("LIVA_VAD_FAST_START", base.fast_start_enabled),
             zcr_min: get_f32("LIVA_VAD_ZCR_MIN", base.zcr_min),
             zcr_max: get_f32("LIVA_VAD_ZCR_MAX", base.zcr_max),
-            sustained_speech_frames: barge_in_sustained_frames(frame_size, 16000),
+            sustained_speech_frames: barge_in_sustained_frames(frame_size, sample_rate_usize),
         }
     }
 }
 
 /// Ngưỡng thời lượng TIẾNG NÓI THẬT (ms) của một đoạn nói lúc trợ lý đang nói
-/// (`TtsSpeaking`) trước khi coi là ngắt lời. Đo bằng tổng thời lượng các khung
-/// VAD có xác suất >= `VadConfig::threshold` (cộng dồn), KHÔNG tính im lặng
-/// debounce cuối đoạn. Đoạn kết thúc trước ngưỡng thì TTS chạy tiếp.
-/// CHƯA ĐO trên Lyra — giá trị khởi điểm, chốt sau khi đo (N24). `0` = tắt
-/// ngưỡng (hành vi cũ: ngắt ngay).
+/// (`TtsSpeaking`) trước khi coi là ngắt lời (N24). Đo bằng tổng thời lượng các
+/// khung VAD có xác suất >= `VadConfig::threshold` (cộng dồn), KHÔNG tính im lặng
+/// debounce cuối đoạn. Đoạn kết thúc trước ngưỡng thì TTS chạy tiếp (N35 có thể
+/// kiểm tra lệnh dừng ngắn sau đó).
 ///
-/// Đánh đổi: lời ngắt rất ngắn ("dừng", ~0,2 s) dưới ngưỡng sẽ bị bỏ, không
-/// thành lượt mới. Giữ mặc định vừa phải; hạ bằng `LIVA_VAD_BARGE_IN_MIN_MS`
-/// nếu cần bắt lời ngắn, đổi lại dễ bị tiếng động ngắt nhầm.
+/// Chốt mặc định `300 ms` (`10` khung 32 ms @ 16 kHz) từ số đo thực nghiệm trên
+/// WIN1 với model thật (C31/C31b sau PR #110, C37 sau PR #73):
+/// - Loa ngoài (`AEC=1`, vòng vọng 0,35× @ 30 ms): `300 ms` đạt `0/20` self-barge-in
+///   echo-only và `10/10` flush (`0/10` self-barge-in, `p50 = 333,21 ms`, `p95 = 397,44 ms`),
+///   trong khi `0 ms` vẫn bị `2/10` self-barge-in do xung dư đầu câu dù máy rảnh.
+/// - Đường Body Link (`hardware_aec = true`, C37): `12/12` flush (`p50 = 346,82 ms`),
+///   `0` khung loa cũ lọt sau `OP_FLUSH`.
+/// - Tai nghe (không vọng loa): có thể đặt `LIVA_VAD_BARGE_IN_MIN_MS=0` để tắt ngưỡng
+///   (`10/10` flush, `p50 = 82,37 ms`, `p95 = 113,15 ms`).
+///
+/// Đánh đổi: lời ngắt rất ngắn ("dừng", ~0,2 s) dưới ngưỡng sẽ không huỷ ngay
+/// trong lúc đang nói mà đi qua nhánh kiểm lệnh dừng ngắn (N35) khi kết thúc đoạn.
 pub const DEFAULT_BARGE_IN_MIN_MS: u64 = 300;
 
-/// Đổi ngưỡng ms sang số khung VAD (làm tròn lên, tối thiểu 1); `None` nếu tắt.
-pub fn barge_in_sustained_frames(frame_size: usize, sample_rate: usize) -> Option<usize> {
-    let ms = barge_in_min_duration().as_millis() as usize;
-    if ms == 0 || frame_size == 0 || sample_rate == 0 {
+/// Đổi ngưỡng ms tường minh sang số khung VAD (làm tròn lên, tối thiểu 1);
+/// trả `None` nếu `min_ms == 0` hoặc tham số khung không hợp lệ.
+pub fn barge_in_sustained_frames_for_ms(
+    frame_size: usize,
+    sample_rate: usize,
+    min_ms: u64,
+) -> Option<usize> {
+    if min_ms == 0 || frame_size == 0 || sample_rate == 0 {
         return None;
     }
-    let frame_ms_x1000 = frame_size * 1_000_000 / sample_rate; // µs
-    Some(((ms * 1000).div_ceil(frame_ms_x1000.max(1))).max(1))
+    let ms = usize::try_from(min_ms).unwrap_or(usize::MAX);
+    let frame_us = (frame_size.saturating_mul(1_000_000) / sample_rate).max(1);
+    Some(ms.saturating_mul(1000).div_ceil(frame_us).max(1))
 }
 
-/// Đọc `LIVA_VAD_BARGE_IN_MIN_MS`; giá trị không hợp lệ thì dùng mặc định.
-pub fn barge_in_min_duration() -> std::time::Duration {
-    let ms = match std::env::var("LIVA_VAD_BARGE_IN_MIN_MS") {
-        Ok(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
+/// Đổi ngưỡng ms (đọc từ `LIVA_VAD_BARGE_IN_MIN_MS`) sang số khung VAD
+/// (làm tròn lên, tối thiểu 1); `None` nếu tắt.
+pub fn barge_in_sustained_frames(frame_size: usize, sample_rate: usize) -> Option<usize> {
+    let ms = barge_in_min_duration().as_millis() as u64;
+    barge_in_sustained_frames_for_ms(frame_size, sample_rate, ms)
+}
+
+/// Phân tích giá trị chuỗi của `LIVA_VAD_BARGE_IN_MIN_MS`; rỗng hoặc không hợp
+/// lệ thì dùng `DEFAULT_BARGE_IN_MIN_MS`.
+pub fn barge_in_min_duration_from(raw: Option<&str>) -> std::time::Duration {
+    let ms = match raw {
+        Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
             tracing::warn!(
                 value = %v,
                 default_ms = DEFAULT_BARGE_IN_MIN_MS,
@@ -252,9 +276,14 @@ pub fn barge_in_min_duration() -> std::time::Duration {
             );
             DEFAULT_BARGE_IN_MIN_MS
         }),
-        Err(_) => DEFAULT_BARGE_IN_MIN_MS,
+        None => DEFAULT_BARGE_IN_MIN_MS,
     };
     std::time::Duration::from_millis(ms)
+}
+
+/// Đọc `LIVA_VAD_BARGE_IN_MIN_MS`; giá trị không hợp lệ thì dùng mặc định.
+pub fn barge_in_min_duration() -> std::time::Duration {
+    barge_in_min_duration_from(std::env::var("LIVA_VAD_BARGE_IN_MIN_MS").ok().as_deref())
 }
 
 /// Resolve the Silero VAD model path shared by the server and verify bins.
@@ -690,6 +719,53 @@ mod tests {
         assert_eq!(barge_in_sustained_frames(512, 16000), Some(10));
         // 300 ms / 10 ms (160 mẫu) = 30 khung.
         assert_eq!(barge_in_sustained_frames(160, 16000), Some(30));
+    }
+
+    #[test]
+    fn barge_in_min_duration_from_handles_default_zero_override_and_invalid() {
+        assert_eq!(
+            barge_in_min_duration_from(None),
+            std::time::Duration::from_millis(DEFAULT_BARGE_IN_MIN_MS)
+        );
+        assert_eq!(
+            barge_in_min_duration_from(Some("0")),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            barge_in_min_duration_from(Some(" 180 ")),
+            std::time::Duration::from_millis(180)
+        );
+        for invalid in ["", "   ", "-50", "abc"] {
+            assert_eq!(
+                barge_in_min_duration_from(Some(invalid)),
+                std::time::Duration::from_millis(DEFAULT_BARGE_IN_MIN_MS),
+                "invalid value {invalid:?} must fall back to DEFAULT_BARGE_IN_MIN_MS"
+            );
+        }
+    }
+
+    #[test]
+    fn barge_in_sustained_frames_for_ms_handles_zero_and_rounding() {
+        assert_eq!(barge_in_sustained_frames_for_ms(512, 16000, 0), None);
+        assert_eq!(barge_in_sustained_frames_for_ms(0, 16000, 300), None);
+        assert_eq!(barge_in_sustained_frames_for_ms(512, 0, 300), None);
+        // 300 ms / 32 ms = 9,375 -> 10 khung.
+        assert_eq!(
+            barge_in_sustained_frames_for_ms(512, 16000, DEFAULT_BARGE_IN_MIN_MS),
+            Some(10)
+        );
+        // 300 ms / 16 ms (256 mẫu @16 kHz) = 18,75 -> 19 khung.
+        assert_eq!(
+            barge_in_sustained_frames_for_ms(256, 16000, DEFAULT_BARGE_IN_MIN_MS),
+            Some(19)
+        );
+        // 300 ms / 10 ms (160 mẫu @16 kHz) = 30 khung.
+        assert_eq!(
+            barge_in_sustained_frames_for_ms(160, 16000, DEFAULT_BARGE_IN_MIN_MS),
+            Some(30)
+        );
+        // Ngưỡng nhỏ khác 0 luôn làm tròn lên ít nhất 1 khung.
+        assert_eq!(barge_in_sustained_frames_for_ms(512, 16000, 1), Some(1));
     }
 
     #[test]

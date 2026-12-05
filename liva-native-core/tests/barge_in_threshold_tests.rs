@@ -9,15 +9,19 @@
 use liva_native_core::crypto::EncryptionEngine;
 use liva_native_core::webrtc::frame::{OP_FLUSH, VoiceFrame};
 use liva_native_core::webrtc::pipeline::{
-    PipelineState, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle,
+    PipelineEvent, PipelineState, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle,
+};
+use liva_native_core::webrtc::vad::{
+    DEFAULT_BARGE_IN_MIN_MS, barge_in_min_duration_from, barge_in_sustained_frames_for_ms,
 };
 use liva_native_core::{AppState, db, stt, tts};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Bật ngưỡng trong actor (giá trị chỉ dùng làm cờ + log; không phải số đo).
-const HOLD: Duration = Duration::from_millis(300);
+/// Dùng đúng hằng mặc định `DEFAULT_BARGE_IN_MIN_MS` (N24) để đối chứng âm
+/// (đặt hằng về 0) bắt buộc làm hỏng test "ngắn hơn ngưỡng".
+const HOLD: Duration = Duration::from_millis(DEFAULT_BARGE_IN_MIN_MS);
 /// Debounce im lặng thật trước `VadEnd` (cùng bậc với `LIVA_VAD_END_FRAMES`).
 const DEBOUNCE: Duration = Duration::from_millis(700);
 
@@ -54,7 +58,10 @@ fn build_test_app_state() -> Arc<AppState> {
     })
 }
 
-fn spawn_actor(state: PipelineState) -> (WebRTCPipelineHandle, mpsc::Receiver<VoiceFrame>) {
+fn spawn_actor_with_hold(
+    state: PipelineState,
+    hold: Duration,
+) -> (WebRTCPipelineHandle, mpsc::Receiver<VoiceFrame>) {
     let (speaker_tx, _speaker_rx) = mpsc::channel::<VoiceFrame>(128);
     let (control_tx, control_rx) = mpsc::channel::<VoiceFrame>(128);
     let (handle, actor) = WebRTCActor::new(
@@ -63,9 +70,13 @@ fn spawn_actor(state: PipelineState) -> (WebRTCPipelineHandle, mpsc::Receiver<Vo
         "barge_in_threshold".to_string(),
         Arc::new(std::sync::Mutex::new(None)),
     );
-    let actor = actor.with_barge_in_hold(HOLD).with_state_for_test(state);
+    let actor = actor.with_barge_in_hold(hold).with_state_for_test(state);
     tokio::spawn(actor.run());
     (handle, control_rx)
+}
+
+fn spawn_actor(state: PipelineState) -> (WebRTCPipelineHandle, mpsc::Receiver<VoiceFrame>) {
+    spawn_actor_with_hold(state, HOLD)
 }
 
 /// Tiếng động ngắn (~100 ms): `VadStart`, VAD không đạt đủ khung có tiếng nên
@@ -141,4 +152,90 @@ async fn sustained_without_pending_start_is_ignored() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(control_rx.try_recv().is_err());
     assert_eq!(handle.state(), PipelineState::TtsSpeaking);
+}
+
+/// Ngưỡng `0` (`LIVA_VAD_BARGE_IN_MIN_MS=0`, chế độ tai nghe): huỷ ngay lúc
+/// `SpeechStart` kể cả khi đang `TtsSpeaking`, không chờ `SpeechSustained`.
+#[tokio::test]
+async fn zero_threshold_cancels_tts_immediately_on_speech_start() {
+    let (handle, mut control_rx) =
+        spawn_actor_with_hold(PipelineState::TtsSpeaking, Duration::ZERO);
+
+    handle.on_vad_start().unwrap();
+    let flush = tokio::time::timeout(Duration::from_millis(200), control_rx.recv())
+        .await
+        .expect("ngưỡng 0 phải phát OP_FLUSH ngay khi SpeechStart")
+        .expect("control channel đóng");
+    assert_eq!(flush.op_code, OP_FLUSH);
+    assert_eq!(flush.seq_id, 1);
+    assert_eq!(handle.state(), PipelineState::VadStart);
+}
+
+/// Khoá hằng mặc định `DEFAULT_BARGE_IN_MIN_MS = 300`, đường phân tích biến
+/// môi trường và phép đổi sang số khung VAD sustained (10 khung @ 32 ms).
+#[test]
+fn default_threshold_constant_maps_to_sustained_frames_and_env_override() {
+    assert_eq!(DEFAULT_BARGE_IN_MIN_MS, 300);
+    assert_eq!(barge_in_min_duration_from(None), HOLD);
+    assert_eq!(barge_in_min_duration_from(Some("0")), Duration::ZERO);
+    assert_eq!(
+        barge_in_sustained_frames_for_ms(512, 16000, DEFAULT_BARGE_IN_MIN_MS),
+        Some(10)
+    );
+    assert_eq!(barge_in_sustained_frames_for_ms(512, 16000, 0), None);
+}
+
+/// Hợp đồng song công của `verify_duplex`: `Idle -> VadStart -> OP_FLUSH`,
+/// ngắt giữa lượt (`VadEnd -> VadStart`) phát `OP_FLUSH` nhanh, và bỏ qua
+/// `SttCompleted` của `session_id` cũ (đơn điệu).
+#[tokio::test]
+async fn verify_duplex_actor_preemption_and_stale_session_safety() {
+    let (handle, mut control_rx) = spawn_actor(PipelineState::Idle);
+    assert_eq!(handle.state(), PipelineState::Idle);
+
+    handle.on_vad_start().unwrap();
+    let flush1 = tokio::time::timeout(Duration::from_millis(200), control_rx.recv())
+        .await
+        .expect("Idle: phải có OP_FLUSH đầu tiên")
+        .expect("control channel đóng");
+    assert_eq!(flush1.op_code, OP_FLUSH);
+    assert_eq!(flush1.seq_id, 1);
+    assert_eq!(handle.state(), PipelineState::VadStart);
+
+    handle.on_vad_end(vec![0.0f32; 1024]).unwrap();
+    let flush_end = tokio::time::timeout(Duration::from_millis(200), control_rx.recv())
+        .await
+        .expect("VadEnd: phải có OP_FLUSH chuyển epoch")
+        .expect("control channel đóng");
+    assert_eq!(flush_end.op_code, OP_FLUSH);
+    assert_eq!(flush_end.seq_id, 2);
+
+    let preemption_start = Instant::now();
+    handle.on_vad_start().unwrap();
+    let flush2 = tokio::time::timeout(Duration::from_millis(200), control_rx.recv())
+        .await
+        .expect("Ngắt trong SttProcessing/Idle: phải có OP_FLUSH ngay")
+        .expect("control channel đóng");
+    assert_eq!(flush2.op_code, OP_FLUSH);
+    assert_eq!(flush2.seq_id, 3);
+    assert!(
+        preemption_start.elapsed() < Duration::from_millis(100),
+        "độ trễ ngắt actor vượt ngưỡng"
+    );
+    assert_eq!(handle.state(), PipelineState::VadStart);
+
+    handle
+        .event_tx
+        .send(PipelineEvent::SttCompleted {
+            session_id: 0,
+            result: Ok(Some("stale callback".to_string())),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        handle.state(),
+        PipelineState::VadStart,
+        "callback STT của session_id cũ không được đổi trạng thái"
+    );
 }

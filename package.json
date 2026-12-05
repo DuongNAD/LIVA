@@ -57,6 +57,8 @@
     "prepare": "husky",
     "test:citations": "node --test scripts/docs-citations.test.mjs",
     "test:license-policy": "node --test scripts/license-policy.test.mjs",
+    "test:cup-e2e": "node scripts/cup-e2e-playwright.mjs",
+    "test:cup-e2e:unit": "node --test scripts/cup-e2e-playwright.test.mjs",
     "e2e:live-models": "node scripts/e2e-live-models.mjs",
     "e2e:live-models:release": "node scripts/e2e-live-models.mjs --release",
     "test:e2e-live-models": "node --test scripts/e2e-live-models.test.mjs",

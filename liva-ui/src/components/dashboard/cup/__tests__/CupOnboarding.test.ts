@@ -7,6 +7,10 @@ import { computeInitialOnboardingStep, diagnoseCupNetwork } from '../cupOnboardi
 
 const invokeBackendMock = vi.fn();
 
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => vi.fn()),
+}));
+
 const mockPlatform: IPlatformAdapter = {
   platformName: 'tauri',
   getWindowSize: async () => ({ width: 1200, height: 800 }),

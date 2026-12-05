@@ -37,6 +37,7 @@ pub const PRUNE_EVERY_N_INSERTS: u64 = 16;
 pub const PRUNE_INTERVAL_SECS: i64 = 3_600;
 
 /// Cấu hình cho bộ thu thập U20 (có thể tiêm đường dẫn `consent_path` để test cách ly).
+/// `None` nghĩa là không có đường dẫn tuyệt đối hợp lệ -> luôn fail-closed (`ConsentDenied`).
 #[derive(Debug, Clone)]
 pub struct CollectorConfig {
     pub poll_interval: Duration,
@@ -45,7 +46,7 @@ pub struct CollectorConfig {
     pub max_rows: i64,
     pub max_bytes: i64,
     pub policy: PrivacyPolicy,
-    pub consent_path: PathBuf,
+    pub consent_path: Option<PathBuf>,
     pub self_pid: u32,
 }
 
@@ -187,12 +188,15 @@ impl VisualCollector {
         // 0. Dọn TTL định kỳ theo thời gian kể cả khi không có bản ghi mới / đang tắt.
         self.maybe_periodic_prune(db, now_unix);
 
-        // 1. Cổng đồng ý fail-closed (tính cả chốt thu hồi trong RAM) TRƯỚC mọi thao tác UIA.
+        // 1. Cổng đồng ý fail-closed (tính cả chốt thu hồi trong RAM và trường hợp thiếu đường dẫn tuyệt đối)
+        //    TRƯỚC mọi thao tác UIA.
         let epoch_before = self.runtime.epoch();
-        if !consent::is_effectively_allowed_for_with_runtime(
-            &self.config.consent_path,
-            &self.runtime,
-        ) {
+        let Some(consent_path) = self.config.consent_path.as_deref() else {
+            self.set_flags(false, false, false);
+            self.last_window_key = None;
+            return Ok(TickOutcome::ConsentDenied);
+        };
+        if !consent::is_effectively_allowed_for_with_runtime(consent_path, &self.runtime) {
             self.set_flags(false, false, false);
             self.last_window_key = None;
             return Ok(TickOutcome::ConsentDenied);
@@ -233,7 +237,7 @@ impl VisualCollector {
 
         // 6. Chặn đua TOCTOU ngay trước khi mở giao dịch ghi SQLite:
         //    nếu người dùng vừa gọi `consent:revoke` trong lúc đọc UIA, huỷ bỏ ngay.
-        let consent_path = self.config.consent_path.clone();
+        let consent_path = consent_path.to_path_buf();
         let runtime_clone = Arc::clone(&self.runtime);
         let ttl_secs = self.config.ttl_secs;
         let max_rows = self.config.max_rows;
@@ -337,16 +341,17 @@ pub fn spawn_background_collector(state: Arc<AppState>) -> tokio::task::JoinHand
         let poll = config.poll_interval;
         let mut collector = VisualCollector::with_runtime(config, Arc::clone(&runtime));
 
-        // Bảo trì khởi động: đồng bộ lại thu hồi tồn đọng (nếu tệp consent từng chỉ-đọc)
-        // và dọn TTL một lần ngay lúc khởi động (không chặn luồng Tokio).
+        // Bảo trì khởi động: đồng bộ lại thu hồi tồn đọng từ cả tệp đánh dấu lẫn bảng dự phòng DB
+        // `visual_consent_guard` và dọn TTL một lần ngay lúc khởi động (không chặn luồng Tokio).
         {
             let db = state.db.clone();
             let now = current_unix_secs();
             let runtime_boot = Arc::clone(&runtime);
             if let Ok((returned, res)) = tokio::task::spawn_blocking(move || {
-                let _ = consent::reconcile_pending_revoke_at(
-                    &collector.config.consent_path,
+                let _ = consent::reconcile_pending_revoke_with_db(
+                    collector.config.consent_path.as_deref(),
                     &runtime_boot,
+                    &db,
                 );
                 let r = collector.prune_maintenance(&db, now);
                 (collector, r)
@@ -380,10 +385,9 @@ pub fn spawn_background_collector(state: Arc<AppState>) -> tokio::task::JoinHand
                 let db = state.db.clone();
                 let now = current_unix_secs();
                 if runtime.capture_active_flag() || runtime.is_paused_game_mode() {
-                    let granted = consent::is_effectively_allowed_for_with_runtime(
-                        &collector.config.consent_path,
-                        &runtime,
-                    );
+                    let granted = collector.config.consent_path.as_deref().is_some_and(|p| {
+                        consent::is_effectively_allowed_for_with_runtime(p, &runtime)
+                    });
                     collector.set_flags(granted, false, false);
                 }
                 if let Ok(returned) = tokio::task::spawn_blocking(move || {

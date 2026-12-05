@@ -1,11 +1,12 @@
 ---
 title: "Hướng dẫn người dùng Cốc Lyra"
-updated: 2026-12-03
-commit: b3337b64
+updated: 2026-12-05
+commit: cdfcd57b
 status: living
 covers:
   - liva-ui/src/cup/CupApp.vue
   - liva-ui/src/cup/CupInfoOverlay.vue
+  - liva-ui/src/cup/cupAmoledGuard.ts
   - liva-ui/src/cup/cupConnectionState.ts
   - liva-ui/src/cup/cupInfoPanel.ts
   - liva-ui/src/cup/cupMcpDelegate.ts
@@ -30,7 +31,7 @@ covers:
 
 Tài liệu này hướng dẫn người dùng cuối vận hành **Cốc Lyra** ("Lyra trong cốc") trên máy để bàn Raspberry Pi 5 kết nối với LIVA trên máy tính cá nhân qua mạng LAN nội bộ: từ ghép đôi bằng mã PIN 6 chữ số, đọc ý nghĩa màn hình và vòng đèn LED, cho tới cách tắt và xoá dữ liệu quan sát thụ động U20.
 
-> Mọi mô tả dưới đây bám đúng mã nguồn hiện có trên nhánh chính (`main`) và ghi rõ những điểm đang được nối dây tiếp ở các bản cập nhật sau. Phần cài đặt phần cứng, flash thẻ nhớ và dựng dịch vụ trên Raspberry Pi 5 xem tại [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md).
+> Mọi mô tả dưới đây bám đúng mã nguồn hiện có trên nhánh chính (`main`) và ghi rõ những điểm đang được nối dây tiếp ở các bản cập nhật sau. Phần cài đặt phần cứng, flash thẻ nhớ và dựng dịch vụ trên Raspberry Pi 5 xem tại [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) và bản in 1 trang [deploy/cup/BRINGUP-CHECKLIST.md](../../deploy/cup/BRINGUP-CHECKLIST.md).
 
 ---
 
@@ -140,7 +141,7 @@ Bộ điều khiển độ sáng (`liva-ui/src/cup/cupScreenDimmer.ts#CupScreenD
 | Sau **`30 giây`** (`DEFAULT_AWAY_DIM_START_MS`) | `dimming` (`48%`) | Bắt đầu tối nhẹ để dịu mắt |
 | Sau **`60 giây`** (`DEFAULT_AWAY_DEEP_DIM_MS`) | `dimmed` (`18%`) | Tối sâu kèm dòng nhắc *"Vắng người · chạm màn hình hoặc tiến lại gần để sáng lại"* |
 
-Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả lời (`speaking`), màn hình lập tức trở về mức sáng `bright` (`100%`) (`liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DIM_START_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DEEP_DIM_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DIM_LEVEL_BRIGHTNESS`).
+Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả lời (`speaking`), màn hình lập tức trở về mức sáng `bright` (`100%`) (`liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DIM_START_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DEEP_DIM_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DIM_LEVEL_BRIGHTNESS`). Để chống lưu ảnh (burn-in) trên màn hình AMOLED DFR1262, trang Cốc tự dịch toàn khung theo vòng tròn nhỏ bán kính `3 px` (kẹp trần `4 px`) mỗi `3 phút`, làm mờ thanh trạng thái/nút tĩnh sau `5 phút` không tương tác (sáng lại ngay khi chạm hoặc đổi trạng thái), và giữ nền đen thật `#000000` ở hồ sơ `?profile=pi` (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`).
 
 ### 3.5 Vòng đèn LED phần cứng (WLED trên ESP32)
 
@@ -212,6 +213,7 @@ Tính năng quan sát thụ động (bộ nhớ thị giác chỉ-chữ U20) ghi
 
 - [deploy/cup/README.md](../../deploy/cup/README.md) — đóng gói, cài đặt và gỡ bỏ `liva-cup-bridge` trên Raspberry Pi 5
 - [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) — sổ tay chuẩn bị phần cứng Raspberry Pi 5, XVF3800, màn hình AMOLED và vòng LED WLED
+- [deploy/cup/BRINGUP-CHECKLIST.md](../../deploy/cup/BRINGUP-CHECKLIST.md) — giấy nghiệm thu 1 trang in ra được cho ngày lắp đặt Cốc Lyra trên Raspberry Pi 5
 - [05-sao-luu-va-xu-ly-su-co.md](05-sao-luu-va-xu-ly-su-co.md) — vị trí database SQLite, sao lưu/khôi phục và xử lý sự cố
 - [04-ke-hoach/10-body-link-spec.md](../04-ke-hoach/10-body-link-spec.md) — đặc tả giao thức Body Link v1 và ghép đôi SPAKE2
 - [02-thanh-phan/08-liva-ui.md](../02-thanh-phan/08-liva-ui.md) — kiến trúc giao diện Vue 3 và các màn hình Dashboard / Cốc

@@ -170,6 +170,10 @@ path = "src/bin/token_count.rs"
 name = "smart_turn_eval"
 path = "src/bin/smart_turn_eval.rs"
 
+[[bin]]
+name = "vieneu_probe"
+path = "src/bin/vieneu_probe.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

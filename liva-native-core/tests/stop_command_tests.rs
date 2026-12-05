@@ -9,13 +9,14 @@ use liva_native_core::webrtc::frame::{OP_FLUSH, VoiceFrame};
 use liva_native_core::webrtc::pipeline::{
     PipelineState, StopStt, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle,
 };
+use liva_native_core::webrtc::vad::DEFAULT_BARGE_IN_MIN_MS;
 use liva_native_core::{AppState, db, stt, tts};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const HOLD: Duration = Duration::from_millis(300);
+const HOLD: Duration = Duration::from_millis(DEFAULT_BARGE_IN_MIN_MS);
 
 fn build_test_app_state() -> Arc<AppState> {
     let db = db::DatabasePool::new_in_memory().expect("in-memory database");
@@ -182,4 +183,81 @@ async fn segment_over_cost_cap_skips_stt() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(control_rx.try_recv().is_err());
+}
+
+/// Lệnh dừng tiếng Việt không dấu (không mơ hồ) cũng huỷ lượt và tăng `session_id`.
+#[tokio::test]
+async fn unaccented_vietnamese_stop_commands_interrupt_tts() {
+    for reply in [
+        "dung lai",
+        "dung di",
+        "ngung",
+        "ngung lai",
+        "thoi",
+        "thoi di",
+        "thoi nhe",
+        "du roi",
+        "im di",
+        "im lang",
+        "im lang di",
+    ] {
+        let (stt, calls) = fake_stt(Some(reply));
+        let (handle, mut control_rx) = spawn_actor(PipelineState::TtsSpeaking, stt, None);
+
+        short_segment(&handle).await;
+
+        let flush = control_rx
+            .try_recv()
+            .unwrap_or_else(|_| panic!("{reply}: phải phát OP_FLUSH"));
+        assert_eq!(flush.op_code, OP_FLUSH);
+        assert_eq!(flush.seq_id, 1, "{reply}: session_id phải đổi");
+        assert_eq!(handle.state(), PipelineState::Idle);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Tiếng đệm không dấu và từ mơ hồ `"dung"` (trùng `"đúng"`) không được huỷ TTS.
+#[tokio::test]
+async fn unaccented_backchannels_and_ambiguous_dung_do_not_interrupt() {
+    for reply in ["vang", "da", "dung roi", "um", "dung"] {
+        let (stt, calls) = fake_stt(Some(reply));
+        let (handle, mut control_rx) = spawn_actor(PipelineState::TtsSpeaking, stt, None);
+        short_segment(&handle).await;
+        assert!(
+            control_rx.try_recv().is_err(),
+            "{reply}: không được huỷ TTS"
+        );
+        assert_eq!(handle.state(), PipelineState::TtsSpeaking);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Lệnh không dấu trùng mệnh đề có dấu đang phát bị coi là tiếng vọng; lệnh có
+/// dấu `"dừng"` không bị chặn nhầm bởi mệnh đề chứa `"đúng"`.
+#[tokio::test]
+async fn unaccented_echo_rejected_while_accented_stop_beats_different_tone() {
+    let tracker_echo = SpokenTracker::new();
+    tracker_echo.record_clause("Tôi sẽ dừng lại ở đây nhé.", Some(3));
+    let (stt_echo, _) = fake_stt(Some("dung lai"));
+    let (handle_echo, mut control_rx_echo) =
+        spawn_actor(PipelineState::TtsSpeaking, stt_echo, Some(tracker_echo));
+    short_segment(&handle_echo).await;
+    assert!(
+        control_rx_echo.try_recv().is_err(),
+        "\"dung lai\" khớp mệnh đề có dấu \"dừng lại\" phải bị bỏ như tiếng vọng"
+    );
+    assert_eq!(handle_echo.state(), PipelineState::TtsSpeaking);
+
+    let tracker_tone = SpokenTracker::new();
+    tracker_tone.record_clause("Câu trả lời đó đúng rồi.", Some(3));
+    let (stt_tone, _) = fake_stt(Some("dừng"));
+    let (handle_tone, mut control_rx_tone) =
+        spawn_actor(PipelineState::TtsSpeaking, stt_tone, Some(tracker_tone));
+    short_segment(&handle_tone).await;
+    let flush = control_rx_tone
+        .try_recv()
+        .expect("\"dừng\" có dấu không được bị chặn nhầm bởi \"đúng\"");
+    assert_eq!(flush.op_code, OP_FLUSH);
+    assert_eq!(flush.seq_id, 1);
+    assert_eq!(handle_tone.state(), PipelineState::Idle);
 }

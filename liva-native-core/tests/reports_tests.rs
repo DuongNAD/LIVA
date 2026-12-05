@@ -213,3 +213,144 @@ async fn khong_co_token_thi_record_van_thanh_cong_va_khong_day() {
     assert_eq!(r[0]["id"], id2);
     assert!(r[0]["pushedAt"].is_null());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_loc_theo_level_va_tu_choi_level_la() {
+    let s = state();
+    let id_info = ghi(&s, "k", ReportLevel::Info, "tin info", "b1").await;
+    let id_imp = ghi(&s, "k", ReportLevel::Important, "tin imp", "b2").await;
+    let id_urg = ghi(&s, "k", ReportLevel::Urgent, "tin urg", "b3").await;
+
+    let only_urg = list(&s, json!({ "level": "urgent" })).await;
+    assert_eq!(only_urg.len(), 1);
+    assert_eq!(only_urg[0]["id"], id_urg);
+
+    let only_imp = list(&s, json!({ "level": "important" })).await;
+    assert_eq!(only_imp.len(), 1);
+    assert_eq!(only_imp[0]["id"], id_imp);
+
+    let only_info = list(&s, json!({ "level": "info" })).await;
+    assert_eq!(only_info.len(), 1);
+    assert_eq!(only_info[0]["id"], id_info);
+
+    // Kết hợp unread_only + level
+    handle_command(
+        s.clone(),
+        "reports:mark_read",
+        json!({ "id": id_urg }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        list(&s, json!({ "level": "urgent", "unread_only": true }))
+            .await
+            .is_empty()
+    );
+
+    // Mức lạ phải bị từ chối rõ ràng
+    assert!(
+        handle_command(
+            s.clone(),
+            "reports:list",
+            json!({ "level": "critical" }),
+            None,
+            None
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn body_khoa_sai_tra_locked_khong_lo_ciphertext() {
+    let s = state();
+    let other_crypto =
+        liva_native_core::crypto::EncryptionEngine::new("11111111111111111111111111111111");
+    let cipher = other_crypto.encrypt("bi-mat-khong-giai-ma-duoc").unwrap();
+    s.db.writer_actor
+        .execute(move |conn| {
+            liva_native_core::db::reports::insert(
+                conn,
+                1_764_900_000_000,
+                "k",
+                "important",
+                "báo cáo khoá cũ",
+                Some(&cipher),
+                "test",
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+
+    let rows = list(&s, json!({})).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["locked"], true);
+    assert!(
+        rows[0]["body"].is_null(),
+        "khoá sai phải trả body: null, tuyệt đối không trả ciphertext"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn export_daily_summary_co_tat_dry_run_va_chong_traversal() {
+    let s = state();
+    ghi(
+        &s,
+        "boot",
+        ReportLevel::Important,
+        "Kiểm tra báo cáo ngày",
+        "SECRET-PLAINTEXT-BODY-999",
+    )
+    .await;
+
+    // 1. Từ chối mọi date chứa path traversal hoặc ngày lịch ảo
+    for bad_date in ["../escape", "2026-02-31", "2026-13-01", "2026/12/05"] {
+        assert!(
+            handle_command(
+                s.clone(),
+                "reports:export_daily_summary",
+                json!({ "date": bad_date, "dryRun": true }),
+                None,
+                None
+            )
+            .await
+            .is_err(),
+            "date độc hại phải bị từ chối: {bad_date}"
+        );
+    }
+
+    // 2. Mặc định LIVA_REPORT_OBSIDIAN_DAILY chưa bật -> ghi đĩa bị từ chối an toàn
+    if !liva_native_core::reports::obsidian_daily_enabled() {
+        assert!(
+            handle_command(
+                s.clone(),
+                "reports:export_daily_summary",
+                json!({ "dryRun": false }),
+                None,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // 3. dryRun: true dựng bản xem trước Markdown thuần, không chạm đĩa và không lộ body
+    let preview = handle_command(
+        s.clone(),
+        "reports:export_daily_summary",
+        json!({ "dryRun": true }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["written"], false);
+    assert!(preview["path"].is_null());
+    assert_eq!(preview["count"], 1);
+    let md = preview["markdown"].as_str().unwrap();
+    assert!(md.contains("Kiểm tra báo cáo ngày"));
+    assert!(!md.contains("SECRET-PLAINTEXT-BODY-999"));
+}

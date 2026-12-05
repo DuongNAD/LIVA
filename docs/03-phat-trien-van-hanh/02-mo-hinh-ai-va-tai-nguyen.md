@@ -48,7 +48,7 @@ Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`li
 | `vad` — Silero VAD v6 | có | `models/silero_vad_v6.onnx` | 2,3 MB | `minimal` | Lùi về `silero_vad.onnx` trong thư mục Nemotron |
 | `denoise` — GTCRN | không | `models/gtcrn_simple.onnx` | 0,5 MB | `minimal` | Chạy không khử ồn |
 | `turn-shadow` — Smart Turn v3.2 | không | `models/smart_turn_v3.2_cpu.onnx` | 8,7 MB | `full` | Lượt nói chỉ kết thúc theo VAD, không cắt sớm |
-| `wake` — wake-word | không | `models/wakeword_melspec.onnx`, `models/wakeword_embedding.onnx`, `models/wake_liva_en_v3.onnx` (+ v2, v1 dự phòng) | 4,5 MB | `full` | Chỉ ảnh hưởng khi bật `LIVA_WAKE_MODE` |
+| `wake` — wake-word | không | `models/wakeword_melspec.onnx`, `models/wakeword_embedding.onnx`, mặc định `models/wake_liva_en_v3.onnx` (+ tuỳ chọn opt-in `wake_lyra_best_medium.onnx`, `wake_liva_en_v2/v1`) | 5,4 MB | `full` | Thiếu file classifier cục bộ thì `trained_model`/`hybrid` tự lùi về `asr_prefix` kèm `WARN` |
 
 Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:189`, Piper vi `data/models-manifest.json:247`, embedding `data/models-manifest.json:336`, Silero `data/models-manifest.json:352`, Parakeet `data/models-manifest.json:418` (số dòng dịch +9 hoặc +18 sau U7t2, vì nhóm và mục `tts-kokoro` chèn thêm dòng ở phía trên). File model embedding là bản ONNX gốc (FP32) của `intfloat/multilingual-e5-small`; phần `int8` chỉ là cột vector `vec_idx` trong SQLite. Manifest còn ghim SHA-256 cho `vec0.dll` (sqlite-vec) trong `runtimeArtifacts` (`data/models-manifest.json:3`).
 
@@ -61,15 +61,15 @@ Dòng cụ thể trong manifest: Nemotron `data/models-manifest.json:189`, Piper
 `npm run setup:models` (script `setup:models` trong `package.json` gốc) chạy `node scripts/models.mjs fetch` (`scripts/models.mjs#fetchModels`). Script đọc chính `data/models-manifest.json` (`scripts/models.mjs#docManifest`).
 
 - Profile `minimal` (mặc định): chỉ các mục `profile: minimal`, tổng 5,56 GB, gồm cả router GGUF 4,22 GB.
-- `--profile full`: **mọi** mục trong manifest, kể cả hai file Qwen3-VL đánh dấu `none`, tổng 11,60 GB. Ba file `wake_liva_en*.onnx` không có URL (model tự huấn luyện) nên không tải tự động được.
+- `--profile full`: **mọi** mục trong manifest, kể cả hai file Qwen3-VL đánh dấu `none`, tổng 11,60 GB. Các file classifier tự huấn luyện (`wake_lyra_best_medium.onnx`, `wake_liva_en*.onnx`) để `url: null` (chỉ dùng cục bộ, không phân phối công khai) nên không tải tự động được.
 - Tuỳ chọn khác: `--only <nhóm,...>`, `--llm-dir <đường dẫn>` (khi `ai.localModelsDir` trỏ vào ổ không tồn tại), `--dry-run`, `--force` (`scripts/models.mjs:15-22`).
 - Nguồn tải là URL gốc trên HuggingFace và GitHub, phần lớn ghim theo commit; không có kho riêng của dự án.
-- Mỗi file tải về được băm SHA-256 trong lúc ghi và bị từ chối nếu lệch; mục có URL mà thiếu hash hợp lệ thì script dừng (fail closed) (`scripts/models.mjs:95-99`, `scripts/models.mjs:300-370`).
+- Mỗi file tải về được băm SHA-256 trong lúc ghi và bị từ chối nếu lệch; mục có URL mà thiếu hash hợp lệ thì script dừng (fail closed) (`scripts/models.mjs#docManifest`, `scripts/models.mjs#taiMotFile`).
 - Tải có resume và thử lại; chỉ tải file thiếu hoặc sai kích thước.
 
 ### 2.2. Từ bộ cài: cửa sổ setup
 
-Bản cài không có Node và `scripts/`. Vỏ desktop mở cửa sổ `setup` khi thiếu model bắt buộc của profile `minimal`; cửa sổ gọi `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/commands/setup.rs:40-80`), dùng cùng manifest và cùng quy tắc profile (`liva-native-core/src/setup/mod.rs#for_profile`, `liva-native-core/src/setup/mod.rs#status`). Binary độc lập có cờ `--setup-models` cho cùng việc (`liva-native-core/src/main.rs#main`).
+Bản cài không có Node và `scripts/`. Vỏ desktop mở cửa sổ `setup` khi thiếu model bắt buộc của profile `minimal`; cửa sổ gọi `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/commands/setup.rs#handle`), dùng cùng manifest và cùng quy tắc profile (`liva-native-core/src/setup/mod.rs#for_profile`, `liva-native-core/src/setup/mod.rs#status`). Binary độc lập có cờ `--setup-models` cho cùng việc (`liva-native-core/src/main.rs#main`).
 
 ## 3. Kiểm tra model: `npm run doctor`
 
@@ -84,7 +84,21 @@ Manifest được nhúng vào binary lúc biên dịch (`liva-native-core/src/ar
 **[MỘT PHẦN]** Lõi chỉ kiểm hai loại artifact:
 
 - **GGUF qua `verify_model_artifact`** (`liva-native-core/src/artifact_trust.rs#verify_model_artifact`): từ chối đường dẫn có `..`, file không phải `.gguf`, file nằm ngoài thư mục model; lấy hash từ các mục `llm: true` của manifest (`liva-native-core/src/artifact_trust.rs#embedded_model_hash`) rồi so với hash của file (`liva-native-core/src/artifact_trust.rs#verify_trusted_file`). Được gọi khi tự nạp router và mmproj lúc khởi động (`liva-native-core/src/lib.rs#load_configured_router_model`) và khi gọi `llm:swap_model` (`liva-native-core/src/commands/llm.rs#swap_model`).
-- **Wake classifier mặc định** `models/wake_liva_en_v3.onnx`, so với hash của mục tương ứng trong manifest (`liva-native-core/src/artifact_trust.rs#embedded_file_hash`, `liva-native-core/src/wake.rs#WakeGate::load_trained_detector`).
+- **Wake classifier mặc định** `models/wake_liva_en_v3.onnx`, so với hash của mục tương ứng trong manifest (`liva-native-core/src/artifact_trust.rs#embedded_file_hash`, `liva-native-core/src/wake.rs#WakeGate::load_trained_detector_from`). Bản tuỳ chọn (opt-in) `models/wake_lyra_best_medium.onnx` cũng được ghim SHA-256 trong manifest nhưng **không** đặt làm mặc định.
+
+### Ghi công nguồn dữ liệu, cảnh báo nhạc nền và giới hạn phân phối wake-word (`wake_lyra_best_medium.onnx`, opt-in)
+
+Model classifier tuỳ chọn `models/wake_lyra_best_medium.onnx` (bản C28c, `958 691` byte, SHA-256 `c0c702cd…38f9b`, bật tay bằng `LIVA_WAKE_MODEL_PATHS=models/wake_lyra_best_medium.onnx` và **bắt buộc tự đặt** `LIVA_WAKE_THRESHOLD=0.85` vì mã không tự đổi ngưỡng mặc định `0,58`) được huấn luyện cục bộ theo kiến trúc `livekit-wakeword` / openWakeWord (Apache-2.0) từ các nguồn dữ liệu sau:
+
+- **Kết quả đo và lý do giữ opt-in (C28c / `QD-C28C`):** sau khi huấn luyện lại với hard-negative nhạc nền MUSAN tách biệt (shard 1–3, validation shard 4), ở ngưỡng khuyến nghị `0,85` trên `8,192 h` tập held-out chưa thấy (`6.893` tệp), `wake_lyra_best_medium.onnx` đạt `0,00 FPPH` trên toàn bộ tiếng Việt (`4,889 h`), lời nói `musan_speech` (`1,000 h`), và tập C28 (`fleurs_vi` / `musan_noise` / `speech_commands_v2`, `1,301 h`), đồng thời giảm nhạc nền `musan_music` shard 0 từ `23,96` xuống **`1,00 FPPH`**. Tuy nhiên `1,00 FPPH` vẫn cao hơn đích `0,50 FPPH`, nên model này **giữ ở mức opt-in** (không đổi mặc định `wake_liva_en_v3.onnx` / `LIVA_WAKE_MODE=off`); khuyến nghị dùng `LIVA_WAKE_MODE=asr_prefix` trong môi trường nhiều nhạc nền.
+- **Đặc trưng âm tính ACAV100M** từ kho `openWakeWord` / `livekit-wakeword` (David Scripka): giấy phép **`CC-BY-NC-SA-4.0`** (phi thương mại). Vì điều khoản NC, model này **chỉ dùng cục bộ** trong dự án cá nhân phi thương mại, đặt `url: null` trong `data/models-manifest.json` và **không phân phối công khai** trên release hay HuggingFace.
+- **Google FLEURS (tiếng Việt)** (`google/fleurs`, `vi_vn`): giấy phép **`CC-BY-4.0`** (âm tính tiếng Việt và đối chứng).
+- **Speech Commands v2** (Pete Warden / Google): giấy phép **`CC-BY-4.0`** (âm tính tiếng Anh).
+- **MUSAN** (Snyder et al., OpenSLR SLR17): giấy phép **`CC-BY-4.0`** (nhiễu nền, nhạc và lời nói nền tăng cường).
+- **MIT Environmental Impulse Response Survey (RIR)**: giấy phép **`CC-BY-4.0`** (phản âm phòng tăng cường).
+- **Mẫu dương tổng hợp & đối chứng gần âm**: tạo cục bộ bằng Piper TTS (MIT) / edge-tts trên các cụm *"Hey Lyra"* / *"Lyra"* và câu gần âm.
+
+Nếu về sau dự án chuyển sang phân phối công khai hoặc mục đích thương mại, thay bằng công thức sạch không dùng ACAV100M (chỉ dùng FLEURS-vi + Speech Commands v2 + MUSAN + MIT RIR, toàn bộ `CC-BY-4.0`). Máy không có file classifier cục bộ vẫn chạy bình thường nhờ cơ chế tự lùi `trained_model`/`hybrid` → `asr_prefix` kèm dòng `WARN`.
 
 Lệch hash, hoặc GGUF không có hash trong manifest, thì lõi ghi log lỗi và **không nạp** file đó; ứng dụng vẫn chạy tiếp mà không có model ấy. Không có cơ chế tự tải lại.
 

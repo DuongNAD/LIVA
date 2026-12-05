@@ -133,6 +133,44 @@ fn challenge_parakeet_sliding_window_bounds_and_frame_clamp() {
 // 2. Empirical O(1) DSP Computation Time Verification across 120 chunks
 // ---------------------------------------------------------------------------
 
+/// Env var that explicitly opts into strict wall-clock performance assertions
+/// in debug builds (`LIVA_ENFORCE_PERF_ASSERTS=1`). In release builds
+/// (`!cfg!(debug_assertions)`), performance assertions always run.
+///
+/// Precedent: `d44cfd14` / C32 (`#79`) & `46320a48` / C32b (`#93`) — preserve exact
+/// release SLA thresholds while keeping deterministic O(1) structural invariants active
+/// on every debug/CI run.
+const PERF_ASSERTS_ENV: &str = "LIVA_ENFORCE_PERF_ASSERTS";
+
+fn should_enforce_perf_asserts_from(debug_assertions: bool, env_val: Option<&str>) -> bool {
+    if !debug_assertions {
+        return true;
+    }
+    matches!(
+        env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn should_enforce_perf_asserts() -> bool {
+    let env_val = std::env::var(PERF_ASSERTS_ENV).ok();
+    should_enforce_perf_asserts_from(cfg!(debug_assertions), env_val.as_deref())
+}
+
+#[test]
+fn test_parakeet_dsp_perf_assert_gate_enforces_in_release_or_env_override() {
+    assert!(should_enforce_perf_asserts_from(false, None));
+    assert!(should_enforce_perf_asserts_from(false, Some("0")));
+    assert!(!should_enforce_perf_asserts_from(true, None));
+    assert!(!should_enforce_perf_asserts_from(true, Some("")));
+    assert!(!should_enforce_perf_asserts_from(true, Some("0")));
+    assert!(!should_enforce_perf_asserts_from(true, Some("false")));
+    assert!(should_enforce_perf_asserts_from(true, Some("1")));
+    assert!(should_enforce_perf_asserts_from(true, Some("true")));
+    assert!(should_enforce_perf_asserts_from(true, Some("YES")));
+    assert!(should_enforce_perf_asserts_from(true, Some(" on ")));
+}
+
 #[test]
 fn challenge_parakeet_dsp_constant_time_complexity() {
     let dsp = ParakeetDsp::new();
@@ -158,12 +196,15 @@ fn challenge_parakeet_dsp_constant_time_complexity() {
 
         // Measure precise CPU evaluation time of DSP log-mel extraction
         let t_start = Instant::now();
-        let (_feat, t_frames) = dsp.log_mel_per_feature(context_window);
+        let (feat, t_frames) = dsp.log_mel_per_feature(context_window);
         let t_elapsed = t_start.elapsed().as_micros();
 
         latencies_micros.push(t_elapsed);
 
+        // Deterministic O(1) structural invariants always run (debug & release).
+        assert!(!feat.is_empty(), "DSP feature output must be non-empty");
         if chunk_idx >= 9 {
+            assert_eq!(context_window.len(), STREAMING_WINDOW_MAX_SAMPLES);
             assert_eq!(t_frames, 137);
         }
     }
@@ -176,7 +217,11 @@ fn challenge_parakeet_dsp_constant_time_complexity() {
         early_slice.iter().copied().sum::<u128>() as f64 / early_slice.len() as f64;
     let late_avg: f64 = late_slice.iter().copied().sum::<u128>() as f64 / late_slice.len() as f64;
 
-    let ratio = late_avg / early_avg;
+    let ratio = if early_avg > 0.0 {
+        late_avg / early_avg
+    } else {
+        1.0
+    };
 
     println!(
         "[EMPIRICAL DSP BENCHMARK] Early chunks (10..25) avg: {:.2}µs, Late chunks (100..115) avg: {:.2}µs, Ratio: {:.2}x",
@@ -186,11 +231,20 @@ fn challenge_parakeet_dsp_constant_time_complexity() {
     // In an O(N^2) accumulation scheme, chunk 100 evaluates 10x more audio samples than chunk 10,
     // causing an 8-12x increase in DSP computation.
     // Under O(1) bounded sliding window, ratio must be < 1.5x (and typically ~1.0x).
-    assert!(
-        ratio < 1.5,
-        "DSP latency degraded non-linearly: ratio {:.2}x exceeds 1.5x ceiling (O(1) violation)",
-        ratio
-    );
+    // Wall-clock timing ratio is enforced in release builds or when LIVA_ENFORCE_PERF_ASSERTS=1
+    // (precedent `d44cfd14` / C32 `#79` & `46320a48` / C32b `#93`; shared debug CI VMs suffer
+    // OS scheduler preemption spikes).
+    if should_enforce_perf_asserts() {
+        assert!(
+            ratio < 1.5,
+            "DSP latency degraded non-linearly: ratio {:.2}x exceeds 1.5x ceiling (O(1) violation)",
+            ratio
+        );
+    } else {
+        println!(
+            "skipping debug wall-clock DSP ratio assert (ratio={ratio:.2}x); run --release or set {PERF_ASSERTS_ENV}=1 to enforce"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

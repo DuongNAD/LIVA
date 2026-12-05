@@ -7,9 +7,23 @@ publish = false
 
 [dependencies]
 bytes = { workspace = true }
+hex = "0.4"
+hmac = "0.13"
+rand = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+spake2 = "0.4"
+subtle = "2"
 thiserror = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+# MIT OR Apache-2.0 — fuzz/property-based testing cho codec Body Link (C45)
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

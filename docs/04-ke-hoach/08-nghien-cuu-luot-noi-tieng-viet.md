@@ -239,6 +239,37 @@ Mọi điều kiện nghiệm thu chỉ nói về hành vi của Lyra. "Đo" ngh
 8. Hai bài ngôn ngữ học về ngữ điệu, tiểu từ cuối câu và lượt nói tiếng Việt (mục 1, "Không đọc được").
 9. Trên Lyra: thời gian suy luận thật của Smart Turn, tỉ lệ tự ngắt do tiếng vọng khi AEC tắt và khi bật, và nghi vấn tiểu từ sau khoảng lặng huỷ lượt đã chốt (mục 2.3): chưa đo, chưa dựng test.
 
+## 11. Kết quả đo N34 (`R5-1`): Smart Turn v3.2 CPU trên tiếng Việt
+
+Đo ngày `2026-12-02` trên WIN1 (`Intel(R) Core(TM) i5-14600KF`, 20 luồng, Windows 11 Pro `10.0.26300` x64, `CPU_AVG` nền `8,77%`, Free RAM `33,39 GB`) bằng binary release mới `liva-native-core/src/bin/smart_turn_eval.rs` gọi trực tiếp `liva-native-core/src/webrtc/turn_shadow.rs#SmartTurnClassifier::predict` (1 luồng ONNX Runtime CPU như production, build từ `origin/main` `21b0e6f4`).
+
+- **Ghi công & provenance dữ liệu (`QD-DATA`, giữ ngoài repo):** [`pipecat-ai/smart-turn-data-v3.2-test`](https://huggingface.co/datasets/pipecat-ai/smart-turn-data-v3.2-test) (giấy phép **CC BY 4.0**, revision ghim `dfc179241fee65b0efe81ca37786f41ce26f38ec`, tổng `1 004` mẫu `language = vie`: `499` `endpoint_bool = true`, `505` `endpoint_bool = false`; toàn bộ `1 004` mẫu đều `synthetic = true`, `0` mẫu `synthetic = false`, tất cả 16 kHz mono).
+- **Mô hình:** `models/smart_turn_v3.2_cpu.onnx` (`8 679 182 B`, SHA-256 `2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f`, BSD-2-Clause).
+- **Đối chiếu ngưỡng `0,50` với nguồn S3 (v3.2 CPU, 1 004 mẫu):**
+  - **Accuracy:** **`79,68%`** (`TP = 381`, `TN = 419`, `FP = 86`, `FN = 118`) so với nguồn **`79,38%`** — chênh **`+0,30` điểm phần trăm** (`≤ 1,0` pp → **khớp nguồn**, không có nghi vấn lệch bước trích log-mel Rust).
+  - **Kiểu bảng nguồn (`FP/N`, `FN/N`):** `FP/N = 8,57%` (nguồn `8,86%`, chênh `−0,29` pp), `FN/N = 11,75%` (nguồn `11,75%`, khớp tuyệt đối `0,00` pp).
+  - **Tỉ lệ có điều kiện chuẩn:** `FPR = FP/(FP+TN) = 17,03%`, `FNR = FN/(FN+TP) = 23,65%`, `Precision = 0,816`, `Recall = 0,764`, `F1 = 0,789`.
+- **Thời gian `SmartTurnClassifier::predict` (1 luồng CPU, gồm dựng log-mel 80×800 và suy luận ONNX, `n = 1 004`):** `min = 33,75 ms`, **`p50 = 37,60 ms`**, **`p95 = 108,40 ms`**, `max = 131,81 ms`, `mean = 49,78 ms`. *(Số thực đo này thay cho con số chưa kiểm "≈ 11,2 ms" trong comment đầu `turn_taking.rs`.)*
+
+### Bảng quét ngưỡng `0,50` tới `0,95` (`language = vie`, `N = 1 004`)
+
+Tách theo cột `synthetic`: nhóm `synthetic = true` gồm toàn bộ `1 004` mẫu (bảng dưới); nhóm `synthetic = false` có **`0` mẫu** trong tập kiểm công khai `pipecat-ai/smart-turn-data-v3.2-test`.
+
+| Ngưỡng `p` | N | TP | TN | FP | FN | Accuracy (%) | FPR chuẩn `FP/(FP+TN)` (%) | FNR chuẩn `FN/(FN+TP)` (%) | `FP/N` kiểu nguồn (%) | `FN/N` kiểu nguồn (%) | Precision | Recall | F1 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0,50 | 1004 | 381 | 419 | 86 | 118 | 79,68 | 17,03 | 23,65 | 8,57 | 11,75 | 0,816 | 0,764 | 0,789 |
+| 0,55 | 1004 | 372 | 423 | 82 | 127 | 79,18 | 16,24 | 25,45 | 8,17 | 12,65 | 0,819 | 0,745 | 0,781 |
+| 0,60 | 1004 | 359 | 429 | 76 | 140 | 78,49 | 15,05 | 28,06 | 7,57 | 13,94 | 0,825 | 0,719 | 0,769 |
+| 0,65 | 1004 | 339 | 437 | 68 | 160 | 77,29 | 13,47 | 32,06 | 6,77 | 15,94 | 0,833 | 0,679 | 0,748 |
+| 0,70 | 1004 | 321 | 445 | 60 | 178 | 76,29 | 11,88 | 35,67 | 5,98 | 17,73 | 0,843 | 0,643 | 0,730 |
+| 0,75 | 1004 | 296 | 455 | 50 | 203 | 74,80 | 9,90 | 40,68 | 4,98 | 20,22 | 0,855 | 0,593 | 0,701 |
+| 0,80 | 1004 | 266 | 464 | 41 | 233 | 72,71 | 8,12 | 46,69 | 4,08 | 23,21 | 0,866 | 0,533 | 0,660 |
+| 0,85 | 1004 | 231 | 477 | 28 | 268 | 70,52 | 5,54 | 53,71 | 2,79 | 26,69 | 0,892 | 0,463 | 0,609 |
+| 0,90 | 1004 | 167 | 487 | 18 | 332 | 65,14 | 3,56 | 66,53 | 1,79 | 33,07 | 0,903 | 0,335 | 0,488 |
+| 0,95 | 1004 | 73 | 499 | 6 | 426 | 56,97 | 1,19 | 85,37 | 0,60 | 42,43 | 0,924 | 0,146 | 0,253 |
+
+**Hệ quả cho cấu hình hiện tại:** Ngưỡng `ImmediateCutoff` `0,92` của Lyra nằm giữa `0,90` (`FPR 3,56%`, `Recall 33,5%`) và `0,95` (`FPR 1,19%`, `Recall 14,6%`), giữ cắt nhầm rất thấp và rơi an toàn về timeout VAD 448 ms cho phần còn lại. Vì `100%` mẫu `vie` trong S6 là `synthetic = true`, cần giữ nguyên ngưỡng cho tới khi đo thêm giọng người thật ở `R5-4`.
+
 ## Liên quan
 
 - [Lộ trình và việc còn mở](./01-lo-trinh.md): hàng N24 (ngưỡng ngắt lời) và N25 (prefill trước)

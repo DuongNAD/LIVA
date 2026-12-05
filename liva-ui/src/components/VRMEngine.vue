@@ -13,8 +13,21 @@
  * - Face Tracking: webcam → MediaPipe → VRM lookAt + expressions
  */
 import { ref, onMounted, onUnmounted, watch, onActivated, onDeactivated } from 'vue';
-import { useAvatarWorkerBridge } from '../composables/useAvatarWorkerBridge';
-import { useAvatarLocomotion } from '../composables/useAvatarLocomotion';
+import {
+  useAvatarWorkerBridge,
+  type AvatarDemoteLevel,
+} from '../composables/useAvatarWorkerBridge';
+import type { AvatarRenderProfileConfig } from '../cup/cupRenderProfile';
+import { avatarRimState } from '../composables/useAvatarRimState';
+import {
+  useAvatarLocomotion,
+  type LocomotionSnapshot,
+  type MoveOptions,
+} from '../composables/useAvatarLocomotion';
+import {
+  createFixedLocomotionStepper,
+  FIXED_STEP_SECONDS,
+} from '../composables/fixedLocomotionStep';
 import { useFaceTracking } from '../composables/useFaceTracking';
 import { logger } from '../utils/logger';
 
@@ -39,6 +52,8 @@ const props = defineProps<{
   screenPos?: { x: number; y: number };
   /** Cỡ nhân vật so với khung nhìn; 1.0 = cao ~64% chiều cao màn hình. */
   avatarScale?: number;
+  /** Hồ sơ hiển thị tuỳ chọn (vd. `pi` cho Cốc trên Raspberry Pi 5); bỏ trống = mặc định desktop. */
+  renderProfile?: AvatarRenderProfileConfig;
 }>();
 
 // Global Mouse LookAt (eyes follow cursor across screen)
@@ -46,6 +61,7 @@ const props = defineProps<{
 // Uses Web pointer events instead of Electron IPC
 
 const {
+  isWorkerActive,
   currentModelFormat,
   initRenderer,
   resize,
@@ -55,7 +71,14 @@ const {
   lookAtScreenPoint,
   setInspecting,
   setThinking,
-  setLocomotionState,
+  stepLocomotion,
+  locomotionMoveTo,
+  locomotionTeleport,
+  locomotionJump,
+  locomotionStop,
+  locomotionSetWander,
+  onLocomotionSnapshot,
+  getLocomotionSnapshot,
   setDangleState,
   playGesture,
   getScreenBounds,
@@ -65,6 +88,8 @@ const {
   startRenderLoop,
   stopRenderLoop,
   setVisibility,
+  setRimState,
+  setEcoMode,
   startAutoBlink,
   startLipSync,
   stopLipSync,
@@ -83,6 +108,7 @@ const {
   resetVisemes,
   dispose: disposeVRM,
 } = useAvatarWorkerBridge({
+  ...(props.renderProfile ? { renderProfile: props.renderProfile } : {}),
   onError: (err: Error) => {
     logger.error('[VRMEngine]', 'Avatar worker error:', err.message, err);
     loadError.value = `Avatar worker error: ${err.message}`;
@@ -362,6 +388,66 @@ function unobserveContainer() {
 const locomotion = useAvatarLocomotion({
   start: { x: props.screenPos?.x ?? 0.85, y: props.screenPos?.y ?? 1 },
 });
+const fallbackStepper = createFixedLocomotionStepper((fixedDelta) => {
+  const snap = locomotion.update(fixedDelta);
+  stepLocomotion(snap.stepDistance, snap.speed, snap.airborne, fixedDelta);
+  return snap;
+}, locomotion.snapshot());
+let wanderEnabled = false;
+
+function moveToAvatar(x: number, y: number, options?: MoveOptions) {
+  if (isWorkerActive.value) {
+    locomotionMoveTo(x, y, options);
+  } else {
+    locomotion.moveTo(x, y, options);
+  }
+}
+
+function teleportAvatar(x: number, y: number) {
+  locomotion.teleport(x, y);
+  const snap = locomotion.snapshot();
+  fallbackStepper.snapTo(snap);
+  if (isWorkerActive.value) {
+    locomotionTeleport(x, y);
+  } else {
+    setScreenPosition(x, y);
+    stepLocomotion(0, 0, snap.airborne, FIXED_STEP_SECONDS);
+  }
+}
+
+function jumpAvatar() {
+  if (isWorkerActive.value) {
+    locomotionJump();
+  } else {
+    locomotion.jump();
+  }
+}
+
+function stopAvatarMoving() {
+  locomotion.stop();
+  const snap = locomotion.snapshot();
+  fallbackStepper.snapTo(snap);
+  if (isWorkerActive.value) {
+    locomotionStop();
+  } else {
+    stepLocomotion(0, 0, snap.airborne, FIXED_STEP_SECONDS);
+  }
+}
+
+function setAvatarWander(enabled: boolean) {
+  wanderEnabled = enabled;
+  locomotion.setWander(enabled);
+  if (isWorkerActive.value) {
+    locomotionSetWander(enabled);
+  }
+}
+
+function getAvatarLocomotionSnapshot(): LocomotionSnapshot {
+  if (isWorkerActive.value) {
+    return getLocomotionSnapshot() ?? locomotion.snapshot();
+  }
+  return locomotion.snapshot();
+}
 
 let inspectionPoint: { x: number; y: number } | null = null;
 
@@ -381,10 +467,21 @@ function clearInspection() {
   updateLookAt(0, 0);
 }
 
+function syncInspectionForSnapshot(snap: LocomotionSnapshot) {
+  if (inspectionPoint && snap.state === 'idle') {
+    setInspecting(true);
+    lookAtScreenPoint(inspectionPoint.x, inspectionPoint.y);
+  } else if (inspectionPoint) {
+    setInspecting(false);
+  }
+}
+
 function locomotionLoop(delta: number) {
-  const snap = locomotion.update(delta);
-  setScreenPosition(snap.x, snap.y);
-  setLocomotionState(snap.state, snap.motion);
+  const stepped = fallbackStepper.advance(delta);
+  const snap = stepped.latest;
+  setScreenPosition(stepped.interpolated.x, stepped.interpolated.y);
+  // U33b: không gọi `setLocomotionState` sau `fallbackStepper.advance` vì nó kéo
+  // `drivenByFixedStep` về false, làm lệch nhánh blendspace và tiến `gaitPhase` hai lần/khung.
   if (inspectionPoint && snap.state === 'idle') {
     setInspecting(true);
     lookAtScreenPoint(inspectionPoint.x, inspectionPoint.y);
@@ -395,10 +492,17 @@ function locomotionLoop(delta: number) {
 }
 
 function startLocomotion() {
+  if (isWorkerActive.value) {
+    // U33: worker tự chạy vòng tích phân 120 Hz; main thread chỉ gửi lệnh ý định.
+    locomotionTeleport(props.screenPos?.x ?? 0.85, props.screenPos?.y ?? 1);
+    onLocomotionSnapshot(syncInspectionForSnapshot);
+    return;
+  }
   setFrameUpdate(locomotionLoop);
 }
 
 function stopLocomotion() {
+  onLocomotionSnapshot(null);
   setFrameUpdate(null);
 }
 
@@ -406,12 +510,38 @@ watch(
   () => props.screenPos,
   (pos) => {
     if (pos) {
-      locomotion.teleport(pos.x, pos.y);
-      setScreenPosition(pos.x, pos.y);
+      teleportAvatar(pos.x, pos.y);
     }
   },
   { deep: true, immediate: true }
 );
+
+watch(
+  avatarRimState,
+  (state) => {
+    setRimState(state);
+  },
+  { immediate: true }
+);
+
+function syncInitialEcoMode() {
+  if (typeof window === 'undefined') return;
+  const win = window as typeof window & {
+    LIVA_ECO_MODE?: boolean;
+    LIVA_AVATAR_DEMOTE_LEVEL?: string;
+  };
+  const rawLevel = win.LIVA_AVATAR_DEMOTE_LEVEL;
+  const demoteLevel: AvatarDemoteLevel | undefined =
+    rawLevel === 'normal' ||
+    rawLevel === 'eco' ||
+    rawLevel === 'freeze' ||
+    rawLevel === 'preempted'
+      ? rawLevel
+      : undefined;
+  if (win.LIVA_ECO_MODE || demoteLevel !== undefined) {
+    setEcoMode(Boolean(win.LIVA_ECO_MODE), demoteLevel);
+  }
+}
 
 watch(
   () => props.avatarScale,
@@ -454,6 +584,7 @@ const initEngine = async () => {
     const { width: canvasWidth, height: canvasHeight } = currentCanvasSize();
 
     initRenderer(canvas.value, canvasWidth, canvasHeight);
+    syncInitialEcoMode();
     globalThis.addEventListener('resize', handleResize);
     observeContainer();
     logger.info('[VRMEngine]', 'Renderer initialized', { canvasWidth, canvasHeight });
@@ -501,21 +632,21 @@ let wanderCooldownTimer: ReturnType<typeof setTimeout> | null = null;
 
 function suppressWanderTemporarily(durationMs = 30000) {
   if (wanderCooldownTimer) clearTimeout(wanderCooldownTimer);
-  locomotion.setWander(false);
+  setAvatarWander(false);
   wanderCooldownTimer = setTimeout(() => {
     wanderCooldownTimer = null;
     if (wasWanderingBeforeDrag) {
-      locomotion.setWander(true);
+      setAvatarWander(true);
     }
   }, durationMs);
 }
 
 function dockToCorner(corner: 'left' | 'right' | 'auto' = 'auto') {
-  const current = locomotion.snapshot();
+  const current = getAvatarLocomotionSnapshot();
   const targetX =
     corner === 'left' ? 0.08 : corner === 'right' ? 0.9 : current.x < 0.5 ? 0.08 : 0.9;
   suppressWanderTemporarily(30000);
-  locomotion.moveTo(targetX, 1.0, { run: true });
+  moveToAvatar(targetX, 1.0, { run: true });
   triggerMotion();
 }
 
@@ -539,8 +670,8 @@ function onAvatarPointerMove(e: PointerEvent) {
 
   if (!isAvatarDragging.value && distance > 6) {
     isAvatarDragging.value = true;
-    wasWanderingBeforeDrag = locomotion.isWandering();
-    locomotion.setWander(false);
+    wasWanderingBeforeDrag = wanderEnabled || locomotion.isWandering();
+    setAvatarWander(false);
   }
 
   if (isAvatarDragging.value) {
@@ -562,8 +693,7 @@ function onAvatarPointerMove(e: PointerEvent) {
     setDangleState(true, pointerVelocityX);
     lookAtScreenPoint(nx, Math.max(0, ny - 0.45));
 
-    locomotion.teleport(nx, ny);
-    setScreenPosition(nx, ny);
+    teleportAvatar(nx, ny);
   }
 }
 
@@ -575,7 +705,7 @@ function onAvatarPointerUp() {
   if (isAvatarDragging.value) {
     isAvatarDragging.value = false;
     setDangleState(false, 0);
-    const current = locomotion.snapshot();
+    const current = getAvatarLocomotionSnapshot();
 
     // Ném theo quán tính hoặc vị trí thả
     const targetX =
@@ -583,7 +713,7 @@ function onAvatarPointerUp() {
 
     // Hạ cánh êm ái xuống mặt sàn góc màn hình
     suppressWanderTemporarily(30000);
-    locomotion.moveTo(targetX, 1.0, { run: true });
+    moveToAvatar(targetX, 1.0, { run: true });
     playGesture('nod');
   } else {
     // Click thông thường mà không kéo: kích hoạt tương tác
@@ -593,7 +723,7 @@ function onAvatarPointerUp() {
 
 function onAvatarDoubleClick() {
   // Click đúp: nhanh chóng né sang góc đối diện
-  const current = locomotion.snapshot();
+  const current = getAvatarLocomotionSnapshot();
   const oppositeCorner = current.x < 0.5 ? 'right' : 'left';
   dockToCorner(oppositeCorner);
 }
@@ -678,11 +808,11 @@ defineExpose({
   setScale,
   getScreenBounds,
   // Locomotion — điều khiển LIVA đi lại
-  moveTo: locomotion.moveTo,
-  jump: locomotion.jump,
-  stopMoving: locomotion.stop,
-  setWander: locomotion.setWander,
-  locomotionSnapshot: locomotion.snapshot,
+  moveTo: moveToAvatar,
+  jump: jumpAvatar,
+  stopMoving: stopAvatarMoving,
+  setWander: setAvatarWander,
+  locomotionSnapshot: getAvatarLocomotionSnapshot,
   isDragging: isAvatarDragging,
   dockToCorner,
   playGesture,
@@ -695,6 +825,7 @@ defineExpose({
   syncClock,
   flush,
   resetVisemes,
+  setEcoMode,
 });
 </script>
 

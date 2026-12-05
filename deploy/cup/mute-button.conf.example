@@ -1,0 +1,22 @@
+# Drop-in systemd mẫu bật nút tắt mic phần mềm trên đế Cốc Lyra (M34 CUP-MUTE-BUTTON).
+# Phần cứng: nút nhấn PBS-11B nối chân 11 (GPIO17) và chân 9 (GND) trên header 40 chân Raspberry Pi 5.
+#
+# Cài đặt trên Pi 5:
+#   sudo mkdir -p /etc/systemd/system/liva-cup-bridge.service.d
+#   sudo cp mute-button.conf.example /etc/systemd/system/liva-cup-bridge.service.d/mute-button.conf
+#   sudo systemctl daemon-reload
+#   sudo systemctl restart liva-cup-bridge.service
+#
+# Lưu ý: Nếu bạn cũng dùng drop-in WLED (wled.conf), hãy gộp cả --wled-url, --wled-max-brightness
+# và --mute-button-gpio 17 vào CÙNG MỘT tệp drop-in (hoặc giữ tệp sau cùng chứa đủ mọi cờ),
+# vì lệnh ExecStart= trong tệp drop-in xếp sau sẽ ghi đè ExecStart= của tệp trước đó.
+
+[Service]
+SupplementaryGroups=gpio
+ExecStart=
+ExecStart=/usr/local/bin/liva-cup-bridge \
+  --ws-bind 127.0.0.1:9444 \
+  --state-dir /var/lib/liva-cup-bridge \
+  --web-dir /opt/liva-cup/web \
+  --session-token-file /var/lib/liva-cup-bridge/session.token \
+  --mute-button-gpio 17

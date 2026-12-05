@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-core-types"
-updated: 2026-11-30
-commit: cf9c5299
-stale-ok: b72defeb
+updated: 2026-12-05
+commit: 65aa7b80
+stale-ok: 4267d67f
 status: living
 covers:
   - crates/liva-core-types/Cargo.toml
@@ -33,7 +33,7 @@ Crate không sinh kiểu TypeScript (không có `ts-rs`, `specta` hay tương đ
 
 ### 2.1 Phân quyền lệnh — **[OK]** cho vỏ Tauri
 
-`CommandPrincipal` có sáu giá trị: `Telegram`, `TauriSetup`, `TauriWidget`, `TauriDashboard`, `Test`, `LocalCli`. `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` xếp mức 1 (Telegram) tới 5 (`Test`, `LocalCli`); `crates/liva-core-types/src/lib.rs#CommandPrincipal::satisfies` so sánh mức. `liva-native-core/src/authorization/mod.rs#authorize_command` dùng kiểu này để so lệnh với danh sách cho phép của từng principal (`LocalCli`/`Test` được mọi lệnh). Từ R6-5 (`64caa8c0`) lệnh `diagnostics:log_info` chỉ nằm trong `DASHBOARD_COMMANDS` (widget, setup, Telegram bị từ chối; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`). Binary stdin không qua bước kiểm quyền — xem [liva-native-core](./01-liva-native-core.md) mục 1.
+`CommandPrincipal` có sáu giá trị: `Telegram`, `TauriSetup`, `TauriWidget`, `TauriDashboard`, `Test`, `LocalCli`. `crates/liva-core-types/src/lib.rs#CommandPrincipal::privilege_level` xếp mức 1 (Telegram) tới 5 (`Test`, `LocalCli`); `crates/liva-core-types/src/lib.rs#CommandPrincipal::satisfies` so sánh mức. `liva-native-core/src/authorization/mod.rs#authorize_command` dùng kiểu này để so lệnh với danh sách cho phép của từng principal (`Test` được mọi lệnh; `LocalCli` được mọi lệnh trừ nhóm `cup:*`). Từ R6-5 (`64caa8c0`) lệnh `diagnostics:log_info`, và từ M19 B6a (`65aa7b80`) nhóm `cup:*`, chỉ nằm trong `DASHBOARD_COMMANDS` (widget, setup, Telegram bị từ chối; `cup:*` cũng bị từ chối với `LocalCli`, test `liva-native-core/src/authorization/mod.rs#cup_chi_mo_cho_dashboard_tu_choi_widget_setup_telegram_va_local_cli`). Binary stdin gọi `handle_command_as` với `LocalCli` — xem [liva-native-core](./01-liva-native-core.md) mục 1.
 
 ### 2.2 Hợp đồng công cụ MCP — **[OK]**
 

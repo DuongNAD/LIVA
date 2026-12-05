@@ -1,8 +1,9 @@
 /**
- * gateway.ts — hình dạng gói tin đi qua WebSocket Gateway (cổng 8002)
- * ====================================================================
+ * gateway.ts — hình dạng sự kiện giữa widget và lõi qua Tauri IPC
+ * ===============================================================
  * Tách ra khỏi `WidgetApp.vue` ngày 07/08/2026, khi `useWidgetTransport.ts`
- * được bóc ra thành composable (mục A31-04).
+ * được bóc ra thành composable (mục A31-04). Các tên sự kiện kế thừa hợp đồng
+ * cũ nhưng truyền qua `native_ipc_call` / `VoiceIpcEvent` (N4 / QD-N4).
  *
  * Vì sao phải tách chứ không để nguyên trong `.vue`: composable vận chuyển
  * cần chính những kiểu này cho tham số `onJsonMessage`, mà kiểu khai bên trong
@@ -64,6 +65,10 @@ export type GatewayPayload = {
   ok?: boolean;
   data?: unknown;
   reason?: string;
+  /** `voice:route_changed` — tuyến âm thanh đang hoạt động (`desktop` hoặc `cup`). */
+  active?: 'desktop' | 'cup' | string;
+  /** `voice:route_changed` — mã thiết bị cốc khi `active === 'cup'`, hoặc `null`. */
+  device_id?: string | null;
 };
 
 /** Một gói tin WebSocket từ Gateway (một số event đặt field ngay ở gốc). */

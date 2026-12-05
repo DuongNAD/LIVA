@@ -82,6 +82,45 @@ describe("Platform Adapters", () => {
       expect(callback).toHaveBeenCalledWith(0, null);
       vi.useRealTimers();
     });
+
+    it("should emulate cup:status, cup:pair_start, cup:pair_cancel, and cup:unpair in web preview mode", async () => {
+      const adapter = new MockWebAdapter();
+      const status = (await adapter.invokeBackend("native_ipc_call", {
+        command: "cup:status",
+        payload: {},
+      })) as { enabled: boolean; running: boolean; pairedDevices: Array<{ deviceId: string }> };
+      expect(status.enabled).toBe(true);
+      expect(status.running).toBe(true);
+      expect(status.pairedDevices).toHaveLength(1);
+
+      const ticket = (await adapter.invokeBackend("native_ipc_call", {
+        command: "cup:pair_start",
+        payload: { host: "192.168.1.9" },
+      })) as { code: string; qrUri: string; expiresInSecs: number };
+      expect(ticket.code).toMatch(/^\d{3}-\d{3}$/);
+      expect(ticket.qrUri).toContain("host=192.168.1.9");
+      expect(ticket.expiresInSecs).toBe(120);
+
+      const cancel = (await adapter.invokeBackend("native_ipc_call", {
+        command: "cup:pair_cancel",
+        payload: {},
+      })) as { cancelled: boolean; wasOpen: boolean };
+      expect(cancel).toEqual({ cancelled: true, wasOpen: true });
+
+      const unpairOne = (await adapter.invokeBackend("native_ipc_call", {
+        command: "cup:unpair",
+        payload: { deviceId: "cup-pi-desk-01" },
+      })) as { unpaired: boolean; removedDeviceIds: string[] };
+      expect(unpairOne.unpaired).toBe(true);
+      expect(unpairOne.removedDeviceIds).toEqual(["cup-pi-desk-01"]);
+
+      const unpairAll = (await adapter.invokeBackend("native_ipc_call", {
+        command: "cup:unpair",
+        payload: { all: true },
+      })) as { unpaired: boolean; removedDeviceIds: string[] };
+      expect(unpairAll.unpaired).toBe(true);
+      expect(unpairAll.removedDeviceIds).toEqual([]);
+    });
   });
 
   describe("TauriAdapter", () => {

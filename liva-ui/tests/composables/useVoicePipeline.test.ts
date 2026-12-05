@@ -706,4 +706,188 @@ describe('useVoicePipeline — Composable State & Lifecycle', () => {
       await pipeline.stopPipeline();
     });
   });
+
+  describe('Ranh giới Tauri IPC (N4 — không gửi khung nhị phân vào wsRef)', () => {
+    it('trong Tauri chỉ gọi invoke voice_mic_chunk / voice_wake_probe, không gọi wsRef.send hay addEventListener', async () => {
+      vi.useRealTimers();
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      const invokeMock = vi.fn().mockResolvedValue({ matched: false, score: 0.1, transcript: '' });
+      vi.doMock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+
+      try {
+        const mockStream = {
+          getTracks: vi.fn().mockReturnValue([{ stop: vi.fn() }]),
+        };
+        mockGetUserMedia.mockResolvedValue(mockStream);
+
+        const { state, startPipeline, stopPipeline } = useVoicePipeline();
+        // Ép dựng worker mới trong phạm vi test Tauri này (worker là singleton cấp module)
+        await stopPipeline();
+        mockWorkers.length = 0;
+        mockAudioWorkletNodes.length = 0;
+
+        const tauriWrapperLike = {
+          readyState: 1,
+          send: vi.fn(),
+          addEventListener: vi.fn(),
+        } as unknown as WebSocket;
+
+        await startPipeline(tauriWrapperLike);
+
+        expect(tauriWrapperLike.addEventListener).not.toHaveBeenCalled();
+
+        // 1. Wake probe từ worker (`type: 'candidate'`) -> chỉ gọi invoke('voice_wake_probe'), không gọi wsRef.send(Uint8Array)
+        const wakeWorker = mockWorkers[0];
+        const sampleUtterance = new Float32Array(256).fill(0.15);
+        wakeWorker.onmessage?.({
+          data: { type: 'candidate', audio: sampleUtterance.buffer },
+        } as MessageEvent);
+
+        await vi.waitFor(() =>
+          expect(invokeMock).toHaveBeenCalledWith(
+            'voice_wake_probe',
+            expect.objectContaining({ seqId: expect.any(Number) })
+          )
+        );
+        expect(tauriWrapperLike.send).not.toHaveBeenCalled();
+
+        // 2. ACTIVE mic chunk -> chỉ gọi invoke('voice_mic_chunk'), không gọi wsRef.send(Uint8Array)
+        state.value = 'ACTIVE';
+        const processor = mockAudioWorkletNodes[0];
+        processor.port.onmessage?.({ data: sampleUtterance } as MessageEvent<Float32Array>);
+
+        await vi.waitFor(() =>
+          expect(invokeMock).toHaveBeenCalledWith(
+            'voice_mic_chunk',
+            expect.objectContaining({ seqId: expect.any(Number) })
+          )
+        );
+        expect(tauriWrapperLike.send).not.toHaveBeenCalled();
+
+        await stopPipeline();
+      } finally {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+        vi.doUnmock('@tauri-apps/api/core');
+      }
+    });
+  });
+
+  describe('D22 — Chuyển tuyến mic sang cốc và trả về desktop (DESKTOP-MIC-ROUTE)', () => {
+    beforeEach(() => {
+      mockGetUserMedia.mockReset();
+    });
+
+    it('chuyển desktop → cup: dừng toàn bộ track mic (tắt đèn OS) và đóng AudioContext; quay lại desktop thì tự mở lại', async () => {
+      const firstTrackStop = vi.fn();
+      const secondTrackStop = vi.fn();
+      mockGetUserMedia
+        .mockResolvedValueOnce({ getTracks: vi.fn().mockReturnValue([{ stop: firstTrackStop }]) })
+        .mockResolvedValueOnce({ getTracks: vi.fn().mockReturnValue([{ stop: secondTrackStop }]) });
+
+      const pipeline = useVoicePipeline();
+      const mockWs = { readyState: 1, send: vi.fn() } as any;
+
+      const startPromise = pipeline.startPipeline(mockWs);
+      await vi.advanceTimersByTimeAsync(10);
+      await startPromise;
+
+      expect(pipeline.state.value).toBe('PASSIVE');
+      expect(pipeline.voiceRoute.value).toBe('desktop');
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+
+      // Chuyển tuyến sang cốc → track micro phải stop() và AudioContext phải close()
+      await pipeline.setVoiceRoute('cup', 'cup-desk-01');
+      expect(firstTrackStop).toHaveBeenCalledTimes(1);
+      expect(mockAudioContext.close).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('OFF');
+      expect(pipeline.isReady.value).toBe(false);
+      expect(pipeline.voiceRoute.value).toBe('cup');
+      expect(pipeline.cupRouteDeviceId.value).toBe('cup-desk-01');
+
+      // Gọi startPipeline lúc cốc đang giữ tuyến tuyệt đối không được gọi getUserMedia
+      await pipeline.startPipeline(mockWs);
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('OFF');
+
+      // Cốc ngắt kết nối → tự khôi phục mic desktop
+      const resumePromise = pipeline.setVoiceRoute('desktop');
+      await vi.advanceTimersByTimeAsync(10);
+      await resumePromise;
+
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(2);
+      expect(pipeline.state.value).toBe('PASSIVE');
+      expect(pipeline.isReady.value).toBe(true);
+      expect(pipeline.voiceRoute.value).toBe('desktop');
+      expect(pipeline.cupRouteDeviceId.value).toBeNull();
+
+      await pipeline.stopPipeline();
+      expect(secondTrackStop).toHaveBeenCalledTimes(1);
+    });
+
+    it('cốc đã nối trước khi widget startPipeline: không gọi getUserMedia lúc mở, tới khi cốc rời đi mới mở mic', async () => {
+      const resumedTrackStop = vi.fn();
+      mockGetUserMedia.mockResolvedValueOnce({
+        getTracks: vi.fn().mockReturnValue([{ stop: resumedTrackStop }]),
+      });
+
+      const pipeline = useVoicePipeline();
+      const mockWs = { readyState: 1, send: vi.fn() } as any;
+
+      await pipeline.setVoiceRoute('cup', 'cup-boot-01');
+      await pipeline.startPipeline(mockWs);
+      expect(mockGetUserMedia).not.toHaveBeenCalled();
+      expect(pipeline.state.value).toBe('OFF');
+
+      const resumePromise = pipeline.setVoiceRoute('desktop');
+      await vi.advanceTimersByTimeAsync(10);
+      await resumePromise;
+
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('PASSIVE');
+      expect(pipeline.isReady.value).toBe(true);
+
+      await pipeline.stopPipeline();
+      expect(resumedTrackStop).toHaveBeenCalledTimes(1);
+    });
+
+    it('không tự mở mic khi trả về desktop nếu pipeline chưa từng bật hoặc đã stopPipeline chủ động', async () => {
+      const pipeline = useVoicePipeline();
+
+      await pipeline.setVoiceRoute('cup', 'cup-idle');
+      await pipeline.setVoiceRoute('desktop');
+
+      expect(mockGetUserMedia).not.toHaveBeenCalled();
+      expect(pipeline.state.value).toBe('OFF');
+    });
+
+    it('chặn race giữa lúc getUserMedia đang chờ: cốc chiếm tuyến thì dừng track ngay khi resolve', async () => {
+      let resolveMic!: (stream: unknown) => void;
+      const raceTrackStop = vi.fn();
+      mockGetUserMedia.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveMic = resolve;
+          })
+      );
+
+      const pipeline = useVoicePipeline();
+      const mockWs = { readyState: 1, send: vi.fn() } as any;
+
+      const startPromise = pipeline.startPipeline(mockWs);
+      // Cho initWorker() hoàn tất và bước vào await getUserMedia()
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mockGetUserMedia).toHaveBeenCalledTimes(1);
+
+      // Cốc chiếm tuyến trước khi getUserMedia kịp trả về
+      await pipeline.setVoiceRoute('cup', 'cup-race');
+
+      // getUserMedia trả stream muộn → phải bị stop() lập tức, không để lọt đèn mic
+      resolveMic({ getTracks: vi.fn().mockReturnValue([{ stop: raceTrackStop }]) });
+      await startPromise;
+
+      expect(raceTrackStop).toHaveBeenCalledTimes(1);
+      expect(pipeline.state.value).toBe('OFF');
+      expect(pipeline.isReady.value).toBe(false);
+    });
+  });
 });

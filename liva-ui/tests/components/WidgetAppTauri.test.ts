@@ -59,6 +59,11 @@ vi.mock('../../src/composables/useI18n', () => ({
   useI18n: () => ({ t: (key: string) => key, currentLang: ref('vi-VN') }),
 }));
 
+const voiceRouteState = vi.hoisted(() => ({
+  voiceRoute: null as null | ReturnType<typeof ref<'desktop' | 'cup'>>,
+  cupRouteDeviceId: null as null | ReturnType<typeof ref<string | null>>,
+}));
+
 const voiceMock = vi.hoisted(() => ({
   startPipeline: vi.fn().mockResolvedValue(undefined),
   stopPipeline: vi.fn().mockResolvedValue(undefined),
@@ -76,43 +81,65 @@ const voiceMock = vi.hoisted(() => ({
   muteWakeWordFor: vi.fn(),
   activateWebSpeechFallback: vi.fn(),
   deactivateWebSpeechFallback: vi.fn(),
+  setVoiceRoute: vi.fn(async (route: 'desktop' | 'cup', deviceId: string | null = null) => {
+    if (voiceRouteState.voiceRoute) voiceRouteState.voiceRoute.value = route;
+    if (voiceRouteState.cupRouteDeviceId) {
+      voiceRouteState.cupRouteDeviceId.value = route === 'cup' ? deviceId : null;
+    }
+  }),
 }));
 
 vi.mock('../../src/composables/useVoicePipeline', () => ({
-  useVoicePipeline: () => ({
-    ...voiceMock,
-    state: ref('OFF'),
-    isReady: ref(true),
-    pipelineState: ref('IDLE'),
-    isSpeaking: ref(false),
-    transcript: ref(''),
-    aiResponse: ref(''),
-    audioLevel: ref(0),
-    volumeLevel: ref(0),
-    wakeWordThreshold: ref(0.5),
-    wakeProbeFeedback: ref({ outcome: 'idle', score: null, transcript: '' }),
-    diagnosticsPanelRef: ref(null),
-    isSupported: ref(true),
-    pipelineError: ref(''),
-    pipelineErrorKind: ref('none'),
-  }),
+  useVoicePipeline: () => {
+    const voiceRoute = ref<'desktop' | 'cup'>('desktop');
+    const cupRouteDeviceId = ref<string | null>(null);
+    voiceRouteState.voiceRoute = voiceRoute;
+    voiceRouteState.cupRouteDeviceId = cupRouteDeviceId;
+    return {
+      ...voiceMock,
+      state: ref('OFF'),
+      isReady: ref(true),
+      pipelineState: ref('IDLE'),
+      isSpeaking: ref(false),
+      transcript: ref(''),
+      aiResponse: ref(''),
+      audioLevel: ref(0),
+      volumeLevel: ref(0),
+      wakeWordThreshold: ref(0.5),
+      wakeProbeFeedback: ref({ outcome: 'idle', score: null, transcript: '' }),
+      diagnosticsPanelRef: ref(null),
+      isSupported: ref(true),
+      pipelineError: ref(''),
+      pipelineErrorKind: ref('none'),
+      voiceRoute,
+      cupRouteDeviceId,
+    };
+  },
+}));
+
+const speakerMock = vi.hoisted(() => ({
+  stop: vi.fn(),
+  flush: vi.fn(),
+  close: vi.fn(),
+  unblock: vi.fn(),
+  isBlocked: vi.fn(() => false),
+  isPlaying: vi.fn(() => false),
+  hasActiveSources: vi.fn(() => false),
+  setMasterVolume: vi.fn(),
+  enqueueSpeakerPayload: vi.fn(),
+  enqueueEncodedAudio: vi.fn().mockResolvedValue(undefined),
+  getContext: vi.fn(() => ({ currentTime: 0 })),
+  getAnalyser: vi.fn(() => null),
+  lastOptions: null as {
+    onChunkEnded?: (meta: { turnEpoch: number; seqId: number }) => void;
+  } | null,
 }));
 
 vi.mock('../../src/composables/useSpeakerPlayback', () => ({
-  useSpeakerPlayback: () => ({
-    stop: vi.fn(),
-    flush: vi.fn(),
-    close: vi.fn(),
-    unblock: vi.fn(),
-    isBlocked: vi.fn(() => false),
-    isPlaying: vi.fn(() => false),
-    hasActiveSources: vi.fn(() => false),
-    setMasterVolume: vi.fn(),
-    enqueueSpeakerPayload: vi.fn(),
-    enqueueEncodedAudio: vi.fn().mockResolvedValue(undefined),
-    getContext: vi.fn(() => ({ currentTime: 0 })),
-    getAnalyser: vi.fn(() => null),
-  }),
+  useSpeakerPlayback: (options?: { onChunkEnded?: (meta: { turnEpoch: number; seqId: number }) => void }) => {
+    speakerMock.lastOptions = options ?? null;
+    return speakerMock;
+  },
 }));
 
 vi.mock('../../src/composables/use3DModel', () => ({
@@ -194,6 +221,7 @@ interface StreamCall {
 /** Kết quả `native_ipc_call` theo tên lệnh lõi; `Error` thì `invoke` bị từ chối bằng chuỗi lỗi như Rust. */
 let ipcResults: Record<string, unknown>;
 let streamCalls: StreamCall[];
+let voiceChannel: { onmessage: ((msg: unknown) => void) | null } | null = null;
 let wrapper: VueWrapper | null = null;
 
 const nativeCommands = () =>
@@ -276,10 +304,15 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
       'message:pending': { drafts: [] },
     };
     streamCalls = [];
+    voiceChannel = null;
     tauri.listeners.clear();
     tauri.unlisteners.clear();
 
     tauri.invoke.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === 'voice_subscribe' && args.channel) {
+        voiceChannel = args.channel as { onmessage: ((msg: unknown) => void) | null };
+        return Promise.resolve(null);
+      }
       if (cmd === 'native_ipc_call') {
         const result = ipcResults[args.command as string];
         if (result instanceof Error) return Promise.reject(result.message);
@@ -312,6 +345,7 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
   afterEach(() => {
     wrapper?.unmount();
     wrapper = null;
+    voiceChannel = null;
     // `createVoiceChannel` gắn một `__TAURI_INTERNALS__` giả khi thiếu.
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
@@ -442,5 +476,188 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     expect(vm.draftBusy).toBe(false);
     // Lỗi mạng thì bấm lại được: thẻ vẫn còn.
     expect(vm.pendingDraft?.draft_id).toBe('dr_old');
+  });
+
+  it('không bao giờ rơi xuống WebSocket trong Tauri kể cả khi voice_subscribe thất bại (N4)', async () => {
+    const wsSpy = vi.fn();
+    class NoWsInTauri {
+      constructor(url: string) {
+        wsSpy(url);
+      }
+    }
+    vi.stubGlobal('WebSocket', NoWsInTauri);
+
+    try {
+      // 1. Trường hợp bình thường: voice_subscribe thành công -> 0 lần mở WebSocket
+      const { w } = await mountTauriWidget();
+      expect(wsSpy).not.toHaveBeenCalled();
+      w.unmount();
+      wrapper = null;
+
+      // 2. Trường hợp voice_subscribe ném lỗi: phải dừng ở engineStatus = 'error', tuyệt đối không mở ws://127.0.0.1:0/ws
+      tauri.invoke.mockImplementationOnce(async (cmd: string) => {
+        if (cmd === 'voice_subscribe') {
+          throw new Error('voice channel unavailable');
+        }
+        return {};
+      });
+
+      const { useWidgetTransport } = await import('../../src/composables/useWidgetTransport');
+      const engineStatus = ref('idle');
+      const transport = useWidgetTransport({
+        platform: new TauriAdapter(),
+        engineStatus,
+        onConnected: vi.fn(),
+        onDisconnected: vi.fn(),
+        onJsonMessage: vi.fn(),
+        onSpeakerBinary: vi.fn(),
+        onFlushBinary: vi.fn(),
+      });
+
+      await transport.connectWebSocket();
+      expect(engineStatus.value).toBe('error');
+      expect(wsSpy).not.toHaveBeenCalled();
+      transport.closeTransport();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('N23c: nhận Speaker kèm seq_id truyền tới speaker và gửi native_ipc_call voice:ack_playing khi chunk phát hết', async () => {
+    await mountTauriWidget();
+    expect(voiceChannel).not.toBeNull();
+
+    voiceChannel!.onmessage?.({
+      type: 'Speaker',
+      data: { turn_epoch: 3, seq_id: 12, sample_rate: 24000, samples: [0.25, -0.25] },
+    });
+    expect(speakerMock.enqueueSpeakerPayload).toHaveBeenCalledTimes(1);
+    expect(speakerMock.enqueueSpeakerPayload.mock.calls[0][1]).toEqual({ seqId: 12 });
+
+    speakerMock.lastOptions?.onChunkEnded?.({ turnEpoch: 3, seqId: 12 });
+    await vi.waitFor(() =>
+      expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 12 }])
+    );
+  });
+
+  it('N23c: vắng seq_id trên Speaker (lõi cũ) thì không gắn meta seqId và không gửi ack; lỗi IPC không làm sập widget', async () => {
+    ipcResults['voice:ack_playing'] = new Error('ack failed');
+    await mountTauriWidget();
+    expect(voiceChannel).not.toBeNull();
+
+    // Thiếu seq_id -> meta là undefined
+    voiceChannel!.onmessage?.({
+      type: 'Speaker',
+      data: { turn_epoch: 3, sample_rate: 24000, samples: [0.1] },
+    });
+    expect(speakerMock.enqueueSpeakerPayload).toHaveBeenCalledTimes(1);
+    expect(speakerMock.enqueueSpeakerPayload.mock.calls[0][1]).toBeUndefined();
+    expect(nativeCallArgs('voice:ack_playing')).toHaveLength(0);
+
+    // Lỗi từ voice:ack_playing được bắt bằng .catch() không ném unhandled rejection
+    expect(() =>
+      speakerMock.lastOptions?.onChunkEnded?.({ turnEpoch: 3, seqId: 99 })
+    ).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(nativeCallArgs('voice:ack_playing')).toEqual([{ turn_epoch: 3, seq_id: 99 }]);
+  });
+
+  it('U20 PR 3: ẩn badge khi active=false, hiện "● Đang ghi" khi consent:changed active=true, 1 nhấp gửi consent:revoke và ẩn ngay', async () => {
+    ipcResults['consent:get'] = { granted: false, active: false, updatedAt: null, pausedReason: null };
+    ipcResults['consent:revoke'] = {
+      granted: false,
+      active: false,
+      updatedAt: 1700001000,
+      pausedReason: null,
+      purgedRows: 3,
+      walTruncated: true,
+    };
+
+    const { w } = await mountTauriWidget();
+    await vi.waitFor(() => expect(nativeCallArgs('consent:get')).toHaveLength(1));
+    await vi.waitFor(() => expect(tauri.listeners.has('consent:changed')).toBe(true));
+
+    // Mặc định fail-closed: không hiện badge
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    // Khi đang tạm dừng vì game mode (granted=true, active=false) -> KHÔNG hiện "Đang ghi"
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: false, pausedReason: 'game_mode' },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+
+    // Khi collector thật sự ghi (granted=true, active=true) -> hiện badge không thể ẩn
+    tauri.listeners.get('consent:changed')!({
+      payload: { granted: true, active: true, pausedReason: null },
+    });
+    await nextTick();
+    const badge = w.find('[data-testid="u20-recording-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.text()).toContain('Đang ghi');
+
+    // Broadcast từ consent:purge ({ deletedRows, walTruncated }, không có active/granted)
+    // TUYỆT ĐỐI KHÔNG được ẩn đèn báo trong lúc collector vẫn đang ghi!
+    tauri.listeners.get('consent:changed')!({
+      payload: { deletedRows: 12, walTruncated: true },
+    });
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(true);
+
+    // Nhấp 1 lần vào badge -> gửi consent:revoke và ẩn badge tức thì
+    await badge.trigger('click');
+    await vi.waitFor(() => expect(nativeCallArgs('consent:revoke')).toHaveLength(1));
+    await nextTick();
+    expect(w.find('[data-testid="u20-recording-badge"]').exists()).toBe(false);
+  });
+
+  it('D22 voice:route_changed qua Tauri Channel: chuyển sang cốc tắt mic desktop + hiện chỉ báo, rời cốc trả lại', async () => {
+    const { w } = await mountTauriWidget();
+    expect(voiceChannel?.onmessage).toBeTypeOf('function');
+    expect(w.find('[data-testid="cup-route-indicator"]').exists()).toBe(false);
+
+    const micBtn = w.get('[data-testid="desktop-mic-btn"]');
+    expect(micBtn.attributes('disabled')).toBeUndefined();
+
+    voiceMock.startPipeline.mockClear();
+    voiceMock.toggleVoice.mockClear();
+    speakerMock.flush.mockClear();
+
+    // Lõi (#73) đẩy VoiceIpcEvent::TextEvent { event: "voice:route_changed", payload: { active: "cup", ... } }
+    voiceChannel?.onmessage?.({
+      type: 'TextEvent',
+      data: {
+        event: 'voice:route_changed',
+        payload: { active: 'cup', device_id: 'cup-desk-01' },
+      },
+    });
+    await nextTick();
+
+    expect(voiceMock.setVoiceRoute).toHaveBeenCalledWith('cup', 'cup-desk-01');
+    expect(speakerMock.flush).toHaveBeenCalledTimes(1);
+    const indicator = w.find('[data-testid="cup-route-indicator"]');
+    expect(indicator.exists()).toBe(true);
+    expect(indicator.text()).toContain('wg_listening_via_cup');
+    expect(micBtn.attributes('disabled')).toBeDefined();
+
+    // Bấm nút mic khi cốc đang giữ tuyến tuyệt đối không được mở lại mic desktop
+    await micBtn.trigger('click');
+    expect(voiceMock.startPipeline).not.toHaveBeenCalled();
+    expect(voiceMock.toggleVoice).not.toHaveBeenCalled();
+
+    // Cốc ngắt kết nối → lõi đẩy active: "desktop"
+    voiceChannel?.onmessage?.({
+      type: 'TextEvent',
+      data: {
+        event: 'voice:route_changed',
+        payload: { active: 'desktop', device_id: null },
+      },
+    });
+    await nextTick();
+
+    expect(voiceMock.setVoiceRoute).toHaveBeenCalledWith('desktop', null);
+    expect(w.find('[data-testid="cup-route-indicator"]').exists()).toBe(false);
+    expect(micBtn.attributes('disabled')).toBeUndefined();
   });
 });

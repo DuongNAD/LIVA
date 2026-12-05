@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-12-05
-commit: 42db9c27
+commit: 2cb4a9fd
 status: living
 covers:
   - .github/workflows/test.yml
@@ -15,6 +15,8 @@ covers:
   - crates/liva-cua/Cargo.toml
   - package.json
   - scripts/e2e-gateway-ci.mjs
+  - scripts/e2e-proactive.mjs
+  - scripts/e2e-sirius-mock.mjs
   - scripts/e2e-live-models.mjs
   - scripts/e2e-live-models.test.mjs
   - scripts/llm-turn-bench.mjs
@@ -32,13 +34,15 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:150-152`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:185-187`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
 Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
+
+**Nghiệm thu đầu-cuối vòng lặp chủ động (U29b)** **[MỘT PHẦN]** (chạy tay, **chưa** nằm trong CI; không cần model) — `scripts/e2e-proactive.mjs` (từ `2cb4a9fd`) chạy binary `liva-native-core` thật với DB trong bộ nhớ, `LIVA_PROACTIVE=1`, `LIVA_PROACTIVE_TICK_SECS=10` (mức tối thiểu `MIN_TICK_SECS`), và một Sirius/Vega **giả** (`scripts/e2e-sirius-mock.mjs`, trả dữ liệu bịa) khai báo qua file `LIVA_MCP_CONFIG` tạm; Telegram bị chặn. Script không gõ lệnh nào, chờ log có ít nhất 3 dòng `proactive_tick="ran"` (hạn 120 s), rồi gọi `reports:list` và kiểm có đúng một báo cáo `proactive_reminder`. Chạy: `cargo build --bin liva-native-core -j 2` rồi `node scripts/e2e-proactive.mjs` (thêm `--release` và build `--release` nếu kiểm bản release; `--bin <đường dẫn>` để chỉ binary khác). Cổng của bộ điều phối chạy xanh ba lần, khoảng 31–32 s mỗi lần, macOS, bản debug (số của người điều phối, chưa chạy trên Windows). **Chứng minh:** lõi thật tự mở lời đúng một lần cho một sự kiện `urgent`, qua nhiều tick, không ai gõ gì. **Không chứng minh:** (a) Sirius/Vega thật (nguồn là mock, nên định dạng văn bản của server thật không được kiểm); (b) governor cắt tick khi tải thật: script cố ý tắt governor cho tiến trình con bằng `LIVA_GAME_MODE=off`, `LIVA_BUSY_CPU_PERCENT=0`, `LIVA_BUSY_GPU_PERCENT=0`, nên `skipped_load` không xuất hiện; (c) không chạy LLM, không phát âm thanh. Script báo ✗ sau 120 s khi chưa đủ 3 tick `ran`, kèm số dòng `proactive_tick=skipped_*` để chẩn đoán. Trên máy toàn màn hình hay quá tải, governor sẽ bỏ tick và dẫn tới ✗ này; ba biến tắt governor ở trên nhằm tránh chuyện đó, nên nếu vẫn gặp ✗ thì phải đọc log (đừng gỡ ba biến đó), vì chưa có lần chạy nào trên máy quá tải được ghi nhận để xác nhận cách tắt có đủ hiệu lực. Hàng U29 ở [lộ trình](../04-ke-hoach/01-lo-trinh.md) vẫn mở.
 
 **Kiểm thử nội dung TTS và vision với model thật (G3.7 đuôi — `scripts/e2e-live-models.mjs`, PR `#66` / `5efddc62` và mở rộng C46)** — chạy bằng workflow bấm tay / theo lịch `.github/workflows/e2e-live-models.yml` (`workflow_dispatch` + `schedule` hằng tuần lúc 04:00 UTC thứ Hai, **không** kích hoạt trên `pull_request` hay `push` để CI thường không bị buộc có model weights) hoặc chạy tay trên máy có model:
 - **Phạm vi kiểm:** khởi động binary `liva-native-core` với `LIVA_DB_IN_MEMORY=1`, `LIVA_SERVER_HOST=127.0.0.1`, cổng loopback rảnh (`LIVA_OPENAI_PORT`) và token ngẫu nhiên 64 ký tự hex (`LIVA_OPENAI_TOKEN`, không in log) (`scripts/e2e-live-models.mjs#main`).

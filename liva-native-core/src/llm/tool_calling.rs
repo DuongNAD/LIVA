@@ -835,11 +835,13 @@ impl ExecPolicy {
     pub fn default_for_tool(server: &str, name: &str) -> Self {
         if server == NATIVE_SERVER && NATIVE_AUTOEXEC.contains(&name) {
             Self::Auto
-        } else if server == crate::smart_drive::SERVER && name == crate::smart_drive::TOOL_FIND_FILE
+        } else if server == crate::smart_drive::SERVER
+            && crate::smart_drive::AUTO_TOOLS.contains(&name)
         {
-            // N29: `find_file` chỉ gọi `ssd_search` (chỉ đọc, danh sách trắng ở
-            // `smart_drive::READ_ONLY_TOOLS`), nên tự chạy được. `ssd_clean` và
-            // `ssd_auto_organize` KHÔNG có ở đây: chúng phá huỷ, phải hỏi.
+            // N29: `find_file`, `drive_status` chỉ gọi tool chỉ đọc (danh sách trắng
+            // `smart_drive::READ_ONLY_TOOLS`); `tidy_drive` chỉ chạy thử (cờ chạy
+            // thử dựng từ hằng số, không ghi). `tidy_drive_apply` (chạy thật) KHÔNG
+            // có trong `AUTO_TOOLS`: phá huỷ, phải hỏi.
             Self::Auto
         } else {
             Self::ProposeOnly
@@ -1053,13 +1055,19 @@ pub async fn build_catalog_with_disabled(
 
     // N29: `find_file` (SmartDrive, chỉ đọc) chỉ xuất hiện khi server SmartDrive có
     // trong cấu hình MCP. Không spawn tiến trình nào ở bước dựng catalog.
-    if crate::smart_drive::configured_server().is_some()
-        && !disabled.contains(crate::smart_drive::TOOL_FIND_FILE)
-    {
-        catalog.add_server(
-            crate::smart_drive::SERVER,
-            &[crate::smart_drive::find_file_tool()],
-        );
+    if crate::smart_drive::configured_server().is_some() {
+        let sd_tools: Vec<_> = [
+            crate::smart_drive::find_file_tool(),
+            crate::smart_drive::drive_status_tool(),
+            crate::smart_drive::tidy_drive_tool(),
+            crate::smart_drive::tidy_drive_apply_tool(),
+        ]
+        .into_iter()
+        .filter(|t| !disabled.contains(&t.name))
+        .collect();
+        if !sd_tools.is_empty() {
+            catalog.add_server(crate::smart_drive::SERVER, &sd_tools);
+        }
     }
 
     for ten in external_servers() {
@@ -1308,10 +1316,16 @@ pub async fn execute_call(
         if call.server == NATIVE_SERVER {
             state.mcp_server.call_tool(req).await
         } else if call.server == crate::smart_drive::SERVER {
-            if call.name != crate::smart_drive::TOOL_FIND_FILE {
-                return Err(format!("{} không tồn tại", call.qualified()));
+            use crate::smart_drive as sd;
+            match call.name.as_str() {
+                sd::TOOL_FIND_FILE => Ok(sd::run_find_file(&call.arguments).await),
+                sd::TOOL_DRIVE_STATUS => Ok(sd::run_drive_status(&call.arguments).await),
+                sd::TOOL_TIDY => Ok(sd::run_tidy(&call.arguments).await),
+                // Chạy thật: chưa có cổng xác nhận của người dùng nên không gọi server
+                // (kể cả khi `LIVA_MCP_AUTOEXEC` ép thành `auto`).
+                sd::TOOL_TIDY_APPLY => Ok(sd::run_tidy_apply()),
+                _ => Err(format!("{} không tồn tại", call.qualified())),
             }
-            Ok(crate::smart_drive::run_find_file(&call.arguments).await)
         } else {
             crate::mcp::client::global_registry()
                 .call_tool(&call.server, req)
@@ -2312,16 +2326,29 @@ mod tests {
         assert!(catalog.find(NATIVE_SERVER, "control_smarthome").is_some());
     }
 
-    /// N29: chỉ `find_file` (gọi `ssd_search`, chỉ đọc) tự chạy; mọi tool khác của
-    /// SmartDrive (`ssd_clean`, `ssd_auto_organize`, kể cả tên lạ) mặc định phải hỏi.
+    /// N29: `find_file`, `drive_status` (chỉ đọc) và `tidy_drive` (chỉ chạy thử) tự
+    /// chạy; `tidy_drive_apply` và mọi tên khác (`ssd_clean`, `ssd_auto_organize`,
+    /// kể cả tên lạ) mặc định phải hỏi.
     #[test]
-    fn smart_drive_chi_find_file_tu_chay_con_lai_phai_hoi() {
-        use crate::smart_drive::{SERVER, TOOL_FIND_FILE};
-        assert_eq!(
-            ExecPolicy::default_for_tool(SERVER, TOOL_FIND_FILE),
-            ExecPolicy::Auto
-        );
-        for ten in ["ssd_clean", "ssd_auto_organize", "ssd_search", "khac"] {
+    fn smart_drive_chi_doc_va_chay_thu_tu_chay_con_lai_phai_hoi() {
+        use crate::smart_drive::{
+            SERVER, TOOL_DRIVE_STATUS, TOOL_FIND_FILE, TOOL_TIDY, TOOL_TIDY_APPLY,
+        };
+        for ten in [TOOL_FIND_FILE, TOOL_DRIVE_STATUS, TOOL_TIDY] {
+            assert_eq!(
+                ExecPolicy::default_for_tool(SERVER, ten),
+                ExecPolicy::Auto,
+                "{ten} phải tự chạy"
+            );
+        }
+        for ten in [
+            TOOL_TIDY_APPLY,
+            "ssd_clean",
+            "ssd_auto_organize",
+            "ssd_search",
+            "ssd_status",
+            "khac",
+        ] {
             assert_eq!(
                 ExecPolicy::default_for_tool(SERVER, ten),
                 ExecPolicy::ProposeOnly,
@@ -2333,9 +2360,11 @@ mod tests {
                 ExecPolicy::ProposeOnly
             );
         }
-        assert_eq!(
-            ExecPolicy::default_for_tool("smartdrive", TOOL_FIND_FILE),
-            ExecPolicy::ProposeOnly
-        );
+        for ten in [TOOL_FIND_FILE, TOOL_DRIVE_STATUS, TOOL_TIDY] {
+            assert_eq!(
+                ExecPolicy::default_for_tool("smartdrive", ten),
+                ExecPolicy::ProposeOnly
+            );
+        }
     }
 }

@@ -1,0 +1,1 @@
+{"status": "unhealthy", "is_healthy": false, "drive_root": "/bia/gia", "capacity": {"warning": "Ổ đầy 96%"}, "warnings": ["Ổ đầy 96%", "ADVISORY: 2 build-cache env var(s) unset", "cảnh báo ba", "cảnh báo bốn"], "mount": {"is_mounted": true, "filesystem": "exFAT"}}

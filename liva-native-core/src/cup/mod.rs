@@ -2,9 +2,11 @@
 //!
 //! Phạm vi B6a:
 //! - Tắt mặc định (`LIVA_CUP_ENABLE` mặc định `false`: 0 socket, 0 task nền).
-//! - Khi bật mà không đặt `LIVA_CUP_BIND`: mặc định bind `127.0.0.1:9443` (chỉ loopback để
-//!   không mở cổng LAN ngoài ý muốn trước khi trình cài cấu hình rule firewall Q8;
-//!   muốn Cốc trên Pi kết nối qua LAN thì đặt `LIVA_CUP_BIND=0.0.0.0:9443`).
+//! - Khi bật mà không đặt `LIVA_CUP_BIND`: mặc định bind `127.0.0.1:9443` (chỉ loopback).
+//!   Trên Windows, chế độ LAN an toàn (`LIVA_CUP_BIND=lan` hoặc `lan:<port>`, hay IP Private cụ thể)
+//!   chỉ cho phép giao diện mạng profile `Private`, từ chối `0.0.0.0` và mọi card `Public`, kiểm tra
+//!   quy tắc tường lửa `profile=private remoteip=localsubnet edge=no`, và giữ máy không ngủ khi có
+//!   phiên Cốc (`QD-C22-CUP-WIN-NET`).
 //! - Vòng đời TLS 1.3 mTLS, ghép đôi SPAKE2 2 vòng + lưu mã hoá `<data_dir>/cup_trust.enc`,
 //!   `cup:status` / `cup:pair_start` / `cup:pair_cancel` / `cup:unpair`.
 //! - Hỗ trợ cả handle toàn cục cho `boot.rs` lẫn handle cô lập theo task (`with_scoped_handle`)
@@ -15,6 +17,7 @@ pub mod audio;
 mod e2e_hooks;
 pub mod server;
 pub mod store;
+pub mod win_net;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -37,6 +40,15 @@ pub use server::{
     PairedDeviceSummary, PairingTicket, PresenceSnapshot, UnpairOutcome,
 };
 pub use store::{CupTrustStore, PairedDeviceEntry};
+pub use win_net::{
+    BindRequest, CUP_FIREWALL_RULE_NAME, FirewallCommandRunner, FirewallRuleCheck,
+    FirewallRuleSpec, LanBindError, ManagedFirewallGuard, NetInterface, NetshShowOutput,
+    NetworkCategory, NetworkProfileProvider, UAC_CANCELLED_MARKER, disable_cup_lan_firewall,
+    is_uac_cancelled_error, parse_cup_bind_request, parse_netsh_show_rule_output,
+    resolve_cup_bind_addr, select_private_lan_ipv4, validate_explicit_private_bind,
+};
+#[cfg(windows)]
+pub use win_net::{WinFirewallGuard, WinNetworkProfileProvider, WinSleepInhibitor};
 
 /// Biến môi trường bật/tắt máy chủ Body Link v1 trong lõi (tắt mặc định).
 pub const CUP_ENABLE_ENV: &str = "LIVA_CUP_ENABLE";
@@ -279,41 +291,76 @@ fn parse_enable_flag(raw: Option<&str>) -> bool {
     }
 }
 
-/// Phân giải địa chỉ bind Body Link từ giá trị env (tách thuần để unit test không đụng env).
+/// Phân giải địa chỉ bind Body Link với một [`NetworkProfileProvider`] và chính sách `private_only`.
 ///
-/// - Khi `LIVA_CUP_ENABLE` tắt/rỗng/vắng → `None` (0 socket, 0 task nền).
-/// - Khi bật mà `LIVA_CUP_BIND` trống → `Some(127.0.0.1:9443)` (fail-closed không mở LAN tự động).
-/// - Khi `LIVA_CUP_BIND` có giá trị sai cú pháp `ip:port` → cảnh báo và trả `None` (fail-closed).
+/// - Khi `LIVA_CUP_ENABLE` tắt/rỗng/vắng → `Ok(None)` (0 socket, 0 task nền).
+/// - Khi bật mà `LIVA_CUP_BIND` trống → `Ok(Some(127.0.0.1:9443))`.
+/// - Khi `private_only == true` (mặc định trên Windows): chấp nhận `lan`/`lan:<port>` hoặc IP LAN
+///   thuộc card `Private`; từ chối `0.0.0.0`, `[::]` và mọi card `Public` (fail-closed).
+pub fn configured_bind_addr_with_provider(
+    enable_var: Option<&str>,
+    bind_var: Option<&str>,
+    provider: &dyn NetworkProfileProvider,
+    private_only: bool,
+) -> Result<Option<SocketAddr>, LanBindError> {
+    if !parse_enable_flag(enable_var) {
+        return Ok(None);
+    }
+    resolve_cup_bind_addr(bind_var, provider, private_only).map(Some)
+}
+
+/// Phân giải địa chỉ bind Body Link thuần không cần OS provider (dùng cho test và kiểm cú pháp).
+///
+/// Ở chế độ Private-only trên Windows, `0.0.0.0` / `[::]` và mọi giá trị không hợp lệ đều trả
+/// `None` (fail-closed). Với `LIVA_CUP_BIND=lan`, hãy dùng [`configured_bind_addr`] hoặc
+/// [`configured_bind_addr_with_provider`].
 pub fn configured_bind_addr_from(
     enable_var: Option<&str>,
     bind_var: Option<&str>,
 ) -> Option<SocketAddr> {
-    if !parse_enable_flag(enable_var) {
-        return None;
-    }
-    let trimmed = bind_var.map(str::trim).filter(|s| !s.is_empty());
-    match trimmed {
-        None => Some(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            DEFAULT_PORT,
-        )),
-        Some(raw) => match raw.parse::<SocketAddr>() {
-            Ok(addr) => Some(addr),
-            Err(err) => {
-                warn!(
-                    "{CUP_BIND_ENV}=\"{raw}\" không phải SocketAddr ip:port hợp lệ ({err}); tắt Body Link server"
-                );
-                None
-            }
-        },
+    let provider = win_net::UnsupportedNetworkProfileProvider;
+    match configured_bind_addr_with_provider(enable_var, bind_var, &provider, cfg!(windows)) {
+        Ok(opt) => opt,
+        Err(err) => {
+            warn!("{err}; tắt Body Link server");
+            None
+        }
     }
 }
 
 /// Đọc cấu hình Body Link từ biến môi trường (`LIVA_CUP_ENABLE`, `LIVA_CUP_BIND`).
+///
+/// Khi `LIVA_CUP_ENABLE` bật nhưng địa chỉ bind vi phạm chính sách Private-only (ví dụ Wi-Fi đang
+/// ở chế độ `Public` hoặc đặt `0.0.0.0:9443` trên Windows), ghi rõ lý do vào trạng thái khởi động
+/// toàn cục để `cup:status` hiển thị cho người dùng và không mở bất kỳ socket nào.
 pub fn configured_bind_addr() -> Option<SocketAddr> {
     let enable = std::env::var(CUP_ENABLE_ENV).ok();
     let bind = std::env::var(CUP_BIND_ENV).ok();
-    configured_bind_addr_from(enable.as_deref(), bind.as_deref())
+    let provider = win_net::default_network_profile_provider();
+    match configured_bind_addr_with_provider(
+        enable.as_deref(),
+        bind.as_deref(),
+        provider.as_ref(),
+        cfg!(windows),
+    ) {
+        Ok(opt) => opt,
+        Err(err) => {
+            let msg = err.to_string();
+            warn!("{msg}; không mở socket Body Link");
+            let fallback_port = match parse_cup_bind_request(bind.as_deref()) {
+                Ok(BindRequest::Lan { port }) => port,
+                Ok(BindRequest::Loopback(a)) | Ok(BindRequest::Explicit(a)) if a.port() > 0 => {
+                    a.port()
+                }
+                _ => DEFAULT_PORT,
+            };
+            install_global_startup_error(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), fallback_port),
+                msg,
+            );
+            None
+        }
+    }
 }
 
 struct GlobalCupGuard {
@@ -404,11 +451,19 @@ mod tests {
             Some(default_loopback)
         );
 
-        let lan: SocketAddr = "0.0.0.0:9443".parse().unwrap();
+        #[cfg(windows)]
         assert_eq!(
             configured_bind_addr_from(Some("on"), Some("0.0.0.0:9443")),
-            Some(lan)
+            None
         );
+        #[cfg(not(windows))]
+        {
+            let lan: SocketAddr = "0.0.0.0:9443".parse().unwrap();
+            assert_eq!(
+                configured_bind_addr_from(Some("on"), Some("0.0.0.0:9443")),
+                Some(lan)
+            );
+        }
         assert_eq!(
             configured_bind_addr_from(Some("1"), Some("not-an-addr")),
             None

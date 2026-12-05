@@ -1,11 +1,12 @@
 ---
 title: "Cấu hình và biến môi trường"
-updated: 2026-12-02
+updated: 2026-12-05
 commit: 2cb4a9fd
 stale-ok: e5edde8a
 status: living
 covers:
   - .env.example
+  - liva-native-core/Cargo.toml
   - liva-native-core/src/logging.rs
   - liva-native-core/src/webrtc/turn_taking.rs
   - liva-native-core/src/webrtc/prefill_ahead.rs
@@ -13,14 +14,22 @@ covers:
   - liva-native-core/src/boot.rs
   - liva-native-core/src/lib.rs
   - liva-native-core/src/llm/engine.rs
+  - liva-native-core/src/llm/tool_calling.rs
   - liva-native-core/src/webrtc/vad.rs
   - liva-native-core/src/webrtc/session.rs
   - liva-native-core/src/wake.rs
+  - liva-native-core/src/cup/mod.rs
+  - liva-native-core/src/cup/server.rs
+  - liva-native-core/src/consent.rs
+  - liva-native-core/src/openai_api.rs
+  - liva-native-core/src/reports.rs
+  - liva-native-core/src/learning_hub.rs
+  - crates/liva-cup-bridge/src/lib.rs
 ---
 
 # Cấu hình và biến môi trường
 
-Tài liệu này liệt kê mọi biến môi trường mà mã Rust được build (lõi `liva-native-core`, các crate trong `crates/`, vỏ `liva-desktop/src-tauri`) thực sự đọc tại commit `2772cf35`, kèm giá trị mặc định và chỗ đọc trong mã. Danh mục được dựng bằng cách quét mọi lệnh `std::env::var` và các hàm bọc của nó; khi tài liệu và mã khác nhau thì mã đúng. Phần cuối nói về các biến có trong `.env.example` hoặc trong mã nhưng không có tác dụng lúc chạy.
+Tài liệu này liệt kê mọi biến môi trường mà mã Rust được build (lõi `liva-native-core`, các crate trong `crates/`, vỏ `liva-desktop/src-tauri`) thực sự đọc tại commit `5a67eaac` (đối soát `D55`), kèm giá trị mặc định và chỗ đọc trong mã. Danh mục được dựng bằng cách quét mọi lệnh `std::env::var`, `std::env::var_os` và các hàm bọc của nó (`git grep -ohE 'LIVA_[A-Z0-9_]+' -- liva-native-core/src crates liva-desktop/src-tauri`); khi tài liệu và mã khác nhau thì mã đúng. Phần cuối nói về các biến đã bỏ, biến chỉ dùng trong test/probe không build, và các biến có trong `.env.example` nhưng không có tác dụng lúc chạy.
 
 ## 1. Nguyên tắc nạp cấu hình
 
@@ -58,6 +67,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 |---|---|---|---|
 | `LIVA_HOME` | (không đặt) | Gốc dữ liệu người dùng, ưu tiên hơn `%LOCALAPPDATA%` | `liva-native-core/src/paths.rs#user_home_dir` |
 | `LOCALAPPDATA` | do Windows đặt | Dùng để dựng `%LOCALAPPDATA%\com.liva.cognitive-os` | `liva-native-core/src/paths.rs#user_home_dir` |
+| `XDG_DATA_HOME` / `HOME` | do hệ điều hành Unix đặt | Dự phòng đường dẫn tuyệt đối trên Unix để ghim tệp đồng ý `consent.json` (fail-closed, không bao giờ rơi về `./data/consent.json`; ưu tiên sau `db_path` và `LIVA_HOME`) | `liva-native-core/src/consent.rs#resolve_consent_file_path_from_env`, `liva-native-core/src/consent.rs#consent_file_path` |
 | `LIVA_DB_PATH` | `<data_dir>/agents/liva_core/structured_memory.sqlite` | Đường dẫn file SQLite | `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_DB_IN_MEMORY` | `false` | `true` → DB chỉ trên RAM, không sinh khoá thiết bị (dùng cho test/CI) | `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_DB_READER_POOL_SIZE` | `4` | Số kết nối đọc; ngoài khoảng 1–64 thì dùng 4. Ưu tiên hơn `LIVA_DB_READERS` | `liva-native-core/src/db.rs#get_reader_pool_size` |
@@ -87,7 +97,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_CUP_ADVERTISE_HOST` | suy từ `LIVA_CUP_BIND` | Chỉ đặt vào trường `host` trong URI của mã QR (`liva-pair://v1?host=…`) khi máy chủ bind trên địa chỉ LAN hoặc tunnel; không đi vào dữ liệu mật mã SPAKE2 | `liva-native-core/src/cup/mod.rs#CUP_ADVERTISE_HOST_ENV`, `liva-native-core/src/cup/server.rs#resolve_qr_host` |
 | `LIVA_TOKIO_WORKER_THREADS` | số luồng logic của máy | Luồng worker Tokio. Chỉ binary độc lập đọc; vỏ Tauri dùng runtime của Tauri | `liva-native-core/src/main.rs#main` |
 | `LIVA_TOKIO_MAX_BLOCKING_THREADS` | `512` | Trần luồng blocking của Tokio, chỉ binary độc lập | `liva-native-core/src/main.rs#main` |
-| `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info`. Từ R6-5 binary độc lập dùng cùng bộ lọc cho cả stderr lẫn file log cục bộ (xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) mục 6.1); không có biến riêng cho thư mục hay dung lượng log, hai giá trị đó là hằng số trong mã | `liva-native-core/src/lib.rs#tracing_env_filter` |
+| `RUST_LOG` | `info` | Bộ lọc log `tracing`; cú pháp sai thì về `info`. Từ R6-5 binary độc lập dùng cùng bộ lọc cho cả stderr lẫn file log cục bộ (xem [hướng dẫn phát triển](./03-huong-dan-phat-trien-va-debug.md) mục 6.1); không có biến riêng cho thư mục hay dung lượng log, hai giá trị đó là hằng số trong mã. Cầu nối Pi `liva-cup-bridge` cũng đọc `RUST_LOG` qua bộ lọc `SafeBridgeFilter` (mặc định `info`, luôn chặn các target nhạy cảm `tungstenite`/`tokio_tungstenite`/`hyper` kể cả khi đặt `trace`) | `liva-native-core/src/lib.rs#tracing_env_filter`, `crates/liva-cup-bridge/src/lib.rs#SafeBridgeFilter::from_env_or` |
 
 ### 3.4. LLM và định tuyến
 
@@ -103,7 +113,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_KV_SNAPSHOT` | bật | N27e: `0`, `false` hoặc `off` tắt việc chụp KV chuỗi chính vào RAM quanh lời gọi phụ (tiến hoá, thị giác) | `liva-native-core/src/llm/engine.rs#kv_snapshot_enabled` |
 | `LIVA_MAX_HISTORY_MESSAGES` | `20` | Trần số tin nhắn lịch sử (không tính `system`). Vượt trần thì cắt theo bậc xuống `cap / 2` và giữ ranh giới lượt (phần thân bắt đầu bằng tin `user`), nên sau khi cắt lịch sử ngắn hơn trần (N17, `fd23ca0c`) | `liva-native-core/src/agent/state.rs#max_history_messages` |
 | `LIVA_EXPERT_MODEL_PATH` | `ai.expertModel` trong config | Đường dẫn GGUF expert; không có thì không có expert | `liva-native-core/src/paths.rs#configured_expert_model_path` |
-| `LIVA_ENABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi TẮT (chưa có ba số đo nghiệm thu của U14) | `1`/`true` (không phân biệt hoa thường) → bật tự đổi router ↔ expert theo độ khó | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
+| `LIVA_ENABLE_EXPERT_AUTOSWAP` | (không đặt) → tự đổi TẮT | `1`/`true` (không phân biệt hoa thường) → bật tự đổi router ↔ expert theo độ khó (`U14`, `1b9c94fc`) | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
 | `LIVA_DISABLE_EXPERT_AUTOSWAP` | (không đặt) | `1`/`true` → tắt tự đổi; thắng `LIVA_ENABLE_EXPERT_AUTOSWAP` nếu cả hai cùng đặt | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
 | `LIVA_EXPERT_COOLDOWN_SECS` | `120` | Thời gian giữ expert trước khi trả về router | `liva-native-core/src/llm/expert_governor.rs#ExpertSwapGovernor::default` |
 | `LIVA_MODEL_IDLE_TIMEOUT_SECS` | `300` | Rảnh quá lâu thì giải phóng engine STT/TTS | `liva-native-core/src/boot.rs#spawn_background_services` |
@@ -112,7 +122,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_ROUTING_THRESHOLD` | `0.02` | Biên quyết định của tầng embedding trong phân loại độ khó; chỉ có tác dụng khi đã nạp model embedding | `liva-native-core/src/agent/graph/complexity.rs#phan_loai_do_kho_with_embedder`, `liva-native-core/src/agent/graph/complexity.rs#DEFAULT_ROUTING_THRESHOLD` |
 | `LIVA_ROUTING_ABS_THRESHOLD` | `0.95` | Ngưỡng tuyệt đối của cùng tầng | `liva-native-core/src/agent/graph/complexity.rs#COMPLEX_ABSOLUTE_THRESHOLD` |
 | `LIVA_ENABLE_CLOUD_ESCALATION` | `false` | **[THIẾU]** Chỉ đổi nhãn `RoutingTier` sang `CloudFrontier` với vài từ khoá; hàm đọc nó (`route_llm_with_embedder`, qua `route_llm`) chỉ được test gọi | `liva-native-core/src/agent/graph/complexity.rs#route_llm_with_embedder` |
-| `LIVA_TOOL_CALLING` | `false` | **[MỘT PHẦN]** Bật gọi công cụ MCP trong hội thoại | `liva-native-core/src/llm/tool_calling.rs#enabled` |
+| `LIVA_TOOL_CALLING` | `false` (giữ tắt theo `QD-U12-GIU-TAT`) | **[MỘT PHẦN]** Bật gọi công cụ MCP trong hội thoại; chủ dự án chốt giữ mặc định `false` sau đo thực nghiệm C47 (câu trò chuyện chậm thêm `+1 015,7 ms` p50 CUDA và `3/11` gọi nhầm `ExecPolicy::Auto`) | `liva-native-core/src/llm/tool_calling.rs#enabled` |
 | `LIVA_TOOL_CALLING_SERVERS` | `""` | Danh sách server MCP ngoài (CSV) đưa vào catalog | `liva-native-core/src/llm/tool_calling.rs#external_servers` |
 | `LIVA_MCP_AUTOEXEC` | `""` | CSV `server/tool` hoặc `server/*` được chạy không cần xác nhận | `liva-native-core/src/llm/tool_calling.rs#ExecPolicy::for_tool_from_path` |
 | `LIVA_MCP_CONFIG` | `mcp_config.json` | File cấu hình client MCP | `liva-native-core/src/mcp/client.rs#default_config_path` |
@@ -147,7 +157,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | Biến | Mặc định | Ý nghĩa | Nguồn |
 |---|---|---|---|
 | `LIVA_TTS_MODEL_PATH` | `models/kokoro-v1.0.onnx` | Model Kokoro (tiếng Anh); không có trong manifest tải model | `liva-native-core/src/boot.rs#build_app_state` |
-| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Từ U7t2 (`4873af3b`) `npm run setup:models full` tải được file này (nhóm `tts-kokoro` của manifest, SHA-256 ghim); chưa có lần tải thật nào được ghi lại | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
+| `LIVA_TTS_VOICE_PATH` | `models/af_heart.bin` (dưới gốc tài nguyên; từ U7t, `ba1f183f`, không còn trỏ vào `node_modules`) | Voice embedding Kokoro; chuỗi rỗng coi như không đặt; thiếu file thì `build_app_state` ghi cảnh báo, chỉ Kokoro hỏng, Piper/VieNeu vẫn chạy. Từ U7t2 (`4873af3b`) và K8 (`be0ee7be`), `npm run setup:models full` tải được file này (nhóm `tts-kokoro` của manifest, SHA-256 ghim) và đã xác minh nạp thật `Loaded Kokoro voice embedding` trên bản cài sạch | `liva-native-core/src/paths.rs#tts_voice_path`, `liva-native-core/src/boot.rs#build_app_state` |
 | `LIVA_TTS_PIPER_DIR` | `models/piper` | Thư mục giọng Piper | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_LANGUAGE` | `vi` | Ngôn ngữ TTS mặc định | `liva-native-core/src/tts/mod.rs#TtsManager::new` |
 | `LIVA_TTS_VIENEU` | `vieneuEnabled` trong config, không có thì `false` | **[MỘT PHẦN]** Bật VieNeu (ưu tiên trước Piper cho tiếng Việt) | `liva-native-core/src/tts/mod.rs#vieneu_settings` |
@@ -179,7 +189,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VAD_ENERGY_THRESHOLD` | `0.001` | Ngưỡng năng lượng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_HIGH_CONFIDENCE_THRESHOLD` | `0.85` | Ngưỡng tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_FAST_START` | `true` | Mở lượt nhanh khi tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
-| `LIVA_VAD_BARGE_IN_MIN_MS` | `300` (ms; `0` tắt ngưỡng; giá trị không hợp lệ thì dùng 300 và ghi cảnh báo) | N24: thời lượng tiếng nói tối thiểu trước khi coi là ngắt lời, chỉ áp khi trợ lý đang nói; mặc định chưa chốt bằng đo. Đoạn ngắn hơn ngưỡng đã kết thúc lúc đang nói có thể vẫn ngắt được nếu là lệnh dừng (R52/R5-2): danh sách lệnh, danh sách tiếng đệm và trần độ dài đoạn kiểm (`STOP_CHECK_MAX_SAMPLES` = 2 × 16 000 mẫu) là **hằng trong code**, không có biến môi trường | `liva-native-core/src/webrtc/vad.rs#barge_in_min_duration` |
+| `LIVA_VAD_BARGE_IN_MIN_MS` | `300` (ms; `0` tắt ngưỡng; giá trị không hợp lệ thì dùng `300` và ghi cảnh báo) | N24 (đã chốt mặc định `300 ms` ở C43, `73893915`/`4e9696c8`): thời lượng tiếng nói tối thiểu trước khi coi là ngắt lời, chỉ áp khi trợ lý đang nói. Đoạn ngắn hơn ngưỡng đã kết thúc lúc đang nói có thể vẫn ngắt được nếu là lệnh dừng (R52 / C44 `bb32f6f6`): danh sách lệnh, danh sách tiếng đệm và trần độ dài đoạn kiểm (`STOP_CHECK_MAX_SAMPLES` = 2 × 16 000 mẫu) là **hằng trong code**, không có biến môi trường | `liva-native-core/src/webrtc/vad.rs#barge_in_min_duration`, `liva-native-core/src/webrtc/vad.rs#DEFAULT_BARGE_IN_MIN_MS` |
 | `LIVA_VAD_ZCR_MIN` / `LIVA_VAD_ZCR_MAX` | `0.01` / `0.50` | Khoảng tỉ lệ qua điểm không | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_DENOISE_ENABLED` | `true` | Khử ồn GTCRN trước VAD/STT; thiếu file model thì chạy không khử ồn | `liva-native-core/src/webrtc/session.rs#VoiceRuntimeConfig::from_env` |
 | `LIVA_DENOISE_MODEL_PATH` | `models/gtcrn_simple.onnx` | Model GTCRN | `liva-native-core/src/webrtc/denoise.rs#resolve_model_path` |
@@ -227,10 +237,10 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 |---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | (không đặt) → bot không chạy | **[MỘT PHẦN]** Token bot Telegram | `liva-native-core/src/boot.rs#spawn_background_services` |
 | `TELEGRAM_ALLOWED_IDS` | `""` | CSV ID được phép nhắn bot | `liva-native-core/src/boot.rs#spawn_background_services` |
-| `LIVA_REPORT_PUSH` | bật | **[MỘT PHẦN]** Sổ báo cáo Lyra (N22a): đặt `0` (đã cắt khoảng trắng) để tắt hẳn việc đẩy báo cáo qua Telegram; giá trị khác hoặc không đặt thì bật. Báo cáo vẫn được ghi vào SQLite. Chỉ tin `important`/`urgent` được đẩy, và chỉ tiêu đề (tối đa 80 ký tự); đích là `TELEGRAM_BOT_TOKEN` cùng `TELEGRAM_ALLOWED_IDS` ở trên (thiếu một trong hai thì không đẩy, không lỗi) | `liva-native-core/src/reports.rs#PushConfig::from_env` |
-| `SIRIUS_HUB` | (không đặt) → bỏ nguồn Sirius | **[MỘT PHẦN]** N28: thư mục hub truyền cho tham số `hub` của công cụ chỉ đọc `sirius_deadlines` và `sirius_today` qua MCP; hạn chót quá hạn hoặc còn dưới 24 giờ thành báo cáo `urgent` trong sổ Lyra, và từ N28b (`9fb0fca6`) kế hoạch hôm nay vào báo cáo `learning_morning` (mỗi ngày một, tối đa `MAX_MORNING_CHARS` ký tự). Mặc định của chính server Sirius là đường dẫn Windows, nên máy khác phải đặt. Chưa chạy với dữ liệu thật | `liva-native-core/src/learning_hub.rs#run_on_boot` |
-| `VEGA_HUB` | (không đặt) → bỏ nguồn Vega | **[MỘT PHẦN]** N28: như trên cho công cụ chỉ đọc `vega_due` (số thẻ cần ôn, tối đa 3 mục đầu, báo cáo mức `info`) | `liva-native-core/src/learning_hub.rs#run_on_boot` |
-| `LIVA_SIRIUS_MCP_SERVER` / `LIVA_VEGA_MCP_SERVER` | `sirius` / `vega` | N28: tên server Sirius/Vega trong cấu hình MCP (`mcp_config.json`) | `liva-native-core/src/learning_hub.rs` |
+| `LIVA_REPORT_PUSH` | bật (chỉ chuỗi `"0"` sau khi cắt khoảng trắng mới tắt; giá trị khác kể cả `"false"`/`"off"` hiện vẫn bật) | **[MỘT PHẦN]** Sổ báo cáo Lyra (N22a): đặt `0` để tắt hẳn việc đẩy báo cáo qua Telegram; giá trị khác hoặc không đặt thì bật (lưu ý `from_values` chỉ kiểm `v.trim() == "0"`). Báo cáo vẫn được ghi vào SQLite. Chỉ tin `important`/`urgent` được đẩy, và chỉ tiêu đề (tối đa `80` ký tự, `MAX_TITLE_CHARS`); đích là `TELEGRAM_BOT_TOKEN` cùng `TELEGRAM_ALLOWED_IDS` ở trên (thiếu một trong hai thì không đẩy, không lỗi) | `liva-native-core/src/reports.rs#PushConfig::from_env`, `liva-native-core/src/reports.rs#PushConfig::from_values` |
+| `SIRIUS_HUB` | (không đặt) → bỏ nguồn Sirius | **[MỘT PHẦN]** N28: thư mục hub truyền cho tham số `hub` của công cụ chỉ đọc `sirius_deadlines` và `sirius_today` qua MCP; hạn chót quá hạn hoặc còn dưới 24 giờ thành báo cáo `urgent` trong sổ Lyra, và từ N28b (`9fb0fca6`) kế hoạch hôm nay vào báo cáo `learning_morning` (mỗi ngày một, tối đa `MAX_MORNING_CHARS` ký tự). Mặc định của chính server Sirius là đường dẫn Windows, nên máy khác phải đặt. Chưa chạy với dữ liệu thật | `liva-native-core/src/learning_hub.rs#LearningHubConfig::from_env`, `liva-native-core/src/learning_hub.rs#run_on_boot` |
+| `VEGA_HUB` | (không đặt) → bỏ nguồn Vega | **[MỘT PHẦN]** N28: như trên cho công cụ chỉ đọc `vega_due` (số thẻ cần ôn, tối đa 3 mục đầu, báo cáo mức `info`) | `liva-native-core/src/learning_hub.rs#LearningHubConfig::from_env`, `liva-native-core/src/learning_hub.rs#run_on_boot` |
+| `LIVA_SIRIUS_MCP_SERVER` / `LIVA_VEGA_MCP_SERVER` | `sirius` / `vega` | N28: tên server Sirius/Vega trong cấu hình MCP (`mcp_config.json`) | `liva-native-core/src/learning_hub.rs#LearningHubConfig::from_env` |
 | `LIVA_SMARTDRIVE_MCP_SERVER` | `smartdrive` | N29: tên server SmartDrive-OS trong `mcp_config.json`. Server có mặt và không `disabled` thì công cụ chỉ đọc `find_file` (gọi `ssd_search`) và `drive_status`, cùng `tidy_drive` (chạy thử) và `tidy_drive_apply` (pha 2 chưa nối, chỉ trả lời cần xác nhận) vào catalog; không có thì công cụ không xuất hiện. Chỉ có tác dụng khi `LIVA_TOOL_CALLING=1`. Chưa chạy với SmartDrive-OS thật | `liva-native-core/src/smart_drive.rs#configured_server` |
 | `LIVA_REPORT_QUIET_HOURS` | `22-7` | Giờ yên lặng `bắt_đầu-kết_thúc`, giờ địa phương, mỗi số 0–23, có thể vắt qua nửa đêm; trong khoảng này chỉ `urgent` được đẩy. Hai số bằng nhau nghĩa là không có giờ yên lặng. Sai định dạng thì ghi cảnh báo và dùng mặc định | `liva-native-core/src/reports.rs#parse_quiet_hours` |
 | `LIVA_REPORT_PUSH_PER_HOUR` | `6` | Số tin đẩy tối đa trong 60 phút gần nhất, áp cho cả `urgent`. Không phải số nguyên dương thì ghi cảnh báo và dùng mặc định; mỗi lượt gọi Telegram API bị giới hạn timeout cứng `15 s` (`TELEGRAM_SEND_TIMEOUT`) | `liva-native-core/src/reports.rs#should_push` |
@@ -244,15 +254,28 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 | `LIVA_MESSENGER_CDP_PORT` | `9222` | **[MỘT PHẦN]** Cổng CDP của trình duyệt Messenger; chỉ có khi build với feature `messenger` | `liva-native-core/src/integrations/messenger.rs#cong` |
 | `LIVA_MESSENGER_TIMEOUT_MS` | `15000` | Timeout thao tác Messenger (feature `messenger`) | `liva-native-core/src/integrations/messenger.rs#han_cho` |
 
-## 4. Biến không có tác dụng lúc chạy
+## 4. Biến đã bỏ và biến không có tác dụng lúc chạy
 
-**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval`, `vieneu_probe` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-177`), nên các biến sau không ảnh hưởng gì tới ứng dụng:
+**Biến đã bỏ (mã nguồn không còn đọc):**
+
+- `LIVA_SERVER_PORT` — **đã bỏ** ở commit `f041c087` (xoá cổng gateway WebSocket `8002`).
+- `LIVA_WS_ALLOWED_ORIGINS` — **đã bỏ** ở commit `c10028b7` (`N4a`, hoàn tất phía UI ở PR `#65` `d86015b2`; gỡ hàm `origin_allowed` và hằng `DEFAULT_WS_ALLOWED_ORIGINS`).
+- `LIVA_TURN_SPECULATIVE_MS` — **đã bỏ** ở commit `11da2489` (`R55`, gỡ `ActiveTurnGate`).
+
+**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo 8 binary `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `kv_side_call_probe`, `wer_bench`, `token_count`, `smart_turn_eval`, `vieneu_probe` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-177`), nên 24 biến `LIVA_*` cùng các biến OpenAI/DeepSeek sau không ảnh hưởng tới ứng dụng:
 
 `LIVA_LLM_MODEL_DIR` (`router_stress.rs`), `LIVA_QWENVL_DIR`, `LIVA_QWENVL_LM`, `LIVA_QWENVL_MMPROJ`, `LIVA_QWENVL_NCTX`, `LIVA_QWENVL_NGL`, `LIVA_QWENVL_SKIP_VISION` (`qwen3vl_probe.rs`), `LIVA_GEMMA4_LM`, `LIVA_GEMMA4_MMPROJ`, `LIVA_GEMMA4_NCTX`, `LIVA_GEMMA4_NGL`, `LIVA_GEMMA4_SKIP_VISION` (`gemma4_probe.rs`), `LIVA_ROUTER_LM`, `LIVA_EXPERT_LM`, `LIVA_MMPROJ`, `LIVA_PROBE_NCTX`, `LIVA_PROBE_NGL`, `LIVA_PROBE_SKIP_VISION` (`router_gate_probe.rs`), `LIVA_CMP_A`, `LIVA_CMP_B`, `LIVA_CMP_NCTX`, `LIVA_CMP_NGL` (`model_compare.rs`), `LIVA_EVAL_API_BASE`, `LIVA_EVAL_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `DEEPSEEK_API_KEY` (`liva_eval.rs`). Các file trên nằm trong `liva-native-core/src/bin/`.
 
+**Chỉ dùng trong test nội bộ (`#[cfg(test)]`) / tái sinh fixture (không đọc khi chạy ứng dụng):**
+
+- `LIVA_BL_REGEN_FIXTURES` (`crates/liva-body-link/tests/fixtures.rs`, `crates/liva-body-sim/src/wav.rs`): đặt `1` khi chạy test để tái sinh fixture nhị phân Body Link.
+- `LIVA_ENFORCE_PERF_ASSERTS` (`liva-native-core/src/tts/espeak.rs`): đặt `1` để ép bật assert thời gian thực trong bản debug khi chạy test `espeak`.
+- `LIVA_TEST_FLAG` (`liva-native-core/src/lib_tests.rs`): tên biến giả trong unit test của `env_flag`.
+
 **Có trong `.env.example` nhưng không mã Rust nào đọc:**
 
-- `LIVA_SERVER_PORT` — cổng gateway WebSocket đã xoá ở `f041c08`.
+- `LIVA_SERVER_PORT` — **đã bỏ** ở `f041c087`.
+- `LIVA_WS_ALLOWED_ORIGINS` — **đã bỏ** ở `c10028b7` / `d86015b2`.
 - `LIVA_LLM_MODEL_DIR` — thư mục LLM lấy từ `ai.localModelsDir` trong `liva-config.json` (mục 2).
 - `AI_*`, `REMOTE_CONTROL_ENABLED`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ADMIN_ID`, `ZALO_*`, `EMAIL_*`: lõi Rust không đọc; một số được giao diện hoặc script Node dùng.
 

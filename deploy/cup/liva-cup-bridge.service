@@ -18,8 +18,10 @@ ExecStart=/usr/local/bin/liva-cup-bridge \
 Restart=on-failure
 RestartSec=2
 
-# Systemd hardening (M24 CUP-PI-PACKAGE)
+# Systemd hardening (M24 CUP-PI-PACKAGE + M43 SEC-CUP-02)
 NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true

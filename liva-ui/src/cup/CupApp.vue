@@ -81,6 +81,12 @@ import {
   type AvatarRenderProfileConfig,
   type CupRenderProfileName,
 } from './cupRenderProfile';
+import {
+  formatCupFpsHudLine,
+  getCupFpsMonitor,
+  isCupFpsHudEnabled,
+  type CupFpsSnapshot,
+} from './cupFpsMonitor';
 
 interface CupAvatarEngineApi {
   startAudioLipSync?: (analyser: AnalyserNode) => void;
@@ -124,6 +130,8 @@ const props = defineProps<{
   amoledShiftRadiusPx?: number;
   /** Thời gian rảnh trước khi làm mờ phần tử tĩnh trên màn AMOLED (ms, tuỳ chỉnh trong test). */
   amoledStaticFadeIdleMs?: number;
+  /** Bật/tắt dòng đo FPS góc màn hình (`?fps=1`, mặc định tắt — đọc `FPS_METRICS` thật từ worker). */
+  fpsHud?: boolean;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -134,6 +142,11 @@ const presenceVideoRef = ref<HTMLVideoElement | null>(null);
 const renderProfileConfig: AvatarRenderProfileConfig = resolveCupRenderProfile({
   profileProp: props.renderProfile,
 });
+const fpsHudEnabled = props.fpsHud !== undefined ? props.fpsHud : isCupFpsHudEnabled();
+const fpsSnapshot = ref<CupFpsSnapshot | null>(
+  fpsHudEnabled ? getCupFpsMonitor().getSnapshot() : null,
+);
+const fpsHudText = computed(() => formatCupFpsHudLine(fpsSnapshot.value));
 const modelConfig = ref({
   filename: 'models/vrm/Liva.vrm',
   path: 'models/vrm/Liva.vrm',
@@ -787,6 +800,13 @@ onMounted(() => {
     window.addEventListener('keyup', handleWindowKeyUp);
     window.addEventListener('blur', handleWindowBlur);
   }
+  if (fpsHudEnabled) {
+    unsubscribers.push(
+      getCupFpsMonitor().subscribe((snap) => {
+        fpsSnapshot.value = snap;
+      }),
+    );
+  }
   unsubscribers.push(
     activeTransport.onEnvelope(handleEnvelope),
     activeTransport.onControl(handleControl),
@@ -903,6 +923,8 @@ defineExpose({
   toggleInfoPanel,
   wakeScreen,
   renderProfile: renderProfileConfig,
+  fpsHudEnabled,
+  fpsSnapshot,
 });
 </script>
 
@@ -967,6 +989,17 @@ defineExpose({
           {{ uiState.pairedLabel }}
         </span>
       </header>
+
+      <!-- Dòng số liệu FPS góc màn hình (chỉ hiện khi bật ?fps=1; đọc FPS_METRICS thật từ avatarWorker, M47) -->
+      <div
+        v-if="fpsHudEnabled"
+        class="cup-fps-hud"
+        data-testid="cup-fps-hud"
+        role="status"
+        aria-live="off"
+      >
+        {{ fpsHudText }}
+      </div>
 
       <!-- Biểu ngữ cảnh báo rõ ràng khi mic đang tắt (nút phần cứng trên đế hoặc khoá mic cục bộ, M34) -->
       <div
@@ -1174,6 +1207,25 @@ defineExpose({
   z-index: 10;
   pointer-events: auto;
   user-select: none;
+}
+
+.cup-fps-hud {
+  position: absolute;
+  top: 62px;
+  right: 16px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #e2e8f0;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  z-index: 12;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
 }
 
 .cup-listening-banner {

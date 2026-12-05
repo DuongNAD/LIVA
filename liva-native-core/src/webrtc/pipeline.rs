@@ -1826,6 +1826,7 @@ impl Drop for WebRTCActor {
     fn drop(&mut self) {
         self.active_session_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ahead.cancel();
         self.reset_turn_dsp();
         if let Some(h) = self.stt_handle.take() {
             h.abort();

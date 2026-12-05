@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kiểm thử "Pi giả lập" lặp lại được trong container Debian Bookworm arm64 (Thẻ M35).
-# Gồm 4 bước độc lập, đo thời gian từng bước, in bảng PASS/FAIL và thoát != 0 nếu có bước hỏng:
+# Kiểm thử "Pi giả lập" lặp lại được trong container Debian Bookworm arm64 (Thẻ M35 + M39).
+# Gồm 5 bước độc lập, đo thời gian từng bước, in bảng PASS/FAIL và thoát != 0 nếu có bước hỏng:
 #   1. Build binary arm64 bằng deploy/cup/build-arm64.sh
 #   2. Chạy cargo test -p liva-cup-bridge trong image rust:<bản trong build-arm64.sh>-bookworm (linux/arm64)
 #   3. Trong container Debian Bookworm arm64 có systemd: install.sh x2, systemd-analyze verify, uninstall.sh x2 (+ --purge-state)
 #   4. Chạy liva-cup-bridge dưới user liva, xác nhận trả cup.html có <meta name="liva-cup-token"> và token/identity quyền 0600
+#   5. Chạy liva-cup-selftest --non-interactive với phần cứng giả + NC throttle + shellcheck
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -22,11 +23,12 @@ usage() {
   cat <<'EOF'
 Sử dụng: ./deploy/cup/test-in-container.sh [tuỳ chọn]
 
-Chạy bộ kiểm thử 4 bước "Pi giả lập" cho liva-cup-bridge trong container linux/arm64:
+Chạy bộ kiểm thử 5 bước "Pi giả lập" cho liva-cup-bridge trong container linux/arm64:
   1. build-arm64.sh -> binary ELF aarch64
   2. cargo test -p liva-cup-bridge trong rust:<ver>-bookworm (--platform linux/arm64)
   3. Container Bookworm arm64 có systemd: install.sh x2, systemd-analyze verify, uninstall.sh x2
   4. Bridge chạy dưới user liva trả http://127.0.0.1:9444/cup.html kèm token 0600
+  5. Tự kiểm phần cứng 7 bước (selftest.sh) + NC throttle + shellcheck
 
 Tuỳ chọn:
   --deploy-dir <dir>      Thư mục deploy/cup dùng cho bước 3 & 4 (mặc định: deploy/cup của repo;
@@ -138,10 +140,11 @@ STEP_NAMES=(
   "2. cargo test -p liva-cup-bridge (arm64)"
   "3. systemd-analyze + install/uninstall x2"
   "4. bridge serves cup.html + token 0600"
+  "5. selftest 7 bước + NC throttle + shellcheck"
 )
-STEP_STATUS=("PENDING" "PENDING" "PENDING" "PENDING")
-STEP_DURATION=(0 0 0 0)
-STEP_NOTES=("" "" "" "")
+STEP_STATUS=("PENDING" "PENDING" "PENDING" "PENDING" "PENDING")
+STEP_DURATION=(0 0 0 0 0)
+STEP_NOTES=("" "" "" "" "")
 OVERALL_FAIL=0
 
 run_step() {
@@ -149,7 +152,7 @@ run_step() {
   local start_ts end_ts rc=0
   echo ""
   echo "========================================================================"
-  echo "[STEP $((idx + 1))/4] ${STEP_NAMES[$idx]}"
+  echo "[STEP $((idx + 1))/5] ${STEP_NAMES[$idx]}"
   echo "========================================================================"
   start_ts="$(date +%s)"
   case "$idx" in
@@ -157,6 +160,7 @@ run_step() {
     1) step_2_cargo_test_arm64 || rc=$? ;;
     2) step_3_systemd_install_uninstall || rc=$? ;;
     3) step_4_bridge_serves_cup_html || rc=$? ;;
+    4) step_5_selftest_and_shellcheck || rc=$? ;;
     *) rc=2 ;;
   esac
   end_ts="$(date +%s)"
@@ -260,6 +264,7 @@ if [[ "$state_meta" != "700 liva:liva" ]]; then
 fi
 
 test -x /usr/local/bin/liva-cup-bridge
+test -x /usr/local/bin/liva-cup-selftest
 test -f /opt/liva-cup/web/cup.html
 test -f /etc/systemd/system/liva-cup-bridge.service
 
@@ -393,11 +398,215 @@ INNER
   STEP_NOTES[3]="HTTP 200, meta token khớp session.token (600 liva:liva)"
 }
 
+step_5_selftest_and_shellcheck() {
+  local bin="$OUT_DIR/liva-cup-bridge"
+  if [[ ! -x "$bin" ]]; then
+    STEP_NOTES[4]="bỏ qua vì bước 1 thất bại"
+    echo "[FAIL] Không có binary từ bước 1 để chạy selftest." >&2
+    return 1
+  fi
+
+  if ! docker run --rm -i --platform linux/arm64 \
+    -v "$bin:/tmp/in/liva-cup-bridge:ro" \
+    -v "$DEPLOY_DIR:/tmp/in/cup:ro" \
+    "$RUNTIME_IMAGE" \
+    bash -s <<'INNER'; then
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+if ! command -v shellcheck >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends shellcheck >/dev/null
+fi
+
+cp -a /tmp/in/cup /tmp/cup-stage
+echo "[step5] Chạy shellcheck trên selftest.sh, install.sh và test-in-container.sh..."
+shellcheck /tmp/cup-stage/selftest.sh /tmp/cup-stage/install.sh /tmp/cup-stage/test-in-container.sh
+echo "[step5] shellcheck OK (0 cảnh báo)."
+
+bash /tmp/cup-stage/install.sh \
+  --bin /tmp/in/liva-cup-bridge \
+  --allow-placeholder-web \
+  --no-systemctl
+test -x /usr/local/bin/liva-cup-selftest
+
+MOCK_BIN="/tmp/mock-pi-bin"
+mkdir -p "$MOCK_BIN"
+
+cat >"$MOCK_BIN/wlr-randr" <<'EOF'
+#!/usr/bin/env bash
+cat <<'OUT'
+HDMI-A-1 "DFR1262 AMOLED"
+  Enabled: yes
+  Modes:
+    2400x1080 px, 50.000000 Hz (preferred, current)
+  Transform: 180
+OUT
+EOF
+
+cat >"$MOCK_BIN/aplay" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
+cat >"$MOCK_BIN/arecord" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+for arg in "$@"; do
+  out="$arg"
+done
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$out" <<'PY'
+import math, struct, sys, wave
+rate = 16000
+frames = bytearray()
+for i in range(rate // 4):
+    s = int(8000 * math.sin(2.0 * math.pi * 440.0 * i / rate))
+    frames += struct.pack("<h", s)
+with wave.open(sys.argv[1], "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(rate)
+    wf.writeframes(frames)
+PY
+else
+  perl -e '
+    my $out = $ARGV[0];
+    my $rate = 16000;
+    my $n = int($rate / 4);
+    my $data = "";
+    for (my $i = 0; $i < $n; $i++) {
+      my $s = int(8000 * sin(2 * 3.14159265358979 * 440 * $i / $rate));
+      $data .= pack("s<", $s);
+    }
+    my $dl = length($data);
+    my $hdr = pack("A4 V A4 A4 V v v V V v v A4 V",
+      "RIFF", 36 + $dl, "WAVE", "fmt ", 16, 1, 1, $rate, $rate * 2, 2, 16, "data", $dl);
+    open(my $fh, ">:raw", $out) or die $!;
+    print $fh $hdr, $data;
+    close($fh);
+  ' "$out"
+fi
+EOF
+
+cat >"$MOCK_BIN/gpiomon" <<'EOF'
+#!/usr/bin/env bash
+has_pull_up=0
+for arg in "$@"; do
+  if [[ "$arg" == "--bias=pull-up" || "$arg" == "-Bpull-up" ]]; then
+    has_pull_up=1
+  fi
+done
+if [[ "$has_pull_up" -ne 1 ]]; then
+  echo "gpiomon thiếu --bias=pull-up cho nút PBS-11B kéo xuống GND" >&2
+  exit 2
+fi
+echo "event: FALLING EDGE offset: 17 timestamp: [1.000000000]"
+exit 0
+EOF
+
+cat >"$MOCK_BIN/rpicam-hello" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" != "--list-cameras" ]]; then
+  echo "chỉ được phép gọi --list-cameras" >&2
+  exit 2
+fi
+cat <<'OUT'
+Available cameras
+-----------------
+0 : imx708 [4608x2592 10-bit RGGB] (/base/axi/pcie@120000/rp1/i2c@88000/imx708@1a)
+OUT
+EOF
+
+cat >"$MOCK_BIN/vcgencmd" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  measure_temp)
+    echo "temp=48.2'C"
+    ;;
+  get_throttled)
+    echo "throttled=${MOCK_THROTTLED:-0x0}"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+
+chmod +x "$MOCK_BIN"/*
+
+echo "[step5] Chạy liva-cup-selftest --non-interactive (phần cứng giả hợp lệ)..."
+PATH="$MOCK_BIN:$PATH" \
+  LIVA_AUDIO_MOCK_DEFAULT_SINK="reSpeaker XVF3800 USB Audio" \
+  LIVA_AUDIO_MOCK_CAPTURE="card 2: XVF3800 [reSpeaker XVF3800], device 0" \
+  MOCK_THROTTLED="0x0" \
+  /usr/local/bin/liva-cup-selftest --non-interactive --state-dir /var/lib/liva-cup-bridge \
+  | tee /tmp/selftest_ok.log
+
+# Xác nhận đủ 7 bước có kết quả PASS hoặc SKIP và không có FAIL
+for n in 1 2 3 4 5 6 7; do
+  if ! grep -qE "^\[(PASS|SKIP)\] ${n}\." /tmp/selftest_ok.log; then
+    echo "[FAIL] Thiếu kết quả PASS/SKIP cho bước ${n} trong selftest" >&2
+    exit 1
+  fi
+done
+
+echo "[step5] Đối chứng âm (NC): vcgencmd giả báo throttle=0x50005 -> bước 6 PHẢI FAIL và thoát != 0..."
+nc_rc=0
+PATH="$MOCK_BIN:$PATH" \
+  LIVA_AUDIO_MOCK_DEFAULT_SINK="reSpeaker XVF3800 USB Audio" \
+  LIVA_AUDIO_MOCK_CAPTURE="card 2: XVF3800 [reSpeaker XVF3800], device 0" \
+  MOCK_THROTTLED="0x50005" \
+  /usr/local/bin/liva-cup-selftest --non-interactive --state-dir /var/lib/liva-cup-bridge \
+  >/tmp/selftest_nc.log 2>&1 || nc_rc=$?
+
+if [[ "$nc_rc" -eq 0 ]]; then
+  echo "[FAIL] NC thất bại: vcgencmd báo throttle=0x50005 nhưng selftest vẫn thoát 0!" >&2
+  cat /tmp/selftest_nc.log >&2
+  exit 1
+fi
+if ! grep -qE '^\[FAIL\] 6\.' /tmp/selftest_nc.log; then
+  echo "[FAIL] NC thất bại: bước 6 không báo [FAIL] khi throttle=0x50005!" >&2
+  cat /tmp/selftest_nc.log >&2
+  exit 1
+fi
+echo "[step5] NC PASS: vcgencmd throttle=0x50005 làm bước 6 [FAIL] và selftest thoát exit=${nc_rc}."
+
+echo "[step5] Kiểm tra chặn SSRF URL WLED ở bước 4 (IP công cộng, fe80::, path/query, 169.254)..."
+for bad_url in \
+  "http://example.com" \
+  "http://[fe80::1]" \
+  "http://192.168.1.50/foo?x=1#y" \
+  "http://169.254.169.254" \
+  "http://user@192.168.1.50"; do
+  ssrf_rc=0
+  PATH="$MOCK_BIN:$PATH" \
+    LIVA_AUDIO_MOCK_DEFAULT_SINK="reSpeaker XVF3800 USB Audio" \
+    LIVA_AUDIO_MOCK_CAPTURE="card 2: XVF3800 [reSpeaker XVF3800], device 0" \
+    MOCK_THROTTLED="0x0" \
+    /usr/local/bin/liva-cup-selftest --non-interactive --state-dir /var/lib/liva-cup-bridge --wled-url "$bad_url" \
+    >/tmp/selftest_ssrf.log 2>&1 || ssrf_rc=$?
+  if [[ "$ssrf_rc" -eq 0 ]] || ! grep -qE '^\[FAIL\] 4\.' /tmp/selftest_ssrf.log; then
+    echo "[FAIL] SSRF URL không bị chặn ở bước 4: $bad_url (exit=$ssrf_rc)" >&2
+    cat /tmp/selftest_ssrf.log >&2
+    exit 1
+  fi
+done
+echo "[step5] SSRF WLED allowlist PASS (5/5 URL độc hại bị từ chối ở bước 4)."
+INNER
+    STEP_NOTES[4]="selftest / NC throttle / shellcheck thất bại"
+    return 1
+  fi
+  STEP_NOTES[4]="7/7 bước OK, NC throttle FAIL exit!=0, shellcheck 0 lỗi"
+}
+
 TOTAL_START="$(date +%s)"
 run_step 0
 run_step 1
 run_step 2
 run_step 3
+run_step 4
 TOTAL_END="$(date +%s)"
 TOTAL_SEC=$((TOTAL_END - TOTAL_START))
 
@@ -407,7 +616,7 @@ echo "TỔNG KẾT KIỂM THỬ CONTAINER ARM64 (Tổng: ${TOTAL_SEC}s)"
 echo "========================================================================"
 printf "| %-42s | %-6s | %6s | %s\n" "Bước" "Kết quả" "Giây" "Ghi chú"
 printf "|%-44s|%-8s|%8s|%s\n" "--------------------------------------------" "--------" "--------" "----------------------------------------"
-for i in 0 1 2 3; do
+for i in 0 1 2 3 4; do
   printf "| %-42s | %-6s | %5ss | %s\n" \
     "${STEP_NAMES[$i]}" \
     "${STEP_STATUS[$i]}" \
@@ -421,5 +630,5 @@ if [[ "$OVERALL_FAIL" -ne 0 ]]; then
   exit 1
 fi
 
-echo "[OK] Toàn bộ 4/4 bước kiểm thử container arm64 ĐẠT."
+echo "[OK] Toàn bộ 5/5 bước kiểm thử container arm64 ĐẠT."
 exit 0

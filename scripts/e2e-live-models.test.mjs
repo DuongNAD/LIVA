@@ -10,10 +10,13 @@ import os from 'node:os'
 import path from 'node:path'
 
 import {
+  DEFAULT_VISION_KEYWORDS,
   buildRedYellowTestPng,
   detectTtsBackendFromLogs,
   detectVisionAvailability,
+  evaluateRequireLive,
   evaluateVisionAnswer,
+  parseVisionExpectGroups,
   parseWav,
   stripAnsi,
   validateTtsWav,
@@ -236,4 +239,50 @@ test('detectVisionAvailability: chỉ sẵn sàng khi cả router và mmproj đ�
 
 test('stripAnsi: lột sạch escape ANSI', () => {
   assert.equal(stripAnsi('\x1b[32mINFO\x1b[0m ok'), 'INFO ok')
+})
+
+test('parseVisionExpectGroups: mặc định, tuỳ chỉnh tiếng Việt/Anh, đối chứng âm và báo lỗi rỗng', () => {
+  assert.equal(parseVisionExpectGroups(null), DEFAULT_VISION_KEYWORDS)
+  assert.equal(parseVisionExpectGroups('  '), DEFAULT_VISION_KEYWORDS)
+
+  const custom = parseVisionExpectGroups('đỏ, yellow')
+  assert.deepEqual(
+    custom.map((g) => g.name),
+    ['đỏ', 'yellow'],
+  )
+  assert.equal(evaluateVisionAnswer('Màu đỏ và yellow.', custom).ok, true)
+
+  // Đối chứng âm: đổi từ khoá mong đợi sang màu không có trong ảnh -> kiểm hỏng
+  const wrongExpect = parseVisionExpectGroups('purple, cyan')
+  const ncRes = evaluateVisionAnswer('Red and yellow.', wrongExpect)
+  assert.equal(ncRes.ok, false)
+  assert.deepEqual(ncRes.missingGroups, ['purple', 'cyan'])
+
+  // Ranh giới chữ/số: "blueish" không được khớp "blue"
+  const blueOnly = parseVisionExpectGroups('blue')
+  assert.equal(evaluateVisionAnswer('A blueish surface.', blueOnly).ok, false)
+
+  // Đầu vào chỉ có dấu phẩy phải báo lỗi rõ ràng
+  assert.throws(() => parseVisionExpectGroups(', ,'), /không chứa từ khoá/)
+})
+
+test('evaluateRequireLive: cho phép skip khi tắt cờ, chặn khi bật --require-live', () => {
+  const skipped = {
+    tts: { status: 'skipped', reason: 'no_tts_model' },
+    vision: { status: 'skipped', reason: 'thiếu router model' },
+  }
+  assert.deepEqual(evaluateRequireLive(skipped, false), [])
+  assert.equal(evaluateRequireLive(skipped, true).length, 2)
+
+  const partial = {
+    tts: { status: 'passed' },
+    vision: { status: 'skipped' },
+  }
+  assert.equal(evaluateRequireLive(partial, true).length, 1)
+
+  const passed = {
+    tts: { status: 'passed' },
+    vision: { status: 'passed' },
+  }
+  assert.deepEqual(evaluateRequireLive(passed, true), [])
 })

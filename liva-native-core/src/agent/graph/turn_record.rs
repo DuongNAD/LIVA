@@ -197,6 +197,62 @@ pub fn spawn_close(
     })
 }
 
+/// Cập nhật lại dòng `turn_ledger` của một lượt đã đóng `completed` (hoặc đang mở)
+/// thành `aborted` / `session_cancelled` kèm `partial_reply` đã mã hoá khi người dùng
+/// ngắt lời trong lúc TTS vẫn đang phát sau khi LLM đã sinh xong (N23 post-LLM).
+///
+/// Chờ `close_handle` (nếu có) để đảm bảo `spawn_open`/`spawn_close` hoàn tất trước,
+/// giữ nguyên `model_id` và thống kê token. Trả `Ok(true)` nếu có dòng được cập nhật.
+pub async fn reconcile_completed_turn_interrupted(
+    db: &Database,
+    turn_id: &str,
+    close_handle: Option<tokio::task::JoinHandle<()>>,
+    partial_reply_encrypted: Option<String>,
+) -> Result<bool, String> {
+    if let Some(h) = close_handle {
+        let _ = h.await;
+    }
+    const MAX_ATTEMPTS: usize = 5;
+    let ended_at = now_ms();
+    for attempt in 0..MAX_ATTEMPTS {
+        let tid = turn_id.to_string();
+        let partial = partial_reply_encrypted.clone();
+        match db
+            .spawn_writer(move |conn| {
+                let n = conn.execute(
+                    "UPDATE turn_ledger \
+                     SET outcome = ?2, err_kind = ?3, partial_reply = ?4, \
+                         ended_at = COALESCE(ended_at, ?5) \
+                     WHERE turn_id = ?1 AND (outcome = 'completed' OR ended_at IS NULL)",
+                    rusqlite::params![
+                        tid,
+                        TurnOutcome::Aborted.as_str(),
+                        "session_cancelled",
+                        partial,
+                        ended_at,
+                    ],
+                )?;
+                Ok(n > 0)
+            })
+            .await
+        {
+            Ok(updated) => return Ok(updated),
+            Err(e) => {
+                let lower = e.to_string().to_ascii_lowercase();
+                let transient = lower.contains("locked") || lower.contains("busy");
+                if transient && attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+                return Err(format!(
+                    "Failed to reconcile interrupted turn ledger row: {e}"
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Dữ liệu đóng lượt cho đường chữ. `out` là kết quả sinh khi có.
 ///
 /// `partial_reply` và `dropped_slices` để trống: đường chữ chưa mã hoá/cắt
@@ -259,10 +315,19 @@ impl ChatTurnGuard {
     }
 
     /// Đóng lượt với dữ liệu đã dựng.
-    pub fn finish(mut self, close: TurnClose) {
-        if let Some(opened) = self.opened.take() {
-            spawn_close(&self.db, self.turn_id.clone(), opened, close);
-        }
+    pub fn finish(self, close: TurnClose) {
+        let _ = self.finish_returning_handle(close);
+    }
+
+    /// Đóng lượt với dữ liệu đã dựng và trả `JoinHandle` của tác vụ đóng sổ
+    /// để nhánh đồng bộ hậu-ngắt-lời (N23) có thể đợi đúng thứ tự.
+    pub fn finish_returning_handle(
+        mut self,
+        close: TurnClose,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.opened
+            .take()
+            .map(|opened| spawn_close(&self.db, self.turn_id.clone(), opened, close))
     }
 }
 

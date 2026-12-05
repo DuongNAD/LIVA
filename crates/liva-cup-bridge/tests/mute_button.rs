@@ -744,6 +744,7 @@ async fn mute_button_updates_wled_with_dedicated_muted_preset_and_restores_idle(
         base_url: format!("http://127.0.0.1:{}", wled_addr.port()),
         timeout: Duration::from_secs(2),
         max_brightness: 128,
+        allow_loopback_for_test: true,
     };
     let bridge =
         start_paired_bridge(state_dir.path(), Some(Box::new(reader)), Some(wled_cfg)).await;

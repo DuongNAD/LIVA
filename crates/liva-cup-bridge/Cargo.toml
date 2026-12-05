@@ -30,7 +30,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-zeroize = "1"
+zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpiocdev = "0.8"

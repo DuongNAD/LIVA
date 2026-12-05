@@ -1649,6 +1649,9 @@ impl WebRTCActor {
             };
 
             let result = run_tts();
+            if result.is_ok() {
+                tracker.mark_tts_finished();
+            }
             if !(result.is_ok() && aec_pacer.finish_with_completion_event(event_tx_tts.clone())) {
                 let _ =
                     event_tx_tts.blocking_send(PipelineEvent::TtsCompleted { session_id, result });
@@ -1685,6 +1688,10 @@ impl WebRTCActor {
         if let Err(e) = result {
             error!("[TTS] Error: {}", e);
         }
+        // Giữ nguyên `self.tracker` sau khi chuyển `Idle` để `ACK_PLAYING` đến trễ
+        // từ client/Cốc (âm thanh còn nằm trong hàng đệm phát) vẫn khớp `heard_reply`
+        // ở cùng `session_id`; lượt kế sẽ thay tracker trong `cancel_active_operations`
+        // và `was_voice_turn_active == false` ngăn đồng bộ ngược lượt đã kết thúc tự nhiên.
         self.reset_turn_dsp();
         self.transition_to(PipelineState::Idle);
     }
@@ -1693,34 +1700,80 @@ impl WebRTCActor {
     /// trả về là epoch mới, gọi ngay sau lời gọi này thì chắc chắn ghép đúng
     /// epoch sau khi huỷ (bẫy 1 VC-4: đọc epoch trước khi huỷ = lệch epoch).
     async fn cancel_active_operations(&mut self) -> u64 {
+        let was_voice_turn_active = matches!(
+            self.state,
+            PipelineState::LlmGenerating | PipelineState::TtsSpeaking
+        );
         self.speculative_prompt = None;
         self.pending_barge_in = None;
         self.session_id += 1;
         self.active_session_id
             .store(self.session_id, std::sync::atomic::Ordering::SeqCst);
+        // Lấy sở hữu tracker của lượt bị huỷ ngay sau khi tăng epoch (ack cũ bị bỏ
+        // nên snapshot `heard_reply` lúc này là cuối cùng).
+        let cancelled_tracker = std::mem::take(&mut self.tracker);
 
         if let Some(h) = self.stt_handle.take() {
             h.abort();
         }
         if let Some(mut h) = self.llm_handle.take() {
-            // Ack của lượt đã huỷ bị bỏ (epoch đã tăng) nên kết quả `heard_reply`
-            // lúc này là cuối cùng. Chưa có gì được nghe (k = 0) thì móc phục hồi
-            // không ghi gì: abort ngay, lượt sau không bị trễ.
-            if self.tracker.heard_reply().is_none() {
+            // Chưa lưu bản trả lời đầy đủ, chưa nghe mệnh đề nào (k = 0), và đồ thị
+            // vẫn đang chạy: abort ngay, lượt sau không bị trễ.
+            let needs_drain_or_reconcile = was_voice_turn_active
+                && (cancelled_tracker.was_full_reply_saved()
+                    || cancelled_tracker.heard_reply().is_some()
+                    || h.is_finished());
+            if !needs_drain_or_reconcile {
                 h.abort();
             } else {
-                // Không `abort` ngay: abort giết đồ thị trước khi móc phục hồi
-                // kịp ghi tin "đã nghe". Đồ thị tự thoát ở lần kiểm epoch kế
-                // tiếp hoặc khi kênh TTS đóng; quá hạn thì mới abort. Đánh đổi:
-                // lượt sau có thể trễ tối đa `LLM_DRAIN_GRACE`, chỉ ở lượt k >= 1.
+                // Không `abort` ngay: đồ thị tự thoát ở lần kiểm epoch kế tiếp để chạy
+                // `interrupted_turn_recovery`; nếu nút sinh đã kịp trả `Ok` và lưu bản
+                // đầy đủ vào checkpoint trước lúc huỷ (hoặc đã xong từ trước lúc TTS
+                // đang phát), đồng bộ lại checkpoint & `turn_ledger` về đúng k mệnh đề
+                // người dùng đã nghe (N23 post-LLM).
+                let state_reconcile = Arc::clone(&self.state_shared);
+                let conv_id = self.conversation_id.clone();
                 let drain = tokio::spawn(async move {
                     if tokio::time::timeout(LLM_DRAIN_GRACE, &mut h).await.is_err() {
                         h.abort();
+                    }
+                    if cancelled_tracker.was_full_reply_saved()
+                        && !cancelled_tracker.all_clauses_heard()
+                        && let Err(e) = crate::agent::graph::reconcile_interrupted_turn(
+                            &state_reconcile,
+                            &conv_id,
+                            &cancelled_tracker,
+                        )
+                        .await
+                    {
+                        warn!("[N23] Không đồng bộ được checkpoint/turn_ledger sau ngắt lời: {e}");
                     }
                 });
                 if let Some(old) = self.draining_llm.replace(drain) {
                     old.abort();
                 }
+            }
+        } else if was_voice_turn_active
+            && cancelled_tracker.was_full_reply_saved()
+            && !cancelled_tracker.all_clauses_heard()
+        {
+            // Trường hợp `llm_handle` không còn giữ nhưng lượt đang ở `TtsSpeaking`
+            // (hoặc `LlmGenerating`) sau khi nút sinh đã lưu bản đầy đủ vào checkpoint.
+            let state_reconcile = Arc::clone(&self.state_shared);
+            let conv_id = self.conversation_id.clone();
+            let drain = tokio::spawn(async move {
+                if let Err(e) = crate::agent::graph::reconcile_interrupted_turn(
+                    &state_reconcile,
+                    &conv_id,
+                    &cancelled_tracker,
+                )
+                .await
+                {
+                    warn!("[N23] Không đồng bộ được checkpoint/turn_ledger sau ngắt lời: {e}");
+                }
+            });
+            if let Some(old) = self.draining_llm.replace(drain) {
+                old.abort();
             }
         }
         if let Some(h) = self.tts_handle.take() {

@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
 use liva_body_link::{
-    BodyLinkMessage, ClientCertPolicy, FrameType, HelloAck, IdentityRole, McpMessage, MicIn,
-    PresencePayload, PresenceSource, PresenceState, SelfSignedIdentity, build_server_config,
-    decode_envelope, encode_envelope,
+    BodyLinkMessage, CAPABILITY_MIC_STATUS, ClientCertPolicy, ErrorCode, ErrorPayload, HelloAck,
+    IdentityRole, McpMessage, MicIn, MicStatusPayload, PresencePayload, PresenceSource,
+    PresenceState, SelfSignedIdentity, build_server_config, decode_envelope, encode_envelope,
 };
 use liva_cup_bridge::{
     BridgeConfig, BridgeControlEvent, BridgeHandle, BridgeServer, ConnectionState,
@@ -93,6 +93,9 @@ struct SpyUpstreamServer {
     mic_count: Arc<AtomicUsize>,
     presence_count: Arc<AtomicUsize>,
     presence_rx: Mutex<mpsc::Receiver<()>>,
+    mic_status_rx: Mutex<mpsc::Receiver<MicStatusPayload>>,
+    unexpected_mic_status_count: Arc<AtomicUsize>,
+    session_count: Arc<AtomicUsize>,
     mcp_req_tx: mpsc::Sender<Value>,
     mcp_resp_rx: Mutex<mpsc::Receiver<Value>>,
     task: tokio::task::JoinHandle<()>,
@@ -100,6 +103,10 @@ struct SpyUpstreamServer {
 
 impl SpyUpstreamServer {
     async fn start() -> Self {
+        Self::start_with_mode(false, false).await
+    }
+
+    async fn start_with_mode(advertise_mic_status: bool, reject_mic_status: bool) -> Self {
         let server_id = SelfSignedIdentity::generate("spy-liva-m34", IdentityRole::Server)
             .expect("generate server id");
         let server_cfg =
@@ -113,17 +120,23 @@ impl SpyUpstreamServer {
 
         let mic_count = Arc::new(AtomicUsize::new(0));
         let presence_count = Arc::new(AtomicUsize::new(0));
+        let unexpected_mic_status_count = Arc::new(AtomicUsize::new(0));
+        let session_count = Arc::new(AtomicUsize::new(0));
         let (presence_tx, presence_rx) = mpsc::channel(32);
+        let (mic_status_tx, mic_status_rx) = mpsc::channel(32);
         let (mcp_req_tx, mut mcp_req_rx) = mpsc::channel::<Value>(16);
         let (mcp_resp_tx, mcp_resp_rx) = mpsc::channel::<Value>(16);
 
         let mic_c = Arc::clone(&mic_count);
         let pres_c = Arc::clone(&presence_count);
+        let unexp_c = Arc::clone(&unexpected_mic_status_count);
+        let sess_c = Arc::clone(&session_count);
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     continue;
                 };
+                sess_c.fetch_add(1, Ordering::SeqCst);
                 let (mut rd, mut wr) = tokio::io::split(tls);
                 let mut buf = BytesMut::with_capacity(8192);
                 let mut out_seq: u32 = 1;
@@ -139,13 +152,17 @@ impl SpyUpstreamServer {
                     if let Ok(Some(env)) = decode_envelope(&mut buf)
                         && matches!(env.message, BodyLinkMessage::Hello(_))
                     {
+                        let mut capabilities = vec!["mic_in".into(), "mcp_2024_11_05".into()];
+                        if advertise_mic_status {
+                            capabilities.push(CAPABILITY_MIC_STATUS.into());
+                        }
                         let ack = BodyLinkMessage::HelloAck(HelloAck {
                             protocol_major: 1,
                             protocol_minor: 0,
                             server_id: "spy-liva".to_string(),
                             heartbeat_interval_ms: 5_000,
                             max_payload_bytes: 262_144,
-                            capabilities: vec!["mic_in".into(), "mcp_2024_11_05".into()],
+                            capabilities,
                         });
                         let raw = encode_envelope(out_seq, &ack).expect("encode ack");
                         out_seq += 1;
@@ -159,6 +176,7 @@ impl SpyUpstreamServer {
                     continue;
                 }
 
+                let mut close_due_to_unknown = false;
                 loop {
                     tokio::select! {
                         Some(req_val) = mcp_req_rx.recv() => {
@@ -176,31 +194,49 @@ impl SpyUpstreamServer {
                                 Ok(0) | Err(_) => break,
                                 Ok(_) => {
                                     while let Ok(Some(env)) = decode_envelope(&mut buf) {
-                                        match env.message.frame_type() {
-                                            FrameType::MicIn => {
+                                        match env.message {
+                                            BodyLinkMessage::MicIn(_) => {
                                                 mic_c.fetch_add(1, Ordering::SeqCst);
                                             }
-                                            FrameType::Presence => {
+                                            BodyLinkMessage::Presence(_) => {
                                                 pres_c.fetch_add(1, Ordering::SeqCst);
                                                 let _ = presence_tx.try_send(());
                                             }
-                                            FrameType::Ping => {
-                                                if let BodyLinkMessage::Ping(hb) = env.message {
-                                                    let pong = BodyLinkMessage::Pong(hb);
-                                                    let raw = encode_envelope(out_seq, &pong).unwrap();
-                                                    out_seq += 1;
-                                                    let _ = wr.write_all(&raw).await;
-                                                    let _ = wr.flush().await;
+                                            BodyLinkMessage::MicStatus(ms) => {
+                                                if reject_mic_status {
+                                                    // Giả lập lõi cũ chưa biết opcode 0x22: trả lỗi & ngắt kết nối ngay
+                                                    unexp_c.fetch_add(1, Ordering::SeqCst);
+                                                    let err_msg = BodyLinkMessage::Error(ErrorPayload {
+                                                        code: ErrorCode::ErrInvalidFrame,
+                                                        message: "opcode 0x22 chưa được lõi cũ hỗ trợ".to_string(),
+                                                        fatal: true,
+                                                        ref_seq_id: Some(env.seq_id),
+                                                    });
+                                                    if let Ok(raw) = encode_envelope(out_seq, &err_msg) {
+                                                        out_seq += 1;
+                                                        let _ = wr.write_all(&raw).await;
+                                                        let _ = wr.flush().await;
+                                                    }
+                                                    close_due_to_unknown = true;
+                                                    break;
                                                 }
+                                                let _ = mic_status_tx.try_send(ms);
                                             }
-                                            FrameType::McpMessage => {
-                                                if let BodyLinkMessage::McpMessage(m) = env.message
-                                                {
-                                                    let _ = mcp_resp_tx.send(m.payload).await;
-                                                }
+                                            BodyLinkMessage::Ping(hb) => {
+                                                let pong = BodyLinkMessage::Pong(hb);
+                                                let raw = encode_envelope(out_seq, &pong).unwrap();
+                                                out_seq += 1;
+                                                let _ = wr.write_all(&raw).await;
+                                                let _ = wr.flush().await;
+                                            }
+                                            BodyLinkMessage::McpMessage(m) => {
+                                                let _ = mcp_resp_tx.send(m.payload).await;
                                             }
                                             _ => {}
                                         }
+                                    }
+                                    if close_due_to_unknown {
+                                        break;
                                     }
                                 }
                             }
@@ -216,6 +252,9 @@ impl SpyUpstreamServer {
             mic_count,
             presence_count,
             presence_rx: Mutex::new(presence_rx),
+            mic_status_rx: Mutex::new(mic_status_rx),
+            unexpected_mic_status_count,
+            session_count,
             mcp_req_tx,
             mcp_resp_rx: Mutex::new(mcp_resp_rx),
             task,
@@ -734,4 +773,131 @@ async fn mute_button_updates_wled_with_dedicated_muted_preset_and_restores_idle(
 
     bridge.shutdown().await;
     wled_task.abort();
+}
+
+#[tokio::test]
+async fn m38_new_bridge_sends_initial_and_toggled_mic_status_to_new_core() {
+    let spy = SpyUpstreamServer::start_with_mode(true, false).await;
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    seed_paired_store(state_dir.path(), &spy);
+
+    let (reader, button) = MockMuteButtonHandle::channel();
+    let bridge = start_paired_bridge(state_dir.path(), Some(Box::new(reader)), None).await;
+
+    // 1. Ngay sau HELLO_ACK: cầu nối PHẢI gửi 1 khung MIC_STATUS ban đầu (muted=false, seq=1)
+    let first = timeout(Duration::from_secs(5), async {
+        spy.mic_status_rx.lock().await.recv().await
+    })
+    .await
+    .expect("timeout chờ MIC_STATUS ban đầu")
+    .expect("mic_status ban đầu");
+    assert_eq!(
+        first,
+        MicStatusPayload {
+            mic_muted: false,
+            seq: 1,
+        }
+    );
+
+    // 2. Bấm nút tắt mic -> gửi MIC_STATUS (muted=true, seq=2)
+    let t0 = Instant::now();
+    button.press_at(t0);
+    let second = timeout(Duration::from_secs(5), async {
+        spy.mic_status_rx.lock().await.recv().await
+    })
+    .await
+    .expect("timeout chờ MIC_STATUS sau khi bấm tắt mic")
+    .expect("mic_status lần 2");
+    assert_eq!(
+        second,
+        MicStatusPayload {
+            mic_muted: true,
+            seq: 2,
+        }
+    );
+
+    // 3. Bấm mở lại mic sau ngưỡng debounce -> gửi MIC_STATUS (muted=false, seq=3)
+    button.press_at(t0 + DEFAULT_MUTE_DEBOUNCE + Duration::from_millis(15));
+    let third = timeout(Duration::from_secs(5), async {
+        spy.mic_status_rx.lock().await.recv().await
+    })
+    .await
+    .expect("timeout chờ MIC_STATUS sau khi bấm mở lại mic")
+    .expect("mic_status lần 3");
+    assert_eq!(
+        third,
+        MicStatusPayload {
+            mic_muted: false,
+            seq: 3,
+        }
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn m38_new_bridge_with_old_core_skips_mic_status_and_stays_connected() {
+    // Lõi cũ không quảng bá capability `mic_status_v1` và sẽ ngắt kết nối nếu gặp opcode lạ 0x22.
+    let spy = SpyUpstreamServer::start_with_mode(false, true).await;
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    seed_paired_store(state_dir.path(), &spy);
+
+    let (reader, button) = MockMuteButtonHandle::channel();
+    let bridge = start_paired_bridge(state_dir.path(), Some(Box::new(reader)), None).await;
+
+    let mut ws = connect_ws(bridge.local_addr(), bridge.session_token()).await;
+    let _ = recv_control_until(&mut ws, |ev| {
+        matches!(
+            ev,
+            BridgeControlEvent::Status {
+                connection: ConnectionState::Connected,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // Bấm tắt mic rồi mở lại trên cầu nối mới khi đang nối lõi cũ:
+    // cầu nối KHÔNG gửi 0x22, lõi cũ KHÔNG ngắt kết nối (session_count giữ nguyên = 1).
+    let t0 = Instant::now();
+    button.press_at(t0);
+    let _ = recv_control_until(&mut ws, |ev| {
+        matches!(
+            ev,
+            BridgeControlEvent::Status {
+                mic_muted: true,
+                ..
+            }
+        )
+    })
+    .await;
+    button.press_at(t0 + DEFAULT_MUTE_DEBOUNCE + Duration::from_millis(15));
+    let _ = recv_control_until(&mut ws, |ev| {
+        matches!(
+            ev,
+            BridgeControlEvent::Status {
+                mic_muted: false,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // Gửi 1 khung PRESENCE qua cùng phiên cũ để xác nhận kết nối vẫn sống nguyên vẹn
+    send_presence_sentinel(&mut ws, 99).await;
+    spy.wait_presence_sentinel().await;
+
+    assert_eq!(
+        spy.unexpected_mic_status_count.load(Ordering::SeqCst),
+        0,
+        "cầu nối mới không được gửi opcode 0x22 khi lõi cũ chưa quảng bá mic_status_v1"
+    );
+    assert_eq!(
+        spy.session_count.load(Ordering::SeqCst),
+        1,
+        "phiên với lõi cũ phải giữ nguyên không bị ngắt kết nối / nối lại"
+    );
+
+    let _ = ws.close(None).await;
+    bridge.shutdown().await;
 }

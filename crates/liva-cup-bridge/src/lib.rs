@@ -46,7 +46,7 @@ pub use crate::mcp::{
 pub use crate::mute::{
     ButtonEdge, ButtonEvent, ButtonPoll, DEFAULT_MUTE_DEBOUNCE, DEFAULT_MUTE_DEBOUNCE_MS,
     MicMuteState, MockMuteButtonHandle, MockMuteButtonReader, MuteButtonReader, MuteDebouncer,
-    open_platform_mute_button, should_block_relay_frame,
+    MuteSnapshot, open_platform_mute_button, should_block_relay_frame,
 };
 pub use crate::protocol::{
     BridgeControlEvent, ClientControlCommand, ConnectionState, DEFAULT_MAX_LOCAL_CLIENTS,

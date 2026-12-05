@@ -492,12 +492,16 @@ async fn t2_cup_set_expression_ws_delegation_and_get_status() {
 
 #[tokio::test]
 async fn t3_cup_set_led_and_anti_ssrf() {
-    // 1. BridgeServer::start phải từ chối URL SSRF ngay lúc cấu hình
+    // 1. BridgeServer::start phải từ chối URL SSRF (gồm loopback ở chế độ production, SEC-CUP-01) ngay lúc cấu hình
     for bad_url in [
         "http://169.254.169.254",
         "http://8.8.8.8",
         "http://example.com",
         "https://192.168.1.20",
+        "http://127.0.0.1:9444",
+        "http://127.0.0.2:80",
+        "http://[::1]:80",
+        "http://localhost:8080",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let err = BridgeServer::start(BridgeConfig {
@@ -555,6 +559,7 @@ async fn t3_cup_set_led_and_anti_ssrf() {
             base_url: format!("http://127.0.0.1:{}", wled_addr.port()),
             timeout: Duration::from_secs(2),
             max_brightness: 120,
+            allow_loopback_for_test: true,
         }),
         ..McpServerConfig::default()
     })
@@ -830,6 +835,7 @@ async fn t5_in_flight_cap_16_and_timeout() {
             base_url: format!("http://127.0.0.1:{}", wled_addr.port()),
             timeout: Duration::from_secs(5),
             max_brightness: 128,
+            allow_loopback_for_test: true,
         }),
         ui_expression_timeout: Duration::from_millis(200),
         ..McpServerConfig::default()
@@ -978,6 +984,7 @@ async fn t6_gd5_camera_privacy_sequence_and_limits() {
             base_url: format!("http://127.0.0.1:{}", wled_addr.port()),
             timeout: Duration::from_secs(2),
             max_brightness: 128,
+            allow_loopback_for_test: true,
         }),
         camera_tool_enabled: true,
         shutter_closed: false,

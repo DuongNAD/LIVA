@@ -255,10 +255,12 @@ async fn handle_http_request(req: Request<Body>, state: Arc<LocalAppState>) -> R
         } else {
             Body::from(rendered)
         };
+        let csp = build_cup_html_csp(state.bound_addr);
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store")
+            .header("Content-Security-Policy", csp)
             .header("X-Content-Type-Options", "nosniff")
             .header("X-Frame-Options", "DENY")
             .header("Referrer-Policy", "no-referrer")
@@ -700,7 +702,24 @@ fn is_allowed_host_header(headers: &HeaderMap, bound_addr: SocketAddr) -> bool {
         || (bound_addr.ip().is_ipv6() && lower == format!("[::1]:{port}"))
 }
 
-/// Kiểm `Origin`: nếu có, chỉ chấp nhận `http://127.0.0.1:<port>` hoặc `http://localhost:<port>` (`QD-CUP-CLIENT`).
+/// Tạo header `Content-Security-Policy` phòng thủ sâu cho `cup.html` (`SEC-CUP-04`).
+///
+/// Ngăn rò `<meta name="liva-cup-token">` ra mạng ngoài (`connect-src` chỉ nhận loopback cổng cầu nối),
+/// cấm nhúng iframe/object/base-uri, đồng thời giữ tương thích WebGL/VRM/MediaPipe WASM (`'wasm-unsafe-eval'`).
+pub(crate) fn build_cup_html_csp(bound_addr: SocketAddr) -> String {
+    let port = bound_addr.port();
+    let ws_origins = if bound_addr.ip().is_ipv6() {
+        format!("ws://127.0.0.1:{port} ws://localhost:{port} ws://[::1]:{port}")
+    } else {
+        format!("ws://127.0.0.1:{port} ws://localhost:{port}")
+    };
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' {ws_origins}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+    )
+}
+
+/// Kiểm `Origin`: nếu có, chỉ chấp nhận `http://127.0.0.1:<port>`, `http://localhost:<port>`
+/// và `http://[::1]:<port>` khi cầu nối bind IPv6 (`QD-CUP-CLIENT`, `SEC-CUP-04`).
 /// Bỏ `file://`, bỏ domain/port khác. Thiếu `Origin` được phép cho CLI/test ngoài trình duyệt.
 fn is_allowed_origin_header(headers: &HeaderMap, bound_addr: SocketAddr) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
@@ -711,7 +730,9 @@ fn is_allowed_origin_header(headers: &HeaderMap, bound_addr: SocketAddr) -> bool
     };
     let port = bound_addr.port();
     let lower = raw.trim().trim_end_matches('/').to_ascii_lowercase();
-    lower == format!("http://127.0.0.1:{port}") || lower == format!("http://localhost:{port}")
+    lower == format!("http://127.0.0.1:{port}")
+        || lower == format!("http://localhost:{port}")
+        || (bound_addr.ip().is_ipv6() && lower == format!("http://[::1]:{port}"))
 }
 
 fn query_has_token(query: &str) -> bool {
@@ -744,5 +765,45 @@ mod tests {
             192, 168, 1, 10
         ))));
         assert!(!is_allowed_peer_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
+
+    #[test]
+    fn sec_cup_04_csp_header_and_ipv6_origin_match_host_header() {
+        let v4_addr: SocketAddr = "127.0.0.1:9444".parse().unwrap();
+        let v6_addr: SocketAddr = "[::1]:9444".parse().unwrap();
+
+        let csp_v4 = build_cup_html_csp(v4_addr);
+        assert!(csp_v4.contains("frame-ancestors 'none'"));
+        assert!(csp_v4.contains("object-src 'none'"));
+        assert!(csp_v4.contains("base-uri 'none'"));
+        assert!(csp_v4.contains("connect-src 'self' ws://127.0.0.1:9444 ws://localhost:9444;"));
+        assert!(!csp_v4.contains("'unsafe-eval'"));
+        assert!(!csp_v4.contains("script-src 'self' 'unsafe-inline'"));
+
+        let csp_v6 = build_cup_html_csp(v6_addr);
+        assert!(csp_v6.contains("ws://[::1]:9444"));
+
+        let mut hdrs_v6 = HeaderMap::new();
+        hdrs_v6.insert(header::HOST, HeaderValue::from_static("[::1]:9444"));
+        hdrs_v6.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://[::1]:9444"),
+        );
+        assert!(is_allowed_host_header(&hdrs_v6, v6_addr));
+        assert!(
+            is_allowed_origin_header(&hdrs_v6, v6_addr),
+            "Origin http://[::1]:9444 phải được phép khi bind IPv6 (SEC-CUP-04)"
+        );
+        assert!(
+            !is_allowed_origin_header(&hdrs_v6, v4_addr),
+            "Origin http://[::1]:9444 phải bị từ chối khi bind IPv4"
+        );
+
+        let mut hdrs_bad = HeaderMap::new();
+        hdrs_bad.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.local:9444"),
+        );
+        assert!(!is_allowed_origin_header(&hdrs_bad, v6_addr));
     }
 }

@@ -55,8 +55,8 @@ covers:
 
 - **Chỉ lắng nghe loopback:** `crates/liva-cup-bridge/src/upstream.rs#ensure_loopback_bind` từ chối khởi động nếu `--ws-bind` không phải loopback; `crates/liva-cup-bridge/src/local_ws.rs#is_allowed_peer_ip` kiểm lại IP kết nối đến. Giới hạn tải gồm `MAX_CONCURRENT_HTTP_CONNS = 32`, `HTTP_HEADER_READ_TIMEOUT = 5 s`, `MAX_CONCURRENT_STATIC_READS = 4`, `MAX_CUP_HTML_BYTES = 1 MiB`, `MAX_STATIC_FILE_BYTES = 64 MiB`, `MAX_CONTROL_TEXT_BYTES = 16 KiB` (`crates/liva-cup-bridge/src/local_ws.rs:43-51`, `crates/liva-cup-bridge/src/protocol.rs:25-34`). **[OK]**
 - **Xác thực WebSocket cục bộ (Phương án A):**
-  - Khi phục vụ `/cup.html`, `crates/liva-cup-bridge/src/static_files.rs#StaticWebDir::resolve_safe_path` chặn path traversal / symlink thoát gốc, còn `crates/liva-cup-bridge/src/static_files.rs#inject_cup_token_meta` tiêm `<meta name="liva-cup-token" content="...">` vào `<head>`.
-  - Kết nối `WS_PATH = "/ws"` bắt buộc gửi subprotocol `WS_SUBPROTOCOL = "liva-cup-v1"` kèm `WS_TOKEN_PREFIX = "liva-token."` khớp `crates/liva-cup-bridge/src/store.rs#ct_eq_str` (so sánh hằng thời gian); không nhận token trên query string. **[OK]**
+  - Khi phục vụ `/cup.html`, `crates/liva-cup-bridge/src/static_files.rs#StaticWebDir::resolve_safe_path` chặn path traversal / symlink thoát gốc, `crates/liva-cup-bridge/src/static_files.rs#inject_cup_token_meta` tiêm `<meta name="liva-cup-token" content="...">` vào `<head>`, và `crates/liva-cup-bridge/src/local_ws.rs#build_cup_html_csp` gắn header `Content-Security-Policy` (`frame-ancestors 'none'; object-src 'none'; base-uri 'none'; connect-src` khoá loopback cổng cầu nối, `SEC-CUP-04`).
+  - Kết nối `WS_PATH = "/ws"` kiểm đồng bộ `Host` và `Origin` (hỗ trợ `http://127.0.0.1:<port>`, `http://localhost:<port>`, và `http://[::1]:<port>` khi bind IPv6, `SEC-CUP-04`) và bắt buộc gửi subprotocol `WS_SUBPROTOCOL = "liva-cup-v1"` kèm `WS_TOKEN_PREFIX = "liva-token."` khớp `crates/liva-cup-bridge/src/store.rs#ct_eq_str` (so sánh hằng thời gian); không nhận token trên query string. **[OK]**
 - **Danh sách cho phép khung nhị phân theo chiều (`crates/liva-cup-bridge/src/protocol.rs#validate_relay_frame`):**
   - Chiều web → LIVA (`is_allowed_web_to_liva`, `crates/liva-cup-bridge/src/protocol.rs:153`): **chỉ** cho phép `MIC_IN` (`0x01`), `ACK_PLAYING` (`0x04`), `PRESENCE` (`0x21`), `MCP_MESSAGE` (`0x30`); khi nút phần cứng đang khoá mic (`crates/liva-cup-bridge/src/mute.rs#should_block_relay_frame`), mọi khung `MIC_IN` bị thả cứng ngay tại cầu nối.
   - Chiều LIVA → web (`is_allowed_liva_to_web`, `crates/liva-cup-bridge/src/protocol.rs:163`): chỉ cho phép `SPEAKER_OUT` (`0x02`), `FLUSH` (`0x03`), `VISEME` (`0x06`), `STATE` (`0x20`), `ERROR` (`0x14`), `MCP_MESSAGE` (`0x30`).
@@ -72,7 +72,7 @@ covers:
 
 ## 4. Các cờ dòng lệnh (`main.rs`)
 
-Tất cả 15 cờ CLI khai báo tại `crates/liva-cup-bridge/src/main.rs:20-81`:
+Tất cả 16 cờ CLI khai báo tại `crates/liva-cup-bridge/src/main.rs:20-87`:
 
 | Cờ dòng lệnh | Mặc định | Ý nghĩa |
 |---|---|---|
@@ -91,10 +91,11 @@ Tất cả 15 cờ CLI khai báo tại `crates/liva-cup-bridge/src/main.rs:20-81
 | `--mute-button-chip <PATH>` | *(tự dò)* | Đường dẫn device GPIO (`pinctrl-rp1` / `/dev/gpiochip0`) |
 | `--health` (bí danh `--status`) | `false` | Chế độ chỉ-đọc in báo cáo tình trạng cốc rồi thoát (`health.rs`) |
 | `--health-timeout-ms <MS>` | `2000` (kẹp ≥ 200) | Timeout thăm dò TCP tới LIVA trong `--health` |
+| `--allow-loopback-wled-for-test` *(ẩn, chỉ dev/test)* | `false` | Mở ngoại lệ loopback cho `--wled-url` khi test cục bộ (`SEC-CUP-01`; cấm dùng trên Pi production; `*.local` về loopback vẫn luôn bị chặn) |
 
 ## 5. File trạng thái và quyền truy cập (`store.rs`)
 
-Trên Raspberry Pi không có OS keystore phần cứng mặc định, nên `crates/liva-cup-bridge/src/store.rs#BridgeStore::new` lưu trạng thái vào `--state-dir` bằng hàm nguyên tử `crates/liva-cup-bridge/src/store.rs#write_secret_file_atomic` (tạo tệp tạm chế độ `0600` → ghi → `sync_all` → `rename` → xác nhận lại `0600`; thư mục cha tạo với quyền `0700` qua `ensure_parent_dir` trên Unix):
+Trên Raspberry Pi không có OS keystore phần cứng mặc định, nên `crates/liva-cup-bridge/src/store.rs#BridgeStore::new` lưu trạng thái vào `--state-dir` bằng hàm nguyên tử `crates/liva-cup-bridge/src/store.rs#write_secret_file_atomic` (tạo tệp tạm chế độ `0600` → ghi → `sync_all` → `rename` → xác nhận lại `0600`; thư mục `state_dir` được tạo và luôn siết lại quyền `0700` qua `ensure_parent_dir` trên Unix kể cả khi đã tồn tại sẵn với quyền rộng hơn, `SEC-CUP-05`, còn struct trung gian `StoredIdentityJson` / `StoredPairedJson` và buffer dây dẫn `HELLO` đều triển khai `Zeroize`/`ZeroizeOnDrop`, `SEC-CUP-03`):
 
 | Tệp trong `--state-dir` | Nội dung | Bảo vệ |
 |---|---|---|
@@ -112,9 +113,9 @@ Trên Raspberry Pi không có OS keystore phần cứng mặc định, nên `cra
 | `cup_set_expression` | **[OK]** | Uỷ quyền sang `cup.html` qua `crates/liva-cup-bridge/src/mcp.rs#UiMcpBroker::request_ui` (timeout `3 s`), kiểm tra `emotion` nằm trong `EXPRESSION_ALLOWLIST` |
 | `cup_set_led` | **[OK]** | Gửi `POST /json/state` tới ESP32 WLED qua `crates/liva-cup-bridge/src/wled.rs#WledClient::post_state` (`WLED_ALLOWED_PRESETS`, kẹp sáng `<= 128`); khi `mic_muted = true`, giữ ưu tiên LED đỏ tĩnh (`WLED_MIC_MUTED_PRESET = "muted"`, `build_mic_muted_wled_payload`) |
 | `cup_get_status` | **[OK]** | Gom trạng thái kết nối, `mic_muted`, thông tin WLED (`GET /json/info`), và trạng thái UI (`1 s` timeout); không nhận tham số ngoài `{}` |
-| `cup_take_photo` | **[MỘT PHẦN]** — tắt cứng ở v1 | `crates/liva-cup-bridge/src/main.rs:117` đặt cứng `camera_tool_enabled: false` (`QD-BODYLINK` Q7); gọi tới trả mã lỗi `-32601 TOOL_DISABLED_IN_V1`. Trong code đã có khung thông báo riêng tư trước chụp `DEFAULT_PHOTO_PRE_NOTICE_DELAY = 500 ms`, `DEFAULT_PHOTO_COOLDOWN = 10 s`, trần `MAX_PHOTO_RAW_BYTES = 184_320` B (chỉ bật trong test riêng tư) |
+| `cup_take_photo` | **[MỘT PHẦN]** — tắt cứng ở v1 | `crates/liva-cup-bridge/src/main.rs:128` đặt cứng `camera_tool_enabled: false` (`QD-BODYLINK` Q7); gọi tới trả mã lỗi `-32601 TOOL_DISABLED_IN_V1`. Trong code đã có khung thông báo riêng tư trước chụp `DEFAULT_PHOTO_PRE_NOTICE_DELAY = 500 ms`, `DEFAULT_PHOTO_COOLDOWN = 10 s`, trần `MAX_PHOTO_RAW_BYTES = 184_320` B (chỉ bật trong test riêng tư) |
 
-- **Chống SSRF của `WledClient` (`crates/liva-cup-bridge/src/wled.rs`):** chỉ cho phép HTTP thuần không redirect, chỉ 2 đường dẫn `WLED_ALLOWED_PATHS = ["/json/state", "/json/info"]`, chỉ cổng hợp lệ và IP riêng/cục bộ qua `ValidatedWledEndpoint::parse_and_validate` + `is_allowed_wled_ip`, giới hạn thân phản hồi `MAX_WLED_RESPONSE_BYTES = 64 KiB`.
+- **Chống SSRF của `WledClient` (`crates/liva-cup-bridge/src/wled.rs`):** chỉ cho phép HTTP thuần không redirect, chỉ 2 đường dẫn `WLED_ALLOWED_PATHS = ["/json/state", "/json/info"]`, chỉ cổng hợp lệ và IP LAN RFC1918 / IPv6 ULA (`fc00::/7`) hoặc mDNS `*.local` qua `ValidatedWledEndpoint::parse_and_validate` + `is_allowed_wled_ip` + `validate_resolved_wled_addrs` (chặn tuyệt đối `127.0.0.0/8`, `::1`, `localhost` ở bản production và cấm `*.local` phân giải về loopback trong mọi cấu hình, `SEC-CUP-01`; loopback chỉ mở qua cờ kiểm thử tường minh `WledConfig::allow_loopback_for_test` / `--allow-loopback-wled-for-test`), giới hạn thân phản hồi `MAX_WLED_RESPONSE_BYTES = 64 KiB`.
 
 ## 7. Nút tắt mic phần cứng GPIO và lệnh `--health` (`mute.rs`, `health.rs`)
 
@@ -135,7 +136,7 @@ Trên Raspberry Pi không có OS keystore phần cứng mặc định, nên `cra
 
 ## 9. Giới hạn còn lại
 
-- **WLED cho phép IP loopback (`SEC-CUP-01` ghi nhận ở kiểm toán D46):** `crates/liva-cup-bridge/src/wled.rs#is_allowed_wled_ip` hiện vẫn chấp nhận `127.0.0.1` / `::1` trong build sản xuất (cùng hỗ trợ `*.local`), tiềm ẩn SSRF cục bộ nếu bản ghi mDNS `*.local` bị giả mạo trỏ về loopback; chờ bản vá tách allowlist loopback chỉ cho test.
+- **WLED loopback (`SEC-CUP-01`):** đã đóng ở `M43` — production chặn tuyệt đối `127.0.0.0/8`, `::1`, `localhost` và cấm `*.local` phân giải về loopback.
 - **Phần cứng Pi 5 & GPIO thật:** `LinuxGpioButtonReader` và unit systemd mẫu (`crates/liva-cup-bridge/deploy/liva-cup-bridge.service`) mới được kiểm bằng mock/container; chờ nghiệm thu trên phần cứng Pi 5 + màn DFR1262 + vòng LED ESP32 thật (xem `deploy/cup/RUNBOOK.md`).
 - **Không có nút bật lại mic từ xa:** theo nguyên tắc riêng tư, trạng thái `mic_muted` chỉ đổi bằng nút vật lý trên đế cốc; đồng bộ chỉ-đọc trạng thái `mic_muted` ngược lên LIVA Dashboard nằm ở đợt mở rộng tiếp theo.
 - **`cup_take_photo`:** tắt cứng ở v1 (`camera_tool_enabled = false`).

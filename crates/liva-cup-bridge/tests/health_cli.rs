@@ -74,9 +74,7 @@ async fn health_cli_binary_reports_all_fields_and_never_leaks_secrets() {
         .await
         .expect("bind mock liva");
     let liva_addr = liva_listener.local_addr().expect("liva addr");
-    let liva_task = tokio::spawn(async move {
-        let _ = liva_listener.accept().await;
-    });
+    let liva_task = tokio::spawn(async move { while liva_listener.accept().await.is_ok() {} });
 
     let server_id =
         SelfSignedIdentity::generate("liva-server-k3", IdentityRole::Server).expect("server id");
@@ -108,8 +106,35 @@ async fn health_cli_binary_reports_all_fields_and_never_leaks_secrets() {
     // 5. Mở mock WLED /json/info
     let (wled_addr, wled_task) = start_mock_wled_info_server().await;
 
-    // 6. Chạy binary thật `liva-cup-bridge --health` trong blocking thread để không chặn runtime mock
+    // 6a. SEC-CUP-01: chạy binary mặc định (KHÔNG bật cờ test) → phải CHẶN loopback 127.0.0.1
     let bin_path = env!("CARGO_BIN_EXE_liva-cup-bridge");
+    let state_dir_prod = state_dir.path().to_path_buf();
+    let token_path_prod = token_path.clone();
+    let wled_url_prod = format!("http://127.0.0.1:{}", wled_addr.port());
+
+    let prod_output = tokio::task::spawn_blocking(move || {
+        Command::new(bin_path)
+            .arg("--health")
+            .arg("--state-dir")
+            .arg(&state_dir_prod)
+            .arg("--wled-url")
+            .arg(&wled_url_prod)
+            .arg("--session-token-file")
+            .arg(&token_path_prod)
+            .output()
+            .expect("run liva-cup-bridge --health (production default)")
+    })
+    .await
+    .expect("join blocking (prod)");
+
+    assert!(prod_output.status.success());
+    let prod_stdout = String::from_utf8_lossy(&prod_output.stdout);
+    assert!(
+        prod_stdout.contains("wled                 : invalid_config"),
+        "SEC-CUP-01: binary mặc định phải chặn WLED loopback 127.0.0.1; nhận được:\n{prod_stdout}"
+    );
+
+    // 6b. Chạy binary thật `liva-cup-bridge --health` với cờ test tường minh `--allow-loopback-wled-for-test`
     let state_dir_arg = state_dir.path().to_path_buf();
     let token_path_arg = token_path.clone();
     let wled_url_arg = format!("http://127.0.0.1:{}", wled_addr.port());
@@ -121,6 +146,7 @@ async fn health_cli_binary_reports_all_fields_and_never_leaks_secrets() {
             .arg(&state_dir_arg)
             .arg("--wled-url")
             .arg(&wled_url_arg)
+            .arg("--allow-loopback-wled-for-test")
             .arg("--session-token-file")
             .arg(&token_path_arg)
             .output()
@@ -252,6 +278,7 @@ async fn health_check_reports_unreachable_liva_ssrf_wled_and_mock_audio() {
             base_url: "http://169.254.169.254".to_string(),
             timeout: Duration::from_millis(500),
             max_brightness: 128,
+            allow_loopback_for_test: false,
         }),
         connect_timeout: Duration::from_millis(500),
     };
@@ -263,6 +290,18 @@ async fn health_check_reports_unreachable_liva_ssrf_wled_and_mock_audio() {
     assert!(matches!(report.pairing, PairingHealth::Paired { .. }));
     assert!(matches!(report.liva, LivaReachability::Unreachable(_)));
     assert!(matches!(report.wled, WledHealth::InvalidConfig(_)));
+
+    // SEC-CUP-01: WLED loopback cũng phải trả InvalidConfig trong chế độ production
+    let loopback_cfg = HealthConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        wled: Some(WledConfig {
+            base_url: "http://127.0.0.1:9444".to_string(),
+            ..WledConfig::default()
+        }),
+        connect_timeout: Duration::from_millis(500),
+    };
+    let loopback_report = run_health_check_with_audio(&loopback_cfg, &audio).await;
+    assert!(matches!(loopback_report.wled, WledHealth::InvalidConfig(_)));
     assert_eq!(report.mic_mute, MicMuteHealth::Unavailable);
     assert_eq!(
         report.default_audio_device,

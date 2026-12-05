@@ -21,7 +21,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::BridgeError;
 use crate::mcp::{CUP_MCP_CAPABILITY, CupMcpServer};
@@ -531,7 +531,7 @@ async fn run_pinned_session(
     let mut read_buf = BytesMut::with_capacity(8192);
     let mut out_seq: u32 = 0;
 
-    let hello = BodyLinkMessage::Hello(Hello {
+    let mut hello = BodyLinkMessage::Hello(Hello {
         protocol_major: PROTOCOL_VERSION_MAJOR,
         protocol_minor: PROTOCOL_VERSION_MINOR,
         device_id: rec.device_id.clone(),
@@ -544,7 +544,12 @@ async fn run_pinned_session(
             CUP_MCP_CAPABILITY.into(),
         ],
     });
-    if let Err(err) = write_protocol_message(&mut tls_write, &mut out_seq, &hello).await {
+    let send_res = write_protocol_message(&mut tls_write, &mut out_seq, &hello).await;
+    // Xoá ngay bản sao auth_token trong gói HELLO sau khi gửi (SEC-CUP-03).
+    if let BodyLinkMessage::Hello(ref mut h) = hello {
+        h.auth_token.zeroize();
+    }
+    if let Err(err) = send_res {
         return SessionOutcome::Disconnected {
             had_handshake: false,
             fatal: false,
@@ -1016,8 +1021,10 @@ async fn write_protocol_message<W: AsyncWrite + Unpin>(
 ) -> Result<(), BridgeError> {
     let used = *seq;
     let raw = encode_envelope(used, msg).map_err(|e| BridgeError::Codec(e.to_string()))?;
+    // Bọc buffer byte dây dẫn bằng Zeroizing để tự xoá bộ nhớ khi khung chứa auth_token/SPAKE2 drop (SEC-CUP-03).
+    let raw_zeroized = Zeroizing::new(Vec::from(raw));
     *seq = used.wrapping_add(1);
-    writer.write_all(&raw).await?;
+    writer.write_all(&raw_zeroized).await?;
     writer.flush().await?;
     Ok(())
 }

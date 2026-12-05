@@ -15,7 +15,7 @@ use rand::rngs::OsRng;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::BridgeError;
 
@@ -23,13 +23,13 @@ const IDENTITY_FILE_NAME: &str = "cup_identity.json";
 const PAIRED_SERVER_FILE_NAME: &str = "paired_server.json";
 const MIC_MUTE_FILE_NAME: &str = "mic_mute_state.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredIdentityJson {
     cert_der_hex: String,
     key_pkcs8_der_hex: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredPairedJson {
     host: String,
     port: u16,
@@ -89,28 +89,24 @@ impl BridgeStore {
     ) -> Result<SelfSignedIdentity, BridgeError> {
         let path = self.state_dir.join(IDENTITY_FILE_NAME);
         if path.exists() {
+            ensure_parent_dir(&self.state_dir, true)?;
             let raw = Zeroizing::new(fs::read(&path)?);
             let parsed: StoredIdentityJson = serde_json::from_slice(&raw)?;
             let cert_bytes = hex::decode(parsed.cert_der_hex.trim())
                 .map_err(|e| BridgeError::Store(format!("hex cert_der hỏng: {e}")))?;
-            let key_bytes = Zeroizing::new(
-                hex::decode(parsed.key_pkcs8_der_hex.trim())
-                    .map_err(|e| BridgeError::Store(format!("hex key_pkcs8 hỏng: {e}")))?,
-            );
-            return SelfSignedIdentity::from_der(
-                CertificateDer::from(cert_bytes),
-                key_bytes.to_vec(),
-            )
-            .map_err(|e| BridgeError::Tls(e.to_string()));
+            // Truyền thẳng Vec<u8> vào SelfSignedIdentity::from_der (nơi bọc Zeroizing ngay khi nhận,
+            // không sao chép thêm bản rõ trên heap; SEC-CUP-03).
+            let key_bytes = hex::decode(parsed.key_pkcs8_der_hex.trim())
+                .map_err(|e| BridgeError::Store(format!("hex key_pkcs8 hỏng: {e}")))?;
+            return SelfSignedIdentity::from_der(CertificateDer::from(cert_bytes), key_bytes)
+                .map_err(|e| BridgeError::Tls(e.to_string()));
         }
 
         let identity = SelfSignedIdentity::generate(device_name, IdentityRole::Client)
             .map_err(|e| BridgeError::Tls(e.to_string()))?;
-        let key_der = identity.private_key_der();
-        let key_hex = Zeroizing::new(hex::encode(key_der.secret_der()));
         let payload = StoredIdentityJson {
             cert_der_hex: hex::encode(identity.cert_der().as_ref()),
-            key_pkcs8_der_hex: key_hex.to_string(),
+            key_pkcs8_der_hex: hex::encode(identity.private_key_pkcs8_der_bytes()),
         };
         let json_bytes = Zeroizing::new(serde_json::to_vec_pretty(&payload)?);
         write_secret_file_atomic(&path, &json_bytes, true)?;
@@ -124,7 +120,7 @@ impl BridgeStore {
             return Ok(None);
         }
         let raw = Zeroizing::new(fs::read(&path)?);
-        let parsed: StoredPairedJson = serde_json::from_slice(&raw)?;
+        let mut parsed: StoredPairedJson = serde_json::from_slice(&raw)?;
         let server_fp = parse_fingerprint_hex(&parsed.server_fp_hex)
             .map_err(|e| BridgeError::Store(format!("server_fp_hex không hợp lệ: {e}")))?;
         let canonical_fp_hex = liva_body_link::fingerprint_to_hex(&server_fp);
@@ -138,12 +134,12 @@ impl BridgeStore {
             ));
         }
         Ok(Some(PairedServerRecord {
-            host: parsed.host,
+            host: std::mem::take(&mut parsed.host),
             port: parsed.port,
             server_fp,
             server_fp_hex: canonical_fp_hex,
-            device_id: parsed.device_id,
-            auth_token: Zeroizing::new(parsed.auth_token),
+            device_id: std::mem::take(&mut parsed.device_id),
+            auth_token: Zeroizing::new(std::mem::take(&mut parsed.auth_token)),
         }))
     }
 
@@ -190,11 +186,11 @@ impl BridgeStore {
     }
 }
 
-/// Sinh session token cục bộ CSPRNG 32 byte dạng 64 ký tự hex thường.
+/// Sinh session token cục bộ CSPRNG 32 byte dạng 64 ký tự hex thường (bọc `Zeroizing`, `SEC-CUP-03`).
 pub fn generate_session_token() -> Zeroizing<String> {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    Zeroizing::new(hex::encode(bytes))
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    Zeroizing::new(hex::encode(*bytes))
 }
 
 /// Ghi token phiên ra tệp chỉ định với quyền `0600` (không đổi quyền thư mục cha có sẵn).
@@ -209,8 +205,10 @@ pub fn ct_eq_str(a: &str, b: &str) -> bool {
 
 /// Ghi tệp nhạy cảm theo mẫu tạo tạm nguyên tử `0600` -> `sync_all` -> `rename`.
 ///
-/// Chỉ tạo và `chmod 0700` thư mục cha mới khi `create_private_parent == true` và thư mục chưa
-/// tồn tại; tuyệt đối không `chmod` thư mục cha có sẵn (tránh làm hỏng quyền `/tmp` hay `/run`).
+/// Khi `create_private_parent == true` (`state_dir`), tự tạo và luôn siết quyền `0700` trên Unix
+/// kể cả khi thư mục đã tồn tại sẵn với quyền rộng hơn (`SEC-CUP-05`).
+/// Khi `create_private_parent == false` (`session_token_file`), không đổi quyền thư mục cha có sẵn
+/// (tránh làm hỏng quyền `/tmp` hay `/run`).
 pub fn write_secret_file_atomic(
     path: &Path,
     contents: &[u8],
@@ -270,16 +268,28 @@ pub(crate) fn ensure_parent_dir(
     dir: &Path,
     create_private_parent: bool,
 ) -> Result<(), BridgeError> {
-    if !dir.as_os_str().is_empty() && !dir.exists() {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if !dir.exists() {
         fs::create_dir_all(dir)?;
-        if create_private_parent {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
+    }
+    #[cfg(unix)]
+    if create_private_parent {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            return Err(BridgeError::Store(format!(
+                "đường dẫn '{}' không phải thư mục hợp lệ",
+                dir.display()
+            )));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
     }
+    #[cfg(not(unix))]
+    let _ = create_private_parent;
     Ok(())
 }
 
@@ -364,5 +374,61 @@ mod tests {
         let tok_mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o755);
         assert_eq!(tok_mode, 0o600);
+    }
+
+    #[test]
+    fn sec_cup_03_stored_secret_structs_implement_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: Zeroize + ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<StoredIdentityJson>();
+        assert_zeroize_on_drop::<StoredPairedJson>();
+
+        let mut id_json = StoredIdentityJson {
+            cert_der_hex: "aa".repeat(16),
+            key_pkcs8_der_hex: "bb".repeat(32),
+        };
+        id_json.zeroize();
+        assert!(id_json.key_pkcs8_der_hex.is_empty());
+
+        let mut paired_json = StoredPairedJson {
+            host: "192.168.1.50".to_string(),
+            port: 9443,
+            server_fp_hex: "cc".repeat(32),
+            device_id: "cup-1".to_string(),
+            auth_token: "secret-auth-token-value".to_string(),
+        };
+        paired_json.zeroize();
+        assert!(paired_json.auth_token.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec_cup_05_preexisting_broad_state_dir_tightened_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let store = BridgeStore::new(dir.path().to_path_buf());
+        store
+            .load_or_generate_identity("cup-sec-05")
+            .expect("generate identity");
+
+        let mode_after_create = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after_create, 0o700,
+            "state_dir có sẵn quyền 0755 phải được siết về 0700 (SEC-CUP-05)"
+        );
+
+        // Nới quyền lại 0755 và nạp lại danh tính đã có sẵn -> vẫn phải siết về 0700
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        store
+            .load_or_generate_identity("cup-sec-05")
+            .expect("reload identity");
+        let mode_after_reload = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_reload, 0o700);
     }
 }

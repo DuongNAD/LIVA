@@ -26,9 +26,13 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     tls: bool,
 
-    /// Tự động mở cửa sổ ghép đôi 120 giây khi khởi động cùng `--tls` và in mã `XXX-XXX`.
+    /// Tự động mở cửa sổ ghép đôi 120 giây khi khởi động cùng `--tls` (không in mã PIN trừ khi truyền `--print-pin`, `SEC-CUP-06`).
     #[arg(long, default_value_t = false)]
     pair: bool,
+
+    /// In mã ghép đôi 6 số và `qr_uri` ra `stderr` khi bật `--tls --pair` (mặc định tắt để tránh rò PIN vào log, `SEC-CUP-06`).
+    #[arg(long, default_value_t = false)]
+    print_pin: bool,
 
     /// Bắt buộc bật cờ phát triển để chạy TCP thuần trên loopback (tắt mặc định, `QD-BODYLINK` Q5).
     #[arg(long, default_value_t = false)]
@@ -49,6 +53,17 @@ struct Cli {
     /// Nhịp phát mỗi chunk 100 ms (ms).
     #[arg(long, default_value_t = 100)]
     pace_ms: u64,
+}
+
+/// Tạo dòng xuất mã PIN ghép đôi cho dev CLI chỉ khi có cờ `--print-pin` (`SEC-CUP-06`).
+/// Mặc định trả `None` để tuyệt đối không in PIN/QR vào log `tracing::info!`.
+fn format_pairing_pin_output(code: &str, qr_uri: &str, print_pin: bool) -> Option<String> {
+    if !print_pin {
+        return None;
+    }
+    Some(format!(
+        "[DEV-SIM-ONLY] pairing_code={code} ttl_secs={DEFAULT_PAIR_TTL_SECS} qr_uri={qr_uri}"
+    ))
 }
 
 #[tokio::main]
@@ -103,7 +118,14 @@ async fn main() {
             let addr = srv.local_addr();
             let qr_uri = format_pairing_qr_uri(&addr.ip().to_string(), addr.port(), &fp, &code)
                 .unwrap_or_default();
-            info!(pairing_code = %code, ttl_secs = DEFAULT_PAIR_TTL_SECS, %qr_uri, "cửa sổ ghép đôi SPAKE2 đang mở (1 lần thử)");
+            info!(
+                ttl_secs = DEFAULT_PAIR_TTL_SECS,
+                print_pin = cli.print_pin,
+                "cửa sổ ghép đôi SPAKE2 đang mở (1 lần thử; truyền --print-pin để hiện mã ghép đôi)"
+            );
+            if let Some(pin_line) = format_pairing_pin_output(&code, &qr_uri, cli.print_pin) {
+                eprintln!("{pin_line}");
+            }
         }
         srv
     } else {
@@ -122,4 +144,36 @@ async fn main() {
     );
     let _ = tokio::signal::ctrl_c().await;
     server.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sec_cup_06_default_pair_hides_pin_and_requires_print_pin_flag() {
+        let cli_default = Cli::parse_from(["liva-sim", "--tls", "--pair"]);
+        assert!(cli_default.pair);
+        assert!(!cli_default.print_pin);
+        assert_eq!(
+            format_pairing_pin_output(
+                "482-915",
+                "liva-pair://v1?code=482915",
+                cli_default.print_pin
+            ),
+            None
+        );
+
+        let cli_explicit = Cli::parse_from(["liva-sim", "--tls", "--pair", "--print-pin"]);
+        assert!(cli_explicit.print_pin);
+        let line = format_pairing_pin_output(
+            "482-915",
+            "liva-pair://v1?code=482915",
+            cli_explicit.print_pin,
+        )
+        .expect("cờ --print-pin phải xuất dòng mã ghép đôi");
+        assert!(line.contains("[DEV-SIM-ONLY]"));
+        assert!(line.contains("pairing_code=482-915"));
+        assert!(line.contains("qr_uri=liva-pair://v1?code=482915"));
+    }
 }

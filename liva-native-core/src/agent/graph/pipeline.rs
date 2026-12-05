@@ -474,6 +474,7 @@ pub fn build_pipeline_graph_with_tracker(
                 .remove("turn_id")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(super::turn_record::next_turn_id);
+            let turn_id_for_reconcile = turn_id.clone();
             let turn_guard = super::turn_record::ChatTurnGuard::open_voice(&ss.db, turn_id);
 
             // Lớp 1 của F2: cắt cửa sổ TRƯỚC khi dựng prompt. compile_prompt
@@ -632,7 +633,7 @@ pub fn build_pipeline_graph_with_tracker(
 
             let latency_ms = start_instant.elapsed().as_millis() as i64;
             let model_id = model_rx.await.unwrap_or_default();
-            {
+            let turn_close_handle = {
                 let ledger_result = res
                     .as_ref()
                     .map(|(_, p, c)| super::turn_record::TurnTokens {
@@ -650,8 +651,8 @@ pub fn build_pipeline_graph_with_tracker(
                     super::turn_record::now_ms(),
                     partial,
                 );
-                turn_guard.finish(close);
-            }
+                turn_guard.finish_returning_handle(close)
+            };
             let (final_text, prompt_tokens, completion_tokens, outcome, err_kind) = match &res {
                 Ok((text, p_tok, c_tok)) => {
                     (text.clone(), *p_tok as i64, *c_tok as i64, "ok", None)
@@ -706,6 +707,10 @@ pub fn build_pipeline_graph_with_tracker(
             // xuống `agent_checkpoints`, không cắt thì bảng phình vô hạn.
             state.trim_history();
             state.current_node = "__END__".to_string();
+            // Đánh dấu nút sinh đã lưu bản trả lời đầy đủ để nhánh ngắt lời hậu-LLM
+            // (khi TTS vẫn đang phát) có thể đồng bộ lại checkpoint & turn_ledger về
+            // đúng k mệnh đề người dùng đã nghe (N23).
+            tracker.record_turn_completed(Some(turn_id_for_reconcile), turn_close_handle);
 
             Ok(state)
         }
@@ -718,12 +723,14 @@ pub fn build_pipeline_graph_with_tracker(
     let ssv = Arc::clone(&state_shared);
     let txv = llm_chunk_tx.clone();
     let asv = Arc::clone(&active_session_id);
+    let tracker_vision_outer = tracker.clone();
     graph.add_node("vision", move |mut state: AgentState| {
         let ss = Arc::clone(&ssv);
         let tx = txv.clone();
         let tx_fb = txv.clone();
         let as_val = Arc::clone(&asv);
         let as_fallback = Arc::clone(&as_val);
+        let tracker_vision = tracker_vision_outer.clone();
         async move {
             let question = state
                 .messages
@@ -863,9 +870,14 @@ pub fn build_pipeline_graph_with_tracker(
             };
 
             state
+                .context
+                .remove(super::heard_reply::INTERRUPTED_TURN_KEY);
+            state
                 .messages
                 .push(json!({ "role": "assistant", "content": text }));
+            state.trim_history();
             state.current_node = "__END__".to_string();
+            tracker_vision.record_turn_completed(None, None);
             Ok(state)
         }
     });

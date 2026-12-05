@@ -701,6 +701,14 @@ impl TtsManager {
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                 .collect()
         };
+        if !voice_data.is_empty() {
+            tracing::info!(
+                "Loaded Kokoro voice embedding {} ({} bytes, {} f32)",
+                bin_path.as_ref().display(),
+                voice_bytes.len(),
+                voice_data.len()
+            );
+        }
         Self::new(model_path, voice_data, sink)
     }
 
@@ -1022,5 +1030,28 @@ mod tts_manager_tests {
                 .expect("TtsManager phai dung duoc");
         let unloaded = manager.check_idle_unload();
         assert!(!unloaded, "Chua nạp model nen khong co gi bi unload");
+    }
+
+    #[test]
+    fn doc_duoc_voice_embedding_kokoro_tu_file_bin_va_rong_khi_thieu() {
+        let missing =
+            TtsManager::from_bin("khong-ton-tai-model.onnx", "khong-ton-tai-voice.bin", None)
+                .expect("TtsManager phai dung duoc khi thieu voice");
+        assert!(missing.engine.lock().unwrap().voice_data.is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_path = dir.path().join("af_heart.bin");
+        let mut raw = Vec::with_capacity(256 * 4);
+        for i in 0..256u32 {
+            raw.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        std::fs::write(&bin_path, &raw).expect("write voice bin");
+
+        let loaded =
+            TtsManager::from_bin(dir.path().join("khong-ton-tai-model.onnx"), bin_path, None)
+                .expect("TtsManager phai nap duoc file voice bin");
+        let voice = loaded.engine.lock().unwrap().voice_data.clone();
+        assert_eq!(voice.len(), 256);
+        assert!((voice[42] - 42.0).abs() < 1e-6);
     }
 }

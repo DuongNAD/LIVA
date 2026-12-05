@@ -2,7 +2,7 @@
 title: "Crate liva-body-link và liva-body-sim: giao thức Body Link v1"
 updated: 2026-12-05
 commit: ef3607db
-stale-ok: e4d5d19c
+stale-ok: 1c3dc733
 status: living
 covers:
   - crates/liva-body-link/Cargo.toml
@@ -17,7 +17,6 @@ covers:
   - crates/liva-body-sim/src/main.rs
   - crates/liva-body-sim/src/server.rs
   - crates/liva-body-sim/src/client.rs
-stale-ok: e539499c
 ---
 
 # Crate `liva-body-link` và `liva-body-sim`: giao thức Body Link v1

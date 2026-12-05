@@ -1142,7 +1142,7 @@ async fn sec_cup_04_http_cup_html_serves_strict_csp_header() {
     assert!(lower.contains("object-src 'none'"));
     assert!(lower.contains("base-uri 'none'"));
     assert!(lower.contains(&format!(
-        "connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port};"
+        "connect-src 'self' blob: data: ws://127.0.0.1:{port} ws://localhost:{port};"
     )));
     assert!(!lower.contains("'unsafe-eval'"));
 

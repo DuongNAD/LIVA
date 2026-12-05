@@ -714,7 +714,7 @@ pub(crate) fn build_cup_html_csp(bound_addr: SocketAddr) -> String {
         format!("ws://127.0.0.1:{port} ws://localhost:{port}")
     };
     format!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' {ws_origins}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob: data: {ws_origins}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
     )
 }
 
@@ -776,7 +776,11 @@ mod tests {
         assert!(csp_v4.contains("frame-ancestors 'none'"));
         assert!(csp_v4.contains("object-src 'none'"));
         assert!(csp_v4.contains("base-uri 'none'"));
-        assert!(csp_v4.contains("connect-src 'self' ws://127.0.0.1:9444 ws://localhost:9444;"));
+        assert!(
+            csp_v4.contains(
+                "connect-src 'self' blob: data: ws://127.0.0.1:9444 ws://localhost:9444;"
+            )
+        );
         assert!(!csp_v4.contains("'unsafe-eval'"));
         assert!(!csp_v4.contains("script-src 'self' 'unsafe-inline'"));
 

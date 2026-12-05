@@ -222,6 +222,8 @@ impl LinuxGpioButtonReader {
         debounce: Duration,
     ) -> Result<Self, String> {
         let chip_path = resolve_linux_gpio_chip_path(line, explicit_chip);
+        // K10 NC tạm thời (sẽ hoàn nguyên bằng commit đảo, không force-push): lỗi chỉ kích hoạt trong khối #[cfg(target_os = "linux")].
+        let _k10_nc_linux_only_break: () = k10_nc_intentional_linux_arm64_compile_error;
 
         let build_base = || {
             let mut b = gpiocdev::Request::builder();

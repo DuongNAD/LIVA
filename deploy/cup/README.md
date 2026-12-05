@@ -18,6 +18,7 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 | `51-liva-xvf3800-default.lua` | `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` | Quy tắc WirePlumber `0.4.13` (Pi OS Bookworm) tự ưu tiên ReSpeaker XVF3800 USB làm Audio Sink (`2500`) & Source (`3000`) mặc định (chưa chạy trên Pi 5 thật) |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva` (thêm vào nhóm `gpio` nếu có), cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
+| `update.sh` | Chạy trên Mac / Linux / Windows (Git Bash) | Cập nhật từ xa binary + gói web qua `ssh`/`scp`, kiểm `sha256`, sao lưu `.prev`, chờ `liva-cup-bridge --health` trong 30 giây và **tự động quay lui** về `.prev` nếu lỗi; hỗ trợ `--rollback` thủ công |
 | `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |
 
 ## 2. Build & kiểm thử "Pi giả lập" trên máy Mac Apple Silicon (không cần cài cross-toolchain lên host)
@@ -57,6 +58,24 @@ Gỡ cài đặt khi cần:
 ```bash
 sudo ./deploy/cup/uninstall.sh              # Giữ lại pairing tại /var/lib/liva-cup-bridge
 sudo ./deploy/cup/uninstall.sh --purge-state # Xoá sạch cả dữ liệu ghép đôi
+```
+
+### 3.1 Cập nhật từ xa từ máy tính & quay lui (`.prev`, M40)
+
+Sau lần cài đầu, có thể đẩy bản mới `liva-cup-bridge` và `liva-ui/dist` trực tiếp từ macOS, Linux hoặc Windows (Git Bash) mà không lưu mật khẩu hay khoá SSH (dùng SSH agent hoặc `--identity`):
+
+```bash
+./deploy/cup/update.sh \
+  --host lyra-cup.local \
+  --user liva-admin \
+  --bin /tmp/cup-arm64-out/liva-cup-bridge \
+  --web-dir ./liva-ui/dist
+```
+
+Script tự chép vào thư mục tạm qua `scp`, đối chiếu `sha256`, lưu bản cũ sang `.prev`, thay bản mới, khởi động lại `liva-cup-bridge.service`, rồi kiểm tra `liva-cup-bridge --health` trong tối đa 30 giây. Nếu dịch vụ hoặc `--health` thất bại, script **tự động quay lui** về `.prev` và thoát mã khác `0`. Khi cần quay lui thủ công:
+
+```bash
+./deploy/cup/update.sh --host lyra-cup.local --user liva-admin --rollback
 ```
 
 ## 4. Checklist các bước còn lại trên Raspberry Pi 5 thật (khi phần cứng về ~11/12)

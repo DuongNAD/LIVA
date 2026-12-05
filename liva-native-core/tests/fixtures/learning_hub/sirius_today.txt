@@ -1,0 +1,40 @@
+(Fixture dựng tay theo `runToday` trong ~/.smart-drive/mcp/sirius-mcp/src/today.ts, không chép từ lần chạy thật. Dòng này không phải đầu ra của server; bộ phân tích tìm dòng "# Hôm nay" bất kỳ chỗ nào. Mọi nội dung là bịa để test.)
+# Hôm nay (2026-11-30, Thứ hai)
+
+## Ưu tiên hạn chót
+Các việc dưới đây đứng trước tuần mẫu của ngày. Làm hoặc chặn lịch cho chúng trước.
+- [P0] Nộp bài tập giải tích chương 4 (ML/TASKS.md:3), quá hạn 5 giờ, id t_1
+- [P0] Làm bài (phần 2) (ML/TASKS.md:7), dưới 24 giờ, id t_2
+Ngoài ra còn 2 mục quá hạn chưa phân loại (không phải P0): chạy sirius_triage { action: "suggest" }.
+
+## Lịch theo tuần mẫu (Giai đoạn 2, Thứ hai)
+- Chính: Giải tích nhiều biến và các ứng dụng trong tối ưu hoá cho học máy, phần đạo hàm riêng và gradient, 90 phút (mẫu: "Giải tích: đạo hàm riêng")
+- Chính: Xác suất, 60 phút (mẫu: "Xác suất: Bayes")
+- Chính: Đại số tuyến tính ứng dụng cho phân tích thành phần chính, 45-60 phút (mẫu: "ĐSTT: SVD, PCA")
+- Phụ: Ôn xuyên khóa, 30 phút (mẫu: "Ôn")
+- Phụ: Lập trình Python cho khoa học dữ liệu, 30 phút (mẫu: "Python")
+- Phụ: Nghỉ (mẫu: "Nghỉ")
+
+### Giải tích
+- Mốc tuần 30/11-6/12: Xong chương 4
+- Việc kế tiếp (ACTIVE_LEARNING): Làm bài tập 4.1 đến 4.5
+- Bước tiếp theo: vega_sync, rồi vega_session (7 thẻ đến hạn)
+
+### Xác suất
+- Bước tiếp theo: polaris_today { subject_dir: "/hub/xs" } (kế hoạch bài học chi tiết)
+
+## Ôn tập đến hạn
+- Vega: 12 thẻ đến hạn trong ngày 2026-11-30 (Giải tích 7, Xác suất 5). Bước: vega_sync, rồi vega_session.
+- Polaris (Xác suất): Ôn lại định lý Bayes (hạn 2026-11-30)
+
+## Cam kết hôm nay
+- 08:00 Giải tích, 45 phút: Làm bài 4.1 (ở thư viện) [chưa bắt đầu] (c_1)
+
+## Đang chạy
+- Giải tích (học), bắt đầu 07:30, đã 20 phút / ước lượng 45 phút (a_1). Xong thì gọi sirius_stop.
+
+## Hôm nay đã học
+- Tổng: 45 phút học, 10 phút meta (2 phiên).
+- Theo khóa (phút): Giải tích 45
+- Theo loại (phút): Học 45; Meta 10
+- Mức tối thiểu hằng ngày: 120 phút (còn 75 phút)

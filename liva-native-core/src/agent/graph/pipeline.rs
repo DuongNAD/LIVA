@@ -12,6 +12,15 @@ use tokio::sync::mpsc;
 const LLM_STREAM_ABORT_PREFIX: &str = "LLM stream aborted";
 const LLM_TTS_BACKPRESSURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn session_abort_error(tracker: Option<&SpokenTracker>) -> String {
+    let reason = if tracker.is_some_and(SpokenTracker::is_barge_in_cancel) {
+        "barge_in"
+    } else {
+        "session cancelled"
+    };
+    format!("{LLM_STREAM_ABORT_PREFIX}: {reason}")
+}
+
 pub async fn send_llm_chunk_if_current(
     tx: &mpsc::Sender<String>,
     active_session_id: &std::sync::atomic::AtomicU64,
@@ -19,8 +28,20 @@ pub async fn send_llm_chunk_if_current(
     chunk: &str,
     timeout: std::time::Duration,
 ) -> Result<(), String> {
+    send_llm_chunk_if_current_with_tracker(tx, active_session_id, session_id, chunk, timeout, None)
+        .await
+}
+
+async fn send_llm_chunk_if_current_with_tracker(
+    tx: &mpsc::Sender<String>,
+    active_session_id: &std::sync::atomic::AtomicU64,
+    session_id: u64,
+    chunk: &str,
+    timeout: std::time::Duration,
+    tracker: Option<&SpokenTracker>,
+) -> Result<(), String> {
     if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-        return Err(format!("{LLM_STREAM_ABORT_PREFIX}: session cancelled"));
+        return Err(session_abort_error(tracker));
     }
     if chunk.is_empty() {
         return Ok(());
@@ -30,12 +51,12 @@ pub async fn send_llm_chunk_if_current(
 
     loop {
         if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-            return Err(format!("{LLM_STREAM_ABORT_PREFIX}: session cancelled"));
+            return Err(session_abort_error(tracker));
         }
         match tx.try_reserve() {
             Ok(permit) => {
                 if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-                    return Err(format!("{LLM_STREAM_ABORT_PREFIX}: session cancelled"));
+                    return Err(session_abort_error(tracker));
                 }
                 permit.send(chunk.to_string());
                 return Ok(());
@@ -80,11 +101,21 @@ pub fn finish_streamed_completion(
     active_session_id: &std::sync::atomic::AtomicU64,
     session_id: u64,
 ) -> Result<String, String> {
+    finish_streamed_completion_with_tracker(text, stream_error, active_session_id, session_id, None)
+}
+
+fn finish_streamed_completion_with_tracker(
+    text: String,
+    stream_error: Option<String>,
+    active_session_id: &std::sync::atomic::AtomicU64,
+    session_id: u64,
+    tracker: Option<&SpokenTracker>,
+) -> Result<String, String> {
     if let Some(error) = stream_error {
         return Err(error);
     }
     if active_session_id.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-        return Err(format!("{LLM_STREAM_ABORT_PREFIX}: session cancelled"));
+        return Err(session_abort_error(tracker));
     }
     Ok(text)
 }
@@ -467,7 +498,8 @@ pub fn build_pipeline_graph_with_tracker(
         async move {
             // Sổ lượt: mở ngay khi bắt đầu bằng guard RAII để mọi lối ra — kể cả
             // `JoinHandle::abort()` khi ngắt lời lúc `k = 0` (C31c-2) — đều đóng
-            // sổ với `outcome` và `err_kind` hợp lệ.
+            // sổ với `outcome` và `err_kind` hợp lệ. Guard đọc lý do huỷ ở `tracker`
+            // nên lượt bị ngắt lời bằng giọng mà bị `abort()` vẫn mang `barge_in` (N13j).
             // Lấy (và bỏ) mã lượt do router cấp: mỗi mã chỉ mở một dòng sổ lượt.
             let turn_id = state
                 .context
@@ -475,7 +507,8 @@ pub fn build_pipeline_graph_with_tracker(
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(super::turn_record::next_turn_id);
             let turn_id_for_reconcile = turn_id.clone();
-            let turn_guard = super::turn_record::ChatTurnGuard::open_voice(&ss.db, turn_id);
+            let turn_guard = super::turn_record::ChatTurnGuard::open_voice(&ss.db, turn_id)
+                .with_cancel_tracker(tracker.clone());
 
             // Lớp 1 của F2: cắt cửa sổ TRƯỚC khi dựng prompt. compile_prompt
             // nhét toàn bộ messages vào, còn prune_kv_cache chỉ chạy khi sinh
@@ -527,12 +560,16 @@ pub fn build_pipeline_graph_with_tracker(
             let start_instant = std::time::Instant::now();
             let (model_tx, model_rx) = tokio::sync::oneshot::channel();
 
-            let res: Result<(String, usize, usize), String> =
+            let res: Result<(String, usize, usize, usize, bool, Vec<String>), String> =
                 if as_val.load(std::sync::atomic::Ordering::SeqCst) != session_id {
                     // Không còn ai gửi model_id: thả đầu gửi để `model_rx.await`
                     // bên dưới trả về ngay thay vì treo.
                     drop(model_tx);
-                    Err("LLM cancelled before lock".to_string())
+                    if tracker.is_barge_in_cancel() {
+                        Err(session_abort_error(Some(&tracker)))
+                    } else {
+                        Err("LLM cancelled before lock".to_string())
+                    }
                 } else {
                     let router = match ss.llm.require_router() {
                         Ok(r) => r,
@@ -549,15 +586,17 @@ pub fn build_pipeline_graph_with_tracker(
                     let (token_tx, mut token_rx) = tokio::sync::mpsc::channel::<String>(64);
                     let tx_stream = tx.clone();
                     let as_stream = Arc::clone(&as_val);
+                    let tracker_stream = tracker.clone();
                     let forwarder = tokio::spawn(async move {
                         let mut stream_err: Option<String> = None;
                         while let Some(chunk) = token_rx.recv().await {
-                            if let Err(e) = send_llm_chunk_if_current(
+                            if let Err(e) = send_llm_chunk_if_current_with_tracker(
                                 &tx_stream,
                                 as_stream.as_ref(),
                                 session_id,
                                 &chunk,
                                 LLM_TTS_BACKPRESSURE_TIMEOUT,
+                                Some(&tracker_stream),
                             )
                             .await
                             {
@@ -573,6 +612,7 @@ pub fn build_pipeline_graph_with_tracker(
                     // TTS nghẽn) thì kênh đóng và callback trả `false` để ngắt sinh.
                     let messages_for_llm = chat_messages.clone();
                     let as_gen = Arc::clone(&as_val);
+                    let tracker_gen = tracker.clone();
                     let gen_res = tokio::task::spawn_blocking(move || {
                         let mut llm = router.blocking_lock();
                         // U14: Tự động tráo đổi router <-> expert model theo do_kho và chính sách chống dao động
@@ -584,6 +624,9 @@ pub fn build_pipeline_graph_with_tracker(
                         }
                         let _ = model_tx.send(llm.current_model_path.to_string_lossy().to_string());
                         if as_gen.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                            if tracker_gen.is_barge_in_cancel() {
+                                return Err(session_abort_error(Some(&tracker_gen)));
+                            }
                             return Err("LLM cancelled post-lock".to_string());
                         }
                         // Ngân sách prompt: lát RAG/lịch sử bị cắt cho vừa n_ctx thay vì
@@ -603,15 +646,25 @@ pub fn build_pipeline_graph_with_tracker(
 
                     match gen_res {
                         Ok(out) => {
-                            match finish_streamed_completion(
+                            let reused = out.reused_prefix_tokens;
+                            let dropped = out.dropped_slice_ids;
+                            let hit_max =
+                                out.stop_reason == crate::llm::engine::StopReason::MaxTokens;
+                            match finish_streamed_completion_with_tracker(
                                 out.text,
                                 stream_err,
                                 as_val.as_ref(),
                                 session_id,
+                                Some(&tracker),
                             ) {
-                                Ok(final_text) => {
-                                    Ok((final_text, out.prompt_tokens, out.completion_tokens))
-                                }
+                                Ok(final_text) => Ok((
+                                    final_text,
+                                    out.prompt_tokens,
+                                    out.completion_tokens,
+                                    reused,
+                                    hit_max,
+                                    dropped,
+                                )),
                                 Err(e) => {
                                     // Giữ hành vi cũ: thoát node với lỗi nguyên văn,
                                     // không ghi turn_telemetry; chỉ đóng sổ lượt.
@@ -634,12 +687,15 @@ pub fn build_pipeline_graph_with_tracker(
             let latency_ms = start_instant.elapsed().as_millis() as i64;
             let model_id = model_rx.await.unwrap_or_default();
             let turn_close_handle = {
-                let ledger_result = res
-                    .as_ref()
-                    .map(|(_, p, c)| super::turn_record::TurnTokens {
-                        prompt: *p,
-                        completion: *c,
-                    });
+                let ledger_result =
+                    res.as_ref()
+                        .map(|(_, p, c, r, m, d)| super::turn_record::TurnTokens {
+                            prompt: *p,
+                            completion: *c,
+                            reused_prefix_tokens: *r,
+                            hit_max_tokens: *m,
+                            dropped_slice_ids: d.clone(),
+                        });
                 let partial = if res.is_err() {
                     heard_partial_reply(&tracker, &ss_persist.crypto)
                 } else {
@@ -654,7 +710,7 @@ pub fn build_pipeline_graph_with_tracker(
                 turn_guard.finish_returning_handle(close)
             };
             let (final_text, prompt_tokens, completion_tokens, outcome, err_kind) = match &res {
-                Ok((text, p_tok, c_tok)) => {
+                Ok((text, p_tok, c_tok, _, _, _)) => {
                     (text.clone(), *p_tok as i64, *c_tok as i64, "ok", None)
                 }
                 Err(err) => ("".to_string(), 0, 0, "err", Some(err.clone())),
@@ -725,6 +781,7 @@ pub fn build_pipeline_graph_with_tracker(
     let asv = Arc::clone(&active_session_id);
     let tracker_vision_outer = tracker.clone();
     graph.add_node("vision", move |mut state: AgentState| {
+        let tracker = tracker_vision_outer.clone();
         let ss = Arc::clone(&ssv);
         let tx = txv.clone();
         let tx_fb = txv.clone();
@@ -747,23 +804,29 @@ pub fn build_pipeline_graph_with_tracker(
 
             let res: Result<(String, usize, usize), String> =
                 if as_val.load(std::sync::atomic::Ordering::SeqCst) != session_id {
-                    Err(format!(
-                        "{LLM_STREAM_ABORT_PREFIX}: session cancelled before vision capture",
-                    ))
+                    if tracker.is_barge_in_cancel() {
+                        Err(session_abort_error(Some(&tracker)))
+                    } else {
+                        Err(format!(
+                            "{LLM_STREAM_ABORT_PREFIX}: session cancelled before vision capture",
+                        ))
+                    }
                 } else {
                     let router = ss.llm.require_router()?;
                     let (token_tx, mut token_rx) = tokio::sync::mpsc::channel::<String>(64);
                     let tx_stream = tx.clone();
                     let as_stream = Arc::clone(&as_val);
+                    let tracker_stream = tracker.clone();
                     let forwarder = tokio::spawn(async move {
                         let mut stream_err: Option<String> = None;
                         while let Some(chunk) = token_rx.recv().await {
-                            if let Err(e) = send_llm_chunk_if_current(
+                            if let Err(e) = send_llm_chunk_if_current_with_tracker(
                                 &tx_stream,
                                 as_stream.as_ref(),
                                 session_id,
                                 &chunk,
                                 LLM_TTS_BACKPRESSURE_TIMEOUT,
+                                Some(&tracker_stream),
                             )
                             .await
                             {
@@ -777,11 +840,15 @@ pub fn build_pipeline_graph_with_tracker(
                     // Ảnh màn hình phải tới được model qua `answer_with_image` (mmproj);
                     // một prompt chữ thì model không hề nhìn thấy gì.
                     let as_gen = Arc::clone(&as_val);
+                    let tracker_gen = tracker.clone();
                     let gen_res = tokio::task::spawn_blocking(move || {
                         // Context-aware: mouse-guided crop while a game is foreground.
                         let (vw, vh, rgb) = crate::vision::capture::capture_for_vision()?;
                         let mut llm = router.blocking_lock();
                         if as_gen.load(std::sync::atomic::Ordering::SeqCst) != session_id {
+                            if tracker_gen.is_barge_in_cancel() {
+                                return Err(session_abort_error(Some(&tracker_gen)));
+                            }
                             return Err(format!(
                                 "{LLM_STREAM_ABORT_PREFIX}: session cancelled after vision lock",
                             ));
@@ -806,11 +873,12 @@ pub fn build_pipeline_graph_with_tracker(
 
                     match gen_res {
                         Ok(out) => {
-                            let final_text = finish_streamed_completion(
+                            let final_text = finish_streamed_completion_with_tracker(
                                 out.text,
                                 stream_err,
                                 as_val.as_ref(),
                                 session_id,
+                                Some(&tracker),
                             )?;
                             Ok((final_text, out.prompt_tokens, out.completion_tokens))
                         }
@@ -857,12 +925,13 @@ pub fn build_pipeline_graph_with_tracker(
                 Err(e) => {
                     tracing::warn!("[vision] {}", e);
                     let fallback = "Xin lỗi, hiện mình chưa xem được màn hình.";
-                    send_llm_chunk_if_current(
+                    send_llm_chunk_if_current_with_tracker(
                         &tx_fb,
                         as_fallback.as_ref(),
                         session_id,
                         fallback,
                         std::time::Duration::ZERO,
+                        Some(&tracker),
                     )
                     .await?;
                     fallback.to_string()
@@ -990,8 +1059,9 @@ mod tests {
         assert_eq!(state_shared.crypto.try_decrypt(&enc).unwrap(), "một");
     }
 
-    /// C31c-2: khi ngắt lời lúc `k = 0` (`heard_reply().is_none()`), `WebRTCActor`
-    /// gọi `llm_handle.abort()` ngay lập tức. Guard RAII của `chat_completion` vẫn
+    /// C31c-2: khi lượt bị huỷ lúc `k = 0` (`heard_reply().is_none()`), `WebRTCActor`
+    /// gọi `llm_handle.abort()` ngay lập tức. Lý do huỷ không phải ngắt lời (bộ ghi
+    /// không đánh dấu `barge_in`): guard RAII của `chat_completion` vẫn
     /// phải đóng dòng `turn_ledger` thành `outcome = 'aborted'`, `err_kind = 'session_cancelled'`,
     /// `ended_at IS NOT NULL` (không để lại hàng treo `outcome = NULL`).
     ///
@@ -1000,11 +1070,40 @@ mod tests {
     /// và test này FAIL.
     #[tokio::test]
     async fn do_thi_that_bi_abort_khi_k_bang_0_van_dong_turn_ledger() {
+        let (ended_at, outcome, err_kind, partial_reply) = chay_do_thi_abort_k0(false).await;
+
+        assert!(
+            ended_at.is_some(),
+            "aborted k=0 voice turn must not leave ended_at = NULL"
+        );
+        assert_eq!(
+            outcome.as_deref(),
+            Some("aborted"),
+            "aborted k=0 voice turn must record outcome='aborted'"
+        );
+        assert_eq!(
+            err_kind.as_deref(),
+            Some("session_cancelled"),
+            "aborted k=0 voice turn must record err_kind='session_cancelled'"
+        );
+        assert!(
+            partial_reply.is_none(),
+            "k=0 aborted turn must keep partial_reply = NULL"
+        );
+    }
+
+    /// Chạy đồ thị thoại thật, đợi `chat_completion` mở dòng `turn_ledger`, rồi
+    /// `abort()` lúc `k = 0` như `WebRTCActor::cancel_active_operations`. Trả
+    /// `(ended_at, outcome, err_kind, partial_reply)` của dòng sổ sau khi đóng.
+    async fn chay_do_thi_abort_k0(
+        barge_in: bool,
+    ) -> (Option<i64>, Option<String>, Option<String>, Option<String>) {
         let state_shared = state_khong_co_embedder();
         let scope = ConversationMemoryScope::new("test_user", "c31c_k0_conv").unwrap();
         let (tx, _rx) = mpsc::channel(16);
         let active_id = Arc::new(AtomicU64::new(1));
         let tracker = SpokenTracker::new(); // k = 0 (no heard clauses)
+        let tracker_actor = tracker.clone();
 
         let router = state_shared
             .llm
@@ -1020,7 +1119,7 @@ mod tests {
             None,
             1,
             Arc::clone(&active_id),
-            tracker,
+            tracker.clone(),
         );
         let mut init = AgentState::default();
         init.messages.push(json!({
@@ -1053,6 +1152,10 @@ mod tests {
         assert!(opened, "chat_completion must open a turn_ledger row");
 
         // Mirror `webrtc/pipeline.rs:1212-1213` on k = 0 barge-in: advance epoch and abort task.
+        if barge_in {
+            // `cancel_active_operations(BargeIn)` ghi lý do trước khi abort (N13j).
+            tracker_actor.mark_cancel_reason(true);
+        }
         active_id.store(2, std::sync::atomic::Ordering::SeqCst);
         llm_handle.abort();
         let _ = llm_handle.await;
@@ -1079,22 +1182,24 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        closed_row.expect("turn_ledger row must exist")
+    }
 
-        let (ended_at, outcome, err_kind, partial_reply) =
-            closed_row.expect("turn_ledger row must exist");
-        assert!(
-            ended_at.is_some(),
-            "aborted k=0 voice turn must not leave ended_at = NULL"
-        );
-        assert_eq!(
-            outcome.as_deref(),
-            Some("aborted"),
-            "aborted k=0 voice turn must record outcome='aborted'"
-        );
+    /// N13j × C31c-2: ngắt lời bằng giọng lúc `k = 0` thì tác vụ LLM bị `abort()`
+    /// trước lối ra tường minh; guard vẫn phải ghi `err_kind = 'barge_in'` (đọc lý
+    /// do ở `SpokenTracker`), không phải `session_cancelled`.
+    ///
+    /// Negative Control (NC): bỏ `.with_cancel_tracker(...)` ở `chat_completion`
+    /// thì dòng sổ mang `session_cancelled` và test này FAIL.
+    #[tokio::test]
+    async fn do_thi_abort_k0_sau_ngat_loi_ghi_barge_in() {
+        let (ended_at, outcome, err_kind, partial_reply) = chay_do_thi_abort_k0(true).await;
+        assert!(ended_at.is_some(), "aborted k=0 barge-in turn must close");
+        assert_eq!(outcome.as_deref(), Some("aborted"));
         assert_eq!(
             err_kind.as_deref(),
-            Some("session_cancelled"),
-            "aborted k=0 voice turn must record err_kind='session_cancelled'"
+            Some("barge_in"),
+            "aborted k=0 barge-in turn must record err_kind='barge_in'"
         );
         assert!(
             partial_reply.is_none(),
@@ -1382,5 +1487,56 @@ mod tests {
         let rows = su_kien_theo_turn(&ss, &turn_id);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].2.as_deref(), Some("denied"));
+    }
+
+    #[tokio::test]
+    async fn streaming_helpers_emit_barge_in_when_tracker_marked_barge_in() {
+        let (tx, _rx) = mpsc::channel(4);
+        let active_id = Arc::new(AtomicU64::new(2));
+
+        let barge_tracker = SpokenTracker::new();
+        barge_tracker.mark_cancel_reason(true);
+        let chunk_err = send_llm_chunk_if_current_with_tracker(
+            &tx,
+            active_id.as_ref(),
+            1,
+            "xin chao",
+            std::time::Duration::from_millis(10),
+            Some(&barge_tracker),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            crate::agent::graph::turn_record::classify_error(&chunk_err),
+            "barge_in"
+        );
+
+        let finish_err = finish_streamed_completion_with_tracker(
+            "abc".to_string(),
+            None,
+            active_id.as_ref(),
+            1,
+            Some(&barge_tracker),
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::agent::graph::turn_record::classify_error(&finish_err),
+            "barge_in"
+        );
+
+        let session_tracker = SpokenTracker::new();
+        session_tracker.mark_cancel_reason(false);
+        let session_err = finish_streamed_completion_with_tracker(
+            "abc".to_string(),
+            None,
+            active_id.as_ref(),
+            1,
+            Some(&session_tracker),
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::agent::graph::turn_record::classify_error(&session_err),
+            "session_cancelled"
+        );
     }
 }

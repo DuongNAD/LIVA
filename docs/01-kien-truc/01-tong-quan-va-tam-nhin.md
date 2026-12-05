@@ -1,8 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-12-03
-commit: ada0cf7b
-stale-ok: 243a36a2
+updated: 2026-12-05
+commit: 1a3479ae
 status: living
 covers:
   - Cargo.toml
@@ -17,7 +16,7 @@ covers:
 
 # Tổng quan kiến trúc LIVA
 
-Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định, chỉ có một API HTTP tuỳ chọn (`LIVA_OPENAI_PORT`) tắt mặc định.
+Tài liệu này là cửa vào cho người mới: LIVA là gì, workspace gồm những crate nào, lõi chạy qua những bề mặt nào và các ranh giới an toàn đang thực sự có. Tên hiển thị của trợ lý là Lyra (từ 28/11/2026); tên mã, các crate và biến môi trường vẫn là `liva`/`LIVA_*`. Nội dung đối chiếu với code tại `2772cf35`; phần tên hiển thị theo `0f369d95`. Điểm cần biết ngay: lõi không mở cổng mạng theo mặc định; có hai bề mặt mạng tuỳ chọn, đều tắt mặc định: API HTTP tương thích OpenAI (`LIVA_OPENAI_PORT`) và máy chủ Body Link của cốc (`LIVA_CUP_ENABLE`).
 
 ## 1. LIVA là gì
 
@@ -61,15 +60,16 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 
 | Feature | Tác dụng |
 |---|---|
-| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:108-121`) |
-| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:122`) |
-| `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:123-124`) |
+| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:128-141`) |
+| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:142`) |
+| `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:143-144`) |
+| `test-voice-hooks` | Chỉ dùng cho kiểm thử, không bật trong build mặc định hay bản phát hành (`liva-native-core/Cargo.toml:145-147`). Hai chỗ dùng: test tích hợp `cup_audio_route` (M23) gắn stub VAD/STT/LLM/TTS để chạy đường âm thanh qua cốc mà không cần model ONNX/GGUF; và cờ dòng lệnh `--cup-e2e-dashboard` của binary độc lập, cho lệnh `cup:*` trên stdin chạy với `CommandPrincipal::TauriDashboard` thay vì `LocalCli` để `scripts/e2e-cup-local.mjs` lái được ghép đôi (`liva-native-core/src/main.rs#run_stdin_loop`, PR #121) |
 
 ## 5. Ranh giới an toàn như đang có
 
 | Cơ chế | Hiện trạng | Trạng thái |
 |---|---|---|
-| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) và stdin của binary độc lập (`LocalCli`, bị chặn nhóm `cup:*`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`. Bot Telegram không qua bước này: nó gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ riêng, ranh giới thật là `TELEGRAM_ALLOWED_IDS` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)) | **[OK]** |
+| Kiểm quyền theo principal | Lệnh từ cửa sổ Tauri (`widget`, `dashboard`, `setup`) và stdin của binary độc lập (`CommandPrincipal::LocalCli`, `liva-native-core/src/main.rs#run_stdin_loop`; được mọi lệnh trừ nhóm `cup:*`, trừ bản build kiểm thử có `test-voice-hooks` chạy với cờ `--cup-e2e-dashboard`) được đối chiếu danh sách cho phép của principal tương ứng trong `liva-native-core/src/authorization/mod.rs#authorize_command`. Bot Telegram không qua bước này: nó gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ riêng, ranh giới thật là `TELEGRAM_ALLOWED_IDS` (xem [IPC](./04-giao-thuc-ipc-tauri-v2.md)) | **[OK]** |
 | Xác nhận hai pha | Chỉ cho gửi tin nhắn: `message:draft` tạo bản nháp, `message:confirm` mới gửi (`liva-native-core/src/commands/messaging.rs#OWNED`). Từ N13e (`f5a00a85`) bản nháp có `turnId` ghi một dòng "hỏi" vào bảng `turn_events`, và gửi, huỷ hoặc hết hạn ghi dòng "quyết định" (`liva-native-core/src/db/turn_events.rs`; chỉ tên công cụ, không lưu nội dung tin) | **[OK]** cho nhắn tin |
 | Chế độ quyền CUA | `standard` (chỉ đọc), `bounded` (mặc định: allowlist tiến trình, chặn cửa sổ được bảo vệ và phím tắt nguy hiểm), `unrestricted`; chọn bằng `LIVA_CUA_PERMISSION_MODE` (`crates/liva-cua/src/types.rs#PermissionMode`). Hành động CUA chạy ngay, không có bước chờ duyệt | **[OK]** |
 | Công tắc ngắt CUA | Luồng riêng hỏi phím Esc mỗi 5 ms và dừng hành động đang chạy (`crates/liva-cua/src/kill_switch.rs#KillSwitchController::start_poller`); tắt bằng `LIVA_CUA_KILL_SWITCH=0` | **[OK]** |

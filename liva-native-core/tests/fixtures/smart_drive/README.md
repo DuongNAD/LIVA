@@ -13,4 +13,10 @@ theo đúng dạng đọc được trong `~/Documents/tool/smart-drive-os/smart_
 - `ssd_search_error.json`: dạng khi chưa có cơ sở dữ liệu tìm kiếm (thêm khoá
   `error`, có đường dẫn trong thông báo; test kiểm đường dẫn đó không lọt ra).
 
+Các file thêm sau (cũng dựng tay theo `handle_ssd_*` trong `server.py`, số liệu
+bịa): `ssd_status.json`, `ssd_audit.json`, `ssd_find_duplicates.json` (tool đọc);
+`ssd_clean_dry_run.json` / `ssd_clean_applied.json` (`dry_run` true/false);
+`ssd_organize_dry_run.json` / `ssd_organize_applied.json` (`status` `dry_run` /
+`applied`). Đường dẫn `/bia/gia` không có thật.
+
 Server đổi định dạng thì cập nhật fixture cùng bộ phân tích.

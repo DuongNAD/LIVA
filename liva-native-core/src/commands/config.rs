@@ -299,6 +299,26 @@ fn liet_ke_avatar(path: &std::path::Path, la_2d: bool) -> Vec<Value> {
     ra
 }
 
+/// `proactiveEnabled` theo đúng cách `proactive.rs` hiểu `LIVA_PROACTIVE` (thuần).
+fn proactive_enabled_from(raw: Option<&str>) -> bool {
+    crate::proactive::ProactiveConfig::from_values(raw, None, None, None).enabled
+}
+
+fn proactive_enabled_env() -> bool {
+    proactive_enabled_from(std::env::var("LIVA_PROACTIVE").ok().as_deref())
+}
+
+/// Ghi đè `system.proactiveEnabled` bằng giá trị thực của lõi (biến môi trường
+/// thắng file: file có thể còn `true` cũ trong khi vòng lặp đang tắt).
+fn ghi_de_proactive_enabled(cfg: &mut Value, bat: bool) {
+    if let Some(obj) = cfg.as_object_mut() {
+        let system = obj.entry("system").or_insert_with(|| json!({}));
+        if let Some(s) = system.as_object_mut() {
+            s.insert("proactiveEnabled".to_string(), json!(bat));
+        }
+    }
+}
+
 fn get_config() -> Result<Value, String> {
     let path = config_file_path();
     if path.exists() {
@@ -306,7 +326,9 @@ fn get_config() -> Result<Value, String> {
             .map_err(|e| format!("Failed to read config file: {}", e))?;
         let parsed = serde_json::from_str(&content)
             .map_err(|e| format!("Failed to parse config file: {}", e))?;
-        Ok(redact_config_secrets(parsed))
+        let mut ket_qua = redact_config_secrets(parsed);
+        ghi_de_proactive_enabled(&mut ket_qua, proactive_enabled_env());
+        Ok(ket_qua)
     } else {
         Ok(json!({
             "avatar": {
@@ -328,7 +350,7 @@ fn get_config() -> Result<Value, String> {
             },
             "system": {
                 "geolocationEnabled": true,
-                "proactiveEnabled": true
+                "proactiveEnabled": proactive_enabled_env()
             },
             "voice": {
                 "enabled": true,
@@ -1264,6 +1286,27 @@ mod tests {
     use super::*;
     /// Chỉ còn dùng để KHẲNG ĐỊNH mặc định mới không phải là nó nữa.
     use crate::DEFAULT_MODELS_DIR;
+
+    #[test]
+    fn ghi_de_proactive_enabled_thang_gia_tri_trong_file() {
+        let mut cfg = json!({"system": {"proactiveEnabled": true, "x": 1}});
+        ghi_de_proactive_enabled(&mut cfg, false);
+        assert_eq!(cfg["system"]["proactiveEnabled"], json!(false));
+        assert_eq!(cfg["system"]["x"], json!(1));
+        let mut trong = json!({});
+        ghi_de_proactive_enabled(&mut trong, true);
+        assert_eq!(trong["system"]["proactiveEnabled"], json!(true));
+    }
+
+    #[test]
+    fn proactive_enabled_theo_liva_proactive() {
+        assert!(!proactive_enabled_from(None));
+        assert!(!proactive_enabled_from(Some("0")));
+        assert!(!proactive_enabled_from(Some("abc")));
+        assert!(proactive_enabled_from(Some("1")));
+        assert!(proactive_enabled_from(Some(" ON ")));
+        assert!(proactive_enabled_from(Some("true")));
+    }
 
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {

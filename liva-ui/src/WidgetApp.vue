@@ -52,6 +52,7 @@ import type {
   WidgetModelConfig,
 } from './types/gateway';
 import { useWidgetWindow } from './composables/useWidgetWindow';
+import { createConsentStateSync } from './composables/consentStateSync';
 import type { ToolPanelView } from './types/ui';
 import CoTAccordion from './components/CoTAccordion.vue';
 import { StreamBatcher } from './utils/streamBatcher';
@@ -892,39 +893,36 @@ const recordingBadgeRef = ref<HTMLElement | null>(null);
 
 // U20 — chỉ báo "Đang ghi" thường trực (fail-closed mặc định false).
 // Bấm vào là thu hồi đồng ý + xoá sạch lịch sử quan sát ngay lập tức (1 cú nhấp).
+// Dùng chung bộ điều phối đơn điệu `createConsentStateSync` để phản hồi `consent:get`/`consent:revoke`
+// trễ không bao giờ ghi đè sự kiện `consent:changed` mới hơn.
+const widgetConsentSync = createConsentStateSync();
 const observationRecordingActive = ref(false);
 const observationRevoking = ref(false);
 let consentChangedUnlisten: (() => void) | null = null;
 let widgetUnmounted = false;
 
-const applyWidgetConsentPayload = (payload: unknown) => {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-  const p = payload as { active?: unknown; granted?: unknown };
-  const hasActive = typeof p.active === 'boolean';
-  const hasGranted = typeof p.granted === 'boolean';
-  // Bỏ qua các broadcast không mang trạng thái ghi (ví dụ consent:purge chỉ trả
-  // { deletedRows, walTruncated }) để không ẩn nhầm đèn báo khi collector vẫn đang ghi.
-  if (!hasActive && !hasGranted) return;
-  const nextActive =
-    p.granted === false
-      ? false
-      : hasActive
-        ? (p.active as boolean)
-        : observationRecordingActive.value;
+const syncObservationRecordingFlag = (nextActive: boolean) => {
   if (observationRecordingActive.value !== nextActive) {
     observationRecordingActive.value = nextActive;
     nextTick(updateInteractiveZones);
   }
 };
 
+const applyWidgetConsentEvent = (payload: unknown) => {
+  const { state } = widgetConsentSync.applyEvent(payload);
+  syncObservationRecordingFlag(state.active);
+};
+
 const syncWidgetConsentStatus = async () => {
   if (!platform || platform.platformName !== 'tauri') return;
+  const token = widgetConsentSync.beginIpcRequest('consent:get');
   try {
     const res = await platform.invokeBackend('native_ipc_call', {
       command: 'consent:get',
       payload: {},
     });
-    applyWidgetConsentPayload(res);
+    const { state } = widgetConsentSync.applyIpcResponse(token, res);
+    syncObservationRecordingFlag(state.active);
   } catch (err) {
     logger.warn('[Widget] Failed to query consent:get:', err);
   }
@@ -933,14 +931,18 @@ const syncWidgetConsentStatus = async () => {
 const revokeObservationConsent = async () => {
   if (!platform || platform.platformName !== 'tauri' || observationRevoking.value) return;
   observationRevoking.value = true;
+  const token = widgetConsentSync.beginIpcRequest('consent:revoke');
   try {
     const res = await platform.invokeBackend('native_ipc_call', {
       command: 'consent:revoke',
       payload: {},
     });
-    applyWidgetConsentPayload(res);
-    observationRecordingActive.value = false;
-    nextTick(updateInteractiveZones);
+    const payload =
+      res && typeof res === 'object' && !Array.isArray(res) && ('granted' in res || 'active' in res)
+        ? res
+        : { granted: false, active: false };
+    const { state } = widgetConsentSync.applyIpcResponse(token, payload);
+    syncObservationRecordingFlag(state.active);
   } catch (err) {
     logger.warn('[Widget] Failed to revoke U20 consent:', err);
   } finally {
@@ -1227,7 +1229,7 @@ onMounted(() => {
     import('@tauri-apps/api/event')
       .then(({ listen }) =>
         listen('consent:changed', (ev: { payload: unknown }) => {
-          applyWidgetConsentPayload(ev.payload);
+          applyWidgetConsentEvent(ev.payload);
         }),
       )
       .then((unlisten) => {

@@ -27,12 +27,20 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> &str {
 }
 
 /// Trần số KÝ TỰ của một kết quả công cụ khi CHÈN vào lịch sử (N26, R1-4).
-/// Chưa đo, chốt sau: cần đo độ dài kết quả công cụ thật trên máy có model
-/// (`n_ctx` mặc định 4096 token nên một kết quả dài chiếm gần hết prompt).
+/// Đã chốt sau khi đo thực nghiệm ở K7 (`gemma-4-E4B` tokenizer `vocab_only`, `n_ctx = 4096`,
+/// `PERSONA_LIVA = 568` token, 101 lần gọi thật `NativeMcpServer`: 46 ghi chú vault, 31 tài liệu
+/// `docs/`, 18 truy vấn `search_vault`, 6 công cụ có cấu trúc):
+/// - Toàn bộ công cụ ngắn/có cấu trúc (`7–165` ký tự, `44` token) và `52,2%` ghi chú vault giữ nguyên văn;
+/// - Tải tối đa mỗi kết quả bị chặn ở `p90 = 620` / `max = 687` token (`15,1%–16,8%` của `n_ctx = 4096`),
+///   đủ chỗ cho 3 lượt công cụ liên tiếp cộng persona + ký ức + câu trả lời trong `4096` token
+///   (ở `2000` ký tự `max = 895` token làm 3 lượt vượt `4096`; ở `3000` ký tự `max = 1365` làm 2 lượt vượt).
 pub const MAX_TOOL_RESULT_CHARS: usize = 1500;
 
-/// Trần (số ký tự) mà kết quả công cụ CŨ bị rút xuống khi `trim_messages` cắt
-/// bậc. Chưa đo, chốt sau. Chỉ dùng ở lần cắt bậc, không bao giờ giữa hai lượt.
+/// Trần (số ký tự) mà kết quả công cụ CŨ bị rút xuống khi `trim_messages` cắt bậc (N26, R1-4).
+/// Đã chốt sau khi đo thực nghiệm ở K7 (`gemma-4-E4B` tokenizer `vocab_only`):
+/// `300` ký tự chiếm `p50 = 142` / `p90 = 154` / `max = 172` token (`3,8%–4,2%` của `n_ctx = 4096`),
+/// giữ đủ tiêu đề/đường dẫn/mở đầu kết quả cũ mà 5 kết quả cũ còn lại trong cửa sổ cắt bậc vẫn
+/// nằm dưới `860` token (`21%` của `n_ctx`). Chỉ dùng ở lần cắt bậc, không bao giờ giữa hai lượt.
 pub const TRIMMED_TOOL_RESULT_CHARS: usize = 300;
 
 /// Dấu nối vào cuối nội dung đã bị cắt.

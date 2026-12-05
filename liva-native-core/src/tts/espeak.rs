@@ -236,7 +236,12 @@ impl EspeakDaemon {
         Ok(daemon)
     }
 
+    #[cfg(test)]
     fn phonemize(&mut self, text: &str) -> Result<String, String> {
+        self.phonemize_with_timeout(text, daemon_timeout_from_env())
+    }
+
+    fn phonemize_with_timeout(&mut self, text: &str, timeout: Duration) -> Result<String, String> {
         let line = text.replace(['\r', '\n'], " ");
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -245,12 +250,6 @@ impl EspeakDaemon {
 
         // Drain any stale messages from prior unexpected outputs
         while self.rx.try_recv().is_ok() {}
-
-        let timeout = std::env::var("LIVA_ESPEAK_DAEMON_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(Duration::from_millis(1500));
 
         // Fast path: guaranteed single-clause input emits strictly 1 IPA line
         // with zero extra sentinel work.
@@ -352,7 +351,57 @@ impl Drop for EspeakDaemon {
     }
 }
 
+const DEFAULT_DAEMON_TIMEOUT_MS: u64 = 1500;
+
+fn daemon_timeout_from(val: Option<&str>) -> Duration {
+    val.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(DEFAULT_DAEMON_TIMEOUT_MS))
+}
+
+fn daemon_timeout_from_env() -> Duration {
+    let raw = std::env::var("LIVA_ESPEAK_DAEMON_TIMEOUT_MS").ok();
+    daemon_timeout_from(raw.as_deref())
+}
+
 static ESPEAK_DAEMON: LazyLock<Mutex<Option<EspeakDaemon>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Test-only helper: return the OS PID of the currently active shared
+/// `ESPEAK_DAEMON` child process (if any).
+#[cfg(test)]
+pub(crate) fn shared_daemon_pid_for_test() -> Option<u32> {
+    let guard = ESPEAK_DAEMON.lock().ok()?;
+    guard.as_ref().map(|d| d.child.id())
+}
+
+/// Test-only helper: terminate strictly the single child process owned by the
+/// shared `ESPEAK_DAEMON` (by OS handle/PID, never by image name) while
+/// intentionally keeping `Some(daemon)` in the slot so the next `espeak_ipa`
+/// call observes a real broken pipe / EOF and exercises fault recovery.
+///
+/// Spawns a shared daemon for `voice` first if none is currently alive (e.g. if
+/// a sibling test concurrently dropped `ESPEAK_DAEMON`). Never kills sibling
+/// `EspeakDaemon` instances or unrelated `espeak-ng` processes.
+#[cfg(test)]
+pub(crate) fn kill_shared_daemon_child_by_pid_for_test(voice: &str) -> Result<u32, String> {
+    let mut guard = ESPEAK_DAEMON
+        .lock()
+        .map_err(|_| "ESPEAK_DAEMON mutex poisoned".to_string())?;
+    if guard.is_none() {
+        *guard = Some(EspeakDaemon::spawn(voice)?);
+    }
+    let daemon = guard
+        .as_mut()
+        .ok_or_else(|| "shared espeak daemon unavailable".to_string())?;
+    let pid = daemon.child.id();
+    // Use `Child::kill()` (`TerminateProcess` on Windows / `SIGKILL` on Unix)
+    // bound directly to this child's OS handle so no other `espeak-ng` process
+    // can ever be terminated, and wait until termination completes so the next
+    // call deterministically observes the broken pipe.
+    let _ = daemon.child.kill();
+    let _ = daemon.child.wait();
+    Ok(pid)
+}
 
 fn resolve_espeak() -> PathBuf {
     if let Ok(p) = std::env::var("LIVA_ESPEAK_PATH") {
@@ -393,6 +442,14 @@ pub(crate) fn espeak_command() -> Command {
 /// 2. Persistent daemon stdin/stdout pipe (`<0.5ms`).
 /// 3. One-shot subprocess execution with bounded timeout fallback.
 pub(crate) fn espeak_ipa(voice: &str, text: &str) -> Result<String, String> {
+    espeak_ipa_with_daemon_timeout(voice, text, daemon_timeout_from_env())
+}
+
+fn espeak_ipa_with_daemon_timeout(
+    voice: &str,
+    text: &str,
+    daemon_timeout: Duration,
+) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -416,7 +473,7 @@ pub(crate) fn espeak_ipa(voice: &str, text: &str) -> Result<String, String> {
         }
 
         if let Some(daemon) = daemon_opt.as_mut() {
-            match daemon.phonemize(trimmed) {
+            match daemon.phonemize_with_timeout(trimmed, daemon_timeout) {
                 Ok(res) => {
                     daemon_res = Ok(res);
                 }
@@ -429,7 +486,7 @@ pub(crate) fn espeak_ipa(voice: &str, text: &str) -> Result<String, String> {
 
                     // Automatically attempt to respawn daemon
                     if let Ok(mut new_daemon) = EspeakDaemon::spawn(voice) {
-                        match new_daemon.phonemize(trimmed) {
+                        match new_daemon.phonemize_with_timeout(trimmed, daemon_timeout) {
                             Ok(res) => {
                                 daemon_res = Ok(res);
                                 *daemon_opt = Some(new_daemon);
@@ -740,18 +797,74 @@ mod tests {
 
     #[test]
     fn test_espeak_daemon_timeout_protection_and_fallback() {
-        // Set an extremely short timeout (1ms) to trigger daemon timeout path
-        unsafe { std::env::set_var("LIVA_ESPEAK_DAEMON_TIMEOUT_MS", "1") };
+        // Pure unit coverage for LIVA_ESPEAK_DAEMON_TIMEOUT_MS parsing without
+        // mutating process-global environment variables across parallel tests.
+        assert_eq!(daemon_timeout_from(None), Duration::from_millis(1500));
+        assert_eq!(daemon_timeout_from(Some("1")), Duration::from_millis(1));
+        assert_eq!(
+            daemon_timeout_from(Some(" 250 ")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            daemon_timeout_from(Some("invalid")),
+            Duration::from_millis(1500)
+        );
 
         let phrase = "thử nghiệm cơ chế quá hạn thời gian của daemon";
-        // Even if daemon times out, it should fall back to subprocess or respawn without panic
-        let res = espeak_ipa("vi", phrase);
+        // Pass an extremely short timeout (1ms) directly without mutating env
+        // vars so sibling tests running in parallel are never poisoned.
+        let res = espeak_ipa_with_daemon_timeout("vi", phrase, Duration::from_millis(1));
         if let Ok(p) = res {
             assert!(!p.is_empty());
         }
+    }
 
-        // Restore normal timeout
-        unsafe { std::env::remove_var("LIVA_ESPEAK_DAEMON_TIMEOUT_MS") };
+    #[test]
+    fn test_kill_shared_daemon_by_pid_does_not_affect_sibling_daemon() {
+        let mut sibling = match EspeakDaemon::spawn("vi") {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skip: espeak-ng not available: {}", e);
+                return;
+            }
+        };
+        let sibling_pid = sibling.child.id();
+        let baseline = sibling.phonemize("mặt trời").expect("sibling baseline");
+
+        // Ensure the shared daemon is running with its own distinct child PID.
+        let _ = espeak_ipa("vi", "c48 khởi động daemon chung").expect("shared warmup");
+        let killed_pid =
+            kill_shared_daemon_child_by_pid_for_test("vi").expect("kill shared daemon by PID");
+        assert_ne!(
+            killed_pid, sibling_pid,
+            "shared daemon PID must be distinct from sibling daemon PID"
+        );
+
+        // Give the OS a moment to deliver any signals/EOF if an image-name kill
+        // were mistakenly used, then prove the sibling daemon is completely unharmed.
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            sibling.rx.try_recv().is_err(),
+            "sibling daemon pipe must receive zero unexpected EOF/stale lines"
+        );
+        assert!(
+            matches!(sibling.child.try_wait(), Ok(None)),
+            "sibling daemon child process must still be alive"
+        );
+        let after_kill = sibling
+            .phonemize("mặt trời")
+            .expect("sibling daemon must still work after killing shared daemon");
+        assert_eq!(after_kill, baseline);
+
+        // Shared daemon must recover transparently and respawn with a new PID.
+        let recovered = espeak_ipa("vi", "c48 phục hồi daemon chung sau khi giết theo pid")
+            .expect("shared daemon recovery");
+        assert!(!recovered.is_empty());
+        assert_ne!(
+            shared_daemon_pid_for_test(),
+            Some(killed_pid),
+            "shared daemon must not keep the terminated PID"
+        );
     }
 
     #[test]

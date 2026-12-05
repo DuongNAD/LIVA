@@ -25,11 +25,12 @@ use bytes::BytesMut;
 use liva_body_link::{
     ALPN_PROTOCOL, BodyLinkMessage, BrainState, CAPABILITY_MIC_STATUS, CertFingerprint,
     ClientCertPolicy, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_PAIR_TTL_SECS, DEFAULT_PORT, Envelope,
-    ErrorCode, ErrorPayload, HEADER_BYTES, Hello, HelloAck, MAX_PAYLOAD_BYTES, MicStatusPayload,
-    PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, PairStart, PairingWindow, PresencePayload,
-    PresenceSource, PresenceState, SelfSignedIdentity, ServerPairingSession, StatePayload,
-    build_server_config, ct_eq_32, decode_envelope, encode_envelope, extract_peer_fingerprint,
-    format_pairing_qr_uri, validate_device_id, verify_auth_token,
+    ErrorCode, ErrorPayload, FirewallGuard, HEADER_BYTES, Hello, HelloAck, MAX_PAYLOAD_BYTES,
+    MicStatusPayload, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR, PairStart, PairingWindow,
+    PlatformError, PresencePayload, PresenceSource, PresenceState, SelfSignedIdentity,
+    ServerPairingSession, SleepInhibitor, StatePayload, UnsupportedPlatform, build_server_config,
+    ct_eq_32, decode_envelope, encode_envelope, extract_peer_fingerprint, format_pairing_qr_uri,
+    validate_device_id, verify_auth_token,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
@@ -37,13 +38,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
-use tracing::{Dispatch, info, warn};
+use tracing::{Dispatch, debug, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::AppState;
 use crate::crypto::EncryptionEngine;
 use crate::cup::audio::{CtrlFrame, CupAudioSession, CupSessionWriter, VoiceRouteController};
 use crate::cup::store::{CupTrustStore, PairedDeviceEntry};
+use crate::cup::win_net::{
+    NetworkProfileProvider, default_firewall_guard, default_network_profile_provider,
+    default_sleep_inhibitor, is_uac_cancelled_error, validate_explicit_private_bind,
+};
 
 const MAX_READ_BUFFER_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES + 4096;
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -100,6 +105,13 @@ pub struct CupConfig {
     pub max_reconnects_per_device_window: usize,
     pub device_reconnect_window: Duration,
     pub heartbeat_interval_ms: u64,
+    /// Khi `true` và `bind_addr` không phải loopback: buộc kiểm profile mạng `Private`
+    /// và bảo đảm quy tắc Windows Firewall `profile=private remoteip=localsubnet edge=no`
+    /// trước khi mở socket LAN (`QD-C22-CUP-WIN-NET`).
+    pub enforce_private_lan_guard: bool,
+    /// Khi `true` và người dùng bấm Cancel ở UAC (`ERROR_CANCELLED`): tự hạ về loopback
+    /// `127.0.0.1:<port>` và ghi rõ lý do trong `CupStatus::lan_fallback_reason`.
+    pub fallback_loopback_on_uac_cancel: bool,
 }
 
 /// Tuỳ chọn mở rộng khi khởi chạy [`CupServer`] (nối `AppState` để định tuyến thoại B6b).
@@ -141,6 +153,8 @@ impl CupConfig {
             max_reconnects_per_device_window: DEFAULT_MAX_RECONNECTS_PER_DEVICE_WINDOW,
             device_reconnect_window: DEFAULT_DEVICE_RECONNECT_WINDOW,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            enforce_private_lan_guard: cfg!(windows) && !bind_addr.ip().is_loopback(),
+            fallback_loopback_on_uac_cancel: true,
         }
     }
 
@@ -265,6 +279,8 @@ pub struct CupStatus {
     pub status_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_fallback_reason: Option<String>,
 }
 
 impl CupStatus {
@@ -285,6 +301,7 @@ impl CupStatus {
             mic_mute_seq: None,
             status_seq: 0,
             startup_error: None,
+            lan_fallback_reason: None,
         }
     }
 
@@ -305,6 +322,7 @@ impl CupStatus {
             mic_mute_seq: None,
             status_seq: 0,
             startup_error: Some(error),
+            lan_fallback_reason: None,
         }
     }
 }
@@ -702,6 +720,7 @@ impl Drop for ListenerAliveGuard {
 struct SessionCleanupGuard {
     shared: Arc<ServerShared>,
     session_id: u64,
+    awake_acquired: bool,
 }
 
 impl Drop for SessionCleanupGuard {
@@ -721,6 +740,11 @@ impl Drop for SessionCleanupGuard {
                 false
             }
         };
+        if self.awake_acquired
+            && let Err(err) = self.shared.sleep_inhibitor.release_awake_lock()
+        {
+            warn!("không giải phóng được awake lock khi đóng phiên Body Link: {err}");
+        }
         if cleared {
             emit_status_snapshot(&self.shared);
         }
@@ -828,6 +852,9 @@ pub(crate) struct ServerShared {
     reconnect_limiter: DeviceReconnectLimiter,
     store_io_lock: Arc<Mutex<()>>,
     shutdown_tx: watch::Sender<bool>,
+    sleep_inhibitor: Arc<dyn SleepInhibitor>,
+    sleep_unsupported_logged: AtomicBool,
+    lan_fallback_reason: Option<String>,
     #[cfg(test)]
     save_hook: Mutex<Option<SaveHook>>,
     app_state: Option<Arc<AppState>>,
@@ -923,6 +950,7 @@ fn build_status_snapshot(shared: &ServerShared) -> CupStatus {
         mic_mute_seq,
         status_seq: shared.status_seq.load(Ordering::SeqCst),
         startup_error: None,
+        lan_fallback_reason: shared.lan_fallback_reason.clone(),
     }
 }
 
@@ -1240,15 +1268,65 @@ pub struct CupServer {
 }
 
 impl CupServer {
-    /// Khởi động máy chủ Body Link v1 TLS 1.3 trên [`CupConfig::bind_addr`].
+    /// Khởi động máy chủ Body Link v1 TLS 1.3 trên [`CupConfig::bind_addr`] với adapter OS mặc định.
     pub async fn start(cfg: CupConfig, crypto: EncryptionEngine) -> Result<Self, String> {
         Self::start_with_options(cfg, crypto, CupServerOptions::default()).await
     }
 
-    /// Khởi động máy chủ Body Link v1 TLS 1.3 kèm [`CupServerOptions`] (nối `AppState` B6b).
+    /// Khởi động máy chủ Body Link v1 TLS 1.3 kèm [`CupServerOptions`] (nối `AppState` B6b)
+    /// và adapter OS mặc định (tường lửa Private LAN + `SleepInhibitor` C22).
     pub async fn start_with_options(
         cfg: CupConfig,
         crypto: EncryptionEngine,
+        options: CupServerOptions,
+    ) -> Result<Self, String> {
+        let firewall: Arc<dyn FirewallGuard> =
+            if !cfg.bind_addr.ip().is_loopback() && cfg.enforce_private_lan_guard {
+                default_firewall_guard()
+                    .map_err(|e| format!("không khởi tạo được FirewallGuard Body Link: {e}"))?
+            } else {
+                Arc::new(UnsupportedPlatform)
+            };
+        let sleep_inhibitor = default_sleep_inhibitor();
+        let net_provider = default_network_profile_provider();
+        Self::start_with_platform_and_options(
+            cfg,
+            crypto,
+            firewall,
+            sleep_inhibitor,
+            net_provider,
+            options,
+        )
+        .await
+    }
+
+    /// Khởi động máy chủ Body Link v1 với các adapter nền tảng tiêm vào (dùng cho test tích hợp
+    /// mô phỏng UAC Cancel, profile mạng Public/Private và kiểm đếm `SleepInhibitor`).
+    pub async fn start_with_platform(
+        cfg: CupConfig,
+        crypto: EncryptionEngine,
+        firewall: Arc<dyn FirewallGuard>,
+        sleep_inhibitor: Arc<dyn SleepInhibitor>,
+        net_provider: Arc<dyn NetworkProfileProvider>,
+    ) -> Result<Self, String> {
+        Self::start_with_platform_and_options(
+            cfg,
+            crypto,
+            firewall,
+            sleep_inhibitor,
+            net_provider,
+            CupServerOptions::default(),
+        )
+        .await
+    }
+
+    /// Khởi động máy chủ Body Link v1 với cả adapter nền tảng C22 và [`CupServerOptions`] B6b.
+    pub async fn start_with_platform_and_options(
+        cfg: CupConfig,
+        crypto: EncryptionEngine,
+        firewall: Arc<dyn FirewallGuard>,
+        sleep_inhibitor: Arc<dyn SleepInhibitor>,
+        net_provider: Arc<dyn NetworkProfileProvider>,
         options: CupServerOptions,
     ) -> Result<Self, String> {
         if cfg.max_concurrent_connections == 0 {
@@ -1260,6 +1338,36 @@ impl CupServer {
         if cfg.max_reconnects_per_device_window == 0 {
             return Err("max_reconnects_per_device_window phải >= 1".to_string());
         }
+
+        let mut effective_bind_addr = cfg.bind_addr;
+        let mut lan_fallback_reason: Option<String> = None;
+
+        if !cfg.bind_addr.ip().is_loopback() && cfg.enforce_private_lan_guard {
+            validate_explicit_private_bind(cfg.bind_addr, net_provider.as_ref())
+                .map_err(|e| e.to_string())?;
+
+            match firewall.ensure_private_port_allowed(cfg.bind_addr.port()) {
+                Ok(()) => {}
+                Err(err) if is_uac_cancelled_error(&err) && cfg.fallback_loopback_on_uac_cancel => {
+                    let reason = err.to_string();
+                    let fallback =
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cfg.bind_addr.port());
+                    warn!(
+                        requested = %cfg.bind_addr,
+                        %fallback,
+                        "Người dùng bấm Cancel ở hộp thoại UAC tường lửa Body Link; giữ máy chủ ở loopback: {reason}"
+                    );
+                    effective_bind_addr = fallback;
+                    lan_fallback_reason = Some(reason);
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "không mở được quy tắc tường lửa Private LAN cho Body Link (từ chối mở socket LAN): {err}"
+                    ));
+                }
+            }
+        }
+
         let trust_path = cfg.trust_store_path.clone();
         let (store, identity, paired_devices) =
             tokio::task::spawn_blocking(move || CupTrustStore::load_or_init(trust_path, crypto))
@@ -1270,9 +1378,9 @@ impl CupServer {
             .map_err(|e| format!("không dựng được cấu hình TLS 1.3 Body Link: {e}"))?;
         let acceptor = TlsAcceptor::from(tls_cfg);
 
-        let listener = TcpListener::bind(cfg.bind_addr)
+        let listener = TcpListener::bind(effective_bind_addr)
             .await
-            .map_err(|e| format!("không bind được Body Link tại {}: {e}", cfg.bind_addr))?;
+            .map_err(|e| format!("không bind được Body Link tại {effective_bind_addr}: {e}"))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("không lấy được local_addr Body Link: {e}"))?;
@@ -1311,6 +1419,9 @@ impl CupServer {
             status_tx,
             listener_alive: AtomicBool::new(true),
             shutdown_tx,
+            sleep_inhibitor,
+            sleep_unsupported_logged: AtomicBool::new(false),
+            lan_fallback_reason,
             app_state: options.app_state,
             voice_route,
             dropped_mic_chunks: Arc::new(AtomicU64::new(0)),
@@ -2155,10 +2266,32 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         }
     };
 
-    // Bảo đảm active_session được giải phóng cả khi return sớm, panic hay bị abort (B2).
+    // Giữ máy không ngủ TRƯỚC khi ngắt phiên cũ cùng device_id để refcount đi 1 -> 2 -> 1 mượt mà,
+    // không có khoảng hở hệ điều hành tự ngủ giữa lúc Cốc kết nối lại (`QD-C22-CUP-WIN-NET`).
+    let awake_acquired = match shared.sleep_inhibitor.acquire_awake_lock() {
+        Ok(()) => true,
+        Err(PlatformError::Unsupported { .. }) => {
+            if !shared
+                .sleep_unsupported_logged
+                .swap(true, Ordering::Relaxed)
+            {
+                debug!(
+                    "SleepInhibitor chưa hỗ trợ trên nền tảng này; tiếp tục phiên Body Link bình thường"
+                );
+            }
+            false
+        }
+        Err(err) => {
+            warn!("không giữ được awake lock cho phiên Body Link: {err}");
+            false
+        }
+    };
+
+    // Bảo đảm active_session và awake lock được giải phóng cả khi return sớm, panic hay bị abort (B2).
     let _cleanup_guard = SessionCleanupGuard {
         shared: Arc::clone(&shared),
         session_id,
+        awake_acquired,
     };
 
     if let Some(prev) = previous_to_kick {
@@ -2578,6 +2711,9 @@ mod tests {
             status_tx,
             listener_alive: AtomicBool::new(true),
             shutdown_tx,
+            sleep_inhibitor: Arc::new(UnsupportedPlatform),
+            sleep_unsupported_logged: AtomicBool::new(false),
+            lan_fallback_reason: None,
             app_state: None,
             voice_route: Arc::new(VoiceRouteController::new()),
             dropped_mic_chunks: Arc::new(AtomicU64::new(0)),

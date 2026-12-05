@@ -1,6 +1,6 @@
 # Sổ tay Bringup Raspberry Pi 5 — "Lyra trong cốc" (`RUNBOOK.md`)
 
-Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`. Để in gọn **1 trang đánh dấu nghiệm thu** theo đúng thứ tự sổ tay này, xem [Giấy nghiệm thu ngày lắp cốc (`BRINGUP-CHECKLIST.md`)](./BRINGUP-CHECKLIST.md).
+Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`. Để in gọn **1 trang đánh dấu nghiệm thu** theo đúng thứ tự sổ tay này, xem [Giấy nghiệm thu ngày lắp cốc (`BRINGUP-CHECKLIST.md`)](./BRINGUP-CHECKLIST.md). Nếu bật Pi 5 sớm với màn HDMI thường trước khi màn cốc/mic/loa/LED về, xem [Hướng dẫn bật Pi sớm (`EARLY-BRINGUP.md`)](./EARLY-BRINGUP.md).
 
 > **Nguyên tắc chung:** Mỗi bước đều có khối **Kiểm tra đúng / sai**. Không qua **Đúng** ở bước hiện tại thì **không** đi tiếp bước sau; tra nhanh Mục 8 (Bảng xử lý sự cố nhanh) nếu gặp **Sai**.
 
@@ -235,6 +235,9 @@ Sau khi đấu xong màn hình, XVF3800, nút tắt mic (và WLED nếu có), ch
 
 # Chạy tự động không tương tác (CI / container: các câu hỏi c/k chuyển thành SKIP):
 /usr/local/bin/liva-cup-selftest --non-interactive
+
+# Chạy bật Pi sớm với màn HDMI thường xoay dọc 90° (chưa có mic XVF3800, nút GPIO17, LED WLED):
+/usr/local/bin/liva-cup-selftest --display-transform 90 --skip-audio --skip-button --skip-led
 ```
 
 Bảy bước kiểm (mỗi bước in `PASS`, `FAIL` hoặc `SKIP` kèm dòng `Cách sửa:`):
@@ -291,16 +294,17 @@ Khi cần quay lui thủ công về bản `.prev` trước đó:
 Kiến trúc cốc áp dụng mô hình outbound duy nhất (`10-body-link-spec.md`): **chỉ Pi 5 chủ động nối ra** cổng TCP `9443` trên máy Windows LIVA (mạng `Private`), xác thực lẫn nhau bằng chứng chỉ tự ký + ghim dấu vân tay SHA-256 qua SPAKE2 2 vòng.
 
 ### 5.1 Chuẩn bị phía máy Windows LIVA
-1. Đảm bảo kết nối mạng trên máy Windows đang đặt là **Private** (không dùng profile *Public*).
-2. Mở cổng inbound **TCP `9443`** trong Windows Defender Firewall chỉ cho profile `Private` (giới hạn vào tiến trình `liva-desktop.exe` / `liva-native-core.exe`).
+1. Đảm bảo kết nối mạng trên máy Windows đang đặt là **Private** (kiểm bằng `Get-NetConnectionProfile`; không dùng profile *Public*).
+2. Mở cổng inbound **TCP `9443`** trong Windows Defender Firewall chỉ cho profile `Private` (khi chạy trên Windows với `LIVA_CUP_BIND=lan:9443`, `WinFirewallGuard` tự hiện hộp thoại UAC 1 lần để tạo quy tắc `LIVA Body Link (Private LAN)` khoá theo đường dẫn `.exe` hiện tại và `remoteip=localsubnet`; kiểm chỉ-đọc bằng `netsh advfirewall firewall show rule name="LIVA Body Link (Private LAN)" verbose`).
 3. Bật server Body Link bằng cấu hình / biến môi trường trước khi khởi động LIVA (lấy `<IP_WINDOWS_LIVA>` bằng `ipconfig` trên card Wi-Fi/Ethernet thật):
    ```powershell
    $env:LIVA_CUP_ENABLE = "1"
-   $env:LIVA_CUP_BIND = "0.0.0.0:9443"
-   # Bắt buộc đặt LIVA_CUP_ADVERTISE_HOST khi bind 0.0.0.0:9443 (trừ khi nhập tay Host trong hộp thoại ghép đôi ở Dashboard):
+   # Dùng "lan:9443" để tự dò 1 card Private; nếu máy có >= 2 card Private thì đặt rõ "<IP_WINDOWS_LIVA>:9443":
+   $env:LIVA_CUP_BIND = "lan:9443"
+   # Tuỳ chọn khi bind lan:9443 / IP rõ để ấn định host trong mã QR ghép đôi:
    $env:LIVA_CUP_ADVERTISE_HOST = "<IP_WINDOWS_LIVA>"
    ```
-   *(Cảnh báo kỹ thuật: server Body Link mặc định tắt khi không đặt `LIVA_CUP_ENABLE=1`, và mặc định chỉ bind loopback `127.0.0.1:9443` nếu bỏ trống `LIVA_CUP_BIND`. Khi bind `0.0.0.0:9443`, `cup:pair_start` sẽ từ chối chạy với lỗi không thể quảng bá `0.0.0.0` nếu thiếu cả `LIVA_CUP_ADVERTISE_HOST` lẫn trường `host` truyền từ Dashboard.)*
+   *(Cảnh báo kỹ thuật: server Body Link mặc định tắt khi không đặt `LIVA_CUP_ENABLE=1`, và mặc định chỉ bind loopback `127.0.0.1:9443` nếu bỏ trống `LIVA_CUP_BIND`. Trên Windows, chính sách an toàn Private-only **từ chối `0.0.0.0:9443` (fail-closed)** để tránh lộ cổng ra mạng Public — luôn dùng `lan:9443` hoặc `<IP_WINDOWS_LIVA>:9443`. Chỉ trên hệ điều hành ngoài Windows mới có thể bind `0.0.0.0:9443`, và khi đó bắt buộc đặt `LIVA_CUP_ADVERTISE_HOST`.)*
 
 ### 5.2 Thực hiện ghép đôi & kiểm tra hội thoại đầu tiên
 1. Từ Pi 5, kiểm tra trước khả năng mở TCP tới Windows:
@@ -465,7 +469,7 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
 | 2 | Màn hình không xoay `180°` hoặc tự quay lại `normal` sau khi rút/cắm HDMI | Chưa cấu hình `kanshi`, ép `mode` không khớp EDID thật, hoặc sai tên output (khác `HDMI-A-1`) | `WAYLAND_DISPLAY=wayland-0 wlr-randr` | Kiểm tên output thật; dùng `~/.config/kanshi/config` dạng `output HDMI-A-1 transform 180` và đặt `LIVA_CUP_DISPLAY_OUTPUT=<OUTPUT>` cho `liva-cup-kiosk` |
 | 3 | Không có tiếng, tiếng phát ra HDMI/màn hình, hoặc LIVA nghe vọng lại tiếng chính mình | Sink mặc định PipeWire trỏ vào `vc4hdmi` / `bcm2835` thay vì XVF3800 USB, hoặc ấn nhầm nút Mute trên bo mic (LED đỏ) | `/usr/local/bin/liva-cup-check-audio` ; `wpctl status` | Cắm loa vào cổng JST trên **XVF3800**, chạy `wpctl set-default <SINK_ID_XVF3800>`, tắt mute nút trên bo XVF3800 |
 | 4 | `cup.html` báo lỗi kết nối cầu nối hoặc HTTP `127.0.0.1:9444` không mở | `liva-cup-bridge.service` chưa chạy, sai quyền `/var/lib/liva-cup-bridge`, hoặc mở sai URL | `systemctl status liva-cup-bridge` ; `sudo ss -tlnp \| grep 9444` ; `sudo journalctl -u liva-cup-bridge -n 50` | Sửa quyền `sudo chown -R liva:liva /var/lib/liva-cup-bridge && sudo chmod 0700 /var/lib/liva-cup-bridge`; kiểm `/opt/liva-cup/web/cup.html`; khởi động lại dịch vụ |
-| 5 | Ghép đôi SPAKE2 thất bại (`ErrPairLocked`, lỗi `0.0.0.0`, hoặc timeout) | LIVA chưa bật `LIVA_CUP_ENABLE=1`; bind `0.0.0.0:9443` nhưng thiếu `LIVA_CUP_ADVERTISE_HOST`; tường lửa Windows chặn TCP `9443`; nhập sai mã 6 số/hết TTL; AP Isolation | Trên Pi: `nc -zv -w 3 <IP_WIN> 9443` | Đặt `LIVA_CUP_BIND=0.0.0.0:9443` + `LIVA_CUP_ADVERTISE_HOST=<IP_WIN>`, mở TCP `9443` profile **Private** trên Windows Firewall, tắt AP Isolation, bấm lại `cup:pair_start` để xin mã mới |
+| 5 | Ghép đôi SPAKE2 thất bại (`ErrPairLocked`, từ chối `0.0.0.0`, hoặc timeout) | LIVA chưa bật `LIVA_CUP_ENABLE=1`; đặt nhầm `0.0.0.0:9443` trên Windows hoặc mạng đang `Public`; tường lửa Windows chặn TCP `9443`; nhập sai mã 6 số/hết TTL; AP Isolation | Trên Pi: `nc -zv -w 3 <IP_WIN> 9443` ; Trên Windows: `Get-NetConnectionProfile` | Đặt `LIVA_CUP_BIND=lan:9443` (hoặc `<IP_WIN>:9443`) + `LIVA_CUP_ADVERTISE_HOST=<IP_WIN>`, đổi mạng sang **Private**, mở quy tắc `LIVA Body Link (Private LAN)` trên Windows Firewall, tắt AP Isolation, bấm lại `cup:pair_start` để xin mã mới |
 | 6 | Hôm sau bật lại cốc không nối được dù đã ghép đôi | Router đổi IP DHCP của máy Windows LIVA, hoặc chưa giữ cố định `paired_server.json` | `sudo ls -la /var/lib/liva-cup-bridge/` ; `ping <IP_WIN>` | Đặt DHCP reservation cho máy Windows LIVA; nếu IP thay đổi lớn, thực hiện ghép đôi lại (máy Windows giữ vân tay chứng chỉ TLS trừ khi reset `cup_trust.enc`) |
 | 7 | Tool `cup_set_led` lỗi hoặc dịch vụ crash-loop sau khi cấu hình WLED | Binary chưa có cờ `--wled-url`; dùng `.local` phân giải ra **`fe80::`** (bị cầu nối chặn an toàn chống SSRF); sai chân `GPIO16`; hoặc ESP32 sập nguồn quá `500 mA` | `/usr/local/bin/liva-cup-bridge --help \| grep -- --wled-url` ; `getent ahosts wled-lyra.local` ; `curl -fsS http://<IP_ESP32>/json/info` | Kiểm binary hỗ trợ `--wled-url` trước (thiếu thì xoá `wled.conf`); đặt IPv4 tĩnh cho ESP32 + `--wled-url http://<IPv4_TINH_ESP32> --wled-max-brightness 128` trong drop-in systemd (Mục 6); bật ABL `500 mA` trong WLED |
 | 8 | Chromium giật/tụt FPS hoặc Pi báo quá nhiệt sau vài phút | Quên gắn Active Cooler, tản gió bị bít, hoặc render DPR quá cao trên `1080×2400` | `vcgencmd measure_temp` ; `vcgencmd measure_clock arm` ; `vcgencmd get_throttled` | Gắn chặt Active Cooler (`2,4 GHz` ổn định); kiểm `chrome://gpu` bật GPU VideoCore VII; cân nhắc `pixelRatio=1` nếu nghẽn fill-rate |

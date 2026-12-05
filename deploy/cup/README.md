@@ -3,6 +3,7 @@
 Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), script kiểm cấu hình âm thanh USB XVF3800 (`QD-CUP-SPEAKER`), và autostart Chromium kiosk xoay màn hình `180°` (`CR7`) cho Raspberry Pi 5.
 
 > - **Người dùng cuối** (ghép đôi, ý nghĩa màn hình & đèn LED, cách tắt/xoá dữ liệu U20): xem [Hướng dẫn người dùng Cốc Lyra](../../docs/03-phat-trien-van-hanh/06-huong-dan-nguoi-dung-coc-lyra.md).
+> - **Bật Pi 5 sớm với màn HDMI thường** (khi chưa có màn cốc/mic/loa/LED): xem [Hướng dẫn bật Pi sớm (`EARLY-BRINGUP.md`)](EARLY-BRINGUP.md).
 > - **Cài đặt phần cứng từng bước trên Raspberry Pi 5**: xem [Sổ tay bringup Raspberry Pi 5](RUNBOOK.md) và [Giấy nghiệm thu 1 trang ngày lắp](BRINGUP-CHECKLIST.md).
 
 ## 1. Thành phần trong `deploy/cup/`
@@ -16,13 +17,14 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 | `liva-cup-kiosk.desktop` | `/etc/xdg/autostart/liva-cup-kiosk.desktop` | Autostart giao diện cốc khi phiên desktop Wayland (`labwc`) đăng nhập |
 | `check-pi-audio.sh` | `/usr/local/bin/liva-cup-check-audio` | Kiểm tra thiết bị phát mặc định **là ReSpeaker XVF3800 USB** (từ chối HDMI / `vc4hdmi` / onboard) theo `QD-CUP-SPEAKER` |
 | `51-liva-xvf3800-default.lua` | `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` | Quy tắc WirePlumber `0.4.13` (Pi OS Bookworm) tự ưu tiên ReSpeaker XVF3800 USB làm Audio Sink (`2500`) & Source (`3000`) mặc định (chưa chạy trên Pi 5 thật) |
-| `selftest.sh` | `/usr/local/bin/liva-cup-selftest` | Bộ tự kiểm phần cứng 7 bước cho ngày lắp ráp trên Pi 5 (màn hình, âm thanh, nút tắt mic GPIO17, LED WLED, liệt kê camera, mạng, cầu nối `--health`) |
+| `selftest.sh` | `/usr/local/bin/liva-cup-selftest` | Bộ tự kiểm phần cứng 7 bước cho ngày lắp ráp trên Pi 5 (màn hình, âm thanh, nút tắt mic GPIO17, LED WLED, liệt kê camera, nhiệt/nguồn `vcgencmd`, cầu nối `--health`); hỗ trợ cờ tuỳ chọn `--display-transform`, `--skip-audio`, `--skip-button`, `--skip-led` cho giai đoạn bật Pi sớm (mặc định giữ nguyên hành vi 7 bước đầy đủ) |
 | `collect-logs.sh` | `/usr/local/bin/liva-cup-collect-logs` | Gom gói log chẩn đoán (`/var/tmp/liva-cup-logs-<giờ>.tar.gz`, quyền `0600`), tự che bí mật và không bao giờ đọc `/var/lib/liva-cup-bridge` |
 | `soak.sh` | Chạy trực tiếp trên Pi 5 | Đo bền 30 phút (trong vỏ cốc đóng nắp) nhiệt độ SoC (`measure_temp`), nhiệt PMIC (`measure_temp pmic`), xung GPU V3D (`measure_clock v3d`), cờ throttle (`get_throttled`, đạt khi `0x0`), %CPU & RSS của Chromium và `liva-cup-bridge`, xuất CSV |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva` (thêm vào nhóm `gpio` nếu có), cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
 | `update.sh` | Chạy trên Mac / Linux / Windows (Git Bash) | Cập nhật từ xa binary + gói web qua `ssh`/`scp`, kiểm `sha256`, sao lưu `.prev`, chờ `liva-cup-bridge --health` trong 30 giây và **tự động quay lui** về `.prev` nếu lỗi; hỗ trợ `--rollback` thủ công |
-| `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |
+| `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 5 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600`, `selftest` + NC throttle + `shellcheck` |
+| `EARLY-BRINGUP.md` | Hướng dẫn bật Pi sớm | Quy trình tự đứng được từng bước cho bộ Pi 5 + màn HDMI thường trước khi màn cốc, mic, loa, LED về |
 | `RUNBOOK.md` | Tài liệu vận hành | Sổ tay bringup từng bước, bảng kiểm sau cài và xử lý sự cố cho Raspberry Pi 5 |
 | `BRINGUP-CHECKLIST.md` | Bản in 1 trang | Giấy nghiệm thu 7 bước cho ngày lắp phần cứng Pi 5 thật |
 

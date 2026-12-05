@@ -1688,9 +1688,10 @@ impl WebRTCActor {
         if let Err(e) = result {
             error!("[TTS] Error: {}", e);
         }
-        // Lượt phát đã kết thúc tự nhiên: đặt lại tracker để `cancel_active_operations`
-        // ở trạng thái `Idle` về sau không đồng bộ ngược một lượt đã hoàn tất.
-        self.tracker = SpokenTracker::new();
+        // Giữ nguyên `self.tracker` sau khi chuyển `Idle` để `ACK_PLAYING` đến trễ
+        // từ client/Cốc (âm thanh còn nằm trong hàng đệm phát) vẫn khớp `heard_reply`
+        // ở cùng `session_id`; lượt kế sẽ thay tracker trong `cancel_active_operations`
+        // và `was_voice_turn_active == false` ngăn đồng bộ ngược lượt đã kết thúc tự nhiên.
         self.reset_turn_dsp();
         self.transition_to(PipelineState::Idle);
     }

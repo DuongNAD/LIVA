@@ -199,6 +199,8 @@ pub enum PipelineEvent {
     VadEnd(Vec<f32>),           // Raw audio samples
     AudioChunk(Vec<f32>),       // Streaming audio chunk during speech
     SpeculativePrefill(String), // Speculative prompt prefill at the speculative silence mark (default 4 frames = 128 ms)
+    /// N25: người dùng nói tiếp sau khoảng lặng tạm — huỷ prefill trước đang chạy.
+    CancelPrefillAhead,
     Interrupted,
     SpeakText(String),
     ResetDsp,
@@ -320,6 +322,13 @@ impl WebRTCPipelineHandle {
         self.event_tx
             .try_send(PipelineEvent::SpeculativePrefill(prompt))
             .map_err(|e| format!("Failed to queue SpeculativePrefill: {}", e))
+    }
+
+    /// N25: huỷ prefill trước khi người dùng nói tiếp sau khoảng lặng tạm.
+    pub fn on_cancel_prefill_ahead(&self) -> Result<(), String> {
+        self.event_tx
+            .try_send(PipelineEvent::CancelPrefillAhead)
+            .map_err(|e| format!("Failed to queue CancelPrefillAhead: {}", e))
     }
 
     pub fn on_vad_end(&self, audio_data: Vec<f32>) -> Result<(), String> {
@@ -857,6 +866,9 @@ impl WebRTCActor {
                 PipelineEvent::SpeculativePrefill(prompt) => {
                     self.handle_speculative_prefill(prompt).await;
                 }
+                PipelineEvent::CancelPrefillAhead => {
+                    self.ahead.cancel();
+                }
                 PipelineEvent::Interrupted => {
                     self.handle_interrupted().await;
                 }
@@ -1018,16 +1030,23 @@ impl WebRTCActor {
             chars = prompt.chars().count(),
             "🔮 [SpeculativePrefill] Received early prompt (partial STT)"
         );
-        // N25: prefill trước (không sinh). Tắt mặc định — xem `prefill_ahead`.
+        // N25: prefill trước (không sinh). Cho phép cả trong lúc đang nghe (`VadStart`)
+        // lẫn cửa sổ chờ STT cuối (`VadEnd`/`SttProcessing`, trước `stt_done`),
+        // và luôn bị huỷ ngay khi `stt_done`, người dùng nói tiếp (`CancelPrefillAhead`),
+        // ngắt lời hoặc chuyển lượt.
+        let before_stt_done = matches!(
+            self.state,
+            PipelineState::VadStart | PipelineState::VadEnd | PipelineState::SttProcessing
+        );
         let decision = super::prefill_ahead::decide(
             super::prefill_ahead::enabled(),
-            self.state == PipelineState::VadStart,
+            before_stt_done,
             self.draining_llm.is_some(),
             &prompt,
             self.ahead.last_started(),
         );
         if decision == super::prefill_ahead::AheadDecision::Start {
-            // Bản tạm mới: huỷ lần cũ (dừng trong một khúc `n_ubatch`), làm lại.
+            // Bản tạm mới: huỷ lần cũ (dừng trong một khúc <= PREFILL_AHEAD_MAX_CHUNK_TOKENS), làm lại.
             let cancel = self.ahead.begin(&prompt);
             self.spawn_prefill_ahead(prompt.clone(), cancel);
         }
@@ -1035,11 +1054,11 @@ impl WebRTCActor {
     }
 
     /// Prefill trước trên luồng blocking. Không bao giờ chờ khoá engine
-    /// (`try_lock`) và chỉ giữ nó tới khi cờ huỷ bật + tối đa một khúc `n_ubatch`.
+    /// (`try_lock`) và chỉ giữ nó tới khi cờ huỷ bật + tối đa một khúc nhỏ
+    /// (`PREFILL_AHEAD_MAX_CHUNK_TOKENS`).
     fn spawn_prefill_ahead(&self, partial: String, cancel: Arc<std::sync::atomic::AtomicBool>) {
         let session_id = self.session_id;
         let state_shared = Arc::clone(&self.state_shared);
-        let active = Arc::clone(&self.active_session_id);
         let conversation_id = if self.conversation_id.trim().is_empty() {
             "default".to_string()
         } else {
@@ -1057,10 +1076,10 @@ impl WebRTCActor {
             let messages = super::prefill_ahead::voice_turn_messages(loaded, &partial);
             let chat_messages = crate::llm::chat_messages_from_state(&messages);
             let _ = tokio::task::spawn_blocking(move || {
-                let should_cancel = || {
-                    cancel.load(std::sync::atomic::Ordering::SeqCst)
-                        || active.load(std::sync::atomic::Ordering::SeqCst) != session_id
-                };
+                // Cờ `cancel` do `AheadScheduler` quản lý: bật ngay khi người dùng
+                // nói tiếp (`CancelPrefillAhead`), `stt_done`, ngắt lời, `begin_speech`
+                // hoặc `SpeakText` — không bị `handle_vad_end` cắt sớm trước `stt_done`.
+                let should_cancel = || cancel.load(std::sync::atomic::Ordering::SeqCst);
                 if should_cancel() {
                     return;
                 }
@@ -1091,6 +1110,9 @@ impl WebRTCActor {
                         ahead_prompt_tokens = r.prompt_tokens,
                         ahead_ms = r.elapsed_ms,
                         ahead_cancelled = r.cancelled,
+                        ahead_chunks_completed = r.chunks_completed,
+                        ahead_chunks_total = r.chunks_total,
+                        ahead_chunk_cap = r.chunk_cap,
                         "prefill_ahead"
                     ),
                     Err(e) => info!(prefill_ahead = "abort", error = %e, "prefill_ahead"),
@@ -1804,6 +1826,7 @@ impl Drop for WebRTCActor {
     fn drop(&mut self) {
         self.active_session_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ahead.cancel();
         self.reset_turn_dsp();
         if let Some(h) = self.stt_handle.take() {
             h.abort();

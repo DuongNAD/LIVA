@@ -174,6 +174,10 @@ pub enum TurnAudioAction {
         silence_frames: usize,
         audio: Vec<f32>,
     },
+    /// N25: người dùng nói tiếp sau `SpeculativePrefill` trong cùng lượt nói;
+    /// huỷ prefill trước đang chạy (dừng chậm nhất trong một khúc) và mở lại
+    /// khả năng bắn `SpeculativePrefill` cho khoảng lặng kế tiếp.
+    SpeechResumed,
 }
 
 /// Assembles one utterance at chunk granularity and retains bounded idle audio
@@ -235,11 +239,20 @@ impl TurnAudioBuffer {
         for event in events {
             match event {
                 // Nói tiếp trong lúc giữ lượt: gộp vào cùng lượt, không phát
-                // `Started` (sẽ huỷ thao tác đang chạy của lượt này, N25).
+                // `Started` (sẽ huỷ thao tác đang chạy của lượt này, N25), nhưng
+                // nếu đã bắn `SpeculativePrefill` thì phát `SpeechResumed` để
+                // huỷ prefill cũ trong tối đa một khúc.
                 VadEvent::SpeechStart if self.held_samples.is_some() => {
                     self.held_samples = None;
                     self.incomplete_hint = false;
+                    if self.speculative_triggered {
+                        self.speculative_triggered = false;
+                        actions.push(TurnAudioAction::SpeechResumed);
+                    }
+                }
+                VadEvent::SpeechResumed if self.active.is_some() && self.speculative_triggered => {
                     self.speculative_triggered = false;
+                    actions.push(TurnAudioAction::SpeechResumed);
                 }
                 VadEvent::SpeechEnd
                     if self.active.is_some()
@@ -742,6 +755,7 @@ mod tests {
                     TurnAudioAction::Ended(audio) => ended_turns.push(audio),
                     TurnAudioAction::SilenceProbe { .. } => {}
                     TurnAudioAction::SpeculativePrefill { .. } => {}
+                    TurnAudioAction::SpeechResumed => {}
                 }
             }
         }

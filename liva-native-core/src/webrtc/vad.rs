@@ -17,6 +17,9 @@ pub enum VadEvent {
     SpeechSustained {
         speech_frames: usize,
     },
+    /// N25: người dùng nói tiếp sau một khoảng lặng đã bắn `SpeculativeProbe`
+    /// trong cùng lượt nói (không qua `SpeechEnd`), báo huỷ prefill trước đang chạy.
+    SpeechResumed,
     None,
 }
 
@@ -311,6 +314,114 @@ pub fn resolve_model_path(stt_model_dir: &str) -> std::path::PathBuf {
     candidate
 }
 
+/// Bộ đếm trạng thái thuần (không phụ thuộc ONNX) cho máy trạng thái debounce VAD.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct VadDebounceState {
+    consecutive_speech_frames: usize,
+    consecutive_silence_frames: usize,
+    is_speaking: bool,
+    /// Số khung có tiếng nói cộng dồn từ `SpeechStart` của đoạn hiện tại.
+    segment_speech_frames: usize,
+    sustained_emitted: bool,
+    /// N25: đã phát `SpeculativeProbe` trong đoạn nói hiện tại; khi người dùng nói
+    /// tiếp (kể cả trùng khung với `SpeechSustained`), phải phát `SpeechResumed` để
+    /// huỷ prefill trước đang chạy.
+    speculative_pending: bool,
+}
+
+impl VadDebounceState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn force_speech_end(&mut self) {
+        self.reset();
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        config: &VadConfig,
+        is_speech: bool,
+        confidence: f32,
+        stage0: Option<&Stage0Metrics>,
+    ) -> Option<VadEvent> {
+        if is_speech {
+            self.consecutive_speech_frames += 1;
+            self.consecutive_silence_frames = 0;
+
+            if !self.is_speaking {
+                // Tier 1 Fast Trigger: High confidence (p >= 0.85) fires SpeechStart on frame 1
+                let is_high_confidence =
+                    config.fast_start_enabled && confidence >= config.high_confidence_threshold;
+
+                // Tier 2 Energy Boosted Trigger: Acoustic energy surge + strong probability
+                let is_energy_boosted = config.fast_start_enabled
+                    && stage0.is_some_and(|m| {
+                        m.rms_energy >= config.energy_threshold * 4.0 && confidence >= 0.70
+                    });
+
+                // Standard Debounce Trigger: N consecutive speech frames
+                let meets_debounce =
+                    self.consecutive_speech_frames >= config.speech_start_threshold;
+
+                if is_high_confidence || is_energy_boosted || meets_debounce {
+                    self.is_speaking = true;
+                    self.segment_speech_frames = self.consecutive_speech_frames;
+                    self.sustained_emitted = false;
+                    self.speculative_pending = false;
+                    return Some(VadEvent::SpeechStart);
+                }
+            } else {
+                // Đang trong đoạn nói: cộng dồn khung có tiếng (N24).
+                self.segment_speech_frames += 1;
+                if let Some(need) = config.sustained_speech_frames
+                    && !self.sustained_emitted
+                    && self.segment_speech_frames >= need
+                {
+                    self.sustained_emitted = true;
+                    return Some(VadEvent::SpeechSustained {
+                        speech_frames: self.segment_speech_frames,
+                    });
+                }
+                // N25: nói tiếp sau khoảng lặng đã bắn `SpeculativeProbe` → báo huỷ prefill trước.
+                if self.speculative_pending {
+                    self.speculative_pending = false;
+                    return Some(VadEvent::SpeechResumed);
+                }
+            }
+        } else {
+            self.consecutive_silence_frames += 1;
+            self.consecutive_speech_frames = 0;
+
+            if self.is_speaking {
+                if let Some(spec_frames) = config.speculative_probe_threshold
+                    && self.consecutive_silence_frames == spec_frames
+                {
+                    self.speculative_pending = true;
+                    return Some(VadEvent::SpeculativeProbe {
+                        consecutive_silence_frames: self.consecutive_silence_frames,
+                    });
+                }
+
+                if let Some(probe_frames) = config.silence_probe_threshold
+                    && self.consecutive_silence_frames == probe_frames
+                {
+                    return Some(VadEvent::SilenceProbe {
+                        consecutive_silence_frames: self.consecutive_silence_frames,
+                    });
+                }
+
+                if self.consecutive_silence_frames >= config.speech_end_threshold {
+                    self.is_speaking = false;
+                    self.speculative_pending = false;
+                    return Some(VadEvent::SpeechEnd);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub struct VadEngine {
     /// The immutable ONNX model is shared across WebSocket sessions. `Session::run`
     /// needs mutable access, so inference is serialized while recurrent state stays
@@ -328,12 +439,7 @@ pub struct VadEngine {
     residual_buffer: Vec<f32>,
 
     // Debounce counters
-    consecutive_speech_frames: usize,
-    consecutive_silence_frames: usize,
-    is_speaking: bool,
-    /// Số khung có tiếng nói cộng dồn từ `SpeechStart` của đoạn hiện tại.
-    segment_speech_frames: usize,
-    sustained_emitted: bool,
+    debounce: VadDebounceState,
 
     // Real-time telemetry metrics
     last_stage0: Option<Stage0Metrics>,
@@ -410,11 +516,7 @@ impl VadEngine {
             state,
             context,
             residual_buffer: Vec::new(),
-            consecutive_speech_frames: 0,
-            consecutive_silence_frames: 0,
-            is_speaking: false,
-            segment_speech_frames: 0,
-            sustained_emitted: false,
+            debounce: VadDebounceState::default(),
             last_stage0: None,
             last_confidence: 0.0,
         })
@@ -428,11 +530,7 @@ impl VadEngine {
             state: vec![0.0; 2 * 128],
             context: vec![0.0; silero_context_samples(self.config.sample_rate)],
             residual_buffer: Vec::new(),
-            consecutive_speech_frames: 0,
-            consecutive_silence_frames: 0,
-            is_speaking: false,
-            segment_speech_frames: 0,
-            sustained_emitted: false,
+            debounce: VadDebounceState::default(),
             last_stage0: None,
             last_confidence: 0.0,
         }
@@ -443,11 +541,7 @@ impl VadEngine {
         self.state.fill(0.0);
         self.context.fill(0.0);
         self.residual_buffer.clear();
-        self.consecutive_speech_frames = 0;
-        self.consecutive_silence_frames = 0;
-        self.is_speaking = false;
-        self.segment_speech_frames = 0;
-        self.sustained_emitted = false;
+        self.debounce.reset();
         self.last_stage0 = None;
         self.last_confidence = 0.0;
     }
@@ -457,7 +551,7 @@ impl VadEngine {
     }
 
     pub fn is_speaking(&self) -> bool {
-        self.is_speaking
+        self.debounce.is_speaking
     }
 
     pub fn last_confidence(&self) -> f32 {
@@ -575,82 +669,14 @@ impl VadEngine {
         confidence: f32,
         stage0: Option<&Stage0Metrics>,
     ) -> Option<VadEvent> {
-        if is_speech {
-            self.consecutive_speech_frames += 1;
-            self.consecutive_silence_frames = 0;
-
-            if !self.is_speaking {
-                // Tier 1 Fast Trigger: High confidence (p >= 0.85) fires SpeechStart on frame 1
-                let is_high_confidence = self.config.fast_start_enabled
-                    && confidence >= self.config.high_confidence_threshold;
-
-                // Tier 2 Energy Boosted Trigger: Acoustic energy surge + strong probability
-                let is_energy_boosted = self.config.fast_start_enabled
-                    && stage0.is_some_and(|m| {
-                        m.rms_energy >= self.config.energy_threshold * 4.0 && confidence >= 0.70
-                    });
-
-                // Standard Debounce Trigger: N consecutive speech frames
-                let meets_debounce =
-                    self.consecutive_speech_frames >= self.config.speech_start_threshold;
-
-                if is_high_confidence || is_energy_boosted || meets_debounce {
-                    self.is_speaking = true;
-                    self.segment_speech_frames = self.consecutive_speech_frames;
-                    self.sustained_emitted = false;
-                    return Some(VadEvent::SpeechStart);
-                }
-            } else {
-                // Đang trong đoạn nói: cộng dồn khung có tiếng (N24).
-                self.segment_speech_frames += 1;
-                if let Some(need) = self.config.sustained_speech_frames
-                    && !self.sustained_emitted
-                    && self.segment_speech_frames >= need
-                {
-                    self.sustained_emitted = true;
-                    return Some(VadEvent::SpeechSustained {
-                        speech_frames: self.segment_speech_frames,
-                    });
-                }
-            }
-        } else {
-            self.consecutive_silence_frames += 1;
-            self.consecutive_speech_frames = 0;
-
-            if self.is_speaking {
-                if let Some(spec_frames) = self.config.speculative_probe_threshold
-                    && self.consecutive_silence_frames == spec_frames
-                {
-                    return Some(VadEvent::SpeculativeProbe {
-                        consecutive_silence_frames: self.consecutive_silence_frames,
-                    });
-                }
-
-                if let Some(probe_frames) = self.config.silence_probe_threshold
-                    && self.consecutive_silence_frames == probe_frames
-                {
-                    return Some(VadEvent::SilenceProbe {
-                        consecutive_silence_frames: self.consecutive_silence_frames,
-                    });
-                }
-
-                if self.consecutive_silence_frames >= self.config.speech_end_threshold {
-                    self.is_speaking = false;
-                    return Some(VadEvent::SpeechEnd);
-                }
-            }
-        }
-        None
+        self.debounce
+            .step(&self.config, is_speech, confidence, stage0)
     }
 
     /// Immediately terminate speech state, clearing silence and speech counters.
     /// Used when Stage 1 Fast Cutoff triggers SpeechEnd early.
     pub fn force_speech_end(&mut self) {
-        self.is_speaking = false;
-        self.segment_speech_frames = 0;
-        self.sustained_emitted = false;
-        self.consecutive_silence_frames = 0;
-        self.consecutive_speech_frames = 0;
+        self.debounce.force_speech_end();
     }
 
     /// Legacy / test-facing interface for standard boolean state machine evaluation.
@@ -921,8 +947,8 @@ mod tests {
         assert_eq!(fork.context.len(), SILERO_CONTEXT_SAMPLES_16K);
         assert!(fork.context.iter().all(|&value| value == 0.0));
         assert!(fork.residual_buffer.is_empty());
-        assert_eq!(fork.consecutive_speech_frames, 0);
-        assert_eq!(fork.consecutive_silence_frames, 0);
+        assert_eq!(fork.debounce.consecutive_speech_frames, 0);
+        assert_eq!(fork.debounce.consecutive_silence_frames, 0);
     }
 
     #[test]
@@ -1035,7 +1061,7 @@ mod tests {
             "Already speaking, no new SpeechStart event"
         );
         assert!(engine.is_speaking());
-        assert_eq!(engine.consecutive_silence_frames, 0);
+        assert_eq!(engine.debounce.consecutive_silence_frames, 0);
     }
 
     #[test]
@@ -1100,12 +1126,12 @@ mod tests {
             let _ = engine.test_update_state_machine(false);
         }
         assert!(engine.is_speaking());
-        assert_eq!(engine.consecutive_silence_frames, 6);
+        assert_eq!(engine.debounce.consecutive_silence_frames, 6);
 
         // Stage 1 Fast Cutoff forces end
         engine.force_speech_end();
         assert!(!engine.is_speaking());
-        assert_eq!(engine.consecutive_silence_frames, 0);
+        assert_eq!(engine.debounce.consecutive_silence_frames, 0);
 
         // Subsequent silence frames should not trigger SpeechEnd
         for _ in 1..=14 {
@@ -1164,6 +1190,49 @@ mod tests {
             })
         );
         assert!(engine.is_speaking());
+    }
+
+    #[test]
+    fn vad_emits_speech_resumed_when_user_continues_after_speculative_probe() {
+        let config = VadConfig {
+            speculative_probe_threshold: Some(4),
+            silence_probe_threshold: Some(6),
+            speech_end_threshold: 14,
+            sustained_speech_frames: Some(3),
+            ..VadConfig::default()
+        };
+        let mut sm = VadDebounceState::default();
+
+        assert_eq!(
+            sm.step(&config, true, 0.90, None),
+            Some(VadEvent::SpeechStart)
+        );
+        // Short pause (< 4 frames) followed by speech must NOT emit SpeechResumed.
+        for _ in 0..3 {
+            assert_eq!(sm.step(&config, false, 0.0, None), None);
+        }
+        assert_eq!(sm.step(&config, true, 0.90, None), None);
+
+        // Pause reaching 4 frames emits SpeculativeProbe; speaking again hits
+        // SpeechSustained on frame 3 and STILL emits SpeechResumed on frame 4!
+        for _ in 0..3 {
+            assert_eq!(sm.step(&config, false, 0.0, None), None);
+        }
+        assert_eq!(
+            sm.step(&config, false, 0.0, None),
+            Some(VadEvent::SpeculativeProbe {
+                consecutive_silence_frames: 4
+            })
+        );
+        assert_eq!(
+            sm.step(&config, true, 0.90, None),
+            Some(VadEvent::SpeechSustained { speech_frames: 3 })
+        );
+        assert_eq!(
+            sm.step(&config, true, 0.90, None),
+            Some(VadEvent::SpeechResumed)
+        );
+        assert_eq!(sm.step(&config, true, 0.90, None), None);
     }
 
     #[test]

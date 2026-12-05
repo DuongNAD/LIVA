@@ -8,6 +8,7 @@
 export const PROTOCOL_VERSION_MAJOR = 1;
 export const PROTOCOL_VERSION_MINOR = 0;
 export const HEADER_BYTES = 12;
+export const CAPABILITY_MIC_STATUS = 'mic_status_v1';
 
 export const MAX_PAYLOAD_BYTES = 262_144;
 export const MAX_MIC_IN_PAYLOAD_BYTES = 65_536;
@@ -30,6 +31,7 @@ export const FrameType = {
   PAIR_RESULT: 0x18,
   STATE: 0x20,
   PRESENCE: 0x21,
+  MIC_STATUS: 0x22,
   MCP_MESSAGE: 0x30,
 } as const;
 
@@ -52,6 +54,7 @@ export type FrameTypeName =
   | 'PAIR_RESULT'
   | 'STATE'
   | 'PRESENCE'
+  | 'MIC_STATUS'
   | 'MCP_MESSAGE';
 
 const CODE_TO_NAME: Record<number, FrameTypeName> = {
@@ -71,6 +74,7 @@ const CODE_TO_NAME: Record<number, FrameTypeName> = {
   [FrameType.PAIR_RESULT]: 'PAIR_RESULT',
   [FrameType.STATE]: 'STATE',
   [FrameType.PRESENCE]: 'PRESENCE',
+  [FrameType.MIC_STATUS]: 'MIC_STATUS',
   [FrameType.MCP_MESSAGE]: 'MCP_MESSAGE',
 };
 
@@ -252,6 +256,11 @@ export interface PresenceData {
   timestamp_ms: number | bigint;
 }
 
+export interface MicStatusData {
+  mic_muted: boolean;
+  seq: number | bigint;
+}
+
 export interface McpMessageData {
   payload: Record<string, unknown>;
 }
@@ -273,6 +282,7 @@ export type BodyLinkMessage =
   | { type: 'pair_result'; data: PairResultData }
   | { type: 'state'; data: StateData }
   | { type: 'presence'; data: PresenceData }
+  | { type: 'mic_status'; data: MicStatusData }
   | { type: 'mcp_message'; data: McpMessageData };
 
 export interface BodyLinkEnvelope {
@@ -416,6 +426,8 @@ function frameTypeForMessage(message: BodyLinkMessage): FrameTypeCode {
       return FrameType.STATE;
     case 'presence':
       return FrameType.PRESENCE;
+    case 'mic_status':
+      return FrameType.MIC_STATUS;
     case 'mcp_message':
       return FrameType.MCP_MESSAGE;
   }
@@ -639,6 +651,22 @@ function encodeMessagePayload(message: BodyLinkMessage): Uint8Array {
       }
       obj.timestamp_ms = Number(toBigUint64(d.timestamp_ms, op, 'timestamp_ms'));
       return encodeJsonPayload(op, obj);
+    }
+
+    case 'mic_status': {
+      const op = FrameType.MIC_STATUS;
+      const d = message.data;
+      if (typeof d.mic_muted !== 'boolean') {
+        throw new BodyLinkCodecError('invalid_payload', 'mic_muted phải là boolean', op);
+      }
+      const seq = toBigUint64(d.seq, op, 'seq');
+      if (seq < 1n) {
+        throw new BodyLinkCodecError('invalid_payload', 'seq trong MIC_STATUS phải >= 1', op);
+      }
+      return encodeJsonPayload(op, {
+        mic_muted: d.mic_muted,
+        seq: Number(seq),
+      });
     }
 
     case 'mcp_message': {
@@ -988,6 +1016,24 @@ function decodeMessagePayload(op: FrameTypeCode, payload: Uint8Array): BodyLinkM
         throw new BodyLinkCodecError('invalid_payload', 'confidence phải trong [0.0, 1.0]', op);
       }
       return { type: 'presence', data: raw };
+    }
+
+    case FrameType.MIC_STATUS: {
+      const raw = decodeJsonPayload<MicStatusData>(op, payload);
+      if (typeof raw.mic_muted !== 'boolean') {
+        throw new BodyLinkCodecError('invalid_payload', 'mic_muted phải là boolean', op);
+      }
+      const seq = toBigUint64(raw.seq, op, 'seq');
+      if (seq < 1n) {
+        throw new BodyLinkCodecError('invalid_payload', 'seq trong MIC_STATUS phải >= 1', op);
+      }
+      return {
+        type: 'mic_status',
+        data: {
+          mic_muted: raw.mic_muted,
+          seq: fromBigUint64(seq),
+        },
+      };
     }
 
     case FrameType.MCP_MESSAGE: {

@@ -10,8 +10,15 @@ use crate::AppState;
 use crate::cup;
 
 pub async fn handle(_state: Arc<AppState>, verb: &str, payload: Value) -> Result<Value, String> {
+    handle_verb(verb, payload).await
+}
+
+/// Xử lý cho miền lệnh `"cup:*"` (tách khỏi `AppState` để dễ kiểm thử).
+///
+/// Bất biến bảo mật (`QD-BODYLINK-MUTED` #2): tuyệt đối không có lệnh bật/tắt mic của cốc từ lõi.
+pub(crate) async fn handle_verb(verb: &str, payload: Value) -> Result<Value, String> {
     match verb {
-        "status" => serde_json::to_value(cup::active_status())
+        "status" => serde_json::to_value(cup::active_status_snapshot())
             .map_err(|e| format!("lỗi tuần tự hoá cup:status: {e}")),
         "pair_start" => {
             let handle = cup::active_handle_or_err()?;
@@ -66,5 +73,38 @@ pub async fn handle(_state: Arc<AppState>, verb: &str, payload: Value) -> Result
             }))
         }
         other => Err(format!("Unknown cup command: cup:{other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authorization::{CommandPrincipal, authorize_command};
+
+    #[tokio::test]
+    async fn core_has_no_remote_unmute_or_mic_control_command() {
+        for forbidden_verb in [
+            "unmute",
+            "mute",
+            "set_mic_muted",
+            "mic_unmute",
+            "mic_status",
+            "toggle_mute",
+        ] {
+            let res = handle_verb(forbidden_verb, json!({ "muted": false })).await;
+            assert!(
+                res.is_err(),
+                "lõi tuyệt đối không được phép cung cấp lệnh điều khiển mic cốc: cup:{forbidden_verb}"
+            );
+            assert!(
+                res.unwrap_err().contains("Unknown cup command"),
+                "lệnh bị từ chối phải trả Unknown cup command cho cup:{forbidden_verb}"
+            );
+            let full_cmd = format!("cup:{forbidden_verb}");
+            assert!(
+                authorize_command(CommandPrincipal::TauriDashboard, &full_cmd).is_err(),
+                "bộ phân quyền IPC phải từ chối {full_cmd} từ Dashboard"
+            );
+        }
     }
 }

@@ -1106,3 +1106,45 @@ async fn security_rejects_symlink_parent_traversal_into_web_dir() {
     );
     bridge.shutdown().await;
 }
+
+#[tokio::test]
+async fn sec_cup_04_http_cup_html_serves_strict_csp_header() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let web_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        web_dir.path().join("cup.html"),
+        "<!doctype html><html><head><title>Cup</title></head><body></body></html>",
+    )
+    .unwrap();
+
+    let bridge = start_bridge(state_dir.path(), Some(web_dir.path()), 2).await;
+    let addr = bridge.local_addr();
+    let port = addr.port();
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req =
+        format!("GET /cup.html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let resp = String::from_utf8_lossy(&raw);
+    let header_block = resp.split("\r\n\r\n").next().unwrap_or("");
+    let lower = header_block.to_ascii_lowercase();
+
+    assert!(lower.starts_with("http/1.1 200 ok"), "resp: {header_block}");
+    assert!(
+        lower.contains("content-security-policy:"),
+        "cup.html phải có header Content-Security-Policy (SEC-CUP-04): {header_block}"
+    );
+    assert!(lower.contains("frame-ancestors 'none'"));
+    assert!(lower.contains("object-src 'none'"));
+    assert!(lower.contains("base-uri 'none'"));
+    assert!(lower.contains(&format!(
+        "connect-src 'self' blob: data: ws://127.0.0.1:{port} ws://localhost:{port};"
+    )));
+    assert!(!lower.contains("'unsafe-eval'"));
+
+    bridge.shutdown().await;
+}

@@ -48,7 +48,7 @@ rand = "0.8"
 uuid = { version = "1.0", features = ["v4"] }
 teloxide = { version = "0.17", features = ["macros"] }
 reqwest = { version = "0.12", features = ["stream", "multipart"] }
-windows-sys = { version = "0.52.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.52.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Power", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Shell", "Win32_System_Registry"] }
 
 # ONNX Runtime Rust Bindings for fast CPU-only model execution.
 # Same feature set as the workspace `ort` entry — see the comment there for why
@@ -110,11 +110,13 @@ hkdf = "0.13.0"
 sha2 = "0.11.0"
 blake3 = "1.5"
 
-# Windows UIAutomation (U20 bộ nhớ thị giác chỉ-chữ, không hook bàn phím).
+# Windows UIAutomation (U20 bộ nhớ thị giác chỉ-chữ, không hook bàn phím)
+# và COM `INetworkListManager` chỉ đọc xác định profile mạng Private/Public (C22).
 # `windows 0.62.2` đã sẵn có trong Cargo.lock nên không kéo thêm crate mới.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Networking_NetworkListManager",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Threading",

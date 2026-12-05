@@ -2,9 +2,12 @@
 //!
 //! Quy tắc bảo mật bất biến:
 //! - Không nhận URL/host/IP từ tham số tool MCP (chỉ dùng `base_url` cố định lúc khởi động).
-//! - Chỉ chấp nhận `http://` tới IPv4 private RFC1918 / loopback, IPv6 ULA / loopback, `localhost`
-//!   hoặc tên mDNS `.local` (cấm tuyệt đối link-local `169.254.0.0/16` metadata, `0.0.0.0`,
-//!   IP công cộng, tên miền ngoài LAN, IPv4-mapped IPv6, userinfo `@`, query/fragment, đường dẫn tuỳ ý).
+//! - Trong bản chạy thật (`production`), chỉ chấp nhận `http://` tới IPv4 private RFC1918,
+//!   IPv6 ULA (`fc00::/7`) hoặc tên mDNS `.local` — **tuyệt đối chặn loopback** (`127.0.0.0/8`,
+//!   `::1`, `localhost`), link-local `169.254.0.0/16` metadata, `0.0.0.0`, IP công cộng,
+//!   tên miền ngoài LAN, IPv4-mapped IPv6, userinfo `@`, query/fragment, đường dẫn tuỳ ý (`SEC-CUP-01`).
+//! - Chế độ loopback chỉ mở khi có cờ kiểm thử tường minh (`WledConfig::allow_loopback_for_test`),
+//!   và tên mDNS `*.local` **không bao giờ** được phép phân giải về loopback trong mọi cấu hình.
 //! - Kiểm tra mọi `SocketAddr` sau phân giải DNS trước khi kết nối TCP (chống DNS rebinding).
 //! - Tắt hoàn toàn HTTP redirect (bắt gặp `3xx` trả lỗi ngay).
 //! - Allowlist cứng đường dẫn: chỉ `/json/state` và `/json/info`.
@@ -65,6 +68,9 @@ pub struct WledConfig {
     pub base_url: String,
     pub timeout: Duration,
     pub max_brightness: u8,
+    /// Chỉ bật rõ ràng trong kiểm thử/dev cục bộ khi gọi mock WLED trên loopback.
+    /// Bản production (`main.rs` & `Default`) luôn để `false` (`SEC-CUP-01`).
+    pub allow_loopback_for_test: bool,
 }
 
 impl Default for WledConfig {
@@ -73,15 +79,32 @@ impl Default for WledConfig {
             base_url: "http://wled-lyra.local".to_string(),
             timeout: DEFAULT_WLED_TIMEOUT,
             max_brightness: DEFAULT_WLED_MAX_BRIGHTNESS,
+            allow_loopback_for_test: false,
         }
     }
 }
 
-/// Kiểm tra một địa chỉ IP có thuộc mạng cục bộ / loopback hợp lệ cho WLED hay không.
+impl WledConfig {
+    /// Tạo cấu hình WLED dành riêng cho kiểm thử cục bộ trên loopback (`127.0.0.1` / `[::1]` / `localhost`).
+    /// Không bao giờ cho phép `*.local` phân giải về loopback.
+    pub fn for_loopback_test(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            allow_loopback_for_test: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Kiểm tra một địa chỉ IP có thuộc dải LAN hợp lệ cho WLED trong bản production hay không (`SEC-CUP-01`).
+///
+/// Chỉ chấp nhận IPv4 private RFC1918 (`10/8`, `172.16/12`, `192.168/16`) và IPv6 ULA (`fc00::/7`).
+/// Từ chối tuyệt đối loopback (`127.0.0.0/8`, `::1`), link-local, unspecified, IPv4-mapped IPv6 và IP công cộng.
 pub fn is_allowed_wled_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            if v4.is_unspecified()
+            if v4.is_loopback()
+                || v4.is_unspecified()
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
@@ -89,20 +112,56 @@ pub fn is_allowed_wled_ip(ip: IpAddr) -> bool {
             {
                 return false;
             }
-            v4.is_loopback() || v4.is_private()
+            v4.is_private()
         }
         IpAddr::V6(v6) => {
             if v6.to_ipv4_mapped().is_some() {
                 return false;
             }
-            if v6.is_unspecified() || v6.is_multicast() {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return false;
             }
-            // Chỉ cho phép loopback `::1` hoặc Unique Local Address `fc00::/7` (cấm `fe80::` và global).
-            let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
-            v6.is_loopback() || is_ula
+            // Chỉ cho phép Unique Local Address `fc00::/7` (cấm `::1`, `fe80::` và global).
+            (v6.segments()[0] & 0xfe00) == 0xfc00
         }
     }
+}
+
+/// Kiểm tra một IP phân giải được có hợp lệ cho `endpoint` cụ thể hay không.
+///
+/// Nếu `endpoint.is_mdns_local == true` (`*.local`), luôn áp dụng luật production
+/// `is_allowed_wled_ip` — cấm tuyệt đối phân giải về loopback ngay cả khi cờ test đang bật.
+pub fn is_allowed_wled_ip_for_endpoint(ip: IpAddr, endpoint: &ValidatedWledEndpoint) -> bool {
+    if is_allowed_wled_ip(ip) {
+        return true;
+    }
+    if endpoint.allow_loopback_literal && !endpoint.is_mdns_local {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && v6.is_loopback(),
+        };
+    }
+    false
+}
+
+/// Kiểm tra danh sách địa chỉ sau phân giải DNS trước khi mở TCP tới WLED (`SEC-CUP-01`).
+pub fn validate_resolved_wled_addrs(
+    endpoint: &ValidatedWledEndpoint,
+    addrs: &[SocketAddr],
+) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("không có địa chỉ IP nào cho '{}'", endpoint.host));
+    }
+    for addr in addrs {
+        if !is_allowed_wled_ip_for_endpoint(addr.ip(), endpoint) {
+            return Err(format!(
+                "SSRF bị chặn: '{}' phân giải ra IP không được phép {}",
+                endpoint.host,
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Điểm cuối WLED đã được phân tích và kiểm tra chống SSRF.
@@ -112,17 +171,33 @@ pub struct ValidatedWledEndpoint {
     pub port: u16,
     pub host_header: String,
     pub is_bracketed_ipv6: bool,
+    pub is_mdns_local: bool,
+    allow_loopback_literal: bool,
 }
 
 impl ValidatedWledEndpoint {
-    /// Phân tích và kiểm định nghiêm ngặt URL gốc WLED (`http://<lan-or-local>[:port][/]`).
+    /// Phân tích và kiểm định nghiêm ngặt URL gốc WLED ở chế độ production (`SEC-CUP-01`).
+    /// Chặn tuyệt đối `127.0.0.0/8`, `::1` và `localhost`.
     pub fn parse_and_validate(raw_url: &str) -> Result<Self, String> {
+        Self::parse_and_validate_with_policy(raw_url, false)
+    }
+
+    /// Phân tích URL gốc WLED cho phép loopback tường minh (chỉ dùng cho kiểm thử cục bộ).
+    /// Tên miền `*.local` vẫn luôn bị cấm phân giải về loopback.
+    pub fn parse_and_validate_for_test(raw_url: &str) -> Result<Self, String> {
+        Self::parse_and_validate_with_policy(raw_url, true)
+    }
+
+    fn parse_and_validate_with_policy(
+        raw_url: &str,
+        allow_loopback_for_test: bool,
+    ) -> Result<Self, String> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b <= b' ' || b >= 0x7f) {
             return Err("URL WLED rỗng hoặc chứa khoảng trắng/ký tự điều khiển".to_string());
         }
         let Some(after_scheme) = trimmed.strip_prefix("http://") else {
-            return Err("URL WLED bắt buộc dùng giao thức http:// trong LAN/loopback".to_string());
+            return Err("URL WLED bắt buộc dùng giao thức http:// trong LAN".to_string());
         };
         if after_scheme.contains('@') || after_scheme.contains('?') || after_scheme.contains('#') {
             return Err(
@@ -150,7 +225,8 @@ impl ValidatedWledEndpoint {
         if port == 0 {
             return Err("cổng WLED phải nằm trong 1..=65535".to_string());
         }
-        validate_wled_host(&host)?;
+        let (is_mdns_local, allow_loopback_literal) =
+            validate_wled_host(&host, allow_loopback_for_test)?;
 
         let host_header = if is_bracketed_ipv6 {
             if port == 80 {
@@ -169,6 +245,8 @@ impl ValidatedWledEndpoint {
             port,
             host_header,
             is_bracketed_ipv6,
+            is_mdns_local,
+            allow_loopback_literal,
         })
     }
 }
@@ -205,27 +283,40 @@ fn parse_authority(authority: &str) -> Result<(String, u16, bool), String> {
     }
 }
 
-fn validate_wled_host(host: &str) -> Result<(), String> {
+fn validate_wled_host(host: &str, allow_loopback_for_test: bool) -> Result<(bool, bool), String> {
     if host.is_empty() {
         return Err("host WLED không được rỗng".to_string());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_allowed_wled_ip(ip) {
-            return Err(format!(
-                "địa chỉ IP '{ip}' bị chặn để chống SSRF (chỉ cho phép RFC1918 / loopback / ULA)"
-            ));
+        if is_allowed_wled_ip(ip) {
+            return Ok((false, false));
         }
-        return Ok(());
+        let is_safe_loopback = match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && v6.is_loopback(),
+        };
+        if allow_loopback_for_test && is_safe_loopback {
+            return Ok((false, true));
+        }
+        return Err(format!(
+            "địa chỉ IP '{ip}' bị chặn để chống SSRF (chỉ cho phép RFC1918 / ULA, cấm loopback ở production)"
+        ));
     }
 
     let lower = host.to_ascii_lowercase();
     if lower == "localhost" {
-        return Ok(());
+        if allow_loopback_for_test {
+            return Ok((false, true));
+        }
+        return Err(
+            "host 'localhost' bị chặn ở chế độ production để chống SSRF loopback (SEC-CUP-01)"
+                .to_string(),
+        );
     }
 
     if lower.len() > 253 || !lower.ends_with(".local") {
         return Err(format!(
-            "tên miền '{host}' bị chặn để chống SSRF (chỉ cho phép IP LAN/loopback, localhost hoặc mDNS *.local)"
+            "tên miền '{host}' bị chặn để chống SSRF (chỉ cho phép IP LAN RFC1918/ULA hoặc mDNS *.local)"
         ));
     }
     let labels: Vec<&str> = lower.split('.').collect();
@@ -242,7 +333,8 @@ fn validate_wled_host(host: &str) -> Result<(), String> {
     {
         return Err(format!("tên mDNS WLED không hợp lệ: '{host}'"));
     }
-    Ok(())
+    // Tên mDNS *.local luôn có allow_loopback_literal = false (cấm phân giải về loopback trong mọi cấu hình).
+    Ok((true, false))
 }
 
 /// Client HTTP/1.1 cố định host, chống redirect và chống SSRF cho WLED ESP32.
@@ -255,7 +347,10 @@ pub struct WledClient {
 
 impl WledClient {
     pub fn new(cfg: &WledConfig) -> Result<Self, String> {
-        let endpoint = ValidatedWledEndpoint::parse_and_validate(&cfg.base_url)?;
+        let endpoint = ValidatedWledEndpoint::parse_and_validate_with_policy(
+            &cfg.base_url,
+            cfg.allow_loopback_for_test,
+        )?;
         if cfg.timeout.is_zero() {
             return Err("timeout WLED phải > 0".to_string());
         }
@@ -315,21 +410,7 @@ impl WledClient {
                     )
                 })?
                 .collect();
-        if addrs.is_empty() {
-            return Err(format!(
-                "không có địa chỉ IP nào cho '{}'",
-                self.endpoint.host
-            ));
-        }
-        for addr in &addrs {
-            if !is_allowed_wled_ip(addr.ip()) {
-                return Err(format!(
-                    "SSRF bị chặn: '{}' phân giải ra IP không được phép {}",
-                    self.endpoint.host,
-                    addr.ip()
-                ));
-            }
-        }
+        validate_resolved_wled_addrs(&self.endpoint, &addrs)?;
 
         let target_addr = addrs[0];
         let mut stream = TcpStream::connect(target_addr)
@@ -685,11 +766,8 @@ mod tests {
             "http://192.168.1.42:8080/",
             "http://10.0.0.5",
             "http://172.16.4.9",
-            "http://127.0.0.1:9001",
-            "http://localhost:8081",
             "http://wled-lyra.local",
             "http://wled-lyra.local:8080/",
-            "http://[::1]:8080",
             "http://[fd00::12]",
         ] {
             ValidatedWledEndpoint::parse_and_validate(ok)
@@ -699,6 +777,10 @@ mod tests {
         for bad in [
             "",
             "https://192.168.1.42",
+            "http://127.0.0.1:9444",
+            "http://127.0.0.2:80",
+            "http://localhost:8081",
+            "http://[::1]:8080",
             "http://169.254.169.254",
             "http://169.254.169.254/latest/meta-data",
             "http://8.8.8.8",
@@ -717,7 +799,60 @@ mod tests {
         ] {
             assert!(
                 ValidatedWledEndpoint::parse_and_validate(bad).is_err(),
-                "SSRF URL phải bị từ chối: {bad}"
+                "SSRF URL phải bị từ chối ở chế độ production: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sec_cup_01_production_rejects_loopback_and_mdns_to_loopback() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        assert!(!is_allowed_wled_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_allowed_wled_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))));
+        assert!(!is_allowed_wled_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_allowed_wled_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 20
+        ))));
+
+        for url in [
+            "http://127.0.0.1:9444",
+            "http://127.0.0.2:80",
+            "http://[::1]:80",
+            "http://localhost:8080",
+        ] {
+            let cfg = WledConfig {
+                base_url: url.to_string(),
+                ..WledConfig::default()
+            };
+            assert!(
+                WledClient::new(&cfg).is_err(),
+                "WledClient::new mặc định phải chặn loopback ({url})"
+            );
+            assert!(
+                WledClient::new(&WledConfig::for_loopback_test(url)).is_ok(),
+                "WledConfig::for_loopback_test phải cho phép mock loopback tường minh ({url})"
+            );
+        }
+
+        // mDNS *.local phân giải về loopback bị chặn trong MỌI chế độ (kể cả for_loopback_test)
+        let mdns_prod =
+            ValidatedWledEndpoint::parse_and_validate("http://wled-lyra.local").unwrap();
+        let mdns_test =
+            ValidatedWledEndpoint::parse_and_validate_for_test("http://wled-lyra.local").unwrap();
+        for ep in [&mdns_prod, &mdns_test] {
+            assert!(ep.is_mdns_local);
+            assert!(
+                validate_resolved_wled_addrs(ep, &["127.0.0.1:80".parse().unwrap()]).is_err(),
+                "mDNS *.local -> 127.0.0.1 phải bị chặn SSRF"
+            );
+            assert!(
+                validate_resolved_wled_addrs(ep, &["[::1]:80".parse().unwrap()]).is_err(),
+                "mDNS *.local -> ::1 phải bị chặn SSRF"
+            );
+            assert!(
+                validate_resolved_wled_addrs(ep, &["192.168.1.50:80".parse().unwrap()]).is_ok(),
+                "mDNS *.local -> RFC1918 phải hợp lệ"
             );
         }
     }
@@ -761,6 +896,7 @@ mod tests {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             timeout: Duration::from_secs(2),
             max_brightness: 128,
+            allow_loopback_for_test: true,
         })
         .unwrap();
 
@@ -771,11 +907,12 @@ mod tests {
     #[test]
     fn wled_client_clamps_max_brightness_to_cr14_ceiling() {
         let client = WledClient::new(&WledConfig {
-            base_url: "http://127.0.0.1:80".to_string(),
+            base_url: "http://192.168.1.42:80".to_string(),
             timeout: Duration::from_secs(2),
             max_brightness: 255,
+            allow_loopback_for_test: false,
         })
-        .expect("valid loopback endpoint");
+        .expect("valid LAN endpoint");
         assert_eq!(client.max_brightness(), DEFAULT_WLED_MAX_BRIGHTNESS);
     }
 

@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long, default_value_t = 30_000)]
     max_backoff_ms: u64,
 
-    /// URL gốc cố định của ESP32 WLED trong mạng cục bộ (chỉ IP LAN/loopback hoặc *.local, ví dụ http://wled-lyra.local).
+    /// URL gốc cố định của ESP32 WLED trong mạng cục bộ (chỉ IP LAN RFC1918/ULA hoặc *.local, ví dụ http://wled-lyra.local; cấm loopback ở production).
     #[arg(long)]
     wled_url: Option<String>,
 
@@ -78,6 +78,11 @@ struct Cli {
     /// Timeout kiểm tra kết nối TCP tới LIVA trong chế độ --health (ms).
     #[arg(long, default_value_t = 2000)]
     health_timeout_ms: u64,
+
+    /// CHỈ DÙNG CHO KIỂM THỬ/DEV: cho phép `--wled-url` trỏ tới loopback (127.0.0.1/localhost/[::1]).
+    /// Mặc định tắt ở production (SEC-CUP-01); tên miền `*.local` phân giải về loopback vẫn luôn bị chặn.
+    #[arg(long, default_value_t = false, hide = true)]
+    allow_loopback_wled_for_test: bool,
 }
 
 #[tokio::main]
@@ -87,6 +92,7 @@ async fn main() {
         base_url,
         timeout: Duration::from_millis(cli.wled_timeout_ms.max(250)),
         max_brightness: cli.wled_max_brightness.min(DEFAULT_WLED_MAX_BRIGHTNESS),
+        allow_loopback_for_test: cli.allow_loopback_wled_for_test,
     });
 
     if cli.health {
@@ -101,6 +107,11 @@ async fn main() {
     }
 
     liva_cup_bridge::init_bridge_logging();
+    if cli.allow_loopback_wled_for_test {
+        tracing::warn!(
+            "SEC-CUP-01: đang bật cờ dev/test --allow-loopback-wled-for-test; KHÔNG dùng cờ này trên Raspberry Pi production"
+        );
+    }
     let init_backoff_ms = cli.initial_backoff_ms.max(250);
     let max_backoff_ms = cli.max_backoff_ms.max(init_backoff_ms);
     let cfg = BridgeConfig {

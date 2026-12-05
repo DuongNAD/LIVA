@@ -191,6 +191,8 @@ fn build_from_values(
             }));
         })),
         tts_chunk_delay: (tts_delay_ms > 0).then(|| Duration::from_millis(tts_delay_ms)),
+        wake_gate_factory: None,
+        on_wake_detected: None,
     })
 }
 

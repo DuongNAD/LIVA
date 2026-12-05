@@ -10,7 +10,7 @@
 //! - Tuyệt đối không ghi mã 6 số, URI QR hoặc `device_token` / `auth_token` ra bất kỳ log nào.
 //! - `PRESENCE` chỉ cập nhật trạng thái trong bộ nhớ — không kích hoạt LLM.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -29,16 +29,16 @@ use liva_body_link::{
     PROTOCOL_VERSION_MINOR, PairStart, PairingWindow, PresencePayload, PresenceSource,
     PresenceState, SelfSignedIdentity, ServerPairingSession, StatePayload, build_server_config,
     ct_eq_32, decode_envelope, encode_envelope, extract_peer_fingerprint, format_pairing_qr_uri,
-    verify_auth_token,
+    validate_device_id, verify_auth_token,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{Dispatch, info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::AppState;
 use crate::crypto::EncryptionEngine;
@@ -53,6 +53,9 @@ const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(1000);
 const ACCEPT_CONTINUE_FLOOR: Duration = Duration::from_millis(10);
 const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 4;
+const DEFAULT_MAX_RECONNECTS_PER_DEVICE_WINDOW: usize = 5;
+const DEFAULT_DEVICE_RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Future wrapper lan truyền `tracing::Dispatch` hiện tại vào task nền (test-safe, không `unsafe`).
 struct WithDispatchFuture<T> {
@@ -92,6 +95,10 @@ pub struct CupConfig {
     pub session_idle_timeout: Option<Duration>,
     pub pairing_ttl: Duration,
     pub max_concurrent_connections: usize,
+    pub max_connections_per_ip: usize,
+    pub warn_log_interval: Duration,
+    pub max_reconnects_per_device_window: usize,
+    pub device_reconnect_window: Duration,
     pub heartbeat_interval_ms: u64,
 }
 
@@ -129,6 +136,10 @@ impl CupConfig {
             session_idle_timeout: None,
             pairing_ttl: Duration::from_secs(DEFAULT_PAIR_TTL_SECS),
             max_concurrent_connections: 8,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            warn_log_interval: ACCEPT_WARN_INTERVAL,
+            max_reconnects_per_device_window: DEFAULT_MAX_RECONNECTS_PER_DEVICE_WINDOW,
+            device_reconnect_window: DEFAULT_DEVICE_RECONNECT_WINDOW,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         }
     }
@@ -266,10 +277,24 @@ struct VerifiedCupPeer {
     token_sha256: [u8; 32],
 }
 
+struct InFlightPairing {
+    generation: u64,
+    cancel_tx: watch::Sender<bool>,
+}
+
+struct ClaimedPairingAttempt {
+    code_digits: Zeroizing<String>,
+    expires_at: Instant,
+    generation: u64,
+    cancel_rx: watch::Receiver<bool>,
+}
+
 struct CupPairingState {
     window: PairingWindow,
     window_open: bool,
     expires_at: Option<Instant>,
+    next_generation: u64,
+    in_flight: Option<InFlightPairing>,
 }
 
 impl CupPairingState {
@@ -278,10 +303,15 @@ impl CupPairingState {
             window: PairingWindow::new(),
             window_open: false,
             expires_at: None,
+            next_generation: 0,
+            in_flight: None,
         }
     }
 
     fn open(&mut self, ttl: Duration) -> Zeroizing<String> {
+        if let Some(prev) = self.in_flight.take() {
+            let _ = prev.cancel_tx.send(true);
+        }
         let code = self.window.open(ttl);
         self.expires_at = Some(Instant::now() + ttl);
         self.window_open = true;
@@ -290,23 +320,254 @@ impl CupPairingState {
 
     fn close(&mut self) -> bool {
         let was_open = self.window_open;
+        let had_in_flight = if let Some(prev) = self.in_flight.take() {
+            let _ = prev.cancel_tx.send(true);
+            true
+        } else {
+            false
+        };
         self.window.close();
         self.expires_at = None;
         self.window_open = false;
-        was_open
+        was_open || had_in_flight
     }
 
     fn is_open(&self, now: Instant) -> bool {
         self.window_open && self.expires_at.is_some_and(|exp| now <= exp)
     }
 
-    fn claim_attempt(&mut self, now: Instant) -> Result<(Zeroizing<String>, Instant), ErrorCode> {
+    fn claim_attempt(&mut self, now: Instant) -> Result<ClaimedPairingAttempt, ErrorCode> {
         self.window_open = false;
         let exp = self.expires_at.take();
-        self.window
-            .claim_attempt(now)
-            .map(|code| (code, exp.unwrap_or(now)))
+        let code_digits = self.window.claim_attempt(now)?;
+        if let Some(prev) = self.in_flight.take() {
+            let _ = prev.cancel_tx.send(true);
+        }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.in_flight = Some(InFlightPairing {
+            generation,
+            cancel_tx,
+        });
+        Ok(ClaimedPairingAttempt {
+            code_digits,
+            expires_at: exp.unwrap_or(now),
+            generation,
+            cancel_rx,
+        })
     }
+
+    fn is_in_flight_active(&self, generation: u64) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|f| f.generation == generation && !*f.cancel_tx.borrow())
+    }
+
+    fn complete_in_flight(&mut self, generation: u64) -> bool {
+        if self.is_in_flight_active(generation) {
+            self.in_flight = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_in_flight(&mut self, generation: u64) {
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|f| f.generation == generation)
+        {
+            self.in_flight = None;
+        }
+    }
+}
+
+struct InFlightPairingGuard {
+    shared: Arc<ServerShared>,
+    generation: u64,
+}
+
+impl Drop for InFlightPairingGuard {
+    fn drop(&mut self) {
+        let mut pairing = self
+            .shared
+            .pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pairing.clear_in_flight(self.generation);
+    }
+}
+
+struct PairResultZeroizeGuard(BodyLinkMessage);
+
+impl Drop for PairResultZeroizeGuard {
+    fn drop(&mut self) {
+        if let BodyLinkMessage::PairResult(ref mut r) = self.0 {
+            r.device_token.zeroize();
+        }
+    }
+}
+
+struct WarnRateState {
+    last_emit: Option<Instant>,
+    suppressed: u64,
+    emitted_total: u64,
+    suppressed_total: u64,
+}
+
+struct WarnRateLimiter {
+    interval: Duration,
+    state: Mutex<WarnRateState>,
+}
+
+impl WarnRateLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            state: Mutex::new(WarnRateState {
+                last_emit: None,
+                suppressed: 0,
+                emitted_total: 0,
+                suppressed_total: 0,
+            }),
+        }
+    }
+
+    fn should_emit(&self, now: Instant) -> Option<u64> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let allowed = self.interval.is_zero()
+            || guard
+                .last_emit
+                .is_none_or(|prev| now.duration_since(prev) >= self.interval);
+        if allowed {
+            let suppressed = guard.suppressed;
+            guard.suppressed = 0;
+            guard.last_emit = Some(now);
+            guard.emitted_total = guard.emitted_total.saturating_add(1);
+            Some(suppressed)
+        } else {
+            guard.suppressed = guard.suppressed.saturating_add(1);
+            guard.suppressed_total = guard.suppressed_total.saturating_add(1);
+            None
+        }
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.emitted_total, guard.suppressed_total)
+    }
+}
+
+struct DeviceReconnectLimiter {
+    max_attempts: usize,
+    window: Duration,
+    attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl DeviceReconnectLimiter {
+    fn new(max_attempts: usize, window: Duration) -> Self {
+        Self {
+            max_attempts,
+            window,
+            attempts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_and_record(&self, device_id: &str, now: Instant) -> bool {
+        let mut map = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() > 64 {
+            map.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= self.window {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+        }
+        let q = map.entry(device_id.to_string()).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.max_attempts {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    fn remove(&self, target_device_id: Option<&str>) {
+        let mut map = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match target_device_id {
+            Some(id) => {
+                map.remove(id);
+            }
+            None => map.clear(),
+        }
+    }
+}
+
+struct IpConnectionGuard {
+    shared: Arc<ServerShared>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .shared
+            .per_ip_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+struct ConnectionPermits {
+    _global: OwnedSemaphorePermit,
+    _per_ip: IpConnectionGuard,
+}
+
+fn try_acquire_ip_connection(shared: &Arc<ServerShared>, ip: IpAddr) -> Option<IpConnectionGuard> {
+    let mut map = shared
+        .per_ip_connections
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let curr = map.get(&ip).copied().unwrap_or(0);
+    if curr >= shared.config.max_connections_per_ip {
+        return None;
+    }
+    map.insert(ip, curr + 1);
+    Some(IpConnectionGuard {
+        shared: Arc::clone(shared),
+        ip,
+    })
 }
 
 struct ActiveSessionHandle {
@@ -476,7 +737,11 @@ pub fn resolve_qr_host(
 struct PairedDevicesState {
     entries: HashMap<String, PairedDeviceEntry>,
     dirty: bool,
+    revision: u64,
 }
+
+#[cfg(test)]
+type SaveHook = Arc<dyn Fn() + Send + Sync>;
 
 struct ServerShared {
     config: CupConfig,
@@ -490,7 +755,13 @@ struct ServerShared {
     next_session_id: AtomicU64,
     listener_alive: AtomicBool,
     conn_semaphore: Arc<Semaphore>,
+    per_ip_connections: Mutex<HashMap<IpAddr, usize>>,
+    warn_limiter: WarnRateLimiter,
+    reconnect_limiter: DeviceReconnectLimiter,
+    store_io_lock: Arc<Mutex<()>>,
     shutdown_tx: watch::Sender<bool>,
+    #[cfg(test)]
+    save_hook: Mutex<Option<SaveHook>>,
     app_state: Option<Arc<AppState>>,
     voice_route: Arc<VoiceRouteController>,
     dropped_mic_chunks: Arc<AtomicU64>,
@@ -544,6 +815,11 @@ impl CupHandle {
 
     pub fn server_fingerprint_hex(&self) -> String {
         self.shared.identity.fingerprint_hex()
+    }
+
+    #[doc(hidden)]
+    pub fn warn_rate_stats(&self) -> (u64, u64) {
+        self.shared.warn_limiter.stats()
     }
 
     pub fn status(&self) -> CupStatus {
@@ -624,16 +900,13 @@ impl CupHandle {
         })
     }
 
-    /// Đóng ngay cửa sổ ghép đôi đang mở.
+    /// Đóng ngay cửa sổ ghép đôi đang mở và huỷ lượt ghép SPAKE2 đang diễn ra (nếu có).
     pub fn pair_cancel(&self) -> bool {
         let mut pairing = self.shared.pairing.lock().expect("pairing mutex");
         pairing.close()
     }
 
-    /// Gỡ ghép đôi thiết bị (`Some(id)` hoặc tất cả nếu `None`):
-    /// xoá khỏi `paired_devices` trong RAM trước (`R1`), ngắt ngay phiên đang hoạt động,
-    /// rồi mới lưu `cup_trust.enc` với cờ bẩn `dirty` (`N4`) để lần thử lại vẫn đồng bộ xuống đĩa.
-    pub fn unpair(&self, target_device_id: Option<&str>) -> Result<UnpairOutcome, String> {
+    fn unpair_in_memory(&self, target_device_id: Option<&str>) -> (Vec<String>, bool, bool) {
         let (removed_device_ids, needs_save) = {
             let mut paired = self.shared.paired_devices.lock().expect("paired mutex");
             let mut removed = Vec::new();
@@ -651,9 +924,11 @@ impl CupHandle {
             }
             if !removed.is_empty() {
                 paired.dirty = true;
+                paired.revision = paired.revision.wrapping_add(1);
             }
             (removed, paired.dirty)
         };
+        self.shared.reconnect_limiter.remove(target_device_id);
 
         let kicked = {
             let mut active = self.shared.active_session.lock().expect("active mutex");
@@ -673,15 +948,48 @@ impl CupHandle {
         } else {
             false
         };
+        (removed_device_ids, disconnected_active, needs_save)
+    }
+
+    /// Gỡ ghép đôi thiết bị (`Some(id)` hoặc tất cả nếu `None`):
+    /// xoá khỏi `paired_devices` trong RAM trước (`R1`), ngắt ngay phiên đang hoạt động,
+    /// rồi mới lưu `cup_trust.enc` với cờ bẩn `dirty` (`N4`, không giữ `paired_devices` mutex khi `fsync`).
+    ///
+    /// Lưu ý: lịch sử hội thoại `cup-{device_id}` trong SQLite được **giữ nguyên**, không tự động xoá.
+    pub fn unpair(&self, target_device_id: Option<&str>) -> Result<UnpairOutcome, String> {
+        let (removed_device_ids, disconnected_active, needs_save) =
+            self.unpair_in_memory(target_device_id);
 
         if needs_save {
-            let mut paired = self.shared.paired_devices.lock().expect("paired mutex");
-            if paired.dirty {
-                self.shared
-                    .store
-                    .save(&self.shared.identity, &paired.entries)?;
-                paired.dirty = false;
-            }
+            persist_dirty_paired_devices(&self.shared)?;
+        }
+
+        info!(
+            removed_count = removed_device_ids.len(),
+            disconnected_active, "đã thực thi cup:unpair"
+        );
+        Ok(UnpairOutcome {
+            removed_device_ids,
+            disconnected_active,
+        })
+    }
+
+    /// Phiên bản bất đồng bộ của [`CupHandle::unpair`] dùng `tokio::task::spawn_blocking`
+    /// để không chặn luồng worker async và không giữ `std::sync::Mutex` trong lúc `fsync` (`N13`).
+    ///
+    /// Lưu ý: lịch sử hội thoại `cup-{device_id}` trong SQLite được **giữ nguyên**, không tự động xoá.
+    pub async fn unpair_async(
+        &self,
+        target_device_id: Option<&str>,
+    ) -> Result<UnpairOutcome, String> {
+        let (removed_device_ids, disconnected_active, needs_save) =
+            self.unpair_in_memory(target_device_id);
+
+        if needs_save {
+            let shared = Arc::clone(&self.shared);
+            tokio::task::spawn_blocking(move || persist_dirty_paired_devices(&shared))
+                .await
+                .map_err(|e| format!("tác vụ lưu cup_trust.enc bị gián đoạn: {e}"))??;
         }
 
         info!(
@@ -718,15 +1026,13 @@ async fn run_accept_loop<A, F, Fut>(
     mut on_accept: F,
 ) where
     A: AcceptSource,
-    F: FnMut(A::Stream, SocketAddr, tokio::sync::OwnedSemaphorePermit, Arc<ServerShared>) -> Fut,
+    F: FnMut(A::Stream, SocketAddr, ConnectionPermits, Arc<ServerShared>) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let _alive_guard = ListenerAliveGuard {
         shared: Arc::clone(&shared),
     };
     let dispatch = tracing::dispatcher::get_default(|d| d.clone());
-    let mut last_warn_at: Option<Instant> = None;
-    let mut suppressed_warns: u64 = 0;
     let mut backoff = ACCEPT_BACKOFF_MIN;
 
     loop {
@@ -741,25 +1047,31 @@ async fn run_accept_loop<A, F, Fut>(
                 match accept_res {
                     Ok((stream, peer_addr)) => {
                         backoff = ACCEPT_BACKOFF_MIN;
-                        let Ok(permit) = Arc::clone(&shared.conn_semaphore).try_acquire_owned() else {
-                            warn!(%peer_addr, "vượt trần kết nối đồng thời Body Link; đóng TCP sớm");
+                        let Ok(global_permit) = Arc::clone(&shared.conn_semaphore).try_acquire_owned() else {
+                            if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                                warn!(%peer_addr, suppressed, "vượt trần kết nối đồng thời Body Link; đóng TCP sớm");
+                            }
                             drop(stream);
                             continue;
                         };
-                        let fut = on_accept(stream, peer_addr, permit, Arc::clone(&shared));
+                        let Some(ip_permit) = try_acquire_ip_connection(&shared, peer_addr.ip()) else {
+                            if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                                warn!(%peer_addr, suppressed, "vượt trần kết nối theo IP Body Link; đóng TCP sớm");
+                            }
+                            drop(global_permit);
+                            drop(stream);
+                            continue;
+                        };
+                        let permits = ConnectionPermits {
+                            _global: global_permit,
+                            _per_ip: ip_permit,
+                        };
+                        let fut = on_accept(stream, peer_addr, permits, Arc::clone(&shared));
                         tokio::spawn(WithDispatchFuture::new(dispatch.clone(), fut));
                     }
                     Err(e) => {
-                        let now = Instant::now();
-                        let should_log = last_warn_at
-                            .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_WARN_INTERVAL);
-                        if should_log {
-                            let suppressed = suppressed_warns;
-                            suppressed_warns = 0;
-                            last_warn_at = Some(now);
+                        if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
                             warn!(suppressed, "lỗi accept Body Link listener (giữ nguyên listener): {e}");
-                        } else {
-                            suppressed_warns = suppressed_warns.saturating_add(1);
                         }
 
                         let wait = match classify_accept_error(&e) {
@@ -807,8 +1119,17 @@ impl CupServer {
         if cfg.max_concurrent_connections == 0 {
             return Err("max_concurrent_connections phải >= 1".to_string());
         }
+        if cfg.max_connections_per_ip == 0 {
+            return Err("max_connections_per_ip phải >= 1".to_string());
+        }
+        if cfg.max_reconnects_per_device_window == 0 {
+            return Err("max_reconnects_per_device_window phải >= 1".to_string());
+        }
+        let trust_path = cfg.trust_store_path.clone();
         let (store, identity, paired_devices) =
-            CupTrustStore::load_or_init(cfg.trust_store_path.clone(), crypto)?;
+            tokio::task::spawn_blocking(move || CupTrustStore::load_or_init(trust_path, crypto))
+                .await
+                .map_err(|e| format!("tác vụ nạp cup_trust.enc bị gián đoạn: {e}"))??;
 
         let tls_cfg = build_server_config(&identity, ClientCertPolicy::AnySelfSignedWithKeyProof)
             .map_err(|e| format!("không dựng được cấu hình TLS 1.3 Body Link: {e}"))?;
@@ -827,6 +1148,15 @@ impl CupServer {
             .unwrap_or_else(VoiceRouteController::global_arc);
         let shared = Arc::new(ServerShared {
             conn_semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_connections)),
+            per_ip_connections: Mutex::new(HashMap::new()),
+            warn_limiter: WarnRateLimiter::new(cfg.warn_log_interval),
+            reconnect_limiter: DeviceReconnectLimiter::new(
+                cfg.max_reconnects_per_device_window,
+                cfg.device_reconnect_window,
+            ),
+            store_io_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            save_hook: Mutex::new(None),
             config: cfg,
             local_addr,
             identity,
@@ -835,6 +1165,7 @@ impl CupServer {
             paired_devices: Mutex::new(PairedDevicesState {
                 entries: paired_devices,
                 dirty: false,
+                revision: 0,
             }),
             active_session: Mutex::new(None),
             last_presence: Mutex::new(None),
@@ -861,13 +1192,16 @@ impl CupServer {
                 shutdown_rx,
                 move |tcp, peer_addr, permit, conn_shared| {
                     let conn_acceptor = acceptor.clone();
+                    let log_shared = Arc::clone(&conn_shared);
                     async move {
                         let _permit = permit;
                         let _ = tcp.set_nodelay(true);
                         if let Err(err) =
                             handle_tls_connection(tcp, peer_addr, conn_acceptor, conn_shared).await
+                            && let Some(suppressed) =
+                                log_shared.warn_limiter.should_emit(Instant::now())
                         {
-                            warn!(%peer_addr, "phiên Body Link kết thúc: {err}");
+                            warn!(%peer_addr, suppressed, "phiên Body Link kết thúc: {err}");
                         }
                     }
                 },
@@ -909,6 +1243,133 @@ impl Drop for CupServer {
     }
 }
 
+#[cfg(test)]
+fn run_save_hook(shared: &ServerShared) {
+    let hook = shared
+        .save_hook
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(cb) = hook {
+        cb();
+    }
+}
+
+fn persist_dirty_paired_devices(shared: &ServerShared) -> Result<(), String> {
+    let _io_guard = shared
+        .store_io_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (snapshot, snap_rev) = {
+        let paired = shared.paired_devices.lock().expect("paired mutex");
+        if !paired.dirty {
+            return Ok(());
+        }
+        (paired.entries.clone(), paired.revision)
+    };
+    #[cfg(test)]
+    run_save_hook(shared);
+    shared.store.save(&shared.identity, &snapshot)?;
+    let mut paired = shared.paired_devices.lock().expect("paired mutex");
+    if paired.revision == snap_rev {
+        paired.dirty = false;
+    }
+    Ok(())
+}
+
+enum PairingCommitError {
+    Cancelled,
+    SaveFailed(String),
+}
+
+fn commit_pairing_blocking(
+    shared: &ServerShared,
+    generation: u64,
+    entry: PairedDeviceEntry,
+) -> Result<(), PairingCommitError> {
+    let dev_id = entry.record.device_id.clone();
+    let _io_guard = shared
+        .store_io_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let pairing = shared.pairing.lock().expect("pairing mutex");
+        if !pairing.is_in_flight_active(generation) {
+            return Err(PairingCommitError::Cancelled);
+        }
+    }
+    let (snapshot, base_rev) = {
+        let paired = shared.paired_devices.lock().expect("paired mutex");
+        let mut snap = paired.entries.clone();
+        snap.insert(dev_id.clone(), entry.clone());
+        (snap, paired.revision)
+    };
+
+    #[cfg(test)]
+    run_save_hook(shared);
+    {
+        let pairing = shared.pairing.lock().expect("pairing mutex");
+        if !pairing.is_in_flight_active(generation) {
+            return Err(PairingCommitError::Cancelled);
+        }
+    }
+
+    shared
+        .store
+        .save(&shared.identity, &snapshot)
+        .map_err(PairingCommitError::SaveFailed)?;
+
+    enum CommitResolution {
+        CommittedClean,
+        ReconcileAndSave(HashMap<String, PairedDeviceEntry>, u64),
+        CancelledRollback(HashMap<String, PairedDeviceEntry>, u64),
+    }
+
+    let resolution = {
+        let mut pairing = shared.pairing.lock().expect("pairing mutex");
+        let mut paired = shared.paired_devices.lock().expect("paired mutex");
+        if !pairing.complete_in_flight(generation) {
+            paired.dirty = true;
+            CommitResolution::CancelledRollback(paired.entries.clone(), paired.revision)
+        } else {
+            let rev_changed = paired.revision != base_rev;
+            paired.entries.insert(dev_id, entry);
+            paired.revision = paired.revision.wrapping_add(1);
+            if !rev_changed && !paired.dirty {
+                paired.dirty = false;
+                CommitResolution::CommittedClean
+            } else {
+                paired.dirty = true;
+                CommitResolution::ReconcileAndSave(paired.entries.clone(), paired.revision)
+            }
+        }
+    };
+
+    match resolution {
+        CommitResolution::CommittedClean => Ok(()),
+        CommitResolution::ReconcileAndSave(reconciled, rev) => {
+            shared
+                .store
+                .save(&shared.identity, &reconciled)
+                .map_err(PairingCommitError::SaveFailed)?;
+            let mut paired = shared.paired_devices.lock().expect("paired mutex");
+            if paired.revision == rev {
+                paired.dirty = false;
+            }
+            Ok(())
+        }
+        CommitResolution::CancelledRollback(rollback, rev) => {
+            if shared.store.save(&shared.identity, &rollback).is_ok() {
+                let mut paired = shared.paired_devices.lock().expect("paired mutex");
+                if paired.revision == rev {
+                    paired.dirty = false;
+                }
+            }
+            Err(PairingCommitError::Cancelled)
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -927,28 +1388,37 @@ async fn handle_tls_connection(
         {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
-                warn!(%peer_addr, "từ chối bắt tay TLS 1.3: {e}");
+                if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                    warn!(%peer_addr, suppressed, "từ chối bắt tay TLS 1.3: {e}");
+                }
                 return Ok(());
             }
             Err(_) => {
-                warn!(%peer_addr, "quá hạn bắt tay TLS 1.3 Body Link");
+                if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                    warn!(%peer_addr, suppressed, "quá hạn bắt tay TLS 1.3 Body Link");
+                }
                 return Ok(());
             }
         };
 
     if tls_stream.get_ref().1.alpn_protocol() != Some(ALPN_PROTOCOL) {
-        warn!(
-            %peer_addr,
-            alpn = ?tls_stream.get_ref().1.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned()),
-            "từ chối kết nối TLS thiếu hoặc sai ALPN liva-body-link/1"
-        );
+        if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+            warn!(
+                %peer_addr,
+                suppressed,
+                alpn = ?tls_stream.get_ref().1.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned()),
+                "từ chối kết nối TLS thiếu hoặc sai ALPN liva-body-link/1"
+            );
+        }
         return Ok(());
     }
 
     let fp_cup = match extract_peer_fingerprint(tls_stream.get_ref().1.peer_certificates()) {
         Ok(fp) => fp,
         Err(e) => {
-            warn!(%peer_addr, "thiếu chứng chỉ client hợp lệ: {e}");
+            if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                warn!(%peer_addr, suppressed, "thiếu chứng chỉ client hợp lệ: {e}");
+            }
             return Ok(());
         }
     };
@@ -968,11 +1438,14 @@ async fn handle_tls_connection(
         Ok(Ok(Some(env))) => env,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) => {
+            if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                warn!(%peer_addr, suppressed, "lỗi khung đầu Body Link: {e}");
+            }
             send_error_and_close(
                 &mut writer,
                 &mut out_seq,
                 ErrorCode::ErrInvalidFrame,
-                &e,
+                "khung đầu Body Link không hợp lệ hoặc vượt giới hạn cho phép",
                 None,
             )
             .await;
@@ -1005,10 +1478,15 @@ async fn handle_tls_connection(
             )
             .await
         }
-        BodyLinkMessage::Hello(hello) => {
-            let verified = match authenticate_hello(&shared, peer, &hello) {
+        BodyLinkMessage::Hello(mut hello) => {
+            let auth_res = authenticate_hello(&shared, peer, &hello);
+            hello.auth_token.zeroize();
+            let verified = match auth_res {
                 Ok(v) => v,
                 Err((code, msg)) => {
+                    if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                        warn!(%peer_addr, suppressed, ?code, "từ chối xác thực HELLO Body Link");
+                    }
                     send_error_and_close(
                         &mut writer,
                         &mut out_seq,
@@ -1020,6 +1498,28 @@ async fn handle_tls_connection(
                     return Ok(());
                 }
             };
+            if !shared
+                .reconnect_limiter
+                .check_and_record(&verified.device_id, Instant::now())
+            {
+                if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                    warn!(
+                        %peer_addr,
+                        device_id = %verified.device_id,
+                        suppressed,
+                        "từ chối kết nối lại Body Link do vượt tần suất cho phép"
+                    );
+                }
+                send_error_and_close(
+                    &mut writer,
+                    &mut out_seq,
+                    ErrorCode::ErrBackpressure,
+                    "thiết bị kết nối lại quá nhanh; vui lòng chờ trước khi thử lại",
+                    Some(first_env.seq_id),
+                )
+                .await;
+                return Ok(());
+            }
             let hello_capabilities = hello.capabilities;
             let (abort_tx, abort_rx) = oneshot::channel();
             let dispatch = tracing::dispatcher::get_default(|d| d.clone());
@@ -1074,6 +1574,12 @@ fn authenticate_hello(
             "phiên bản giao thức HELLO không được hỗ trợ",
         ));
     }
+    if validate_device_id(&hello.device_id).is_err() {
+        return Err((
+            ErrorCode::ErrInvalidFrame,
+            "device_id trong HELLO không hợp lệ hoặc vượt quá 64 ký tự",
+        ));
+    }
     let paired = shared.paired_devices.lock().expect("paired mutex");
     if let Some(entry) = paired.entries.get(&hello.device_id) {
         let token_ok = verify_auth_token(&hello.auth_token, &entry.record.token_sha256);
@@ -1105,7 +1611,7 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer: UnverifiedPairingPeer,
     start: PairStart,
     start_seq_id: u32,
-    shared: &ServerShared,
+    shared: &Arc<ServerShared>,
 ) -> Result<(), String> {
     if start.protocol_major != PROTOCOL_VERSION_MAJOR {
         send_error_and_close(
@@ -1118,12 +1624,28 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
         return Ok(());
     }
+    if validate_device_id(&start.device_id).is_err() {
+        send_error_and_close(
+            writer,
+            out_seq,
+            ErrorCode::ErrInvalidFrame,
+            "device_id trong PAIR_START không hợp lệ hoặc vượt quá 64 ký tự",
+            Some(start_seq_id),
+        )
+        .await;
+        return Ok(());
+    }
 
     let claim = {
         let mut pairing = shared.pairing.lock().expect("pairing mutex");
         pairing.claim_attempt(Instant::now())
     };
-    let (code_digits, expires_at) = match claim {
+    let ClaimedPairingAttempt {
+        code_digits,
+        expires_at,
+        generation,
+        mut cancel_rx,
+    } = match claim {
         Ok(pair) => pair,
         Err(code) => {
             let msg = match code {
@@ -1134,20 +1656,29 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(());
         }
     };
+    let _in_flight_guard = InFlightPairingGuard {
+        shared: Arc::clone(shared),
+        generation,
+    };
 
-    let (session, challenge) = match ServerPairingSession::respond(
+    let respond_res = ServerPairingSession::respond(
         &code_digits,
         peer.fp_cup,
         shared.identity.fingerprint(),
         &start,
-    ) {
+    );
+    drop(code_digits);
+    let (session, challenge) = match respond_res {
         Ok(pair) => pair,
         Err(err) => {
+            if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                warn!(suppressed, "lỗi vòng 1 SPAKE2 Body Link: {err}");
+            }
             send_error_and_close(
                 writer,
                 out_seq,
                 ErrorCode::ErrPairInvalid,
-                &err.to_string(),
+                "thông điệp ghép đôi SPAKE2 không hợp lệ",
                 Some(start_seq_id),
             )
             .await;
@@ -1176,26 +1707,75 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let confirm_wait = remaining.min(shared.config.pair_confirm_timeout);
 
-    let confirm_env =
-        match tokio::time::timeout(confirm_wait, read_envelope(reader, read_buf)).await {
-            Ok(Ok(Some(env))) => env,
-            Ok(Ok(None)) => return Ok(()),
-            Ok(Err(e)) => {
-                send_error_and_close(writer, out_seq, ErrorCode::ErrInvalidFrame, &e, None).await;
-                return Ok(());
-            }
-            Err(_) => {
+    let confirm_env = if *cancel_rx.borrow() {
+        send_error_and_close(
+            writer,
+            out_seq,
+            ErrorCode::ErrPairDisabled,
+            "lượt ghép đôi đã bị huỷ bởi người dùng",
+            None,
+        )
+        .await;
+        return Ok(());
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
                 send_error_and_close(
                     writer,
                     out_seq,
-                    ErrorCode::ErrPairLocked,
-                    "quá hạn chờ PAIR_CONFIRM; mã ghép đôi đã bị huỷ",
+                    ErrorCode::ErrPairDisabled,
+                    "lượt ghép đôi đã bị huỷ bởi người dùng",
                     None,
                 )
                 .await;
                 return Ok(());
             }
-        };
+            res = tokio::time::timeout(confirm_wait, read_envelope(reader, read_buf)) => {
+                match res {
+                    Ok(Ok(Some(env))) => env,
+                    Ok(Ok(None)) => return Ok(()),
+                    Ok(Err(e)) => {
+                        if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                            warn!(suppressed, "lỗi đọc PAIR_CONFIRM Body Link: {e}");
+                        }
+                        send_error_and_close(
+                            writer,
+                            out_seq,
+                            ErrorCode::ErrInvalidFrame,
+                            "khung PAIR_CONFIRM không hợp lệ",
+                            None,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        send_error_and_close(
+                            writer,
+                            out_seq,
+                            ErrorCode::ErrPairLocked,
+                            "quá hạn chờ PAIR_CONFIRM; mã ghép đôi đã bị huỷ",
+                            None,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    };
+
+    if *cancel_rx.borrow() {
+        send_error_and_close(
+            writer,
+            out_seq,
+            ErrorCode::ErrPairDisabled,
+            "lượt ghép đôi đã bị huỷ bởi người dùng",
+            Some(confirm_env.seq_id),
+        )
+        .await;
+        return Ok(());
+    }
 
     if Instant::now() > expires_at {
         send_error_and_close(
@@ -1225,43 +1805,100 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     match session.verify_confirm(&confirm) {
-        Ok((record, result)) => {
-            let save_res = {
-                let mut paired = shared.paired_devices.lock().expect("paired mutex");
-                let dev_id = record.device_id.clone();
-                paired.entries.insert(
-                    dev_id.clone(),
-                    PairedDeviceEntry {
-                        record,
-                        paired_at_ms: now_ms(),
-                    },
-                );
-                let res = shared.store.save(&shared.identity, &paired.entries);
-                if res.is_ok() {
-                    paired.dirty = false;
-                } else {
-                    paired.entries.remove(&dev_id);
-                }
-                res
+        Ok((record, mut result)) => {
+            let dev_id = record.device_id.clone();
+            let entry = PairedDeviceEntry {
+                record,
+                paired_at_ms: now_ms(),
             };
-            if let Err(err) = save_res {
-                send_error_and_close(
+            let shared_save = Arc::clone(shared);
+            let commit_join = tokio::task::spawn_blocking(move || {
+                commit_pairing_blocking(&shared_save, generation, entry)
+            })
+            .await;
+            match commit_join {
+                Ok(Ok(())) => {}
+                Ok(Err(PairingCommitError::Cancelled)) => {
+                    result.device_token.zeroize();
+                    send_error_and_close(
+                        writer,
+                        out_seq,
+                        ErrorCode::ErrPairDisabled,
+                        "lượt ghép đôi đã bị huỷ bởi người dùng",
+                        Some(confirm_env.seq_id),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Ok(Err(PairingCommitError::SaveFailed(err))) => {
+                    result.device_token.zeroize();
+                    if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                        warn!(
+                            device_id = %dev_id,
+                            suppressed,
+                            "lỗi lưu kho tin cậy Body Link khi ghép đôi: {err}"
+                        );
+                    }
+                    send_error_and_close(
+                        writer,
+                        out_seq,
+                        ErrorCode::ErrInternal,
+                        "không thể lưu trạng thái ghép đôi trên máy chủ",
+                        Some(confirm_env.seq_id),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(err) => {
+                    result.device_token.zeroize();
+                    if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                        warn!(
+                            device_id = %dev_id,
+                            suppressed,
+                            "tác vụ lưu kho tin cậy Body Link bị gián đoạn: {err}"
+                        );
+                    }
+                    send_error_and_close(
+                        writer,
+                        out_seq,
+                        ErrorCode::ErrInternal,
+                        "lỗi nội bộ khi lưu trạng thái ghép đôi",
+                        Some(confirm_env.seq_id),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+
+            // N6: ghép đôi lại cùng device_id phải ngắt phiên đang chạy để thu hồi thông tin xác thực cũ.
+            let kicked = {
+                let mut active = shared.active_session.lock().expect("active mutex");
+                if active.as_ref().is_some_and(|sess| sess.device_id == dev_id) {
+                    active.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(sess) = kicked {
+                kick_session(
+                    sess,
+                    ErrorCode::ErrSessionSuperseded,
+                    "thiết bị vừa được ghép đôi lại với thông tin xác thực mới",
+                );
+            }
+            shared.reconnect_limiter.remove(Some(&dev_id));
+
+            let write_res = {
+                let msg_guard = PairResultZeroizeGuard(BodyLinkMessage::PairResult(result));
+                write_message_with_timeout(
                     writer,
                     out_seq,
-                    ErrorCode::ErrInternal,
-                    &format!("không lưu được cup_trust.enc: {err}"),
-                    Some(confirm_env.seq_id),
+                    &msg_guard.0,
+                    shared.config.session_write_timeout,
                 )
-                .await;
-                return Ok(());
-            }
-            write_message_with_timeout(
-                writer,
-                out_seq,
-                &BodyLinkMessage::PairResult(result),
-                shared.config.session_write_timeout,
-            )
-            .await?;
+                .await
+            };
+            write_res?;
             let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, writer.shutdown()).await;
             info!(device_id = %result_device_id(&start.device_id), "ghép đôi SPAKE2 thành công");
             Ok(())
@@ -1278,11 +1915,14 @@ async fn handle_pairing_connection<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(())
         }
         Err(err) => {
+            if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                warn!(suppressed, "lỗi xác nhận SPAKE2 Body Link: {err}");
+            }
             send_error_and_close(
                 writer,
                 out_seq,
                 ErrorCode::ErrPairInvalid,
-                &err.to_string(),
+                "xác nhận ghép đôi SPAKE2 không hợp lệ",
                 Some(confirm_env.seq_id),
             )
             .await;
@@ -1608,9 +2248,18 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                     }
                     Ok(None) => break CloseAction::Shutdown,
                     Err(e) => {
+                        if let Some(suppressed) = shared.warn_limiter.should_emit(Instant::now()) {
+                            warn!(
+                                device_id = %peer.device_id,
+                                session_id,
+                                suppressed,
+                                "lỗi đọc khung trong phiên Body Link: {e}"
+                            );
+                        }
                         break CloseAction::CloseWithError {
                             code: ErrorCode::ErrInvalidFrame,
-                            message: e,
+                            message: "khung Body Link không hợp lệ hoặc vượt giới hạn cho phép"
+                                .to_string(),
                             ref_seq_id: None,
                         };
                     }
@@ -1704,7 +2353,7 @@ async fn send_error_and_close<W: AsyncWrite + Unpin>(
     writer: &mut W,
     seq_id: &mut u32,
     code: ErrorCode,
-    message: &str,
+    message: &'static str,
     ref_seq_id: Option<u32>,
 ) {
     let err = BodyLinkMessage::Error(ErrorPayload {
@@ -1730,6 +2379,15 @@ mod tests {
             CupTrustStore::load_or_init(cfg.trust_store_path.clone(), crypto).unwrap();
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(ServerShared {
+            conn_semaphore: Arc::new(Semaphore::new(4)),
+            per_ip_connections: Mutex::new(HashMap::new()),
+            warn_limiter: WarnRateLimiter::new(cfg.warn_log_interval),
+            reconnect_limiter: DeviceReconnectLimiter::new(
+                cfg.max_reconnects_per_device_window,
+                cfg.device_reconnect_window,
+            ),
+            store_io_lock: Arc::new(Mutex::new(())),
+            save_hook: Mutex::new(None),
             config: cfg,
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443),
             identity,
@@ -1738,12 +2396,12 @@ mod tests {
             paired_devices: Mutex::new(PairedDevicesState {
                 entries: paired_devices,
                 dirty: false,
+                revision: 0,
             }),
             active_session: Mutex::new(None),
             last_presence: Mutex::new(None),
             next_session_id: AtomicU64::new(1),
             listener_alive: AtomicBool::new(true),
-            conn_semaphore: Arc::new(Semaphore::new(4)),
             shutdown_tx,
             app_state: None,
             voice_route: Arc::new(VoiceRouteController::new()),
@@ -2326,5 +2984,209 @@ mod tests {
 
         let res = join.await;
         assert!(res.is_err_and(|e| e.is_cancelled()));
+    }
+
+    #[tokio::test]
+    async fn n1_per_ip_cap_isolates_ips_and_releases_guard_and_rate_limits_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owned = Arc::try_unwrap(test_shared(&dir)).ok().expect("unique");
+        owned.config.max_concurrent_connections = 8;
+        owned.config.max_connections_per_ip = 2;
+        let shared = Arc::new(owned);
+
+        let shutdown_rx = shared.shutdown_tx.subscribe();
+        let held: Arc<Mutex<Vec<(u32, ConnectionPermits)>>> = Arc::new(Mutex::new(Vec::new()));
+        let held_ref = Arc::clone(&held);
+
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+        let (tx_done, rx_done) = tokio::sync::oneshot::channel();
+        let events = std::collections::VecDeque::from([
+            Ok((1u32, SocketAddr::new(ip1, 1001))),
+            Ok((2u32, SocketAddr::new(ip1, 1002))),
+            // Kết nối thứ 3 từ ip1 phải bị đóng ngay, trong khi ip2 vẫn mở được 2 kết nối.
+            Ok((3u32, SocketAddr::new(ip1, 1003))),
+            Ok((4u32, SocketAddr::new(ip2, 2001))),
+            Ok((5u32, SocketAddr::new(ip2, 2002))),
+        ]);
+
+        struct BarrierAcceptSource {
+            events: std::collections::VecDeque<std::io::Result<(u32, SocketAddr)>>,
+            done: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl AcceptSource for BarrierAcceptSource {
+            type Stream = u32;
+            fn accept_next(
+                &mut self,
+            ) -> Pin<
+                Box<dyn Future<Output = std::io::Result<(Self::Stream, SocketAddr)>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    if let Some(ev) = self.events.pop_front() {
+                        return ev;
+                    }
+                    if let Some(tx) = self.done.take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending().await
+                })
+            }
+        }
+
+        let loop_task = tokio::spawn(run_accept_loop(
+            BarrierAcceptSource {
+                events,
+                done: Some(tx_done),
+            },
+            Arc::clone(&shared),
+            shutdown_rx,
+            move |conn_id, _addr, permits, _shared| {
+                let target = Arc::clone(&held_ref);
+                async move {
+                    target.lock().unwrap().push((conn_id, permits));
+                }
+            },
+        ));
+
+        rx_done.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let ids: Vec<u32> = held.lock().unwrap().iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![1, 2, 4, 5],
+            "ip1 chỉ giữ 2 slot và ip2 giữ 2 slot"
+        );
+
+        held.lock().unwrap().clear();
+        assert!(
+            shared.per_ip_connections.lock().unwrap().is_empty(),
+            "IpConnectionGuard phải giải phóng hoàn toàn khoá IP khi đóng"
+        );
+        let g = try_acquire_ip_connection(&shared, ip1).expect("sau giải phóng phải mở lại được");
+        drop(g);
+        assert!(shared.per_ip_connections.lock().unwrap().is_empty());
+
+        let limiter = WarnRateLimiter::new(Duration::from_millis(80));
+        let t0 = Instant::now();
+        assert_eq!(limiter.should_emit(t0), Some(0));
+        for ms in 1..=9u64 {
+            assert_eq!(limiter.should_emit(t0 + Duration::from_millis(ms)), None);
+        }
+        assert_eq!(
+            limiter.should_emit(t0 + Duration::from_millis(90)),
+            Some(9),
+            "phải báo số lần bị dìm sau cửa sổ warn"
+        );
+
+        let _ = shared.shutdown_tx.send_replace(true);
+        let _ = loop_task.await;
+    }
+
+    #[tokio::test]
+    async fn n13_pair_save_and_unpair_async_never_hold_paired_mutex_during_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let handle = CupHandle {
+            shared: Arc::clone(&shared),
+        };
+
+        let entered = Arc::new(std::sync::Mutex::new(
+            None::<tokio::sync::oneshot::Sender<()>>,
+        ));
+        let gate = Arc::new(std::sync::Mutex::new(
+            None::<tokio::sync::oneshot::Receiver<()>>,
+        ));
+
+        // 1. Khi commit_pairing_blocking đang ở pha ghi đĩa, không khoá nào của server bị giữ.
+        let generation = {
+            let mut pairing = shared.pairing.lock().unwrap();
+            let _code = pairing.open(Duration::from_secs(60));
+            pairing.claim_attempt(Instant::now()).unwrap().generation
+        };
+        let (tx_enter, rx_enter) = tokio::sync::oneshot::channel();
+        let (tx_release, rx_release) = tokio::sync::oneshot::channel();
+        *entered.lock().unwrap() = Some(tx_enter);
+        *gate.lock().unwrap() = Some(rx_release);
+
+        let e_ref = Arc::clone(&entered);
+        let g_ref = Arc::clone(&gate);
+        *shared.save_hook.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(tx) = e_ref.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = g_ref.lock().unwrap().take() {
+                let _ = rx.blocking_recv();
+            }
+        }));
+
+        let pair_task = tokio::task::spawn_blocking({
+            let s = Arc::clone(&shared);
+            move || {
+                commit_pairing_blocking(
+                    &s,
+                    generation,
+                    PairedDeviceEntry {
+                        record: liva_body_link::PairedDeviceRecord {
+                            device_id: "cup-n13".to_string(),
+                            device_name: "N13 Cup".to_string(),
+                            token_sha256: [1u8; 32],
+                            client_cert_sha256: [2u8; 32],
+                        },
+                        paired_at_ms: 100,
+                    },
+                )
+            }
+        });
+
+        rx_enter.await.unwrap();
+        assert!(
+            shared.paired_devices.try_lock().is_ok(),
+            "N13: không được giữ paired_devices mutex trong lúc ghi đĩa khi ghép đôi"
+        );
+        let _ = handle.status();
+        let _ = tx_release.send(());
+        assert!(pair_task.await.unwrap().is_ok());
+        assert_eq!(handle.status().paired_devices.len(), 1);
+
+        // 2. Khi unpair_async đang ở pha ghi đĩa, paired_devices mutex cũng phải tự do.
+        let (tx_enter2, rx_enter2) = tokio::sync::oneshot::channel();
+        let (tx_release2, rx_release2) = tokio::sync::oneshot::channel();
+        *entered.lock().unwrap() = Some(tx_enter2);
+        *gate.lock().unwrap() = Some(rx_release2);
+
+        let unpair_task = tokio::spawn({
+            let h = handle.clone();
+            async move { h.unpair_async(Some("cup-n13")).await }
+        });
+
+        rx_enter2.await.unwrap();
+        assert!(
+            shared.paired_devices.try_lock().is_ok(),
+            "N13: không được giữ paired_devices mutex trong lúc fsync của unpair_async"
+        );
+        let st = handle.status();
+        assert!(st.paired_devices.is_empty());
+        let _ = tx_release2.send(());
+        let outcome = unpair_task.await.unwrap().unwrap();
+        assert_eq!(outcome.removed_device_ids, vec!["cup-n13".to_string()]);
+    }
+
+    #[test]
+    fn device_reconnect_limiter_enforces_window_and_isolates_devices() {
+        let limiter = DeviceReconnectLimiter::new(2, Duration::from_millis(100));
+        let t0 = Instant::now();
+        assert!(limiter.check_and_record("cup-a", t0));
+        assert!(limiter.check_and_record("cup-a", t0 + Duration::from_millis(10)));
+        assert!(!limiter.check_and_record("cup-a", t0 + Duration::from_millis(20)));
+        assert!(
+            limiter.check_and_record("cup-b", t0 + Duration::from_millis(20)),
+            "thiết bị khác không bị ảnh hưởng"
+        );
+        assert!(
+            limiter.check_and_record("cup-a", t0 + Duration::from_millis(101)),
+            "sau cửa sổ thời gian phải cho nối lại"
+        );
+        limiter.remove(Some("cup-a"));
+        assert!(limiter.check_and_record("cup-a", t0 + Duration::from_millis(102)));
     }
 }

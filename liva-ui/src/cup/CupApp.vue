@@ -518,6 +518,12 @@ const listeningIndicator = computed(() =>
     connectionState: uiState.value.connectionState,
   }),
 );
+const isBrainSpeaking = computed(
+  () =>
+    !isSleeping.value &&
+    uiState.value.connectionState === 'connected' &&
+    brainState.value === 'speaking',
+);
 
 const screenDimmer = new CupScreenDimmerController({
   dimStartDelayMs: props.awayDimStartMs,
@@ -885,6 +891,7 @@ defineExpose({
   sendMicSamples,
   togglePresenceCamera,
   brainState,
+  isBrainSpeaking,
   listeningIndicator,
   dimSnapshot,
   isPresenceDimmed,
@@ -913,6 +920,7 @@ defineExpose({
       :class="{
         'cup-frame--sleeping': isSleeping,
         'cup-frame--listening': listeningIndicator.active,
+        'cup-frame--speaking': isBrainSpeaking,
         'cup-frame--presence-dimming': !isSleeping && dimSnapshot.level === 'dimming',
         'cup-frame--presence-dimmed': !isSleeping && dimSnapshot.level === 'dimmed',
         'cup-frame--static-faded': amoledSnapshot.staticElementsFaded,
@@ -921,6 +929,8 @@ defineExpose({
       data-testid="cup-frame"
       :data-sleeping="String(isSleeping)"
       :data-listening="String(listeningIndicator.active)"
+      :data-speaking="String(isBrainSpeaking)"
+      :data-brain-state="brainState ?? 'idle'"
       :data-dim-level="dimSnapshot.level"
       :data-amoled-shift="`${amoledSnapshot.shiftX},${amoledSnapshot.shiftY}`"
       :data-amoled-static-faded="String(amoledSnapshot.staticElementsFaded)"
@@ -989,6 +999,20 @@ defineExpose({
         <span class="cup-listening-led" data-testid="cup-listening-led" aria-hidden="true" />
         <span class="cup-listening-label">{{ listeningIndicator.label }}</span>
         <span class="cup-listening-detail">{{ listeningIndicator.detail }}</span>
+      </div>
+
+      <!-- Biểu ngữ "đang nói" trên màn hình khi LIVA đang phát lời đáp (`STATE: speaking`, K16) -->
+      <div
+        v-if="isBrainSpeaking && !listeningIndicator.active && !isMicMuted"
+        class="cup-speaking-banner"
+        data-testid="cup-speaking-indicator"
+        :data-speaking="String(isBrainSpeaking)"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="cup-speaking-led" data-testid="cup-speaking-led" aria-hidden="true" />
+        <span class="cup-speaking-label">Đang nói</span>
+        <span class="cup-speaking-detail">Lyra đang trả lời</span>
       </div>
 
       <!-- Biểu ngữ cảnh báo riêng tư khi camera sắp/đang chụp theo yêu cầu MCP (QD-D21-CUP-MCP) -->
@@ -1233,6 +1257,45 @@ defineExpose({
 .cup-listening-detail {
   font-size: 11px;
   color: rgba(209, 250, 229, 0.9);
+}
+
+.cup-speaking-banner {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(12, 74, 110, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.82);
+  box-shadow: 0 0 22px rgba(14, 165, 233, 0.45);
+  color: #f0f9ff;
+  z-index: 14;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.cup-speaking-led {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 10px #38bdf8, 0 0 20px rgba(56, 189, 248, 0.9);
+  animation: cup-led-pulse 1.2s ease-in-out infinite;
+}
+
+.cup-speaking-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.cup-speaking-detail {
+  font-size: 11px;
+  color: rgba(224, 242, 254, 0.9);
 }
 
 @keyframes cup-led-pulse {
@@ -1506,6 +1569,8 @@ defineExpose({
 .cup-stage--pi .cup-listening-banner,
 .cup-stage--pi .cup-listening-banner--mic,
 .cup-stage--pi .cup-listening-led,
+.cup-stage--pi .cup-speaking-banner,
+.cup-stage--pi .cup-speaking-led,
 .cup-stage--pi .cup-pill--connected .cup-dot,
 .cup-stage--pi .cup-talk-btn--talking,
 .cup-stage--pi .cup-camera-notice,
@@ -1518,7 +1583,8 @@ defineExpose({
   outline-offset: -2px;
 }
 
-.cup-stage--pi .cup-listening-led {
+.cup-stage--pi .cup-listening-led,
+.cup-stage--pi .cup-speaking-led {
   animation: none;
 }
 
@@ -1533,7 +1599,8 @@ defineExpose({
 .cup-controls,
 .cup-status-indicator,
 .cup-mic-muted-banner,
-.cup-listening-banner {
+.cup-listening-banner,
+.cup-speaking-banner {
   opacity: var(--cup-amoled-static-opacity, 1);
   transition: opacity 1.2s ease;
 }
@@ -1542,7 +1609,8 @@ defineExpose({
 .cup-stage--pi .cup-controls,
 .cup-stage--pi .cup-status-indicator,
 .cup-stage--pi .cup-mic-muted-banner,
-.cup-stage--pi .cup-listening-banner {
+.cup-stage--pi .cup-listening-banner,
+.cup-stage--pi .cup-speaking-banner {
   transition: opacity 0.25s linear;
 }
 

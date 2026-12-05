@@ -57,13 +57,14 @@ async fn moi_ly_do_huy_duoc_ghi_dung_nhan() {
 }
 
 #[tokio::test]
-async fn tap_nhan_huy_co_ba_loai_khac_nhau() {
+async fn tap_nhan_huy_co_bon_loai_khac_nhau() {
     assert_eq!(
         ABORT_ERR_KINDS,
         [
             "session_cancelled",
             "user_cancelled",
-            "cancelled_before_generation"
+            "cancelled_before_generation",
+            "barge_in",
         ]
     );
 }

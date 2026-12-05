@@ -20,6 +20,8 @@
 //!   tokenizer.json, voices_v3_turbo.json, sea_g2p.bin,
 //!   moss_audio_tokenizer_decode_full.onnx (+ .data).
 
+pub mod enroll;
+pub mod fbank;
 mod g2p;
 mod punc;
 
@@ -281,6 +283,29 @@ impl VieNeuVoice {
         })
     }
 
+    fn apply_selected_voice(&mut self, selected: SelectedVoice) -> Result<(), String> {
+        let (voice_name, speaker_emb, ref_codes, style_id) = selected;
+        let anchor = speaker_anchor(
+            &speaker_emb,
+            &self.xvec_w,
+            &self.xvec_b,
+            &self.xvec_ln_w,
+            &self.xvec_ln_b,
+            self.xvec_ln_eps,
+        )?;
+        self.anchor = anchor;
+        self.style_id = style_id;
+        self.ref_codes = ref_codes;
+        self.voice_name = voice_name;
+        tracing::info!(
+            "VieNeu-TTS đổi giọng → '{}' (style_id={}, {} khung tham chiếu)",
+            self.voice_name,
+            self.style_id,
+            self.ref_codes.len()
+        );
+        Ok(())
+    }
+
     /// Đổi sang một giọng preset khác **không nạp lại ONNX**.
     ///
     /// Chỉ đọc lại `voices_v3_turbo.json` (116 KB) rồi tính lại anchor từ phép
@@ -297,28 +322,30 @@ impl VieNeuVoice {
         )
         .map_err(|e| format!("parse voices json: {}", e))?;
 
-        let (voice_name, speaker_emb, ref_codes, style_id) =
-            select_voice(&voices_json, &self.cfg_json, Some(name))?;
-        let anchor = speaker_anchor(
-            &speaker_emb,
-            &self.xvec_w,
-            &self.xvec_b,
-            &self.xvec_ln_w,
-            &self.xvec_ln_b,
-            self.xvec_ln_eps,
-        )?;
+        let selected = select_voice(&voices_json, &self.cfg_json, Some(name))?;
+        self.apply_selected_voice(selected)
+    }
 
-        self.anchor = anchor;
-        self.style_id = style_id;
-        self.ref_codes = ref_codes;
-        self.voice_name = voice_name;
-        tracing::info!(
-            "VieNeu-TTS đổi giọng → '{}' (style_id={}, {} khung tham chiếu)",
-            self.voice_name,
-            self.style_id,
-            self.ref_codes.len()
-        );
-        Ok(())
+    /// Đổi giọng hỗ trợ cả preset lẫn giọng tự tạo lưu ở `<custom_path>`.
+    pub fn set_voice_from_custom_store(
+        &mut self,
+        name: &str,
+        custom_path: &Path,
+    ) -> Result<(), String> {
+        if let Ok(()) = self.set_voice(name) {
+            return Ok(());
+        }
+        let store = enroll::load_custom_voices(custom_path)?;
+        let entry = store.voices.get(name).ok_or_else(|| {
+            format!("không tìm thấy giọng '{name}' trong preset hay giọng tự tạo")
+        })?;
+        let style_id = resolve_style_id(&self.cfg_json, &entry.style);
+        self.apply_selected_voice((
+            entry.name.clone(),
+            entry.speaker_emb.clone(),
+            entry.codes.clone(),
+            style_id,
+        ))
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -975,6 +1002,8 @@ pub struct VoiceInfo {
     pub style: String,
     /// Giọng mà `load(dir, None)` sẽ chọn — tức mặc định của chính bộ model.
     pub is_default: bool,
+    /// `"preset"` hoặc `"custom"` (UI dùng để phân biệt giọng có nút xoá).
+    pub source: String,
 }
 
 /// Đọc danh mục giọng preset từ `voices_v3_turbo.json`.
@@ -1012,8 +1041,86 @@ pub fn list_voices(model_dir: &Path) -> Result<Vec<VoiceInfo>, String> {
             region: text(entry, "region"),
             style: text(entry, "style"),
             is_default: name == default_name,
+            source: "preset".to_string(),
         })
         .collect())
+}
+
+/// Liệt kê cả giọng preset lẫn giọng tự tạo từ `<custom_path>` (không chứa embedding hay codes).
+pub fn list_voices_with_custom(
+    model_dir: &Path,
+    custom_path: &Path,
+) -> Result<Vec<VoiceInfo>, String> {
+    let mut out = if model_dir.join("voices_v3_turbo.json").exists() {
+        list_voices(model_dir)?
+    } else {
+        Vec::new()
+    };
+    let store = enroll::load_custom_voices(custom_path)?;
+    for entry in store.voices.into_values() {
+        out.push(VoiceInfo {
+            name: entry.name,
+            description: entry.description,
+            gender: entry.gender,
+            region: entry.region,
+            style: entry.style,
+            is_default: false,
+            source: "custom".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Nhân bản một giọng từ WAV cục bộ, lưu riêng vào `custom_path` và trả `VoiceInfo` (không lộ trọng số).
+pub fn enroll_voice_from_wav(
+    model_dir: &Path,
+    custom_path: &Path,
+    name: &str,
+    description: &str,
+    wav_bytes: &[u8],
+    consent_confirmed: bool,
+    denoise: bool,
+) -> Result<VoiceInfo, String> {
+    let intra = std::env::var("LIVA_VIENEU_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(4);
+    let entry = enroll::enroll_custom_voice(
+        model_dir,
+        custom_path,
+        name,
+        description,
+        wav_bytes,
+        consent_confirmed,
+        denoise,
+        intra,
+    )?;
+    Ok(VoiceInfo {
+        name: entry.name,
+        description: entry.description,
+        gender: entry.gender,
+        region: entry.region,
+        style: entry.style,
+        is_default: false,
+        source: "custom".to_string(),
+    })
+}
+
+/// Xoá một giọng tự tạo khỏi `custom_path` (giọng preset gốc luôn bất biến).
+pub fn delete_custom_voice(custom_path: &Path, name: &str) -> Result<(), String> {
+    enroll::delete_custom_voice_entry(custom_path, name)
+}
+
+fn resolve_style_id(cfg_json: &serde_json::Value, style_str: &str) -> i64 {
+    let default_style = cfg_json
+        .get("default_style_token_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(16);
+    cfg_json
+        .get("style_labels")
+        .and_then(|m| m.get(style_str))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(default_style)
 }
 
 fn select_voice(
@@ -1062,15 +1169,7 @@ fn select_voice(
         .unwrap_or_default();
 
     let style_str = entry.get("style").and_then(|v| v.as_str()).unwrap_or("");
-    let default_style = cfg_json
-        .get("default_style_token_id")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(16);
-    let style_id = cfg_json
-        .get("style_labels")
-        .and_then(|m| m.get(style_str))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(default_style);
+    let style_id = resolve_style_id(cfg_json, style_str);
 
     Ok((name, speaker_emb, ref_codes, style_id))
 }

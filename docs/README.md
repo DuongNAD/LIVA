@@ -1,7 +1,7 @@
 ---
 title: "Mục lục bộ tài liệu LIVA"
-updated: 2026-12-03
-commit: b3337b64
+updated: 2026-12-05
+commit: ef3607db
 status: index
 covers:
   - Cargo.toml
@@ -34,7 +34,9 @@ docs/
 │   ├── 05-liva-cua.md
 │   ├── 06-liva-tools.md
 │   ├── 07-liva-desktop-src-tauri.md
-│   └── 08-liva-ui.md                      # Giao diện Vue 3: trang widget/dashboard/setup, lớp nền tảng, test
+│   ├── 08-liva-ui.md                      # Giao diện Vue 3: trang widget/dashboard/setup, lớp nền tảng, test
+│   ├── 09-liva-body-link.md               # Giao thức Body Link v1 (17 opcode, TLS 1.3 mTLS, SPAKE2) và liva-body-sim
+│   └── 10-liva-cup-bridge.md              # Cầu nối Cốc Lyra trên Pi (local_ws, MCP, WLED, GPIO mute, --health)
 ├── 03-phat-trien-van-hanh/                # Cấu hình, model, build, kiểm thử, vận hành
 │   ├── 01-cau-hinh-va-bien-moi-truong.md  # Danh mục biến môi trường LIVA_* và giá trị mặc định
 │   ├── 02-mo-hinh-ai-va-tai-nguyen.md     # Weights GGUF/ONNX: lấy ở đâu, đặt ở đâu, thiếu thì sao
@@ -71,6 +73,7 @@ docs/
 | **Chọn việc để làm** | [Lộ trình](04-ke-hoach/01-lo-trinh.md) → [Đề xuất harness và prompt](04-ke-hoach/02-de-xuat-harness-va-prompt.md) → [Đối chiếu harness bên ngoài](04-ke-hoach/03-doi-chieu-harness-ben-ngoai.md) → các tài liệu nghiên cứu [prefill CPU](04-ke-hoach/05-nghien-cuu-prefill-cpu-windows.md), [ASR/TTS](04-ke-hoach/06-nghien-cuu-asr-tts-tieng-viet.md), [LLM nhỏ](04-ke-hoach/07-nghien-cuu-llm-nho-tieng-viet.md), [lượt nói](04-ke-hoach/08-nghien-cuu-luot-noi-tieng-viet.md), [phát hành Beta](04-ke-hoach/09-nghien-cuu-phat-hanh-beta-windows.md), [đối chiếu nguồn thứ hai](04-ke-hoach/11-doi-chieu-nghien-cuu-nguon-thu-hai.md) (mỗi tài liệu giữ đề xuất `R<n>-<m>` của nó; chỉ hai đề xuất đầu bảng mới được lấy lên lộ trình) |
 | **Vận hành trên máy thật** | [Biến môi trường](03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md) → [Mô hình AI](03-phat-trien-van-hanh/02-mo-hinh-ai-va-tai-nguyen.md) → [Sao lưu và sự cố](03-phat-trien-van-hanh/05-sao-luu-va-xu-ly-su-co.md) |
 | **Người dùng Cốc Lyra** | [Hướng dẫn người dùng Cốc Lyra](03-phat-trien-van-hanh/06-huong-dan-nguoi-dung-coc-lyra.md) → [Đóng gói & cài trên Pi](../deploy/cup/README.md) → [Sổ tay bringup Pi 5](../deploy/cup/RUNBOOK.md) |
+| **Phát triển Cốc Lyra (Body Link / Pi)** | [liva-body-link & liva-body-sim](02-thanh-phan/09-liva-body-link.md) → [liva-cup-bridge](02-thanh-phan/10-liva-cup-bridge.md) → [Đặc tả Body Link v1](04-ke-hoach/10-body-link-spec.md) |
 
 ---
 

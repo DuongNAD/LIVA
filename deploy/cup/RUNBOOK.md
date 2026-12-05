@@ -1,6 +1,6 @@
 # Sổ tay Bringup Raspberry Pi 5 — "Lyra trong cốc" (`RUNBOOK.md`)
 
-Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`.
+Sổ tay từng bước dành cho chủ dự án khi phần cứng Raspberry Pi 5 về, dựa trên bộ cài đặt trong [deploy/cup/README.md](./README.md), thông số phần cứng đã kiểm chứng của bộ linh kiện cốc, hợp đồng Body Link (`LIVA_CUP_*`), và cấu hình WLED của `liva-cup-bridge`. Để in gọn **1 trang đánh dấu nghiệm thu** theo đúng thứ tự sổ tay này, xem [Giấy nghiệm thu ngày lắp cốc (`BRINGUP-CHECKLIST.md`)](./BRINGUP-CHECKLIST.md).
 
 > **Nguyên tắc chung:** Mỗi bước đều có khối **Kiểm tra đúng / sai**. Không qua **Đúng** ở bước hiện tại thì **không** đi tiếp bước sau; tra nhanh Mục 8 (Bảng xử lý sự cố nhanh) nếu gặp **Sai**.
 
@@ -194,7 +194,7 @@ sudo ~/cup-stage/cup/install.sh \
   --web-dir ~/cup-stage/dist
 ```
 
-*(Ghi chú: `install.sh` tự tạo user hệ thống `liva`, đặt quyền `/var/lib/liva-cup-bridge` thành `0700`, chép web tĩnh vào `/opt/liva-cup/web`, cài `liva-cup-bridge.service`, `liva-cup-kiosk.desktop`, `/usr/local/bin/liva-cup-kiosk` và `/usr/local/bin/liva-cup-check-audio`, rồi bật dịch vụ systemd. Có thể chạy lại lần 2 để kiểm tính idempotent mà không làm mất dữ liệu ghép đôi.)*
+*(Ghi chú: `install.sh` tự tạo user hệ thống `liva`, đặt quyền `/var/lib/liva-cup-bridge` thành `0700`, chép web tĩnh vào `/opt/liva-cup/web`, cài `liva-cup-bridge.service`, `liva-cup-kiosk.desktop`, `/usr/local/bin/liva-cup-kiosk`, `/usr/local/bin/liva-cup-check-audio` và `/usr/local/bin/liva-cup-selftest`, rồi bật dịch vụ systemd. Có thể chạy lại lần 2 để kiểm tính idempotent mà không làm mất dữ liệu ghép đôi.)*
 
 - **Kiểm tra đúng / sai (trên Pi 5):**
   ```bash
@@ -205,6 +205,7 @@ sudo ~/cup-stage/cup/install.sh \
   curl -fsS http://127.0.0.1:9444/cup.html | grep -q 'name="liva-cup-token"' && echo "HTML_TOKEN_OK"
   /usr/local/bin/liva-cup-kiosk --dry-run
   /usr/local/bin/liva-cup-check-audio
+  /usr/local/bin/liva-cup-selftest
   ```
   - **Đúng:**
     - `systemctl is-active` → `active`
@@ -220,6 +221,34 @@ sudo ~/cup-stage/cup/install.sh \
         - Capture XVF3800 USB    : đã phát hiện
       ```
   - **Sai:** Dịch vụ `failed`/`activating`; `0.0.0.0:9444`; thiếu `<meta name="liva-cup-token">`; hoặc `liva-cup-check-audio` exit `1` (`SAI chuẩn QD-CUP-SPEAKER`) → kiểm `sudo journalctl -u liva-cup-bridge -n 50 --no-pager` hoặc `wpctl set-default`.
+
+### 4.3 Tự kiểm phần cứng 7 bước cho ngày lắp ráp (`liva-cup-selftest`, M39)
+
+Sau khi đấu xong màn hình, XVF3800, nút tắt mic (và WLED nếu có), chạy một lệnh duy nhất để kiểm toàn bộ 7 hạng mục trước khi đóng vỏ cốc:
+
+```bash
+# Chạy tương tác (có phát bíp 1s, hỏi c/k, chờ bấm nút trong 15s):
+/usr/local/bin/liva-cup-selftest
+
+# Kèm kiểm vòng LED WLED (đỏ -> xanh lá -> xanh dương, mỗi màu 1s):
+/usr/local/bin/liva-cup-selftest --wled-url http://<IPv4_TINH_ESP32>
+
+# Chạy tự động không tương tác (CI / container: các câu hỏi c/k chuyển thành SKIP):
+/usr/local/bin/liva-cup-selftest --non-interactive
+```
+
+Bảy bước kiểm (mỗi bước in `PASS`, `FAIL` hoặc `SKIP` kèm dòng `Cách sửa:`):
+1. **Màn hình:** `wlr-randr` thấy cổng (`HDMI-A-1`) đang bật với `Transform: 180`.
+2. **Âm thanh:** gọi lại `liva-cup-check-audio`, phát tiếng bíp 1 giây qua loa XVF3800 (hỏi `c/k`), thu micro 3 giây và in mức `dBFS` (`FAIL` nếu im hoàn toàn).
+3. **Nút tắt mic trên đế:** hướng dẫn bấm nút trong 15 giây, đọc cạnh xuống bằng `gpiomon` (`--gpio-chip` / `--gpio-line`, mặc định `gpiochip0` line `17`; nếu `liva-cup-bridge` đang giữ chân GPIO thì tạm dừng dịch vụ trước khi chạy bước 3).
+4. **LED vòng WLED:** chỉ chạy khi có `--wled-url` / `LIVA_CUP_WLED_URL` (ngược lại `SKIP`), bật lần lượt đỏ, xanh lá, xanh dương mỗi màu 1 giây và hỏi `c/k`.
+5. **Camera:** chạy `rpicam-hello --list-cameras` (**chỉ liệt kê, không bao giờ chụp ảnh**).
+6. **Nhiệt độ và nguồn:** đọc `vcgencmd measure_temp` (`< 80°C`) và `vcgencmd get_throttled` (bắt buộc `throttled=0x0`; khác `0x0` là `FAIL` và thoát khác `0`).
+7. **Cầu nối:** gọi `liva-cup-bridge --health` (chỉ đọc, không in bí mật). *(Lưu ý: nếu chạy `liva-cup-selftest` bằng tài khoản desktop không có `sudo`, thư mục `/var/lib/liva-cup-bridge` quyền `0700 liva:liva` sẽ không đọc được nên bước 7 báo `paired: no`; để kiểm luôn trạng thái ghép đôi hãy chạy thêm `sudo -u liva /usr/local/bin/liva-cup-bridge --health --state-dir /var/lib/liva-cup-bridge`.)*
+
+- **Kiểm tra đúng / sai:**
+  - **Đúng:** Đủ 7 bước in `PASS` hoặc `SKIP`, dòng cuối `[OK] Đủ 7/7 bước hoàn tất (không có FAIL).`, mã thoát `0`.
+  - **Sai:** Bất kỳ bước nào in `[FAIL]` (ví dụ `throttled=0x50005`, mic im hoàn toàn, hay `Transform: normal`), mã thoát `1` → làm theo dòng `Cách sửa:` ngay bên dưới bước đó rồi chạy lại.
 
 ---
 
@@ -410,3 +439,4 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
 | 8 | Chromium giật/tụt FPS hoặc Pi báo quá nhiệt sau vài phút | Quên gắn Active Cooler, tản gió bị bít, hoặc render DPR quá cao trên `1080×2400` | `vcgencmd measure_temp` ; `vcgencmd measure_clock arm` ; `vcgencmd get_throttled` | Gắn chặt Active Cooler (`2,4 GHz` ổn định); kiểm `chrome://gpu` bật GPU VideoCore VII; cân nhắc `pixelRatio=1` nếu nghẽn fill-rate |
 | 9 | Muốn gỡ gói hoặc xoá sạch cặp khoá ghép đôi để ghép lại với máy LIVA khác | Cần gỡ cài đặt hoặc xoá trạng thái `cup_identity.json` / `paired_server.json` | `sudo ls -la /var/lib/liva-cup-bridge` | Gỡ giữ pairing: `sudo ~/cup-stage/cup/uninstall.sh`. Xoá sạch để ghép lại từ đầu: `sudo ~/cup-stage/cup/uninstall.sh --purge-state` (cùng `cup:unpair` bên LIVA Windows) |
 | 10 | Cần kiểm nhanh toàn bộ tình trạng cốc sau khi lắp ráp hoặc nghi mất kết nối | Ghép đôi, TCP tới LIVA, WLED, mic tắt mềm hoặc sink âm thanh mặc định bị lệch | `sudo -u liva /usr/local/bin/liva-cup-bridge --health --state-dir /var/lib/liva-cup-bridge [--wled-url http://<IP_ESP32>]` | Lệnh chỉ-đọc in phiên bản, ghép đôi, nối LIVA, WLED, `mic_muted`, âm thanh mặc định (không bao giờ in token/chứng chỉ/khoá); đối chiếu mục hỏng với hàng 3–7 ở trên |
+| 11 | Cần gom log gửi gỡ lỗi mà không làm lộ token, mã PIN, khoá ghép đôi hay mật khẩu Wi-Fi | Sự cố khó tái hiện trên Pi 5 (âm thanh, màn hình, kết nối, soak nhiệt) | `sudo /usr/local/bin/liva-cup-collect-logs` | Tạo `/var/tmp/liva-cup-logs-<giờ>.tar.gz` (quyền `0600`) gồm `journalctl` 24 giờ, `--health`, `liva-cup-check-audio`, `wpctl status`, `wlr-randr`, CSV soak mới nhất, `uname`/OS release; **không bao giờ gom** tệp trong `/var/lib/liva-cup-bridge`, khoá SSH hay cấu hình Wi-Fi, và tự động che mọi token hex/base64 ≥ 32 ký tự, `Bearer …`, mã PIN 6 số và đường dẫn state dir |

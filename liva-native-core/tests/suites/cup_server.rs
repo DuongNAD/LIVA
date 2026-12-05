@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use liva_body_link::{
-    BodyLinkMessage, ClientPairingSession, ErrorCode, HeartbeatPacket, IdentityRole,
-    PresencePayload, PresenceSource, PresenceState, SelfSignedIdentity, ServerCertPolicy,
-    body_link_server_name, build_client_config, decode_envelope, encode_envelope,
-    extract_peer_fingerprint,
+    BodyLinkMessage, ClientPairingSession, ErrorCode, FrameType, HeartbeatPacket, IdentityRole,
+    PROTOCOL_VERSION_MAJOR, PresencePayload, PresenceSource, PresenceState, RawFrame,
+    SelfSignedIdentity, ServerCertPolicy, body_link_server_name, build_client_config,
+    decode_envelope, encode_envelope, extract_peer_fingerprint,
 };
 use liva_body_sim::SimClient;
 use liva_native_core::authorization::authorize_command;
@@ -1554,4 +1554,515 @@ async fn cup_startup_failure_reports_enabled_not_running_with_error() {
         liva_native_core::cup::active_status(),
         CupStatus::disabled()
     );
+}
+
+#[tokio::test]
+async fn cup_n1_per_ip_cap_and_rate_limited_warning_logs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(SharedLogBuffer(Arc::clone(&log_buf)))
+        .with_ansi(false)
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let cfg = CupConfig {
+        max_concurrent_connections: 8,
+        max_connections_per_ip: 2,
+        warn_log_interval: Duration::from_millis(500),
+        tls_handshake_timeout: Duration::from_millis(250),
+        ..test_cup_config(&dir)
+    };
+    let handle = RunWithDispatch::new(dispatch, async move {
+        let server = CupServer::start(cfg, state.crypto.clone())
+            .await
+            .expect("start CupServer");
+        let handle = server.handle();
+        let addr = handle.local_addr();
+        let fp_server = handle.server_fingerprint();
+
+        let hold1 = TcpStream::connect(addr).await.unwrap();
+        let hold2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        for _ in 0..8 {
+            let mut rejected = TcpStream::connect(addr).await.unwrap();
+            let mut byte = [0u8; 1];
+            let res =
+                tokio::time::timeout(Duration::from_millis(150), rejected.read(&mut byte)).await;
+            match res {
+                Ok(Ok(0)) | Ok(Err(_)) => {}
+                other => panic!("vượt trần kết nối theo IP phải đóng ngay, nhận {other:?}"),
+            }
+        }
+
+        drop(hold1);
+        drop(hold2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let id = SelfSignedIdentity::generate("cup-n1-ok", IdentityRole::Client).unwrap();
+        let _ok = SimClient::connect_tls_pinned(addr, &id, fp_server)
+            .await
+            .expect("sau khi giải phóng IP slot phải kết nối lại được");
+
+        server.shutdown().await;
+        handle
+    })
+    .await;
+
+    let (emitted, suppressed) = handle.warn_rate_stats();
+    assert!(
+        (1..=2).contains(&emitted),
+        "N1: bộ giới hạn tần suất cảnh báo chỉ được phát 1..=2 lần trong cửa sổ 500ms, đo được emitted={emitted}, suppressed={suppressed}"
+    );
+    assert!(
+        suppressed >= 6,
+        "N1: các cảnh báo dư phải bị dìm, đo được suppressed={suppressed}"
+    );
+
+    let logs = String::from_utf8_lossy(&log_buf.lock().unwrap()).to_string();
+    let ip_warns = logs.matches("vượt trần kết nối theo IP").count();
+    assert!(
+        ip_warns <= 2,
+        "N1: log cảnh báo phải giới hạn tần suất (<= 2, đo được {ip_warns})\n{logs}"
+    );
+}
+
+#[tokio::test]
+async fn cup_n6_pair_cancel_aborts_in_flight_spake2_handshake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let server = CupServer::start(test_cup_config(&dir), state.crypto.clone())
+        .await
+        .unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let cup_id = SelfSignedIdentity::generate("cup-cancel-flight", IdentityRole::Client).unwrap();
+    let ticket = handle.pair_start(None).unwrap();
+
+    let mut client = SimClient::connect_tls_pinned(addr, &cup_id, fp_server)
+        .await
+        .unwrap();
+    let (mut session, start) = ClientPairingSession::start(
+        &ticket.code,
+        cup_id.fingerprint(),
+        fp_server,
+        "cup-cancel-flight".to_string(),
+        "Cancel In-Flight Cup".to_string(),
+    )
+    .unwrap();
+    client
+        .send(&BodyLinkMessage::PairStart(start))
+        .await
+        .unwrap();
+
+    let ch_env = client.recv_timeout(Duration::from_secs(2)).await.unwrap();
+    let challenge = match ch_env.message {
+        BodyLinkMessage::PairChallenge(ch) => ch,
+        other => panic!("chờ PAIR_CHALLENGE, nhận {other:?}"),
+    };
+
+    assert!(
+        handle.pair_cancel(),
+        "N6: pair_cancel khi lượt ghép đôi đang chạy phải trả true"
+    );
+
+    let confirm = session.handle_challenge(&challenge).unwrap();
+    let _ = client.send(&BodyLinkMessage::PairConfirm(confirm)).await;
+
+    let err_env = client.recv_timeout(Duration::from_secs(2)).await.unwrap();
+    assert!(
+        matches!(
+            err_env.message,
+            BodyLinkMessage::Error(ref e) if e.code == ErrorCode::ErrPairDisabled && e.fatal
+        ),
+        "N6: sau pair_cancel phải nhận ErrPairDisabled, nhận {:?}",
+        err_env.message
+    );
+    assert!(
+        handle.status().paired_devices.is_empty(),
+        "N6: lượt ghép đã bị huỷ không được ghi vào paired_devices"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_n6_repair_same_device_kicks_active_session_and_revokes_old_credentials() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let server = CupServer::start(test_cup_config(&dir), state.crypto.clone())
+        .await
+        .unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    let old_id = SelfSignedIdentity::generate("cup-repair-old", IdentityRole::Client).unwrap();
+    let t1 = handle.pair_start(None).unwrap();
+    let old_creds = SimClient::pair_tls(
+        addr,
+        &old_id,
+        Some(fp_server),
+        "cup-repair",
+        "Repair Cup",
+        &t1.code,
+    )
+    .await
+    .unwrap();
+
+    let mut active_old = SimClient::connect_tls_pinned(addr, &old_id, fp_server)
+        .await
+        .unwrap();
+    active_old
+        .handshake(&old_creds.device_id, &old_creds.device_token)
+        .await
+        .unwrap();
+    let _ = active_old
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(handle.status().connected);
+
+    // Ghép lại cùng device_id với chứng chỉ mới -> phải đá phiên đang mở bằng ErrSessionSuperseded.
+    let new_id = SelfSignedIdentity::generate("cup-repair-new", IdentityRole::Client).unwrap();
+    let t2 = handle.pair_start(None).unwrap();
+    let new_creds = SimClient::pair_tls(
+        addr,
+        &new_id,
+        Some(fp_server),
+        "cup-repair",
+        "Repair Cup v2",
+        &t2.code,
+    )
+    .await
+    .unwrap();
+
+    let kicked_env = active_old
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            kicked_env.message,
+            BodyLinkMessage::Error(ref e) if e.code == ErrorCode::ErrSessionSuperseded && e.fatal
+        ),
+        "N6: phiên cũ của cùng device_id phải bị đá khi ghép đôi lại, nhận {:?}",
+        kicked_env.message
+    );
+
+    let mut stale_client = SimClient::connect_tls_pinned(addr, &old_id, fp_server)
+        .await
+        .unwrap();
+    let old_err = stale_client
+        .handshake(&old_creds.device_id, &old_creds.device_token)
+        .await
+        .expect_err("thông tin xác thực cũ phải bị từ chối sau khi ghép lại");
+    assert!(old_err.contains("ErrUnauthorized"), "{old_err}");
+
+    let mut fresh_client = SimClient::connect_tls_pinned(addr, &new_id, fp_server)
+        .await
+        .unwrap();
+    fresh_client
+        .handshake(&new_creds.device_id, &new_creds.device_token)
+        .await
+        .expect("thông tin ghép đôi mới phải kết nối thành công");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_n6_n11_pair_save_failure_restores_previous_entry_and_hides_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let cfg = test_cup_config(&dir);
+    let trust_path = cfg.trust_store_path.clone();
+    let temp_dir_str = dir.path().to_string_lossy().to_string();
+
+    let server = CupServer::start(cfg, state.crypto.clone()).await.unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    // 1. Ghép thành công cup-keep với old_id và giữ một phiên đang mở.
+    let old_id = SelfSignedIdentity::generate("cup-keep-old", IdentityRole::Client).unwrap();
+    let t1 = handle.pair_start(None).unwrap();
+    let old_creds = SimClient::pair_tls(
+        addr,
+        &old_id,
+        Some(fp_server),
+        "cup-keep",
+        "Keep Cup",
+        &t1.code,
+    )
+    .await
+    .unwrap();
+    let mut old_session = SimClient::connect_tls_pinned(addr, &old_id, fp_server)
+        .await
+        .unwrap();
+    old_session
+        .handshake(&old_creds.device_id, &old_creds.device_token)
+        .await
+        .unwrap();
+    let _ = old_session
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    // 2. Phá đường lưu cup_trust.enc để ép store.save() thất bại.
+    std::fs::remove_file(&trust_path).unwrap();
+    std::fs::create_dir_all(&trust_path).unwrap();
+
+    // Ghép lại cup-keep thất bại -> lỗi N11 không lộ đường dẫn + giữ nguyên mục old_id & phiên cũ.
+    let new_id = SelfSignedIdentity::generate("cup-keep-new", IdentityRole::Client).unwrap();
+    let t2 = handle.pair_start(None).unwrap();
+    let err_repair = SimClient::pair_tls(
+        addr,
+        &new_id,
+        Some(fp_server),
+        "cup-keep",
+        "Keep Cup Failed",
+        &t2.code,
+    )
+    .await
+    .expect_err("store.save() lỗi phải trả ErrInternal");
+    assert!(err_repair.contains("ErrInternal"), "{err_repair}");
+    let wire_msg_repair = err_repair
+        .split_once(": ")
+        .map(|(_, m)| m)
+        .unwrap_or(&err_repair);
+    assert!(
+        !wire_msg_repair.contains("cup_trust.enc")
+            && !wire_msg_repair.contains(&temp_dir_str)
+            && !wire_msg_repair.contains('/')
+            && !wire_msg_repair.contains('\\'),
+        "N11: thông báo lỗi gửi client không được chứa đường dẫn tệp: {wire_msg_repair}"
+    );
+
+    let paired = handle.status().paired_devices;
+    assert_eq!(paired.len(), 1);
+    assert_eq!(paired[0].device_id, "cup-keep");
+    assert_eq!(
+        paired[0].client_cert_fingerprint,
+        old_id.fingerprint_hex(),
+        "N6: lưu thất bại khi ghép lại phải khôi phục đúng mục cũ của cup-keep"
+    );
+    assert!(
+        handle.status().connected,
+        "N6: phiên hợp lệ cũ vẫn phải được giữ khi lưu ghép lại thất bại"
+    );
+
+    // Kiểm chứng chứng chỉ + token cũ vẫn đăng nhập lại được bình thường.
+    old_session
+        .send(&BodyLinkMessage::Ping(HeartbeatPacket {
+            nonce: 11,
+            timestamp_ms: 11,
+        }))
+        .await
+        .unwrap();
+    let pong = old_session
+        .recv_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(matches!(pong.message, BodyLinkMessage::Pong(_)));
+
+    // 3. Với thiết bị mới hoàn toàn bị lỗi lưu -> không tồn tại trong paired_devices.
+    let brand_new_id = SelfSignedIdentity::generate("cup-brand-new", IdentityRole::Client).unwrap();
+    let t3 = handle.pair_start(None).unwrap();
+    let err_new = SimClient::pair_tls(
+        addr,
+        &brand_new_id,
+        Some(fp_server),
+        "cup-brand-new",
+        "New Cup",
+        &t3.code,
+    )
+    .await
+    .expect_err("lưu thất bại cho thiết bị mới phải trả ErrInternal");
+    assert!(err_new.contains("ErrInternal"), "{err_new}");
+    let wire_msg_new = err_new.split_once(": ").map(|(_, m)| m).unwrap_or(&err_new);
+    assert!(
+        !wire_msg_new.contains("cup_trust.enc")
+            && !wire_msg_new.contains(&temp_dir_str)
+            && !wire_msg_new.contains('/')
+            && !wire_msg_new.contains('\\'),
+        "N11: thông báo lỗi gửi client không được chứa đường dẫn tệp: {wire_msg_new}"
+    );
+    assert_eq!(handle.status().paired_devices.len(), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cup_n5_rejects_oversized_device_id_and_rate_limits_per_device_reconnect() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state();
+    let cfg = CupConfig {
+        max_concurrent_connections: 16,
+        max_connections_per_ip: 16,
+        max_reconnects_per_device_window: 2,
+        device_reconnect_window: Duration::from_millis(250),
+        ..test_cup_config(&dir)
+    };
+    let server = CupServer::start(cfg, state.crypto.clone()).await.unwrap();
+    let handle = server.handle();
+    let addr = handle.local_addr();
+    let fp_server = handle.server_fingerprint();
+
+    // 1. device_id vượt 64 byte bị từ chối ở cả PAIR_START lẫn HELLO (trực tiếp trên dây); đúng 64 byte hợp lệ.
+    let ok_64 = "a".repeat(liva_body_link::MAX_DEVICE_ID_LEN);
+    let too_long_65 = "b".repeat(liva_body_link::MAX_DEVICE_ID_LEN + 1);
+    let raw_id = SelfSignedIdentity::generate("cup-id-len", IdentityRole::Client).unwrap();
+    let cli_cfg = build_client_config(&raw_id, ServerCertPolicy::Pinned(fp_server)).unwrap();
+    let connector = TlsConnector::from(cli_cfg);
+    let tcp_65 = TcpStream::connect(addr).await.unwrap();
+    let mut tls_65 = connector
+        .connect(body_link_server_name(), tcp_65)
+        .await
+        .unwrap();
+    let rogue_hello = RawFrame {
+        version: PROTOCOL_VERSION_MAJOR,
+        frame_type: FrameType::Hello,
+        flags: 0,
+        seq_id: 1,
+        payload: Bytes::from(
+            serde_json::to_vec(&json!({
+                "protocol_major": PROTOCOL_VERSION_MAJOR,
+                "protocol_minor": 0,
+                "device_id": too_long_65,
+                "device_name": "Rogue Cup",
+                "auth_token": "aa".repeat(32),
+            }))
+            .unwrap(),
+        ),
+    }
+    .encode()
+    .unwrap();
+    tls_65.write_all(&rogue_hello).await.unwrap();
+    tls_65.flush().await.unwrap();
+    let mut buf_65 = BytesMut::with_capacity(512);
+    let err_env_65 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(e) = decode_envelope(&mut buf_65).unwrap() {
+                break e;
+            }
+            if tls_65.read_buf(&mut buf_65).await.unwrap() == 0 {
+                panic!("chờ ErrInvalidFrame trước EOF");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        err_env_65.message,
+        BodyLinkMessage::Error(e) if e.code == ErrorCode::ErrInvalidFrame
+    ));
+    drop(tls_65);
+
+    let t_len = handle.pair_start(None).unwrap();
+    let creds_64 = SimClient::pair_tls(
+        addr,
+        &raw_id,
+        Some(fp_server),
+        &ok_64,
+        "MaxLen Cup",
+        &t_len.code,
+    )
+    .await
+    .expect("device_id đúng 64 byte phải ghép đôi thành công");
+
+    // 2. Ghép thêm cup-other để kiểm chứng cô lập theo device_id và miễn nhiễm với brute token sai.
+    let id_b = SelfSignedIdentity::generate("cup-other", IdentityRole::Client).unwrap();
+    let t_b = handle.pair_start(None).unwrap();
+    let creds_b = SimClient::pair_tls(
+        addr,
+        &id_b,
+        Some(fp_server),
+        "cup-other",
+        "Other Cup",
+        &t_b.code,
+    )
+    .await
+    .unwrap();
+
+    let mut c1 = SimClient::connect_tls_pinned(addr, &raw_id, fp_server)
+        .await
+        .unwrap();
+    c1.handshake(&creds_64.device_id, &creds_64.device_token)
+        .await
+        .unwrap();
+
+    let mut c2 = SimClient::connect_tls_pinned(addr, &raw_id, fp_server)
+        .await
+        .unwrap();
+    c2.handshake(&creds_64.device_id, &creds_64.device_token)
+        .await
+        .unwrap();
+    let _ = c2.recv_timeout(Duration::from_secs(2)).await.unwrap();
+
+    // Nối lại lần thứ 3 trong cửa sổ 250 ms -> bị chặn ErrBackpressure, nhưng phiên c2 vẫn sống!
+    let mut c3 = SimClient::connect_tls_pinned(addr, &raw_id, fp_server)
+        .await
+        .unwrap();
+    let rate_err = c3
+        .handshake(&creds_64.device_id, &creds_64.device_token)
+        .await
+        .expect_err("kết nối lại quá tần suất phải trả ErrBackpressure");
+    assert!(rate_err.contains("ErrBackpressure"), "{rate_err}");
+
+    c2.send(&BodyLinkMessage::Ping(HeartbeatPacket {
+        nonce: 99,
+        timestamp_ms: 99,
+    }))
+    .await
+    .unwrap();
+    let pong = c2.recv_timeout(Duration::from_secs(2)).await.unwrap();
+    assert!(matches!(pong.message, BodyLinkMessage::Pong(hb) if hb.nonce == 99));
+
+    // Sai auth_token tới cup-other không được đốt hạn mức nối lại của cup-other.
+    for _ in 0..4 {
+        let mut spoof = SimClient::connect_tls_pinned(addr, &id_b, fp_server)
+            .await
+            .unwrap();
+        let err_unauth = spoof
+            .handshake(&creds_b.device_id, &"ff".repeat(32))
+            .await
+            .expect_err("token sai phải bị từ chối");
+        assert!(err_unauth.contains("ErrUnauthorized"), "{err_unauth}");
+    }
+
+    drop(c1);
+    drop(c2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while handle.status().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let mut cb = SimClient::connect_tls_pinned(addr, &id_b, fp_server)
+        .await
+        .unwrap();
+    cb.handshake(&creds_b.device_id, &creds_b.device_token)
+        .await
+        .expect("cup-other không bị ảnh hưởng bởi giới hạn của thiết bị kia hay lỗi xác thực sai");
+    drop(cb);
+
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(1);
+    while handle.status().connected && tokio::time::Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let mut c_after = SimClient::connect_tls_pinned(addr, &raw_id, fp_server)
+        .await
+        .unwrap();
+    c_after
+        .handshake(&creds_64.device_id, &creds_64.device_token)
+        .await
+        .expect("hết cửa sổ 250 ms phải cho nối lại");
+
+    server.shutdown().await;
 }

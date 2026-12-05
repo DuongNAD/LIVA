@@ -58,7 +58,7 @@ pub async fn handle(_state: Arc<AppState>, verb: &str, payload: Value) -> Result
                     "cup:unpair bắt buộc truyền deviceId hoặc all: true để gỡ toàn bộ".to_string(),
                 );
             }
-            let outcome = handle.unpair(device_id)?;
+            let outcome = handle.unpair_async(device_id).await?;
             Ok(json!({
                 "unpaired": !outcome.removed_device_ids.is_empty(),
                 "removedDeviceIds": outcome.removed_device_ids,

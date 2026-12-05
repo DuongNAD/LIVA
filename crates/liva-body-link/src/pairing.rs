@@ -5,6 +5,7 @@
 //! - `PAIR_CHALLENGE` chỉ gửi `spake_msg_b` (chưa gửi `server_confirm`), tránh dò ngoại tuyến.
 //! - Cửa sổ ghép đôi mặc định TTL 120 s và `MAX_PAIR_ATTEMPTS = 1`: chỉ 1 lần thử (dù sai) là huỷ mã ngay.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -14,7 +15,10 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use zeroize::Zeroizing;
 
 use crate::tls::{CertFingerprint, ct_eq_32, fingerprint_to_hex, parse_fingerprint_hex};
-use crate::{ErrorCode, PROTOCOL_VERSION_MAJOR, PairChallenge, PairConfirm, PairResult, PairStart};
+use crate::{
+    ErrorCode, PROTOCOL_VERSION_MAJOR, PairChallenge, PairConfirm, PairResult, PairStart,
+    validate_device_id,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -46,12 +50,25 @@ pub struct PairedDeviceRecord {
     pub client_cert_sha256: CertFingerprint,
 }
 
-/// Thông tin đăng nhập thiết bị sau khi cốc ghép đôi thành công.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Thông tin đăng nhập thiết bị sau khi cốc ghép đôi thành công (`Debug` che `device_token`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairedCredentials {
     pub device_id: String,
     pub device_token: String,
     pub pinned_server_cert_sha256: CertFingerprint,
+}
+
+impl fmt::Debug for PairedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedCredentials")
+            .field("device_id", &self.device_id)
+            .field("device_token", &"[REDACTED]")
+            .field(
+                "pinned_server_cert_sha256",
+                &fingerprint_to_hex(&self.pinned_server_cert_sha256),
+            )
+            .finish()
+    }
 }
 
 /// Sinh mã ghép đôi 6 chữ số ngẫu nhiên bằng CSPRNG (`"XXX-XXX"`).
@@ -62,20 +79,19 @@ pub fn generate_pairing_code() -> Zeroizing<String> {
 
 /// Chuẩn hoá mã ghép đôi `"XXX-XXX"` hoặc `"XXXXXX"` về chuỗi 6 chữ số ASCII `"XXXXXX"`.
 pub fn normalize_pairing_code(input: &str) -> Result<Zeroizing<String>, PairingError> {
-    let digits = if input.len() == 6 && input.bytes().all(|b| b.is_ascii_digit()) {
-        input.to_string()
+    if input.len() == 6 && input.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(Zeroizing::new(input.to_string()))
     } else if input.len() == 7 && input.as_bytes()[3] == b'-' {
-        let mut s = String::with_capacity(6);
+        let mut s = Zeroizing::new(String::with_capacity(6));
         s.push_str(&input[..3]);
         s.push_str(&input[4..]);
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             return Err(PairingError::InvalidCode);
         }
-        s
+        Ok(s)
     } else {
-        return Err(PairingError::InvalidCode);
-    };
-    Ok(Zeroizing::new(digits))
+        Err(PairingError::InvalidCode)
+    }
 }
 
 /// Dựng URI mã QR theo đúng `10-body-link-spec.md §6.3`.
@@ -114,7 +130,6 @@ pub fn verify_auth_token(token: &str, expected_sha256: &[u8; 32]) -> bool {
     ct_eq_32(&actual, expected_sha256)
 }
 
-#[derive(Debug)]
 enum PairingWindowState {
     Disabled,
     Open {
@@ -124,10 +139,23 @@ enum PairingWindowState {
     Locked,
 }
 
-/// Cửa sổ ghép đôi phía máy chủ LIVA: tắt mặc định, TTL 120 s, chỉ cho 1 lần thử.
-#[derive(Debug)]
+/// Cửa sổ ghép đôi phía máy chủ LIVA: tắt mặc định, TTL 120 s, chỉ cho 1 lần thử (`Debug` che mã).
 pub struct PairingWindow {
     state: PairingWindowState,
+}
+
+impl fmt::Debug for PairingWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.state {
+            PairingWindowState::Disabled => f.write_str("PairingWindow(Disabled)"),
+            PairingWindowState::Locked => f.write_str("PairingWindow(Locked)"),
+            PairingWindowState::Open { expires_at, .. } => f
+                .debug_struct("PairingWindow::Open")
+                .field("code", &"[REDACTED]")
+                .field("expires_at", expires_at)
+                .finish(),
+        }
+    }
 }
 
 impl Default for PairingWindow {
@@ -271,7 +299,7 @@ pub struct ClientPairingSession {
     fp_liva: CertFingerprint,
     device_id: String,
     msg_a: Vec<u8>,
-    expected_server_confirm: Option<[u8; 32]>,
+    expected_server_confirm: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl ClientPairingSession {
@@ -283,6 +311,8 @@ impl ClientPairingSession {
         device_id: String,
         device_name: String,
     ) -> Result<(Self, PairStart), PairingError> {
+        validate_device_id(&device_id)
+            .map_err(|reason| PairingError::InvalidMessage(reason.to_string()))?;
         let code_digits = normalize_pairing_code(code)?;
         let (id_a, id_b) = spake_identities(&fp_cup, &fp_liva);
         let password = Password::new(code_digits.as_bytes());
@@ -329,7 +359,7 @@ impl ClientPairingSession {
             &msg_b,
             &self.device_id,
         );
-        self.expected_server_confirm = Some(server_confirm);
+        self.expected_server_confirm = Some(Zeroizing::new(server_confirm));
         Ok(PairConfirm {
             client_confirm: hex::encode(client_confirm),
         })
@@ -366,8 +396,8 @@ pub struct ServerPairingSession {
     device_name: String,
     fp_cup: CertFingerprint,
     fp_liva: CertFingerprint,
-    expected_client_confirm: [u8; 32],
-    server_confirm: [u8; 32],
+    expected_client_confirm: Zeroizing<[u8; 32]>,
+    server_confirm: Zeroizing<[u8; 32]>,
 }
 
 impl ServerPairingSession {
@@ -381,6 +411,8 @@ impl ServerPairingSession {
         if start.protocol_major != PROTOCOL_VERSION_MAJOR {
             return Err(PairingError::UnsupportedProtocol(start.protocol_major));
         }
+        validate_device_id(&start.device_id)
+            .map_err(|reason| PairingError::InvalidMessage(reason.to_string()))?;
         let code_digits = normalize_pairing_code(code)?;
         let msg_a = decode_hex_bytes(&start.spake_msg_a)?;
         let (id_a, id_b) = spake_identities(&fp_cup, &fp_liva);
@@ -403,8 +435,8 @@ impl ServerPairingSession {
                 device_name: start.device_name.clone(),
                 fp_cup,
                 fp_liva,
-                expected_client_confirm,
-                server_confirm,
+                expected_client_confirm: Zeroizing::new(expected_client_confirm),
+                server_confirm: Zeroizing::new(server_confirm),
             },
             challenge,
         ))
@@ -432,7 +464,7 @@ impl ServerPairingSession {
             device_id: self.device_id,
             device_token: token.to_string(),
             pinned_cert_sha256: fingerprint_to_hex(&self.fp_liva),
-            server_confirm: hex::encode(self.server_confirm),
+            server_confirm: hex::encode(*self.server_confirm),
         };
         Ok((record, result))
     }
@@ -585,5 +617,50 @@ mod tests {
             srv.verify_confirm(&confirm),
             Err(PairingError::ConfirmMismatch)
         ));
+    }
+
+    #[test]
+    fn pairing_window_and_credentials_debug_redact_secrets() {
+        let mut win = PairingWindow::new();
+        let code = win
+            .open_with_code("739-104", Duration::from_secs(120))
+            .unwrap();
+        let digits = normalize_pairing_code(&code).unwrap();
+        let win_dbg = format!("{win:?}");
+        assert!(win_dbg.contains("[REDACTED]"), "{win_dbg}");
+        assert!(!win_dbg.contains(digits.as_str()), "{win_dbg}");
+
+        let secret_token = "ef".repeat(32);
+        let creds = PairedCredentials {
+            device_id: "cup-1".to_string(),
+            device_token: secret_token.clone(),
+            pinned_server_cert_sha256: fake_fp(0x44),
+        };
+        let creds_dbg = format!("{creds:?}");
+        assert!(creds_dbg.contains("[REDACTED]"), "{creds_dbg}");
+        assert!(!creds_dbg.contains(&secret_token), "{creds_dbg}");
+    }
+
+    #[test]
+    fn pairing_rejects_oversized_device_id() {
+        let too_long = "d".repeat(crate::MAX_DEVICE_ID_LEN + 1);
+        let err_cli = ClientPairingSession::start(
+            "123-456",
+            fake_fp(0x11),
+            fake_fp(0x22),
+            too_long.clone(),
+            "Long".to_string(),
+        );
+        assert!(matches!(err_cli, Err(PairingError::InvalidMessage(_))));
+
+        let bad_start = PairStart {
+            protocol_major: PROTOCOL_VERSION_MAJOR,
+            device_id: too_long,
+            device_name: "Long".to_string(),
+            spake_msg_a: "aa".repeat(32),
+        };
+        let err_srv =
+            ServerPairingSession::respond("123-456", fake_fp(0x11), fake_fp(0x22), &bad_start);
+        assert!(matches!(err_srv, Err(PairingError::InvalidMessage(_))));
     }
 }

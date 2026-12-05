@@ -136,7 +136,7 @@ Trên Raspberry Pi không có OS keystore phần cứng mặc định, nên `cra
 ## 9. Giới hạn còn lại
 
 - **WLED cho phép IP loopback (`SEC-CUP-01` ghi nhận ở kiểm toán D46):** `crates/liva-cup-bridge/src/wled.rs#is_allowed_wled_ip` hiện vẫn chấp nhận `127.0.0.1` / `::1` trong build sản xuất (cùng hỗ trợ `*.local`), tiềm ẩn SSRF cục bộ nếu bản ghi mDNS `*.local` bị giả mạo trỏ về loopback; chờ bản vá tách allowlist loopback chỉ cho test.
-- **Phần cứng Pi 5 & GPIO thật:** `LinuxGpioButtonReader` và unit systemd mẫu (`crates/liva-cup-bridge/deploy/liva-cup-bridge.service`) mới được kiểm bằng mock/container; chờ nghiệm thu trên phần cứng Pi 5 + màn DFR1262 + vòng LED ESP32 thật (xem `deploy/cup/RUNBOOK.md`).
+- **Phần cứng Pi 5 & GPIO thật:** `LinuxGpioButtonReader` và unit systemd duy nhất (`deploy/cup/liva-cup-bridge.service`, đã gỡ bản sao cũ trùng lặp trong `crates/liva-cup-bridge/deploy/` ở `SEC-CUP-02`) mới được kiểm bằng mock/container; chờ nghiệm thu trên phần cứng Pi 5 + màn DFR1262 + vòng LED ESP32 thật (xem `deploy/cup/RUNBOOK.md`).
 - **Không có nút bật lại mic từ xa:** theo nguyên tắc riêng tư, trạng thái `mic_muted` chỉ đổi bằng nút vật lý trên đế cốc; đồng bộ chỉ-đọc trạng thái `mic_muted` ngược lên LIVA Dashboard nằm ở đợt mở rộng tiếp theo.
 - **`cup_take_photo`:** tắt cứng ở v1 (`camera_tool_enabled = false`).
 

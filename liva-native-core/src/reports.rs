@@ -18,7 +18,10 @@
 
 use crate::AppState;
 use crate::db::reports as store;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 // Nguồn báo cáo N28 (Sirius/Vega). Khai báo ở đây vì `lib.rs` nằm ngoài phạm vi
 // việc N28; đường dẫn tương đối theo thư mục của file này (`src/`). Khi được
@@ -28,6 +31,12 @@ pub mod learning_hub;
 
 /// Độ dài tối đa của tiêu đề, tính theo KÝ TỰ (không phải byte).
 pub const MAX_TITLE_CHARS: usize = 80;
+/// Timeout mạng cố định cho mỗi lần gọi Telegram Bot API để không treo giữ suất `pushed_at`.
+pub const TELEGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Biến môi trường bật/tắt xuất tóm tắt ngày sang Obsidian Vault (mặc định TẮT theo `QD-N22-PLAN`).
+pub const OBSIDIAN_DAILY_ENV: &str = "LIVA_REPORT_OBSIDIAN_DAILY";
+/// Thư mục con cố định trong vault Obsidian chứa bản tóm tắt ngày (`<vault>/Lyra_Reports/YYYY-MM-DD.md`).
+pub const OBSIDIAN_REPORTS_SUBDIR: &str = "Lyra_Reports";
 const DEFAULT_QUIET: (u8, u8) = (22, 7);
 const DEFAULT_PER_HOUR: u32 = 6;
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -320,6 +329,7 @@ pub async fn record_with(
 }
 
 /// Gửi tới mọi chat id; thành công nếu ít nhất một nơi nhận được.
+/// Mỗi lượt gửi bị chặn cứng bởi [`TELEGRAM_SEND_TIMEOUT`] để tránh treo tác vụ nền.
 async fn send_telegram(target: &PushTarget, text: &str) -> Result<(), String> {
     use teloxide::prelude::*;
     let Some(token) = target.token.as_deref() else {
@@ -329,9 +339,20 @@ async fn send_telegram(target: &PushTarget, text: &str) -> Result<(), String> {
     let mut last_err = None;
     let mut ok = false;
     for id in &target.chat_ids {
-        match bot.send_message(ChatId(*id), text).await {
-            Ok(_) => ok = true,
-            Err(e) => last_err = Some(e.to_string()),
+        match tokio::time::timeout(
+            TELEGRAM_SEND_TIMEOUT,
+            bot.send_message(ChatId(*id), text).send(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => ok = true,
+            Ok(Err(e)) => last_err = Some(e.to_string()),
+            Err(_) => {
+                last_err = Some(format!(
+                    "quá thời gian {}s khi gọi Telegram API",
+                    TELEGRAM_SEND_TIMEOUT.as_secs()
+                ))
+            }
         }
     }
     if ok {
@@ -339,6 +360,311 @@ async fn send_telegram(target: &PushTarget, text: &str) -> Result<(), String> {
     } else {
         Err(last_err.unwrap_or_else(|| "không có chat id".into()))
     }
+}
+
+/// Kiểm tra cờ `LIVA_REPORT_OBSIDIAN_DAILY` (mặc định TẮT theo `QD-N22-PLAN`).
+pub fn obsidian_daily_enabled_from(raw: Option<&str>) -> bool {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+pub fn obsidian_daily_enabled() -> bool {
+    obsidian_daily_enabled_from(std::env::var(OBSIDIAN_DAILY_ENV).ok().as_deref())
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Kiểm định nghiêm ngặt chuỗi ngày `YYYY-MM-DD` (đúng 10 byte ASCII, ngày lịch có thật).
+/// Chặn tuyệt đối path traversal (`../`, `/`, `\`, NUL) và ngày ảo (`2026-02-31`).
+pub fn validate_iso_date(raw: &str) -> Result<String, String> {
+    let b = raw.as_bytes();
+    if b.len() != 10 || !raw.is_ascii() || b[4] != b'-' || b[7] != b'-' {
+        return Err("Ngày không hợp lệ: bắt buộc đúng định dạng ASCII YYYY-MM-DD".to_string());
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err("Ngày không hợp lệ: năm/tháng/ngày phải là chữ số ASCII".to_string());
+    }
+    let year: u32 = raw[0..4]
+        .parse()
+        .map_err(|_| "Năm không hợp lệ".to_string())?;
+    let month: u32 = raw[5..7]
+        .parse()
+        .map_err(|_| "Tháng không hợp lệ".to_string())?;
+    let day: u32 = raw[8..10]
+        .parse()
+        .map_err(|_| "Ngày không hợp lệ".to_string())?;
+    if !(2000..=2100).contains(&year) || !(1..=12).contains(&month) {
+        return Err("Ngày ngoài phạm vi hợp lệ (2000-01-01..2100-12-31)".to_string());
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return Err(format!(
+            "Ngày lịch không tồn tại: {raw} (tháng {month:02}/{year} chỉ có tối đa {max_day} ngày)"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn sanitize_md_cell(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '|' => '/',
+            '\r' | '\n' | '\t' => ' ',
+            other if other.is_control() => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Dựng nội dung Markdown tóm tắt ngày (chỉ metadata + tiêu đề, KHÔNG giải mã `body` plaintext).
+pub fn render_daily_summary_markdown(date_ymd: &str, rows: &[store::ReportRow]) -> String {
+    let mut urgent = 0usize;
+    let mut important = 0usize;
+    let mut info = 0usize;
+    let mut unread = 0usize;
+    for r in rows {
+        match r.level.as_str() {
+            "urgent" => urgent += 1,
+            "important" => important += 1,
+            _ => info += 1,
+        }
+        if r.read_at.is_none() {
+            unread += 1;
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!(
+        "title: \"Tóm tắt sổ báo cáo Lyra — {date_ymd}\"\n"
+    ));
+    out.push_str(&format!("date: {date_ymd}\n"));
+    out.push_str("generated_by: liva-lyra\n");
+    out.push_str("privacy: metadata-only\n");
+    out.push_str(&format!("total: {}\n", rows.len()));
+    out.push_str(&format!("urgent: {urgent}\n"));
+    out.push_str(&format!("important: {important}\n"));
+    out.push_str(&format!("info: {info}\n"));
+    out.push_str(&format!("unread: {unread}\n"));
+    out.push_str("---\n\n");
+    out.push_str(&format!("# Tóm tắt sổ báo cáo Lyra ({date_ymd})\n\n"));
+    out.push_str(
+        "> *Chỉ gồm tiêu đề và phân loại mức; nội dung chi tiết đã mã hoá ở lại trong SQLite của LIVA.*\n\n",
+    );
+    out.push_str(&format!(
+        "- **Tổng số báo cáo:** {} (Khẩn: {urgent} · Quan trọng: {important} · Thông tin: {info} · Chưa đọc: {unread})\n\n",
+        rows.len()
+    ));
+    if rows.is_empty() {
+        out.push_str("_Không có báo cáo nào trong ngày này._\n");
+        return out;
+    }
+    out.push_str("| ID | Mức | Loại | Tiêu đề | Nguồn | Trạng thái |\n");
+    out.push_str("|---:|---|---|---|---|---|\n");
+    for r in rows {
+        let state_label = match (r.read_at.is_some(), r.pushed_at.is_some()) {
+            (true, true) => "đã đọc, đã đẩy",
+            (true, false) => "đã đọc",
+            (false, true) => "chưa đọc, đã đẩy",
+            (false, false) => "chưa đọc",
+        };
+        out.push_str(&format!(
+            "| {} | `{}` | `{}` | {} | `{}` | {} |\n",
+            r.id,
+            sanitize_md_cell(&r.level),
+            sanitize_md_cell(&r.kind),
+            sanitize_md_cell(&r.title),
+            sanitize_md_cell(&r.source),
+            state_label
+        ));
+    }
+    out
+}
+
+/// Kết quả xuất tóm tắt ngày vào vault Obsidian.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailySummaryExport {
+    pub date: String,
+    pub count: usize,
+    pub written: bool,
+    pub path: Option<PathBuf>,
+    pub markdown: String,
+}
+
+fn ensure_not_symlink(path: &Path, label: &str) -> Result<Option<std::fs::Metadata>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối ghi qua symlink ({label}): {}",
+                    path.display()
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Không đọc được metadata của {label}: {e}")),
+    }
+}
+
+fn write_file_atomic_replace(dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
+    let nonce: u64 = rand::random();
+    let pid = std::process::id();
+    let tmp = dir.join(format!(".lyra-summary-{pid}-{nonce:016x}.tmp"));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("Không tạo được tệp tạm xuất tóm tắt: {e}"))?;
+        if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Không ghi được nội dung tóm tắt tạm: {e}"));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Không đổi tên nguyên tử tệp tóm tắt: {e}"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        match std::fs::rename(&tmp, dest) {
+            Ok(()) => {}
+            Err(_) if dest.exists() => {
+                // Trên Windows `std::fs::rename` thất bại khi tệp đích đã tồn tại:
+                // hoán đổi qua bản sao dự phòng `.bak` để không mất tệp cũ nếu ghi đè lỗi.
+                let bak = dir.join(format!(".lyra-summary-{pid}-{nonce:016x}.bak"));
+                if let Err(e) = std::fs::rename(dest, &bak) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("Không di chuyển bản tóm tắt cũ trên Windows: {e}"));
+                }
+                if let Err(e) = std::fs::rename(&tmp, dest) {
+                    let _ = std::fs::rename(&bak, dest);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!(
+                        "Không ghi đè nguyên tử tệp tóm tắt trên Windows: {e}"
+                    ));
+                }
+                let _ = std::fs::remove_file(&bak);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("Không đổi tên tệp tóm tắt: {e}"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Xuất bản tóm tắt ngày dạng Markdown vào `<vault_dir>/Lyra_Reports/<YYYY-MM-DD>.md`.
+///
+/// - `dry_run = true`: chỉ kiểm ngày + dựng Markdown thuần, **không chạm đĩa** (kể cả khi cờ tắt).
+/// - `enabled = false` và `dry_run = false`: từ chối an toàn (fail-closed) theo `QD-N22-PLAN`.
+/// - Từ chối mọi ngày sai định dạng / không tồn tại, symlink tại `Lyra_Reports` hoặc tệp đích,
+///   và đường dẫn thoát ra ngoài `vault_dir`.
+pub fn export_daily_summary_to_vault(
+    vault_dir: &Path,
+    date_ymd: &str,
+    rows: &[store::ReportRow],
+    enabled: bool,
+    dry_run: bool,
+) -> Result<DailySummaryExport, String> {
+    let date = validate_iso_date(date_ymd)?;
+    let markdown = render_daily_summary_markdown(&date, rows);
+    if dry_run {
+        return Ok(DailySummaryExport {
+            date,
+            count: rows.len(),
+            written: false,
+            path: None,
+            markdown,
+        });
+    }
+    if !enabled {
+        return Err(format!(
+            "Xuất tóm tắt ngày vào Obsidian đang tắt (đặt {OBSIDIAN_DAILY_ENV}=1 để bật hoặc dùng dryRun: true để xem trước)"
+        ));
+    }
+
+    if !vault_dir.exists() || !vault_dir.is_dir() {
+        return Err(format!(
+            "Thư mục vault Obsidian không tồn tại hoặc không phải thư mục: {}",
+            vault_dir.display()
+        ));
+    }
+    let vault_canon = std::fs::canonicalize(vault_dir)
+        .map_err(|e| format!("Không chuẩn hoá được đường dẫn vault Obsidian: {e}"))?;
+
+    let reports_dir = vault_canon.join(OBSIDIAN_REPORTS_SUBDIR);
+    match ensure_not_symlink(&reports_dir, OBSIDIAN_REPORTS_SUBDIR)? {
+        Some(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "Đường dẫn {} đã tồn tại nhưng không phải thư mục",
+                reports_dir.display()
+            ));
+        }
+        Some(_) => {}
+        None => {
+            std::fs::create_dir(&reports_dir)
+                .map_err(|e| format!("Không tạo được thư mục {OBSIDIAN_REPORTS_SUBDIR}: {e}"))?;
+        }
+    }
+
+    let reports_canon = std::fs::canonicalize(&reports_dir)
+        .map_err(|e| format!("Không chuẩn hoá được thư mục {OBSIDIAN_REPORTS_SUBDIR}: {e}"))?;
+    if !reports_canon.starts_with(&vault_canon) {
+        return Err("Đường dẫn xuất tóm tắt thoát khỏi thư mục vault Obsidian".to_string());
+    }
+
+    let dest = reports_canon.join(format!("{date}.md"));
+    if let Some(meta) = ensure_not_symlink(&dest, "tệp tóm tắt ngày")?
+        && !meta.is_file()
+    {
+        return Err(format!(
+            "Đích xuất {} không phải tệp thường",
+            dest.display()
+        ));
+    }
+
+    write_file_atomic_replace(&reports_canon, &dest, markdown.as_bytes())?;
+
+    Ok(DailySummaryExport {
+        date,
+        count: rows.len(),
+        written: true,
+        path: Some(dest),
+        markdown,
+    })
 }
 
 #[cfg(test)]
@@ -439,5 +765,98 @@ mod tests {
         let t = PushTarget::from_values(Some("t"), Some("12, 34,x"));
         assert!(t.usable());
         assert_eq!(t.chat_ids, vec![12, 34]);
+    }
+
+    #[test]
+    fn validate_iso_date_chap_nhan_ngay_that_va_chan_traversal_ngay_ao() {
+        assert_eq!(validate_iso_date("2026-12-05").unwrap(), "2026-12-05");
+        assert_eq!(validate_iso_date("2024-02-29").unwrap(), "2024-02-29");
+        for bad in [
+            "",
+            "2026-02-29",
+            "2026-02-31",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-12-00",
+            "../2026-12",
+            "2026-12-05/../../x",
+            "2026/12/05",
+            "1999-12-31",
+            "2026-12-5",
+            "2026-12-05\0",
+        ] {
+            assert!(
+                validate_iso_date(bad).is_err(),
+                "ngày sai/độc hại phải bị từ chối: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn obsidian_daily_mac_dinh_tat_va_xuat_an_toan_khong_lo_body() {
+        assert!(!obsidian_daily_enabled_from(None));
+        assert!(!obsidian_daily_enabled_from(Some("")));
+        assert!(!obsidian_daily_enabled_from(Some("0")));
+        assert!(!obsidian_daily_enabled_from(Some("false")));
+        assert!(obsidian_daily_enabled_from(Some("1")));
+        assert!(obsidian_daily_enabled_from(Some("true")));
+
+        let vault = tempfile::tempdir().unwrap();
+        let rows = vec![store::ReportRow {
+            id: 7,
+            created_at: 1_764_900_000_000,
+            kind: "model_load_failed".to_string(),
+            level: "important".to_string(),
+            title: "Lyra chưa nạp được model".to_string(),
+            body: Some(b"SUPER-SECRET-BODY-DO-NOT-EXPORT".to_vec()),
+            source: "boot".to_string(),
+            read_at: None,
+            pushed_at: Some(1_764_900_001_000),
+        }];
+
+        // Cờ tắt + không dry_run -> fail-closed, không tạo thư mục Lyra_Reports
+        assert!(
+            export_daily_summary_to_vault(vault.path(), "2026-12-05", &rows, false, false).is_err()
+        );
+        assert!(!vault.path().join(OBSIDIAN_REPORTS_SUBDIR).exists());
+
+        // Cờ tắt + dry_run=true -> render Markdown thuần, không chạm đĩa
+        let preview =
+            export_daily_summary_to_vault(vault.path(), "2026-12-05", &rows, false, true).unwrap();
+        assert!(!preview.written);
+        assert!(preview.path.is_none());
+        assert!(preview.markdown.contains("Lyra chưa nạp được model"));
+        assert!(!preview.markdown.contains("SUPER-SECRET-BODY-DO-NOT-EXPORT"));
+        assert!(!vault.path().join(OBSIDIAN_REPORTS_SUBDIR).exists());
+
+        // Cờ bật -> ghi nguyên tử và ghi đè lần 2 cùng ngày vẫn thành công (Windows-safe)
+        let first =
+            export_daily_summary_to_vault(vault.path(), "2026-12-05", &rows, true, false).unwrap();
+        assert!(first.written);
+        let dest = first.path.unwrap();
+        assert!(dest.exists());
+        let saved = std::fs::read_to_string(&dest).unwrap();
+        assert!(saved.contains("Lyra chưa nạp được model"));
+        assert!(!saved.contains("SUPER-SECRET-BODY-DO-NOT-EXPORT"));
+
+        let second =
+            export_daily_summary_to_vault(vault.path(), "2026-12-05", &[], true, false).unwrap();
+        assert!(second.written);
+        let overwritten = std::fs::read_to_string(&dest).unwrap();
+        assert!(overwritten.contains("total: 0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obsidian_daily_tu_choi_symlink_thoat_vault() {
+        use std::os::unix::fs::symlink;
+        let vault = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), vault.path().join(OBSIDIAN_REPORTS_SUBDIR)).unwrap();
+
+        let err = export_daily_summary_to_vault(vault.path(), "2026-12-05", &[], true, false)
+            .unwrap_err();
+        assert!(err.contains("symlink"), "phải từ chối symlink: {err}");
+        assert!(!outside.path().join("2026-12-05.md").exists());
     }
 }

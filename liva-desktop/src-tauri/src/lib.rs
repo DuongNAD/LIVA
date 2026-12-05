@@ -768,6 +768,10 @@ pub async fn dispatch_voice_ack_playing(
 /// đồng ý quan sát thụ động U20 thay đổi (`consent:grant`, `consent:revoke`, `consent:purge`).
 pub const CONSENT_CHANGED_EVENT: &str = "consent:changed";
 
+/// Tên sự kiện Tauri phát tới mọi cửa sổ (widget + dashboard) khi trạng thái Cốc Body Link
+/// thay đổi (kết nối, nhận `0x22 MIC_STATUS`, ngắt kết nối, ghép đôi/gỡ ghép đôi — M38).
+pub const CUP_STATUS_EVENT: &str = "cup:status";
+
 /// Chỉ phát thêm sự kiện thống kê/xoá sau IPC cho lệnh `consent:revoke` và `consent:purge`.
 /// Mọi chuyển đổi `{ granted, active, pausedReason }` đều đi qua kênh FIFO duy nhất
 /// (`spawn_consent_state_forwarder`) để tránh đua giữa phản hồi `consent:grant` (`active: false`)
@@ -968,6 +972,58 @@ fn spawn_consent_state_forwarder(handle: tauri::AppHandle) {
     drop(spawn_consent_state_forwarder_with(
         liva_native_core::consent::global_runtime(),
         liva_native_core::consent::consent_file_path(),
+        move |event, payload| {
+            if let Err(err) = handle.emit(event, &payload) {
+                tracing::warn!("Không phát được sự kiện {event}: {err}");
+            }
+        },
+    ));
+}
+
+fn cup_status_to_json(status: &liva_native_core::cup::CupStatus) -> serde_json::Value {
+    serde_json::to_value(status).unwrap_or(serde_json::Value::Null)
+}
+
+/// Chuyển tiếp có thể kiểm thử mọi ảnh chụp [`liva_native_core::cup::CupStatus`] ra hàm phát
+/// `emit_fn` theo đúng thứ tự FIFO (kèm khôi phục khi `Lagged` bằng `snapshot_fn` — M38).
+pub fn spawn_cup_status_forwarder_with<S, F>(
+    mut rx: tokio::sync::broadcast::Receiver<liva_native_core::cup::CupStatus>,
+    snapshot_fn: S,
+    emit_fn: F,
+) -> tokio::task::JoinHandle<()>
+where
+    S: Fn() -> liva_native_core::cup::CupStatus + Send + Sync + 'static,
+    F: Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(status) => {
+                    emit_fn(CUP_STATUS_EVENT, cup_status_to_json(&status));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "Kênh {CUP_STATUS_EVENT} trễ {skipped} sự kiện — phát lại ảnh chụp trạng thái Cốc hiện tại"
+                    );
+                    let status = snapshot_fn();
+                    emit_fn(CUP_STATUS_EVENT, cup_status_to_json(&status));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+/// Chuyển tiếp mọi thay đổi trạng thái Cốc Body Link (`micMuted`, kết nối, ghép đôi) từ lõi
+/// ra sự kiện Tauri `cup:status` cho mọi cửa sổ (`widget` + `dashboard`).
+///
+/// Phải đăng ký `subscribe_cup_status()` TRƯỚC khi `spawn_background_services` khởi chạy
+/// Body Link server để không bỏ lỡ trạng thái khởi động hoặc lần kết nối đầu tiên.
+fn spawn_cup_status_forwarder(handle: tauri::AppHandle) {
+    let rx = liva_native_core::cup::subscribe_cup_status();
+    drop(spawn_cup_status_forwarder_with(
+        rx,
+        liva_native_core::cup::active_status_snapshot,
         move |event, payload| {
             if let Err(err) = handle.emit(event, &payload) {
                 tracing::warn!("Không phát được sự kiện {event}: {err}");
@@ -1185,9 +1241,10 @@ pub fn run() {
             // Guard phải sống hết closure: mọi `tokio::spawn` bên dưới đều cần
             // nó, kể cả các dịch vụ thêm về sau.
             let _rt_guard = tauri::async_runtime::handle().inner().enter();
-            // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed TRƯỚC khi spawn collector
-            // để widget/dashboard luôn nhận tức thời chuyển đổi active/paused ngay từ tick đầu.
+            // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed và CupStatus -> cup:status
+            // TRƯỚC khi spawn các dịch vụ nền để dashboard luôn nhận chuyển đổi ngay từ đầu.
             spawn_consent_state_forwarder(handle.clone());
+            spawn_cup_status_forwarder(handle.clone());
             let _services = liva_native_core::boot::spawn_background_services(
                 services_state,
                 liva_native_core::boot::ServiceOptions {
@@ -1801,6 +1858,86 @@ mod h2_migration_tests {
                 "diskWarning": null,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn cup_status_forwarder_phat_tuan_tu_va_khoi_phuc_khi_lagged_va_khoa_noi_day() {
+        let (cup_tx, cup_rx) =
+            tokio::sync::broadcast::channel::<liva_native_core::cup::CupStatus>(2);
+        let (out_tx, mut out_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, serde_json::Value)>();
+
+        let mut latest = liva_native_core::cup::CupStatus::disabled();
+        latest.enabled = true;
+        latest.running = true;
+        latest.connected = true;
+        latest.mic_muted = Some(true);
+        latest.mic_mute_seq = Some(9);
+        latest.status_seq = 99;
+        let fallback_snapshot = latest.clone();
+
+        let fwd = super::spawn_cup_status_forwarder_with(
+            cup_rx,
+            move || fallback_snapshot.clone(),
+            move |event, payload| {
+                let _ = out_tx.send((event, payload));
+            },
+        );
+
+        let mut s1 = liva_native_core::cup::CupStatus::disabled();
+        s1.enabled = true;
+        s1.running = true;
+        s1.connected = true;
+        s1.mic_muted = None;
+        s1.status_seq = 1;
+        cup_tx.send(s1).unwrap();
+
+        let mut s2 = latest.clone();
+        s2.mic_muted = Some(true);
+        s2.mic_mute_seq = Some(2);
+        s2.status_seq = 2;
+        cup_tx.send(s2).unwrap();
+
+        let e1 = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let e2 = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e1.0, super::CUP_STATUS_EVENT);
+        assert_eq!(e1.1["connected"], serde_json::json!(true));
+        assert_eq!(e1.1["micMuted"], serde_json::Value::Null);
+        assert_eq!(e1.1["statusSeq"], serde_json::json!(1));
+        assert_eq!(e2.0, super::CUP_STATUS_EVENT);
+        assert_eq!(e2.1["micMuted"], serde_json::json!(true));
+        assert_eq!(e2.1["micMuteSeq"], serde_json::json!(2));
+        assert_eq!(e2.1["statusSeq"], serde_json::json!(2));
+        fwd.abort();
+
+        // Khoá nối dây thật trong `.setup()` trước `spawn_background_services(`
+        let src = include_str!("lib.rs");
+        let setup_start = src.find(".setup(move |app|").expect("phải có .setup");
+        let setup_slice = &src[setup_start..];
+        let cup_fwd_pos = setup_slice
+            .find("spawn_cup_status_forwarder(")
+            .expect(".setup phải khởi động spawn_cup_status_forwarder");
+        let bg_pos = setup_slice
+            .find("spawn_background_services(")
+            .expect(".setup phải khởi động spawn_background_services");
+        assert!(
+            cup_fwd_pos < bg_pos,
+            "spawn_cup_status_forwarder phải chạy TRƯỚC spawn_background_services"
+        );
+
+        // Xác nhận vỏ Tauri từ chối mọi lệnh điều khiển ngược mic cốc (`QD-BODYLINK-MUTED` #2)
+        for cmd in ["cup:unmute", "cup:set_mic_muted", "cup:toggle_mute"] {
+            assert!(
+                super::authorize_tauri_principal("dashboard", cmd).is_err(),
+                "dashboard tuyệt đối không được phép gọi {cmd}"
+            );
+        }
     }
 
     #[tokio::test]

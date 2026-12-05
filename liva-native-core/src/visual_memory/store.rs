@@ -342,3 +342,54 @@ pub fn purge_all_observations(conn: &Connection) -> Result<PurgeReport, String> 
         wal_truncated,
     })
 }
+
+/// Lưu chốt thu hồi dự phòng vào SQLite (Migration 17, `visual_consent_guard`) khi không ghi được
+/// tệp `consent.json` trên đĩa, bảo đảm sau khi khởi động lại hệ thống vẫn fail-closed ngay cả
+/// khi thư mục chứa `consent.json` bị chỉ-đọc hoàn toàn.
+pub fn set_db_pending_revoke(conn: &Connection, reason: &str, ts_unix: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO visual_consent_guard (id, pending_revoke, updated_at, reason)
+         VALUES (1, 1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+             pending_revoke = 1,
+             updated_at = excluded.updated_at,
+             reason = excluded.reason",
+        params![ts_unix, reason],
+    )
+    .map_err(|e| format!("ghi chốt thu hồi dự phòng vào DB thất bại: {e}"))?;
+    Ok(())
+}
+
+/// Xoá chốt thu hồi dự phòng trong SQLite sau khi `consent:grant` hoặc bước đồng bộ lại lúc boot
+/// đã ghi thành công tệp `consent.json` xuống đĩa.
+pub fn clear_db_pending_revoke(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE visual_consent_guard SET pending_revoke = 0, reason = NULL WHERE id = 1",
+        [],
+    )
+    .map_err(|e| format!("xoá chốt thu hồi dự phòng trong DB thất bại: {e}"))?;
+    Ok(())
+}
+
+/// Kiểm tra có chốt thu hồi dự phòng đang bật trong SQLite hay không; trả `Some(reason)` nếu có.
+pub fn read_db_pending_revoke(conn: &Connection) -> Result<Option<String>, String> {
+    let row: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT pending_revoke, reason FROM visual_consent_guard WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("đọc chốt thu hồi dự phòng từ DB thất bại: {e}"))?;
+    match row {
+        Some((flag, reason)) if flag != 0 => {
+            let trimmed = reason.unwrap_or_default().trim().to_string();
+            if trimmed.is_empty() {
+                Ok(Some("Đã thu hồi và lưu chốt an toàn trong DB; sẽ tự đồng bộ lại consent.json khi khởi động.".to_string()))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        _ => Ok(None),
+    }
+}

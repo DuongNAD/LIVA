@@ -60,6 +60,8 @@
     "e2e:live-models": "node scripts/e2e-live-models.mjs",
     "e2e:live-models:release": "node scripts/e2e-live-models.mjs --release",
     "test:e2e-live-models": "node --test scripts/e2e-live-models.test.mjs",
+    "cup:demo": "node scripts/cup-demo.mjs",
+    "test:cup-demo": "node --test scripts/cup-demo.test.mjs",
     "test:conflict-markers": "node --test scripts/conflict-markers.test.mjs"
   },
   "devDependencies": {

@@ -156,12 +156,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Kiểm tra tham số đầu vào (chống option injection cho ssh/scp và đường dẫn sai).
+# Kiểm tra tham số đầu vào (chống option/command injection qua biên ssh/scp và đường dẫn sai).
 if [[ -z "$HOST" ]]; then
   die "Bắt buộc truyền --host <pi>."
 fi
-if [[ "$HOST" == -* || "$HOST" =~ [[:space:]] ]]; then
-  die "Giá trị --host không hợp lệ: $HOST"
+if [[ "$HOST" == -* ]] || { [[ ! "$HOST" =~ ^[A-Za-z0-9._-]+$ ]] && [[ ! "$HOST" =~ ^\[[0-9A-Fa-f:]+\]$ ]]; }; then
+  die "Giá trị --host không hợp lệ (chỉ chấp nhận hostname, IPv4 hoặc [IPv6]): $HOST"
 fi
 if [[ "$SSH_USER" == -* || ! "$SSH_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
   die "Giá trị --user không hợp lệ: $SSH_USER"
@@ -175,12 +175,25 @@ fi
 if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
   die "Tên dịch vụ không hợp lệ: $SERVICE_NAME"
 fi
-if [[ "$BIN_DEST" != /* || "$WEB_DEST" != /* || "$STATE_DIR" != /* ]]; then
-  die "Các đường dẫn trên Pi (--bin-dest, --web-dest, --state-dir) phải là đường dẫn tuyệt đối."
-fi
-if [[ "$WEB_DEST" == "/" || "$BIN_DEST" == "/" || "$STATE_DIR" == "/" ]]; then
-  die "Đường dẫn đích trên Pi không được là '/'."
-fi
+
+validate_remote_path() {
+  local flag="$1"
+  local val="$2"
+  if [[ "$val" != /* || "$val" == "/" || "$val" == */ || "$val" == *//* ]]; then
+    die "Đường dẫn trên Pi ($flag) phải là đường dẫn tuyệt đối hợp lệ (không phải '/' và không kết thúc bằng '/'): $val"
+  fi
+  if [[ ! "$val" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "$val" =~ (^|/)\.\.(/|$) ]]; then
+    die "Đường dẫn trên Pi ($flag) chứa ký tự cấm hoặc thành phần '..': $val"
+  fi
+}
+
+validate_remote_path "--bin-dest" "$BIN_DEST"
+validate_remote_path "--web-dest" "$WEB_DEST"
+validate_remote_path "--state-dir" "$STATE_DIR"
+
+ssh_quote() {
+  printf '%q' "$1"
+}
 if [[ -n "$SSH_IDENTITY" && ! -r "$SSH_IDENTITY" ]]; then
   die "Không đọc được tệp khoá SSH: $SSH_IDENTITY"
 fi
@@ -226,7 +239,8 @@ fi
 if [[ "$ROLLBACK_ONLY" -eq 1 ]]; then
   echo "[info] Thực hiện quay lui thủ công (.prev) trên ${TARGET}..."
   ssh "${SSH_ARGS[@]}" -- "$TARGET" bash -s -- \
-    "$BIN_DEST" "$WEB_DEST" "$STATE_DIR" "$SERVICE_NAME" "$SERVICE_USER" "$HEALTH_TIMEOUT" <<'REMOTE_ROLLBACK_EOF'
+    "$(ssh_quote "$BIN_DEST")" "$(ssh_quote "$WEB_DEST")" "$(ssh_quote "$STATE_DIR")" \
+    "$(ssh_quote "$SERVICE_NAME")" "$(ssh_quote "$SERVICE_USER")" "$(ssh_quote "$HEALTH_TIMEOUT")" <<'REMOTE_ROLLBACK_EOF'
 set -euo pipefail
 
 BIN_DEST="$1"
@@ -273,9 +287,9 @@ run_health_once() {
 
 wait_healthy() {
   local timeout="$1"
-  local elapsed=0
+  local deadline=$((SECONDS + timeout))
   local out=""
-  while (( elapsed < timeout )); do
+  while (( SECONDS < deadline )); do
     if out="$(run_health_once 2>&1)" && [[ -n "$out" ]]; then
       sleep 1
       if out="$(run_health_once 2>&1)" && [[ -n "$out" ]]; then
@@ -284,7 +298,6 @@ wait_healthy() {
       fi
     fi
     sleep 1
-    elapsed=$((elapsed + 1))
   done
   echo "[error] Quá thời gian ${timeout}s mà dịch vụ hoặc --health chưa đạt." >&2
   if [[ -n "$out" ]]; then
@@ -350,8 +363,8 @@ REMOTE_STAGE=""
 
 cleanup() {
   rm -rf "$LOCAL_STAGE"
-  if [[ -n "$REMOTE_STAGE" ]]; then
-    ssh "${SSH_ARGS[@]}" -- "$TARGET" bash -s -- "$REMOTE_STAGE" <<'REMOTE_CLEAN_EOF' >/dev/null 2>&1 || true
+  if [[ -n "$REMOTE_STAGE" && "$REMOTE_STAGE" =~ ^/tmp/liva-cup-update\.[A-Za-z0-9]{6,}$ ]]; then
+    ssh "${SSH_ARGS[@]}" -- "$TARGET" bash -s -- "$(ssh_quote "$REMOTE_STAGE")" <<'REMOTE_CLEAN_EOF' >/dev/null 2>&1 || true
 rm -rf -- "$1"
 REMOTE_CLEAN_EOF
   fi
@@ -386,7 +399,8 @@ FILES_TO_COPY+=("$MANIFEST")
 
 echo "[1/5] Tạo thư mục tạm trên ${TARGET}..."
 REMOTE_STAGE="$(ssh "${SSH_ARGS[@]}" -- "$TARGET" 'mktemp -d /tmp/liva-cup-update.XXXXXX')"
-if [[ -z "$REMOTE_STAGE" || "$REMOTE_STAGE" != /tmp/liva-cup-update.* ]]; then
+if [[ ! "$REMOTE_STAGE" =~ ^/tmp/liva-cup-update\.[A-Za-z0-9]{6,}$ ]]; then
+  REMOTE_STAGE=""
   die "Không tạo được thư mục tạm hợp lệ trên Pi."
 fi
 
@@ -395,8 +409,9 @@ scp "${SCP_ARGS[@]}" -- "${FILES_TO_COPY[@]}" "${TARGET}:${REMOTE_STAGE}/"
 
 echo "[3/5..5/5] Kiểm SHA-256, sao lưu .prev, thay bản mới và kiểm --health (${HEALTH_TIMEOUT}s)..."
 ssh "${SSH_ARGS[@]}" -- "$TARGET" bash -s -- \
-  "$REMOTE_STAGE" "$HAS_BIN" "$HAS_WEB" \
-  "$BIN_DEST" "$WEB_DEST" "$STATE_DIR" "$SERVICE_NAME" "$SERVICE_USER" "$HEALTH_TIMEOUT" <<'REMOTE_UPDATE_EOF'
+  "$(ssh_quote "$REMOTE_STAGE")" "$(ssh_quote "$HAS_BIN")" "$(ssh_quote "$HAS_WEB")" \
+  "$(ssh_quote "$BIN_DEST")" "$(ssh_quote "$WEB_DEST")" "$(ssh_quote "$STATE_DIR")" \
+  "$(ssh_quote "$SERVICE_NAME")" "$(ssh_quote "$SERVICE_USER")" "$(ssh_quote "$HEALTH_TIMEOUT")" <<'REMOTE_UPDATE_EOF'
 set -euo pipefail
 
 REMOTE_STAGE="$1"
@@ -446,9 +461,9 @@ run_health_once() {
 
 wait_healthy() {
   local timeout="$1"
-  local elapsed=0
+  local deadline=$((SECONDS + timeout))
   local out=""
-  while (( elapsed < timeout )); do
+  while (( SECONDS < deadline )); do
     if out="$(run_health_once 2>&1)" && [[ -n "$out" ]]; then
       sleep 1
       if out="$(run_health_once 2>&1)" && [[ -n "$out" ]]; then
@@ -457,7 +472,6 @@ wait_healthy() {
       fi
     fi
     sleep 1
-    elapsed=$((elapsed + 1))
   done
   echo "[error] Quá thời gian ${timeout}s mà dịch vụ hoặc --health chưa đạt." >&2
   if [[ -n "$out" ]]; then
@@ -527,36 +541,44 @@ rollback_auto() {
   fi
 }
 
+swap_payload() {
+  if [[ "$HAS_BIN" -eq 1 ]]; then
+    run_root install -d -m 0755 "$(dirname "$BIN_DEST")"
+    if run_root test -f "$BIN_DEST"; then
+      BIN_HAD_OLD=1
+      run_root cp -a "$BIN_DEST" "${BIN_PREV}.tmp"
+      run_root mv -f "${BIN_PREV}.tmp" "$BIN_PREV"
+    fi
+    run_root install -m 0755 -o root -g root "${REMOTE_STAGE}/liva-cup-bridge" "${BIN_DEST}.new"
+    run_root mv -f "${BIN_DEST}.new" "$BIN_DEST"
+    BIN_SWAPPED=1
+  fi
+
+  if [[ "$HAS_WEB" -eq 1 ]]; then
+    run_root install -d -m 0755 "$(dirname "$WEB_DEST")"
+    WEB_NEW_DIR="${WEB_DEST}.new.$$"
+    run_root rm -rf "$WEB_NEW_DIR"
+    run_root mkdir -p "$WEB_NEW_DIR"
+    run_root cp -a "${WEB_STAGE_DIR}/." "$WEB_NEW_DIR/"
+    run_root chown -R root:root "$WEB_NEW_DIR"
+    run_root find "$WEB_NEW_DIR" -type d -exec chmod 0755 {} +
+    run_root find "$WEB_NEW_DIR" -type f -exec chmod 0644 {} +
+
+    if run_root test -d "$WEB_DEST"; then
+      WEB_HAD_OLD=1
+      run_root rm -rf "$WEB_PREV"
+      run_root mv "$WEB_DEST" "$WEB_PREV"
+    fi
+    run_root mv "$WEB_NEW_DIR" "$WEB_DEST"
+    WEB_SWAPPED=1
+  fi
+}
+
 echo "[4/5] Sao lưu bản cũ (.prev) và thay bản mới..."
-if [[ "$HAS_BIN" -eq 1 ]]; then
-  run_root install -d -m 0755 "$(dirname "$BIN_DEST")"
-  if run_root test -f "$BIN_DEST"; then
-    BIN_HAD_OLD=1
-    run_root cp -a "$BIN_DEST" "${BIN_PREV}.tmp"
-    run_root mv -f "${BIN_PREV}.tmp" "$BIN_PREV"
-  fi
-  run_root install -m 0755 -o root -g root "${REMOTE_STAGE}/liva-cup-bridge" "${BIN_DEST}.new"
-  run_root mv -f "${BIN_DEST}.new" "$BIN_DEST"
-  BIN_SWAPPED=1
-fi
-
-if [[ "$HAS_WEB" -eq 1 ]]; then
-  run_root install -d -m 0755 "$(dirname "$WEB_DEST")"
-  WEB_NEW_DIR="${WEB_DEST}.new.$$"
-  run_root rm -rf "$WEB_NEW_DIR"
-  run_root mkdir -p "$WEB_NEW_DIR"
-  run_root cp -a "${WEB_STAGE_DIR}/." "$WEB_NEW_DIR/"
-  run_root chown -R root:root "$WEB_NEW_DIR"
-  run_root find "$WEB_NEW_DIR" -type d -exec chmod 0755 {} +
-  run_root find "$WEB_NEW_DIR" -type f -exec chmod 0644 {} +
-
-  if run_root test -d "$WEB_DEST"; then
-    WEB_HAD_OLD=1
-    run_root rm -rf "$WEB_PREV"
-    run_root mv "$WEB_DEST" "$WEB_PREV"
-  fi
-  run_root mv "$WEB_NEW_DIR" "$WEB_DEST"
-  WEB_SWAPPED=1
+if ! swap_payload; then
+  echo "[error] Lỗi giữa bước thay thế gói cập nhật — kích hoạt tự động quay lui." >&2
+  rollback_auto
+  exit 1
 fi
 
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then

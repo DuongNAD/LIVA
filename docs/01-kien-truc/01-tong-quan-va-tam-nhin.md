@@ -1,7 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
 updated: 2026-12-05
-commit: c348dd86
+commit: 1a3479ae
 status: living
 covers:
   - Cargo.toml
@@ -60,10 +60,10 @@ Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn
 
 | Feature | Tác dụng |
 |---|---|
-| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:126-139`) |
-| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:140`) |
-| `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:141-142`) |
-| `test-voice-hooks` | Chỉ dùng cho kiểm thử, không bật trong build mặc định hay bản phát hành (`liva-native-core/Cargo.toml:143-145`). Hai chỗ dùng: test tích hợp `cup_audio_route` (M23) gắn stub VAD/STT/LLM/TTS để chạy đường âm thanh qua cốc mà không cần model ONNX/GGUF; và cờ dòng lệnh `--cup-e2e-dashboard` của binary độc lập, cho lệnh `cup:*` trên stdin chạy với `CommandPrincipal::TauriDashboard` thay vì `LocalCli` để `scripts/e2e-cup-local.mjs` lái được ghép đôi (`liva-native-core/src/main.rs#run_stdin_loop`, PR #121) |
+| `experimental` | Đưa lại `evolution/`, `passive/` (hook bàn phím/chuột `WH_KEYBOARD_LL`/`WH_MOUSE_LL`) và `agent/dispatcher.rs` vào build; ba module này có 0 call-site trên đường chạy và bị loại khỏi build mặc định (`liva-native-core/Cargo.toml:128-141`) |
+| `messenger` | Bật phần mã tích hợp Messenger trong `liva-native-core/src/integrations/messenger.rs` (`liva-native-core/Cargo.toml:142`) |
+| `cuda`, `vulkan` | Chọn backend tăng tốc cho llama.cpp (chuyển tiếp sang `llama-cpp-2/cuda`, `llama-cpp-2/vulkan`); mặc định là CPU (`liva-native-core/Cargo.toml:143-144`) |
+| `test-voice-hooks` | Chỉ dùng cho kiểm thử, không bật trong build mặc định hay bản phát hành (`liva-native-core/Cargo.toml:145-147`). Hai chỗ dùng: test tích hợp `cup_audio_route` (M23) gắn stub VAD/STT/LLM/TTS để chạy đường âm thanh qua cốc mà không cần model ONNX/GGUF; và cờ dòng lệnh `--cup-e2e-dashboard` của binary độc lập, cho lệnh `cup:*` trên stdin chạy với `CommandPrincipal::TauriDashboard` thay vì `LocalCli` để `scripts/e2e-cup-local.mjs` lái được ghép đôi (`liva-native-core/src/main.rs#run_stdin_loop`, PR #121) |
 
 ## 5. Ranh giới an toàn như đang có
 

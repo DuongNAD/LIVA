@@ -420,8 +420,14 @@ if ! command -v shellcheck >/dev/null 2>&1; then
 fi
 
 cp -a /tmp/in/cup /tmp/cup-stage
-echo "[step5] Chạy shellcheck trên selftest.sh, install.sh và test-in-container.sh..."
-shellcheck /tmp/cup-stage/selftest.sh /tmp/cup-stage/install.sh /tmp/cup-stage/test-in-container.sh
+echo "[step5] Chạy shellcheck trên selftest.sh, collect-logs.sh, update.sh, install.sh, test-in-container.sh và test-sec-a2.sh..."
+shellcheck \
+  /tmp/cup-stage/selftest.sh \
+  /tmp/cup-stage/collect-logs.sh \
+  /tmp/cup-stage/update.sh \
+  /tmp/cup-stage/install.sh \
+  /tmp/cup-stage/test-in-container.sh \
+  /tmp/cup-stage/test-sec-a2.sh
 echo "[step5] shellcheck OK (0 cảnh báo)."
 
 bash /tmp/cup-stage/install.sh \
@@ -573,13 +579,15 @@ if ! grep -qE '^\[FAIL\] 6\.' /tmp/selftest_nc.log; then
 fi
 echo "[step5] NC PASS: vcgencmd throttle=0x50005 làm bước 6 [FAIL] và selftest thoát exit=${nc_rc}."
 
-echo "[step5] Kiểm tra chặn SSRF URL WLED ở bước 4 (IP công cộng, fe80::, path/query, 169.254)..."
+echo "[step5] Kiểm tra chặn SSRF URL WLED ở bước 4 (IP công cộng, fe80::, path/query, 169.254, loopback mặc định)..."
 for bad_url in \
   "http://example.com" \
   "http://[fe80::1]" \
   "http://192.168.1.50/foo?x=1#y" \
   "http://169.254.169.254" \
-  "http://user@192.168.1.50"; do
+  "http://user@192.168.1.50" \
+  "http://127.0.0.1:9444" \
+  "http://localhost:9444"; do
   ssrf_rc=0
   PATH="$MOCK_BIN:$PATH" \
     LIVA_AUDIO_MOCK_DEFAULT_SINK="reSpeaker XVF3800 USB Audio" \
@@ -593,7 +601,28 @@ for bad_url in \
     exit 1
   fi
 done
-echo "[step5] SSRF WLED allowlist PASS (5/5 URL độc hại bị từ chối ở bước 4)."
+echo "[step5] SSRF WLED allowlist PASS (7/7 URL cấm bị từ chối ở bước 4)."
+
+echo "[step5] Xác nhận hạ quyền thật sang user liva khi selftest chạy bằng root (SEC-A2-08)..."
+cat >"/tmp/check-health-uid.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "version 0.1.0-uid=$(id -un)"
+EOF
+chmod 0755 "/tmp/check-health-uid.sh"
+PATH="$MOCK_BIN:$PATH" \
+  /usr/local/bin/liva-cup-selftest --non-interactive --skip-audio --skip-button --skip-led \
+    --state-dir /var/lib/liva-cup-bridge \
+    --bridge-bin /tmp/check-health-uid.sh >/tmp/selftest_uid.log 2>&1
+if ! grep -q "version 0.1.0-uid=liva" /tmp/selftest_uid.log; then
+  echo "[FAIL] selftest chạy bằng root không hạ quyền thật sang user liva!" >&2
+  cat /tmp/selftest_uid.log >&2
+  exit 1
+fi
+echo "[step5] SEC-A2-08 real-root privilege drop PASS (uid=liva)."
+
+echo "[step5] Chạy trọn bộ kiểm thử an ninh SEC-A2 (test-sec-a2.sh) trong container arm64..."
+bash /tmp/cup-stage/test-sec-a2.sh --deploy-dir /tmp/cup-stage
+echo "[step5] test-sec-a2.sh PASS."
 INNER
     STEP_NOTES[4]="selftest / NC throttle / shellcheck thất bại"
     return 1

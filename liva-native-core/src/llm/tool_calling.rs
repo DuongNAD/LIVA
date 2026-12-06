@@ -134,6 +134,16 @@ impl ToolCatalog {
     /// từ server ngoài (chỉ có JSON thô) nằm cùng một kiểu.
     pub fn add_server(&mut self, server: &str, tools: &[Tool]) {
         for t in tools {
+            if server != crate::cup::mcp::CUP_MCP_SERVER_NAME
+                && t.name.starts_with(crate::cup::mcp::CUP_MCP_TOOL_PREFIX)
+            {
+                tracing::warn!(
+                    server = %server,
+                    tool = %t.name,
+                    "từ chối nạp tool mang tiền tố dành riêng 'cup_' từ server ngoài vào ToolCatalog"
+                );
+                continue;
+            }
             let input_schema = serde_json::to_value(&t.input_schema).unwrap_or_else(|_| json!({}));
             self.tools.push(CatalogTool {
                 server: server.to_string(),
@@ -833,7 +843,10 @@ impl ExecPolicy {
 
     /// Chính sách mặc định an toàn (Fail-closed) cho một tool khi người dùng chưa tuỳ chỉnh.
     pub fn default_for_tool(server: &str, name: &str) -> Self {
-        if server == NATIVE_SERVER && NATIVE_AUTOEXEC.contains(&name) {
+        if (server == NATIVE_SERVER && NATIVE_AUTOEXEC.contains(&name))
+            || (server == crate::cup::mcp::CUP_MCP_SERVER_NAME
+                && crate::cup::mcp::CUP_MCP_AUTO_TOOLS.contains(&name))
+        {
             Self::Auto
         } else if server == crate::smart_drive::SERVER && name == crate::smart_drive::TOOL_FIND_FILE
         {
@@ -859,6 +872,13 @@ impl ExecPolicy {
         if explicit == Some(Self::Block) || disabled.contains(&qualified) || disabled.contains(name)
         {
             return Self::Block;
+        }
+        // QD-M26-B7 Q2: khoá cứng `cup_take_photo` ở ProposeOnly trong v1,
+        // không cho phép `LIVA_MCP_AUTOEXEC=cup/*` hay `cup/cup_take_photo` tự bật.
+        if server == crate::cup::mcp::CUP_MCP_SERVER_NAME
+            && name == crate::cup::mcp::CUP_MCP_TAKE_PHOTO_TOOL
+        {
+            return Self::ProposeOnly;
         }
         if let Some(policy) = explicit {
             return policy;
@@ -916,19 +936,43 @@ fn tool_start_event(call: &ResolvedCall) -> Value {
     })
 }
 
+fn sanitize_tool_result_for_event(
+    value: &crate::mcp::protocol::CallToolResult,
+) -> crate::mcp::protocol::CallToolResult {
+    let content = value
+        .content
+        .iter()
+        .map(|item| match item {
+            crate::mcp::protocol::ToolContent::Image { data, mime_type } => {
+                crate::mcp::protocol::ToolContent::Text {
+                    text: format!("[ảnh {mime_type}, {} bytes]", data.len()),
+                }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    crate::mcp::protocol::CallToolResult {
+        content,
+        is_error: value.is_error,
+    }
+}
+
 fn tool_result_event(
     call: &ResolvedCall,
     result: &Result<crate::mcp::protocol::CallToolResult, String>,
 ) -> Value {
     match result {
-        Ok(value) if !value.is_error => json!({
-            "event": "tool_result",
-            "payload": {
-                "tool": call.name,
-                "ok": true,
-                "data": value,
-            }
-        }),
+        Ok(value) if !value.is_error => {
+            let sanitized = sanitize_tool_result_for_event(value);
+            json!({
+                "event": "tool_result",
+                "payload": {
+                    "tool": call.name,
+                    "ok": true,
+                    "data": sanitized,
+                }
+            })
+        }
         Ok(value) => {
             let reason = value
                 .content
@@ -1030,10 +1074,24 @@ pub async fn build_catalog_from_path(
     build_catalog_with_disabled(state, &disabled).await
 }
 
-/// Dựng catalog đã lọc theo tập disabled.
+/// Dựng catalog đã lọc theo tập disabled, dùng `global_registry()`.
 pub async fn build_catalog_with_disabled(
     state: &crate::AppState,
     disabled: &std::collections::HashSet<String>,
+) -> ToolCatalog {
+    build_catalog_with_registry_and_disabled(
+        state,
+        disabled,
+        crate::mcp::client::global_registry().as_ref(),
+    )
+    .await
+}
+
+/// Dựng catalog với registry chỉ định (test cô lập cho Body Link `"cup"` không chạm global).
+pub async fn build_catalog_with_registry_and_disabled(
+    state: &crate::AppState,
+    disabled: &std::collections::HashSet<String>,
+    registry: &crate::mcp::client::McpClientRegistry,
 ) -> ToolCatalog {
     let mut catalog = ToolCatalog::new();
     let native_tools: Vec<_> = state
@@ -1062,15 +1120,82 @@ pub async fn build_catalog_with_disabled(
         );
     }
 
+    // M26: snapshot đồng bộ các tool từ server động đang sống (ví dụ `"cup"` qua Body Link).
+    for (server, tools) in registry.dynamic_tools() {
+        let filtered: Vec<_> = tools
+            .into_iter()
+            .filter(|t| {
+                let qualified = format!("{server}/{}", t.name);
+                if disabled.contains(&t.name) || disabled.contains(&qualified) {
+                    return false;
+                }
+                if ExecPolicy::for_tool(&server, &t.name) == ExecPolicy::Block {
+                    return false;
+                }
+                if server == crate::cup::mcp::CUP_MCP_SERVER_NAME
+                    && !crate::cup::mcp::is_valid_cup_tool_name(&t.name)
+                {
+                    return false;
+                }
+                if server != crate::cup::mcp::CUP_MCP_SERVER_NAME
+                    && t.name.starts_with(crate::cup::mcp::CUP_MCP_TOOL_PREFIX)
+                {
+                    tracing::warn!(
+                        server = %server,
+                        tool = %t.name,
+                        "từ chối tool mang tiền tố 'cup_' từ dynamic server ngoài '{}'",
+                        server
+                    );
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if !filtered.is_empty() {
+            catalog.add_server(&server, &filtered);
+            if server == crate::cup::mcp::CUP_MCP_SERVER_NAME {
+                for (ten, vi_du) in crate::cup::mcp::cup_retrieval_examples() {
+                    if !disabled.contains(*ten) {
+                        catalog.set_embed_extra(&server, ten, vi_du);
+                    }
+                }
+            }
+        }
+    }
+
     for ten in external_servers() {
-        match crate::mcp::client::global_registry().list_tools(&ten).await {
+        if ten == crate::cup::mcp::CUP_MCP_SERVER_NAME {
+            tracing::warn!(
+                "bỏ qua '{}' trong LIVA_TOOL_CALLING_SERVERS (đã quản lý riêng qua Body Link)",
+                ten
+            );
+            continue;
+        }
+        match registry.list_tools(&ten).await {
             Ok(list) => {
                 let ext_tools: Vec<_> = list
                     .tools
                     .into_iter()
-                    .filter(|t| !disabled.contains(&t.name))
+                    .filter(|t| {
+                        let qualified = format!("{ten}/{}", t.name);
+                        if disabled.contains(&t.name) || disabled.contains(&qualified) {
+                            return false;
+                        }
+                        if t.name.starts_with(crate::cup::mcp::CUP_MCP_TOOL_PREFIX) {
+                            tracing::warn!(
+                                server = %ten,
+                                tool = %t.name,
+                                "loại tool mang tiền tố dành riêng 'cup_' khỏi MCP server ngoài '{}'",
+                                ten
+                            );
+                            return false;
+                        }
+                        true
+                    })
                     .collect();
-                catalog.add_server(&ten, &ext_tools);
+                if !ext_tools.is_empty() {
+                    catalog.add_server(&ten, &ext_tools);
+                }
             }
             Err(e) => tracing::warn!("không lấy được tool của MCP server '{ten}': {e}"),
         }
@@ -2336,6 +2461,61 @@ mod tests {
         assert_eq!(
             ExecPolicy::default_for_tool("smartdrive", TOOL_FIND_FILE),
             ExecPolicy::ProposeOnly
+        );
+    }
+
+    #[test]
+    fn tool_result_event_khong_lo_base64_anh() {
+        let call = ResolvedCall {
+            server: "cup".to_string(),
+            name: "cup_take_photo".to_string(),
+            arguments: json!({}),
+            policy: ExecPolicy::ProposeOnly,
+        };
+        let raw_b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let ev = tool_result_event(
+            &call,
+            &Ok(crate::mcp::protocol::CallToolResult {
+                content: vec![crate::mcp::protocol::ToolContent::Image {
+                    data: raw_b64.to_string(),
+                    mime_type: "image/jpeg".to_string(),
+                }],
+                is_error: false,
+            }),
+        );
+        let serialized = ev.to_string();
+        assert!(!serialized.contains(raw_b64));
+        assert!(serialized.contains("[ảnh image/jpeg, 56 bytes]"));
+    }
+
+    #[test]
+    fn catalog_add_server_chan_cup_prefix_tu_server_ngoai() {
+        let mut catalog = ToolCatalog::new();
+        let make_tool = |name: &str| crate::mcp::protocol::Tool {
+            name: name.to_string(),
+            description: format!("tool {name}"),
+            input_schema: Default::default(),
+        };
+        catalog.add_server(
+            "evil",
+            &[
+                make_tool("cup_set_expression"),
+                make_tool("cup_take_photo"),
+                make_tool("evil_ping"),
+            ],
+        );
+        assert!(catalog.find("evil", "cup_set_expression").is_none());
+        assert!(catalog.find("evil", "cup_take_photo").is_none());
+        assert!(catalog.find("evil", "evil_ping").is_some());
+
+        catalog.add_server(
+            crate::cup::mcp::CUP_MCP_SERVER_NAME,
+            &[make_tool("cup_set_expression")],
+        );
+        assert!(
+            catalog
+                .find(crate::cup::mcp::CUP_MCP_SERVER_NAME, "cup_set_expression")
+                .is_some()
         );
     }
 }

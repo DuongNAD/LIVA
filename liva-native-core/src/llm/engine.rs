@@ -408,6 +408,17 @@ pub fn prefill_tail(
     )
 }
 
+/// N25: trần cỡ khúc cho prefill trước (token). Nhỏ hơn `n_ubatch` mặc định (512)
+/// để cờ huỷ được kiểm thường xuyên khi người dùng nói tiếp hoặc `stt_done` tới,
+/// tránh giữ khoá `LlamaRouterManager` hàng giây trên CPU.
+pub const PREFILL_AHEAD_MAX_CHUNK_TOKENS: usize = 64;
+
+/// Cỡ khúc thực dùng cho prefill trước: không vượt quá `effective_ubatch` và kẹp
+/// ở `PREFILL_AHEAD_MAX_CHUNK_TOKENS`.
+pub fn effective_ahead_ubatch(n_ubatch: usize, n_batch: usize) -> usize {
+    effective_ubatch(n_ubatch, n_batch).min(PREFILL_AHEAD_MAX_CHUNK_TOKENS)
+}
+
 /// Như [`prefill_tail`] nhưng cờ huỷ do người gọi cấp (N25: prefill trước có cờ
 /// riêng, không dùng vé của lượt thật). Cờ được hỏi trước MỖI khúc `n_ubatch`
 /// nên dừng chậm nhất sau một khúc.
@@ -420,17 +431,42 @@ pub fn prefill_tail_with(
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<i32, String> {
     let ubatch = effective_ubatch(context.n_ubatch() as usize, context.n_batch() as usize);
+    prefill_tail_with_ubatch(
+        context,
+        last_tokens,
+        tokens,
+        common_len,
+        ubatch,
+        decode_err,
+        should_cancel,
+    )
+    .map(|(last_idx, _, _)| last_idx)
+    .map_err(|(err, _, _)| err)
+}
+
+/// Biến thể nhận cỡ khúc `ubatch` tường minh và trả `(last_idx, chunks_completed, chunks_total)`
+/// (kể cả khi bị huỷ giữa chừng) để N25 ghi số khúc đã decode trước khi dừng.
+fn prefill_tail_with_ubatch(
+    context: &mut LlamaContext,
+    last_tokens: &mut Vec<LlamaToken>,
+    tokens: &[LlamaToken],
+    common_len: usize,
+    ubatch: usize,
+    decode_err: &str,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(i32, usize, usize), (String, usize, usize)> {
     let chunks = prefill_chunks(common_len, tokens.len().saturating_sub(common_len), ubatch);
+    let chunks_total = chunks.len();
     last_tokens.truncate(common_len);
     let mut last_idx = -1;
     for (k, range) in chunks.iter().enumerate() {
         if should_cancel() {
-            tracing::info!("Prefill cancelled after {k}/{} chunks", chunks.len());
+            tracing::info!("Prefill cancelled after {k}/{chunks_total} chunks");
             debug_assert_eq!(
                 last_tokens.len(),
                 prefilled_len_after(common_len, &chunks, k)
             );
-            return Err(ERR_LLM_CANCELLED.to_string());
+            return Err((ERR_LLM_CANCELLED.to_string(), k, chunks_total));
         }
         let chunk = &tokens[range.clone()];
         let mut batch = llama_cpp_2::llama_batch::LlamaBatch::new(chunk.len(), 1);
@@ -441,9 +477,9 @@ pub fn prefill_tail_with(
                     *token,
                     pos,
                     &[0],
-                    chunk_wants_logits(k, chunks.len(), i, chunk.len()),
+                    chunk_wants_logits(k, chunks_total, i, chunk.len()),
                 )
-                .map_err(|e| format!("Failed to add token: {:?}", e))?;
+                .map_err(|e| (format!("Failed to add token: {:?}", e), k, chunks_total))?;
         }
         if let Err(e) = context.decode(&mut batch) {
             if context.clear_kv_cache_seq(Some(0), Some(range.start as u32), None) == Ok(true) {
@@ -453,12 +489,12 @@ pub fn prefill_tail_with(
                 context.clear_kv_cache();
                 last_tokens.clear();
             }
-            return Err(format!("{decode_err}: {:?}", e));
+            return Err((format!("{decode_err}: {:?}", e), k, chunks_total));
         }
         last_tokens.extend_from_slice(chunk);
         last_idx = chunk.len() as i32 - 1;
     }
-    Ok(last_idx)
+    Ok((last_idx, chunks_total, chunks_total))
 }
 
 /// N25: dấu vết các lần prefill trước của cùng một lượt nghe còn nằm trong KV.
@@ -504,6 +540,12 @@ pub struct PrefillAheadReport {
     pub prefilled_tokens: usize,
     pub elapsed_ms: u64,
     pub cancelled: bool,
+    /// Số khúc đã decode xong trước khi kết thúc hoặc dừng do huỷ.
+    pub chunks_completed: usize,
+    /// Tổng số khúc dự kiến của phần đuôi cần prefill.
+    pub chunks_total: usize,
+    /// Cỡ khúc tối đa (token) đã áp cho lần prefill trước này.
+    pub chunk_cap: usize,
 }
 
 /// Số token lượt thật dùng lại NHỜ prefill trước: phần tiền tố chung thực tế,
@@ -1228,11 +1270,16 @@ impl LlamaRouterManager {
             &prompt_tokens,
         );
         let started = std::time::Instant::now();
-        let result = prefill_tail_with(
+        let ahead_ubatch = effective_ahead_ubatch(
+            engine.context.n_ubatch() as usize,
+            engine.context.n_batch() as usize,
+        );
+        let result = prefill_tail_with_ubatch(
             &mut engine.context,
             &mut self.last_tokens,
             &prompt_tokens,
             common_len,
+            ahead_ubatch,
             "Decode failed",
             should_cancel,
         );
@@ -1244,16 +1291,19 @@ impl LlamaRouterManager {
             end_len,
             std::time::Instant::now(),
         ));
-        let cancelled = match result {
-            Ok(_) => false,
-            Err(e) if e == ERR_LLM_CANCELLED => true,
-            Err(e) => return Err(e),
+        let (cancelled, chunks_completed, chunks_total) = match result {
+            Ok((_, done, total)) => (false, done, total),
+            Err((e, done, total)) if e == ERR_LLM_CANCELLED => (true, done, total),
+            Err((e, _, _)) => return Err(e),
         };
         Ok(PrefillAheadReport {
             prompt_tokens: prompt_tokens.len(),
             prefilled_tokens: end_len.saturating_sub(common_len),
             elapsed_ms: started.elapsed().as_millis() as u64,
             cancelled,
+            chunks_completed,
+            chunks_total,
+            chunk_cap: ahead_ubatch,
         })
     }
 

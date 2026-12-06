@@ -199,6 +199,8 @@ pub enum PipelineEvent {
     VadEnd(Vec<f32>),           // Raw audio samples
     AudioChunk(Vec<f32>),       // Streaming audio chunk during speech
     SpeculativePrefill(String), // Speculative prompt prefill at the speculative silence mark (default 4 frames = 128 ms)
+    /// N25: người dùng nói tiếp sau khoảng lặng tạm — huỷ prefill trước đang chạy.
+    CancelPrefillAhead,
     Interrupted,
     SpeakText(String),
     ResetDsp,
@@ -250,6 +252,12 @@ pub type TestTtsHook = Arc<dyn Fn(&str) -> Result<TestTtsAudio, String> + Send +
 pub type TestAckHook = Arc<dyn Fn(u32, u32, bool, Option<String>) + Send + Sync>;
 
 #[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestWakeFactory = Arc<dyn Fn() -> crate::wake::WakeGate + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
+pub type TestWakeHitHook = Arc<dyn Fn(&str, f32) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-voice-hooks"))]
 #[derive(Clone, Default)]
 pub struct TestVoiceHooks {
     pub vad: Option<crate::webrtc::session::TestVadHook>,
@@ -258,6 +266,8 @@ pub struct TestVoiceHooks {
     pub tts: Option<TestTtsHook>,
     pub on_ack_playing: Option<TestAckHook>,
     pub tts_chunk_delay: Option<std::time::Duration>,
+    pub wake_gate_factory: Option<TestWakeFactory>,
+    pub on_wake_detected: Option<TestWakeHitHook>,
 }
 
 #[derive(Clone)]
@@ -320,6 +330,13 @@ impl WebRTCPipelineHandle {
         self.event_tx
             .try_send(PipelineEvent::SpeculativePrefill(prompt))
             .map_err(|e| format!("Failed to queue SpeculativePrefill: {}", e))
+    }
+
+    /// N25: huỷ prefill trước khi người dùng nói tiếp sau khoảng lặng tạm.
+    pub fn on_cancel_prefill_ahead(&self) -> Result<(), String> {
+        self.event_tx
+            .try_send(PipelineEvent::CancelPrefillAhead)
+            .map_err(|e| format!("Failed to queue CancelPrefillAhead: {}", e))
     }
 
     pub fn on_vad_end(&self, audio_data: Vec<f32>) -> Result<(), String> {
@@ -857,6 +874,9 @@ impl WebRTCActor {
                 PipelineEvent::SpeculativePrefill(prompt) => {
                     self.handle_speculative_prefill(prompt).await;
                 }
+                PipelineEvent::CancelPrefillAhead => {
+                    self.ahead.cancel();
+                }
                 PipelineEvent::Interrupted => {
                     self.handle_interrupted().await;
                 }
@@ -1018,16 +1038,23 @@ impl WebRTCActor {
             chars = prompt.chars().count(),
             "🔮 [SpeculativePrefill] Received early prompt (partial STT)"
         );
-        // N25: prefill trước (không sinh). Tắt mặc định — xem `prefill_ahead`.
+        // N25: prefill trước (không sinh). Cho phép cả trong lúc đang nghe (`VadStart`)
+        // lẫn cửa sổ chờ STT cuối (`VadEnd`/`SttProcessing`, trước `stt_done`),
+        // và luôn bị huỷ ngay khi `stt_done`, người dùng nói tiếp (`CancelPrefillAhead`),
+        // ngắt lời hoặc chuyển lượt.
+        let before_stt_done = matches!(
+            self.state,
+            PipelineState::VadStart | PipelineState::VadEnd | PipelineState::SttProcessing
+        );
         let decision = super::prefill_ahead::decide(
             super::prefill_ahead::enabled(),
-            self.state == PipelineState::VadStart,
+            before_stt_done,
             self.draining_llm.is_some(),
             &prompt,
             self.ahead.last_started(),
         );
         if decision == super::prefill_ahead::AheadDecision::Start {
-            // Bản tạm mới: huỷ lần cũ (dừng trong một khúc `n_ubatch`), làm lại.
+            // Bản tạm mới: huỷ lần cũ (dừng trong một khúc <= PREFILL_AHEAD_MAX_CHUNK_TOKENS), làm lại.
             let cancel = self.ahead.begin(&prompt);
             self.spawn_prefill_ahead(prompt.clone(), cancel);
         }
@@ -1035,11 +1062,11 @@ impl WebRTCActor {
     }
 
     /// Prefill trước trên luồng blocking. Không bao giờ chờ khoá engine
-    /// (`try_lock`) và chỉ giữ nó tới khi cờ huỷ bật + tối đa một khúc `n_ubatch`.
+    /// (`try_lock`) và chỉ giữ nó tới khi cờ huỷ bật + tối đa một khúc nhỏ
+    /// (`PREFILL_AHEAD_MAX_CHUNK_TOKENS`).
     fn spawn_prefill_ahead(&self, partial: String, cancel: Arc<std::sync::atomic::AtomicBool>) {
         let session_id = self.session_id;
         let state_shared = Arc::clone(&self.state_shared);
-        let active = Arc::clone(&self.active_session_id);
         let conversation_id = if self.conversation_id.trim().is_empty() {
             "default".to_string()
         } else {
@@ -1057,10 +1084,10 @@ impl WebRTCActor {
             let messages = super::prefill_ahead::voice_turn_messages(loaded, &partial);
             let chat_messages = crate::llm::chat_messages_from_state(&messages);
             let _ = tokio::task::spawn_blocking(move || {
-                let should_cancel = || {
-                    cancel.load(std::sync::atomic::Ordering::SeqCst)
-                        || active.load(std::sync::atomic::Ordering::SeqCst) != session_id
-                };
+                // Cờ `cancel` do `AheadScheduler` quản lý: bật ngay khi người dùng
+                // nói tiếp (`CancelPrefillAhead`), `stt_done`, ngắt lời, `begin_speech`
+                // hoặc `SpeakText` — không bị `handle_vad_end` cắt sớm trước `stt_done`.
+                let should_cancel = || cancel.load(std::sync::atomic::Ordering::SeqCst);
                 if should_cancel() {
                     return;
                 }
@@ -1091,6 +1118,9 @@ impl WebRTCActor {
                         ahead_prompt_tokens = r.prompt_tokens,
                         ahead_ms = r.elapsed_ms,
                         ahead_cancelled = r.cancelled,
+                        ahead_chunks_completed = r.chunks_completed,
+                        ahead_chunks_total = r.chunks_total,
+                        ahead_chunk_cap = r.chunk_cap,
                         "prefill_ahead"
                     ),
                     Err(e) => info!(prefill_ahead = "abort", error = %e, "prefill_ahead"),
@@ -1649,6 +1679,9 @@ impl WebRTCActor {
             };
 
             let result = run_tts();
+            if result.is_ok() {
+                tracker.mark_tts_finished();
+            }
             if !(result.is_ok() && aec_pacer.finish_with_completion_event(event_tx_tts.clone())) {
                 let _ =
                     event_tx_tts.blocking_send(PipelineEvent::TtsCompleted { session_id, result });
@@ -1685,6 +1718,10 @@ impl WebRTCActor {
         if let Err(e) = result {
             error!("[TTS] Error: {}", e);
         }
+        // Giữ nguyên `self.tracker` sau khi chuyển `Idle` để `ACK_PLAYING` đến trễ
+        // từ client/Cốc (âm thanh còn nằm trong hàng đệm phát) vẫn khớp `heard_reply`
+        // ở cùng `session_id`; lượt kế sẽ thay tracker trong `cancel_active_operations`
+        // và `was_voice_turn_active == false` ngăn đồng bộ ngược lượt đã kết thúc tự nhiên.
         self.reset_turn_dsp();
         self.transition_to(PipelineState::Idle);
     }
@@ -1693,34 +1730,80 @@ impl WebRTCActor {
     /// trả về là epoch mới, gọi ngay sau lời gọi này thì chắc chắn ghép đúng
     /// epoch sau khi huỷ (bẫy 1 VC-4: đọc epoch trước khi huỷ = lệch epoch).
     async fn cancel_active_operations(&mut self) -> u64 {
+        let was_voice_turn_active = matches!(
+            self.state,
+            PipelineState::LlmGenerating | PipelineState::TtsSpeaking
+        );
         self.speculative_prompt = None;
         self.pending_barge_in = None;
         self.session_id += 1;
         self.active_session_id
             .store(self.session_id, std::sync::atomic::Ordering::SeqCst);
+        // Lấy sở hữu tracker của lượt bị huỷ ngay sau khi tăng epoch (ack cũ bị bỏ
+        // nên snapshot `heard_reply` lúc này là cuối cùng).
+        let cancelled_tracker = std::mem::take(&mut self.tracker);
 
         if let Some(h) = self.stt_handle.take() {
             h.abort();
         }
         if let Some(mut h) = self.llm_handle.take() {
-            // Ack của lượt đã huỷ bị bỏ (epoch đã tăng) nên kết quả `heard_reply`
-            // lúc này là cuối cùng. Chưa có gì được nghe (k = 0) thì móc phục hồi
-            // không ghi gì: abort ngay, lượt sau không bị trễ.
-            if self.tracker.heard_reply().is_none() {
+            // Chưa lưu bản trả lời đầy đủ, chưa nghe mệnh đề nào (k = 0), và đồ thị
+            // vẫn đang chạy: abort ngay, lượt sau không bị trễ.
+            let needs_drain_or_reconcile = was_voice_turn_active
+                && (cancelled_tracker.was_full_reply_saved()
+                    || cancelled_tracker.heard_reply().is_some()
+                    || h.is_finished());
+            if !needs_drain_or_reconcile {
                 h.abort();
             } else {
-                // Không `abort` ngay: abort giết đồ thị trước khi móc phục hồi
-                // kịp ghi tin "đã nghe". Đồ thị tự thoát ở lần kiểm epoch kế
-                // tiếp hoặc khi kênh TTS đóng; quá hạn thì mới abort. Đánh đổi:
-                // lượt sau có thể trễ tối đa `LLM_DRAIN_GRACE`, chỉ ở lượt k >= 1.
+                // Không `abort` ngay: đồ thị tự thoát ở lần kiểm epoch kế tiếp để chạy
+                // `interrupted_turn_recovery`; nếu nút sinh đã kịp trả `Ok` và lưu bản
+                // đầy đủ vào checkpoint trước lúc huỷ (hoặc đã xong từ trước lúc TTS
+                // đang phát), đồng bộ lại checkpoint & `turn_ledger` về đúng k mệnh đề
+                // người dùng đã nghe (N23 post-LLM).
+                let state_reconcile = Arc::clone(&self.state_shared);
+                let conv_id = self.conversation_id.clone();
                 let drain = tokio::spawn(async move {
                     if tokio::time::timeout(LLM_DRAIN_GRACE, &mut h).await.is_err() {
                         h.abort();
+                    }
+                    if cancelled_tracker.was_full_reply_saved()
+                        && !cancelled_tracker.all_clauses_heard()
+                        && let Err(e) = crate::agent::graph::reconcile_interrupted_turn(
+                            &state_reconcile,
+                            &conv_id,
+                            &cancelled_tracker,
+                        )
+                        .await
+                    {
+                        warn!("[N23] Không đồng bộ được checkpoint/turn_ledger sau ngắt lời: {e}");
                     }
                 });
                 if let Some(old) = self.draining_llm.replace(drain) {
                     old.abort();
                 }
+            }
+        } else if was_voice_turn_active
+            && cancelled_tracker.was_full_reply_saved()
+            && !cancelled_tracker.all_clauses_heard()
+        {
+            // Trường hợp `llm_handle` không còn giữ nhưng lượt đang ở `TtsSpeaking`
+            // (hoặc `LlmGenerating`) sau khi nút sinh đã lưu bản đầy đủ vào checkpoint.
+            let state_reconcile = Arc::clone(&self.state_shared);
+            let conv_id = self.conversation_id.clone();
+            let drain = tokio::spawn(async move {
+                if let Err(e) = crate::agent::graph::reconcile_interrupted_turn(
+                    &state_reconcile,
+                    &conv_id,
+                    &cancelled_tracker,
+                )
+                .await
+                {
+                    warn!("[N23] Không đồng bộ được checkpoint/turn_ledger sau ngắt lời: {e}");
+                }
+            });
+            if let Some(old) = self.draining_llm.replace(drain) {
+                old.abort();
             }
         }
         if let Some(h) = self.tts_handle.take() {
@@ -1751,6 +1834,7 @@ impl Drop for WebRTCActor {
     fn drop(&mut self) {
         self.active_session_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.ahead.cancel();
         self.reset_turn_dsp();
         if let Some(h) = self.stt_handle.take() {
             h.abort();

@@ -3,7 +3,8 @@
 Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), script kiểm cấu hình âm thanh USB XVF3800 (`QD-CUP-SPEAKER`), và autostart Chromium kiosk xoay màn hình `180°` (`CR7`) cho Raspberry Pi 5.
 
 > - **Người dùng cuối** (ghép đôi, ý nghĩa màn hình & đèn LED, cách tắt/xoá dữ liệu U20): xem [Hướng dẫn người dùng Cốc Lyra](../../docs/03-phat-trien-van-hanh/06-huong-dan-nguoi-dung-coc-lyra.md).
-> - **Cài đặt phần cứng từng bước trên Raspberry Pi 5**: xem [Sổ tay bringup Raspberry Pi 5](RUNBOOK.md).
+> - **Bật Pi 5 sớm với màn HDMI thường** (khi chưa có màn cốc/mic/loa/LED): xem [Hướng dẫn bật Pi sớm (`EARLY-BRINGUP.md`)](EARLY-BRINGUP.md).
+> - **Cài đặt phần cứng từng bước trên Raspberry Pi 5**: xem [Sổ tay bringup Raspberry Pi 5](RUNBOOK.md) và [Giấy nghiệm thu 1 trang ngày lắp](BRINGUP-CHECKLIST.md).
 
 ## 1. Thành phần trong `deploy/cup/`
 
@@ -12,14 +13,20 @@ Thư mục `deploy/cup/` đóng gói dịch vụ `liva-cup-bridge` (PR `#38`), s
 | `build-arm64.sh` | Chạy trên Mac/Linux build | Build `liva-cup-bridge` (`aarch64-unknown-linux-gnu`) trong container `rust:1.100-bookworm` (`--platform linux/arm64`) |
 | `liva-cup-bridge.service` | `/etc/systemd/system/liva-cup-bridge.service` | Unit systemd chạy dưới user `liva:liva`, `StateDirectoryMode=0700`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=true`, `MemoryDenyWriteExecute=true`, `SystemCallArchitectures=native` |
 | `mute-button.conf.example` | `/etc/systemd/system/liva-cup-bridge.service.d/mute-button.conf` *(tuỳ chọn)* | Drop-in systemd mẫu kích hoạt nút tắt mic phần mềm trên đế (`--mute-button-gpio 17`, `SupplementaryGroups=gpio`, M34) |
-| `kiosk-autostart.sh` | `/usr/local/bin/liva-cup-kiosk` | Xoay màn hình `wlr-randr --transform 180` (`CR7`), chờ `http://127.0.0.1:9444/cup.html?profile=pi`, mở Chromium Wayland `--kiosk` ở hồ sơ hiển thị nhẹ `pi` (scale `0.75`, trần `30 FPS`, tắt MSAA/contact shadow/blur) |
+| `kiosk-autostart.sh` | `/usr/local/bin/liva-cup-kiosk` | Xoay màn hình `wlr-randr --transform 180` (`CR7`), chờ `http://127.0.0.1:9444/cup.html?profile=pi`, mở Chromium Wayland `--kiosk` ở hồ sơ hiển thị nhẹ `pi` (scale `0.75`, trần `30 FPS` → `25 FPS` thực tế trên màn `50 Hz`, tắt MSAA/contact shadow/blur); hỗ trợ biến tuỳ chọn `LIVA_CUP_USE_ANGLE` (`gles`) và `LIVA_CUP_REMOTE_DEBUG_PORT` (chỉ nghe `127.0.0.1`, mặc định tắt) |
 | `liva-cup-kiosk.desktop` | `/etc/xdg/autostart/liva-cup-kiosk.desktop` | Autostart giao diện cốc khi phiên desktop Wayland (`labwc`) đăng nhập |
 | `check-pi-audio.sh` | `/usr/local/bin/liva-cup-check-audio` | Kiểm tra thiết bị phát mặc định **là ReSpeaker XVF3800 USB** (từ chối HDMI / `vc4hdmi` / onboard) theo `QD-CUP-SPEAKER` |
 | `51-liva-xvf3800-default.lua` | `/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua` | Quy tắc WirePlumber `0.4.13` (Pi OS Bookworm) tự ưu tiên ReSpeaker XVF3800 USB làm Audio Sink (`2500`) & Source (`3000`) mặc định (chưa chạy trên Pi 5 thật) |
+| `selftest.sh` | `/usr/local/bin/liva-cup-selftest` | Bộ tự kiểm phần cứng 7 bước cho ngày lắp ráp trên Pi 5 (màn hình, âm thanh, nút tắt mic GPIO17, LED WLED, liệt kê camera, nhiệt/nguồn `vcgencmd`, cầu nối `--health`); hỗ trợ cờ tuỳ chọn `--display-transform`, `--skip-audio`, `--skip-button`, `--skip-led` cho giai đoạn bật Pi sớm (mặc định giữ nguyên hành vi 7 bước đầy đủ) |
+| `collect-logs.sh` | `/usr/local/bin/liva-cup-collect-logs` | Gom gói log chẩn đoán (`/var/tmp/liva-cup-logs-<giờ>.tar.gz`, quyền `0600`), tự che bí mật và không bao giờ đọc `/var/lib/liva-cup-bridge` |
+| `soak.sh` | Chạy trực tiếp trên Pi 5 | Đo bền 30 phút (trong vỏ cốc đóng nắp) nhiệt độ SoC (`measure_temp`), nhiệt PMIC (`measure_temp pmic`), xung GPU V3D (`measure_clock v3d`), cờ throttle (`get_throttled`, đạt khi `0x0`), %CPU & RSS của Chromium và `liva-cup-bridge`, xuất CSV |
 | `install.sh` | Chạy bằng `sudo` | Cài đặt idempotent: tạo user hệ thống `liva` (thêm vào nhóm `gpio` nếu có), cài binary/scripts/unit/web, giữ `/var/lib/liva-cup-bridge` quyền `0700` |
 | `uninstall.sh` | Chạy bằng `sudo` | Gỡ idempotent (giữ nguyên dữ liệu ghép đôi trừ khi truyền `--purge-state`) |
 | `update.sh` | Chạy trên Mac / Linux / Windows (Git Bash) | Cập nhật từ xa binary + gói web qua `ssh`/`scp`, kiểm `sha256`, sao lưu `.prev`, chờ `liva-cup-bridge --health` trong 30 giây và **tự động quay lui** về `.prev` nếu lỗi; hỗ trợ `--rollback` thủ công |
-| `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 4 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600` |
+| `test-in-container.sh` | Chạy trên Mac/Linux có Docker | Bộ kiểm thử "Pi giả lập" 5 bước lặp lại được trên container Debian Bookworm `arm64`: build, `cargo test`, `systemd-analyze verify` + `install`/`uninstall` ×2, bridge phục vụ `cup.html` kèm token `0600`, `selftest` + NC throttle + `shellcheck` |
+| `EARLY-BRINGUP.md` | Hướng dẫn bật Pi sớm | Quy trình tự đứng được từng bước cho bộ Pi 5 + màn HDMI thường trước khi màn cốc, mic, loa, LED về |
+| `RUNBOOK.md` | Tài liệu vận hành | Sổ tay bringup từng bước, bảng kiểm sau cài và xử lý sự cố cho Raspberry Pi 5 |
+| `BRINGUP-CHECKLIST.md` | Bản in 1 trang | Giấy nghiệm thu 7 bước cho ngày lắp phần cứng Pi 5 thật |
 
 ## 2. Build & kiểm thử "Pi giả lập" trên máy Mac Apple Silicon (không cần cài cross-toolchain lên host)
 
@@ -95,15 +102,15 @@ Script tự chép vào thư mục tạm qua `scp`, đối chiếu `sha256`, lưu
    - Xác nhận Chromium kiosk mở toàn màn hình đúng chiều theo chân đế in 3D (tail FPC hướng lên `+Z`).
 3. **Cắm loa vào ReSpeaker XVF3800 USB & kiểm chứng âm thanh (`QD-CUP-SPEAKER`):**
    - Cắm dây loa trực tiếp vào cổng loa trên mạch ReSpeaker XVF3800 (LM48511), **không** dùng jack 3.5/HDMI của Pi để bảo đảm `hardware_aec`.
-   - Cắm XVF3800 vào cổng USB của Pi 5, đặt làm sink mặc định của PipeWire/WirePlumber (`wpctl status` → `wpctl set-default <ID>`).
+   - Cắm XVF3800 vào cổng USB của Pi 5 (quy tắc WirePlumber `51-liva-xvf3800-default.lua` tự ưu tiên XVF3800; nếu cần đặt tay thì dùng `wpctl status` → `wpctl set-default <ID>`).
    - Chạy `liva-cup-check-audio` và bảo đảm thoát mã `0` (`Playback mặc định (USB): reSpeaker XVF3800...`).
 4. **Kiểm chứng nối ghép E2E qua Wi-Fi LAN:**
    - Trên LIVA Windows desktop (mạng `Private`): bật `LIVA_CUP_ENABLE=1` và `LIVA_CUP_BIND=lan:9443`.
-   - Mở giao diện ghép đôi trên Cốc hoặc gọi API `pair_cup` từ dashboard LIVA, nhập mã PIN 6 số để cất chứng chỉ/token vào `/var/lib/liva-cup-bridge/cup_trust.enc` / `paired_server.json` (`0600`).
+   - Mở giao diện ghép đôi trên Cốc hoặc gọi lệnh IPC `cup:pair_start` từ dashboard LIVA, nhập mã PIN 6 số để cất danh tính và thông tin máy chủ vào `/var/lib/liva-cup-bridge/cup_identity.json` và `paired_server.json` (`0600`).
    - Thử nói một câu tiếng Việt qua mic XVF3800 và xác nhận nhận phản hồi âm thanh + viseme khớp trên màn hình AMOLED, và barge-in dừng loa ngay khi ngắt lời.
-5. **Đo nhiệt độ & FPS thực tế:**
-   - Mặc định `kiosk-autostart.sh` mở `http://127.0.0.1:9444/cup.html?profile=pi` (hồ sơ nhẹ cho Pi 5: trần render scale `0.75`, trần `30 FPS`, tắt WebGL MSAA, bóng tiếp xúc, quét hộp bao click-through và `backdrop-filter: blur`; có thể ghi đè qua biến môi trường `LIVA_CUP_URL`).
-   - Theo dõi nhiệt độ SoC (`vcgencmd measure_temp`) và FPS WebGL/VRM của Chromium kiosk khi chạy liên tục 30 phút.
+5. **Đo nhiệt độ & FPS thực tế (trong vỏ cốc đóng nắp):**
+   - Mặc định `kiosk-autostart.sh` mở `http://127.0.0.1:9444/cup.html?profile=pi` (hồ sơ nhẹ cho Pi 5: trần render scale `0.75`, trần `30 FPS` / `33 ms` → trên màn `50 Hz` chỉ vẽ cách nhịp nên thực tế đạt **`25 FPS`**, ngưỡng đạt **`≥ 24 FPS` ổn định, `p95 ≤ ~42 ms`**; tắt WebGL MSAA, bóng tiếp xúc, quét hộp bao click-through và `backdrop-filter: blur`). Có thể bật dòng đo FPS thật góc màn hình (đọc `FPS_METRICS` của `avatarWorker.ts`, mặc định tắt) bằng `LIVA_CUP_URL="http://127.0.0.1:9444/cup.html?profile=pi&fps=1"`, bật `--use-angle=gles` qua `LIVA_CUP_USE_ANGLE=gles` (tuyệt đối không thêm `--ignore-gpu-blocklist`), và mở DevTools từ xa chỉ trên loopback cho đường hầm `ssh -L 9222:localhost:9222 <user>@lyra-cup` qua `LIVA_CUP_REMOTE_DEBUG_PORT=9222` (mặc định tắt).
+   - Chạy `./deploy/cup/soak.sh --minutes 30 --interval 10 --fail-on-throttle` **khi đã đóng nắp vỏ cốc** (ghi CSV `measure_temp`, `measure_temp pmic`, `measure_clock v3d`, `get_throttled=0x0` và RSS/CPU) và đối chiếu các bước thử A/B trong `BRINGUP-CHECKLIST.md` nếu FPS `< 24`.
 
 ## 5. Thử "Cốc Lyra ảo" trên máy tính không cần Raspberry Pi (`npm run cup:demo`, K14)
 

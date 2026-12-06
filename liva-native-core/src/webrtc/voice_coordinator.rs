@@ -83,6 +83,10 @@ pub struct VoiceCoordinator {
     event_sink: Arc<RwLock<Option<VoiceEventSink>>>,
     actor_handle: tokio::task::JoinHandle<()>,
     forwarder_handle: tokio::task::JoinHandle<()>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    test_stt_wake: Option<crate::webrtc::pipeline::TestSttHook>,
+    #[cfg(any(test, feature = "test-voice-hooks"))]
+    on_wake_detected: Option<crate::webrtc::pipeline::TestWakeHitHook>,
 }
 
 impl VoiceCoordinator {
@@ -220,6 +224,15 @@ impl VoiceCoordinator {
         );
         actor = actor.with_voice_session(voice_session.clone());
         #[cfg(any(test, feature = "test-voice-hooks"))]
+        let (test_wake_factory, test_stt_wake, on_wake_detected) = match test_hooks.as_ref() {
+            Some(hooks) => (
+                hooks.wake_gate_factory.clone(),
+                hooks.stt.clone(),
+                hooks.on_wake_detected.clone(),
+            ),
+            None => (None, None, None),
+        };
+        #[cfg(any(test, feature = "test-voice-hooks"))]
         if let Some(hooks) = test_hooks {
             actor = actor.with_test_hooks(hooks);
         }
@@ -241,7 +254,14 @@ impl VoiceCoordinator {
             crate::webrtc::turn_taking::TURN_EXTEND_MAX_MS,
         );
         let turn_audio = Arc::new(Mutex::new(turn_buffer));
-        let wake_gate = Arc::new(Mutex::new(crate::wake::WakeGate::from_env()));
+        #[cfg(any(test, feature = "test-voice-hooks"))]
+        let initial_wake_gate = match test_wake_factory {
+            Some(factory) => factory(),
+            None => crate::wake::WakeGate::from_env(),
+        };
+        #[cfg(not(any(test, feature = "test-voice-hooks")))]
+        let initial_wake_gate = crate::wake::WakeGate::from_env();
+        let wake_gate = Arc::new(Mutex::new(initial_wake_gate));
 
         Self {
             state,
@@ -252,6 +272,10 @@ impl VoiceCoordinator {
             event_sink,
             actor_handle,
             forwarder_handle,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            test_stt_wake,
+            #[cfg(any(test, feature = "test-voice-hooks"))]
+            on_wake_detected,
         }
     }
 
@@ -305,6 +329,10 @@ impl VoiceCoordinator {
                     "Wake word detected (streaming classifier): {} ({:.3})",
                     name, score
                 );
+                #[cfg(any(test, feature = "test-voice-hooks"))]
+                if let Some(hook) = self.on_wake_detected.as_ref() {
+                    hook(&name, score);
+                }
             }
         }
 
@@ -391,6 +419,11 @@ impl VoiceCoordinator {
                         }
                     });
                 }
+                TurnAudioAction::SpeechResumed => {
+                    if let Err(e) = self.pipeline_handle.on_cancel_prefill_ahead() {
+                        error!("Failed on_cancel_prefill_ahead: {e}");
+                    }
+                }
                 TurnAudioAction::SilenceProbe {
                     consecutive_silence_frames,
                     audio,
@@ -476,7 +509,13 @@ impl VoiceCoordinator {
                             } else if uses_stt {
                                 let state_wake = self.state.clone();
                                 let audio_for_stt = speech_audio.clone();
+                                #[cfg(any(test, feature = "test-voice-hooks"))]
+                                let stt_hook = self.test_stt_wake.clone();
                                 let transcript = tokio::task::spawn_blocking(move || {
+                                    #[cfg(any(test, feature = "test-voice-hooks"))]
+                                    if let Some(hook) = stt_hook {
+                                        return hook(&audio_for_stt);
+                                    }
                                     let mut stt = state_wake.stt.blocking_lock();
                                     stt.transcribe_for_wake(&audio_for_stt)
                                 })
@@ -587,7 +626,13 @@ impl VoiceCoordinator {
                     } else if uses_stt {
                         let state_wake = self.state.clone();
                         let audio_for_stt = speech_audio.clone();
+                        #[cfg(any(test, feature = "test-voice-hooks"))]
+                        let stt_hook = self.test_stt_wake.clone();
                         let transcript = tokio::task::spawn_blocking(move || {
+                            #[cfg(any(test, feature = "test-voice-hooks"))]
+                            if let Some(hook) = stt_hook {
+                                return hook(&audio_for_stt);
+                            }
                             let mut stt = state_wake.stt.blocking_lock();
                             stt.transcribe_for_wake(&audio_for_stt)
                         })

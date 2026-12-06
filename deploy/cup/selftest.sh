@@ -16,7 +16,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 NON_INTERACTIVE=0
+SKIP_AUDIO=0
+SKIP_BUTTON=0
+SKIP_LED=0
 DISPLAY_OUTPUT="${LIVA_CUP_DISPLAY_OUTPUT:-HDMI-A-1}"
+DISPLAY_TRANSFORM="${LIVA_CUP_DISPLAY_TRANSFORM:-180}"
 GPIO_CHIP="${LIVA_CUP_MUTE_GPIO_CHIP:-gpiochip0}"
 GPIO_LINE="${LIVA_CUP_MUTE_GPIO_LINE:-17}"
 BUTTON_TIMEOUT_SECS="${LIVA_SELFTEST_BUTTON_TIMEOUT:-15}"
@@ -38,6 +42,10 @@ Thoát 0 khi mọi bước đều PASS hoặc SKIP; thoát 1 nếu có bất k�
 Tuỳ chọn:
   --non-interactive           Chế độ CI/container: các câu hỏi (c/k) thành SKIP
   --display-output <tên>      Tên cổng màn hình cần kiểm (mặc định: HDMI-A-1)
+  --display-transform <góc>   Phép xoay màn hình kỳ vọng: normal, 90, 180, 270 (mặc định: 180)
+  --skip-audio                Bỏ qua bước 2 (khi chưa gắn mic XVF3800 / loa; đánh dấu SKIP)
+  --skip-button               Bỏ qua bước 3 (khi chưa gắn nút tắt mic GPIO17; đánh dấu SKIP)
+  --skip-led                  Bỏ qua bước 4 và không kiểm WLED ở bước 7 (đánh dấu SKIP)
   --gpio-chip <chip>          Chip GPIO nút tắt mic (mặc định: gpiochip0)
   --gpio-line <line>          Số chân BCM GPIO nút tắt mic (mặc định: 17)
   --button-timeout <giây>     Thời gian chờ bấm nút ở bước 3 (mặc định: 15)
@@ -60,6 +68,23 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -n "${2:-}" ]] || { echo "[error] --display-output cần giá trị." >&2; exit 2; }
       DISPLAY_OUTPUT="$2"
       shift 2
+      ;;
+    --display-transform)
+      [[ $# -ge 2 && -n "${2:-}" ]] || { echo "[error] --display-transform cần giá trị (normal|90|180|270)." >&2; exit 2; }
+      DISPLAY_TRANSFORM="$2"
+      shift 2
+      ;;
+    --skip-audio)
+      SKIP_AUDIO=1
+      shift
+      ;;
+    --skip-button)
+      SKIP_BUTTON=1
+      shift
+      ;;
+    --skip-led)
+      SKIP_LED=1
+      shift
       ;;
     --gpio-chip)
       [[ $# -ge 2 && -n "${2:-}" ]] || { echo "[error] --gpio-chip cần giá trị." >&2; exit 2; }
@@ -113,6 +138,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$DISPLAY_TRANSFORM" in
+  normal|90|180|270) ;;
+  *)
+    echo "[error] --display-transform không hợp lệ: '${DISPLAY_TRANSFORM}' (chỉ chấp nhận: normal, 90, 180, 270)." >&2
+    exit 2
+    ;;
+esac
+
+DISPLAY_TRANSFORM_LABEL="${DISPLAY_TRANSFORM}°"
+if [[ "$DISPLAY_TRANSFORM" == "normal" ]]; then
+  DISPLAY_TRANSFORM_LABEL="normal"
+fi
+
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/liva-cup-selftest.XXXXXX")"
 # shellcheck disable=SC2317
 cleanup() {
@@ -121,7 +159,7 @@ cleanup() {
 trap cleanup EXIT
 
 STEP_TITLES=(
-  "1. Màn hình (wlr-randr 180°)"
+  "1. Màn hình (wlr-randr ${DISPLAY_TRANSFORM_LABEL})"
   "2. Âm thanh (XVF3800 bíp + thu 3s dBFS)"
   "3. Nút tắt mic trên đế (GPIO)"
   "4. LED vòng WLED"
@@ -377,22 +415,26 @@ step_1_display() {
     return 0
   fi
 
-  if ! printf '%s\n' "$block" | grep -qiE 'Transform:[[:space:]]*180'; then
+  if ! printf '%s\n' "$block" | grep -qiE "Transform:[[:space:]]*${DISPLAY_TRANSFORM}([[:space:]]|$)"; then
     local cur_tf=""
     cur_tf="$(printf '%s\n' "$block" | grep -i 'Transform:' | head -n 1 | xargs || true)"
     record_step 0 "FAIL" \
-      "Cổng '${DISPLAY_OUTPUT}' chưa xoay 180° (${cur_tf:-không rõ Transform})." \
-      "Chạy: WAYLAND_DISPLAY=wayland-0 wlr-randr --output ${DISPLAY_OUTPUT} --transform 180 và kiểm ~/.config/kanshi/config."
+      "Cổng '${DISPLAY_OUTPUT}' chưa đúng phép xoay ${DISPLAY_TRANSFORM_LABEL} (${cur_tf:-không rõ Transform})." \
+      "Chạy: WAYLAND_DISPLAY=wayland-0 wlr-randr --output ${DISPLAY_OUTPUT} --transform ${DISPLAY_TRANSFORM} và kiểm ~/.config/kanshi/config."
     return 0
   fi
 
-  record_step 0 "PASS" "Phát hiện ${DISPLAY_OUTPUT} đang bật với Transform: 180."
+  record_step 0 "PASS" "Phát hiện ${DISPLAY_OUTPUT} đang bật với Transform: ${DISPLAY_TRANSFORM}."
 }
 
 # ── Bước 2: Âm thanh (liva-cup-check-audio + bíp 1s + thu 3s dBFS) ────────────
 step_2_audio() {
   echo ""
   echo "=== ${STEP_TITLES[1]} ==="
+  if [[ "$SKIP_AUDIO" -eq 1 ]]; then
+    record_step 1 "SKIP" "Đã bỏ qua kiểm tra âm thanh theo cờ --skip-audio (chưa gắn ReSpeaker XVF3800 / loa)."
+    return 0
+  fi
   local check_bin="$AUDIO_CHECK_BIN"
   if [[ -z "$check_bin" ]]; then
     if command -v liva-cup-check-audio >/dev/null 2>&1; then
@@ -495,6 +537,10 @@ step_2_audio() {
 step_3_button() {
   echo ""
   echo "=== ${STEP_TITLES[2]} ==="
+  if [[ "$SKIP_BUTTON" -eq 1 ]]; then
+    record_step 2 "SKIP" "Đã bỏ qua kiểm tra nút tắt mic GPIO theo cờ --skip-button (chưa gắn nút PBS-11B)."
+    return 0
+  fi
   if ! command -v gpiomon >/dev/null 2>&1; then
     if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
       record_step 2 "SKIP" "Không có gpiomon trong --non-interactive."
@@ -538,6 +584,10 @@ step_3_button() {
 step_4_led() {
   echo ""
   echo "=== ${STEP_TITLES[3]} ==="
+  if [[ "$SKIP_LED" -eq 1 ]]; then
+    record_step 3 "SKIP" "Đã bỏ qua kiểm tra vòng LED WLED theo cờ --skip-led (chưa gắn ESP32 WLED)."
+    return 0
+  fi
   if [[ -z "$WLED_URL" ]]; then
     record_step 3 "SKIP" "Chưa cấu hình WLED (truyền --wled-url http://<ip-lan> hoặc đặt LIVA_CUP_WLED_URL để kiểm LED)."
     return 0
@@ -704,7 +754,7 @@ step_7_bridge_health() {
   fi
 
   local args=(--health --state-dir "$STATE_DIR")
-  if [[ -n "$WLED_URL" ]]; then
+  if [[ -n "$WLED_URL" && "$SKIP_LED" -eq 0 ]]; then
     args+=(--wled-url "$WLED_URL")
   fi
 

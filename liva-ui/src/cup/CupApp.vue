@@ -73,6 +73,7 @@ import {
   CupAmoledGuardController,
   type CupAmoledGuardSnapshot,
 } from './cupAmoledGuard';
+import { createCupMicCapture } from './cupMicCapture';
 import { CupScreenDimmerController, type CupScreenDimSnapshot } from './cupScreenDimmer';
 import { CupTalkButtonController, type CupMicMode } from './cupTalkButton';
 import {
@@ -80,6 +81,12 @@ import {
   type AvatarRenderProfileConfig,
   type CupRenderProfileName,
 } from './cupRenderProfile';
+import {
+  formatCupFpsHudLine,
+  getCupFpsMonitor,
+  isCupFpsHudEnabled,
+  type CupFpsSnapshot,
+} from './cupFpsMonitor';
 
 interface CupAvatarEngineApi {
   startAudioLipSync?: (analyser: AnalyserNode) => void;
@@ -123,6 +130,8 @@ const props = defineProps<{
   amoledShiftRadiusPx?: number;
   /** Thời gian rảnh trước khi làm mờ phần tử tĩnh trên màn AMOLED (ms, tuỳ chỉnh trong test). */
   amoledStaticFadeIdleMs?: number;
+  /** Bật/tắt dòng đo FPS góc màn hình (`?fps=1`, mặc định tắt — đọc `FPS_METRICS` thật từ worker). */
+  fpsHud?: boolean;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -133,6 +142,11 @@ const presenceVideoRef = ref<HTMLVideoElement | null>(null);
 const renderProfileConfig: AvatarRenderProfileConfig = resolveCupRenderProfile({
   profileProp: props.renderProfile,
 });
+const fpsHudEnabled = props.fpsHud !== undefined ? props.fpsHud : isCupFpsHudEnabled();
+const fpsSnapshot = ref<CupFpsSnapshot | null>(
+  fpsHudEnabled ? getCupFpsMonitor().getSnapshot() : null,
+);
+const fpsHudText = computed(() => formatCupFpsHudLine(fpsSnapshot.value));
 const modelConfig = ref({
   filename: 'models/vrm/Liva.vrm',
   path: 'models/vrm/Liva.vrm',
@@ -142,6 +156,8 @@ const bridgeStatus = ref<CupControlStatusInbound | null>(null);
 const bridgeError = ref<CupControlErrorInbound | null>(null);
 
 const epochGate = new SpeakerEpochGate();
+const MAX_PENDING_SPEAKER_ACKS = 256;
+const pendingSpeakerAcks: Array<{ turnEpoch: number; chunkSeq: number }> = [];
 let outboundSeqId = 1;
 const nextSeqId = (): number => {
   const id = outboundSeqId;
@@ -157,6 +173,26 @@ const speaker = useSpeakerPlayback({
   onChunkScheduled: ({ startTimeSec, durationSec }) => {
     noteChunkScheduled(startTimeSec, durationSec);
     engineRef.value?.scheduleChunk?.(startTimeSec, durationSec);
+    while (pendingSpeakerAcks.length > 0 && !epochGate.accepts(pendingSpeakerAcks[0].turnEpoch)) {
+      pendingSpeakerAcks.shift();
+    }
+    const ackTarget = pendingSpeakerAcks.shift();
+    if (ackTarget && activeTransport.state === 'connected') {
+      try {
+        activeTransport.sendFrame(nextSeqId(), {
+          type: 'ack_playing',
+          data: {
+            turn_epoch: ackTarget.turnEpoch,
+            played_seq_id: ackTarget.chunkSeq,
+          },
+        });
+      } catch (err) {
+        logger.warn(
+          '[Cup]',
+          `Không gửi được ACK_PLAYING: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   },
   onPlaybackStarted: () => {
     setVisemeClock(() => speaker.getContext()?.currentTime ?? null);
@@ -216,6 +252,22 @@ function resolveDefaultTransport(): ResolvedTransport {
   let useMock = false;
   let demoMockStatus: CupControlStatusInbound | null = null;
   let demoCameraNotice = false;
+
+  if (
+    !props.wsUrl &&
+    token &&
+    typeof window !== 'undefined' &&
+    window.location?.host &&
+    window.location.port !== '' &&
+    window.location.port !== '5173'
+  ) {
+    const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    const isLoopbackHost = LOOPBACK_PREVIEW_HOSTS.has(window.location.hostname.toLowerCase());
+    if (isHttp && isLoopbackHost) {
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${wsProto}//${window.location.host}/ws`;
+    }
+  }
 
   if (typeof window !== 'undefined' && window.location?.search) {
     const params = new URLSearchParams(window.location.search);
@@ -286,11 +338,13 @@ const micButtonHint = computed(() => {
 function onTalkPressStart(): void {
   screenDimmer.wakeByInteraction();
   amoledGuard.notifyInteraction();
+  if (isBridgeMicMuted.value) return;
   isPressingTalk.value = true;
   talkController.pressStart();
 }
 
 function onTalkPressEnd(): void {
+  if (!isPressingTalk.value) return;
   isPressingTalk.value = false;
   talkController.pressEnd();
 }
@@ -351,6 +405,27 @@ function sendMicSamples(samples: number[], timestampMs: number = Date.now()): bo
     return false;
   }
 }
+
+const micCapture = createCupMicCapture({
+  onSamples: (samples, timestampMs) => {
+    sendMicSamples(samples, timestampMs);
+  },
+  onError: (err) => {
+    logger.warn('[Cup]', `Lỗi thu micro cốc: ${err instanceof Error ? err.message : String(err)}`);
+  },
+});
+
+watch(
+  [effectiveMicMode, () => uiState.value.connectionState, isSleeping],
+  ([mode, conn, sleeping]) => {
+    if (mode === 'talking' && conn === 'connected' && !sleeping) {
+      void micCapture.start();
+    } else {
+      micCapture.stop();
+    }
+  },
+  { flush: 'post' },
+);
 
 // ── Nhận diện hiện diện (`PRESENCE`, khử rung 500 ms / 15 000 ms, không gửi ảnh) ──
 const faceTracking = props.faceTracking ?? useFaceTracking();
@@ -455,6 +530,12 @@ const listeningIndicator = computed(() =>
     isSleeping: isSleeping.value,
     connectionState: uiState.value.connectionState,
   }),
+);
+const isBrainSpeaking = computed(
+  () =>
+    !isSleeping.value &&
+    uiState.value.connectionState === 'connected' &&
+    brainState.value === 'speaking',
 );
 
 const screenDimmer = new CupScreenDimmerController({
@@ -588,8 +669,10 @@ function handleStatusBarTap(): void {
 // ── Ngủ / tự tỉnh khi mất hoặc phục hồi kết nối LIVA (GĐ5) ───────────────────
 watch(isSleeping, (sleeping, wasSleeping) => {
   if (sleeping) {
+    micCapture.stop();
     brainState.value = null;
     talkController.forceIdleIfTalking();
+    pendingSpeakerAcks.length = 0;
     if (hasQueuedAudio) {
       speaker.flush();
       hasQueuedAudio = false;
@@ -659,6 +742,7 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
       setAvatarRimState(mapBrainStateToRimState(state));
       engineRef.value?.setThinking?.(state === 'thinking');
       if (state === 'interrupted') {
+        pendingSpeakerAcks.length = 0;
         speaker.flush();
         resetVisemes();
         engineRef.value?.flush?.();
@@ -668,7 +752,15 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
     case 'speaker_out': {
       if (!epochGate.accepts(message.data.turn_epoch)) return;
+      if (message.data.samples.length === 0 || message.data.sample_rate <= 0) return;
       const payload = encodeSpeakerPayloadFromBodyLink(message.data);
+      if (pendingSpeakerAcks.length >= MAX_PENDING_SPEAKER_ACKS) {
+        pendingSpeakerAcks.shift();
+      }
+      pendingSpeakerAcks.push({
+        turnEpoch: message.data.turn_epoch,
+        chunkSeq: message.data.chunk_seq,
+      });
       hasQueuedAudio = true;
       void speaker.enqueueSpeakerPayload(payload);
       break;
@@ -676,6 +768,7 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
     case 'flush': {
       epochGate.observeFlush(message.data.min_turn_epoch);
+      pendingSpeakerAcks.length = 0;
       resetVisemes();
       hasQueuedAudio = false;
       speaker.flush();
@@ -706,6 +799,13 @@ onMounted(() => {
     window.addEventListener('keydown', handleWindowKeyDown);
     window.addEventListener('keyup', handleWindowKeyUp);
     window.addEventListener('blur', handleWindowBlur);
+  }
+  if (fpsHudEnabled) {
+    unsubscribers.push(
+      getCupFpsMonitor().subscribe((snap) => {
+        fpsSnapshot.value = snap;
+      }),
+    );
   }
   unsubscribers.push(
     activeTransport.onEnvelope(handleEnvelope),
@@ -766,6 +866,8 @@ onUnmounted(() => {
     const unsub = unsubscribers.pop();
     unsub?.();
   }
+  micCapture.stop();
+  pendingSpeakerAcks.length = 0;
   talkController.dispose();
   presenceTracker.dispose();
   screenDimmer.dispose();
@@ -809,6 +911,7 @@ defineExpose({
   sendMicSamples,
   togglePresenceCamera,
   brainState,
+  isBrainSpeaking,
   listeningIndicator,
   dimSnapshot,
   isPresenceDimmed,
@@ -820,6 +923,8 @@ defineExpose({
   toggleInfoPanel,
   wakeScreen,
   renderProfile: renderProfileConfig,
+  fpsHudEnabled,
+  fpsSnapshot,
 });
 </script>
 
@@ -837,6 +942,7 @@ defineExpose({
       :class="{
         'cup-frame--sleeping': isSleeping,
         'cup-frame--listening': listeningIndicator.active,
+        'cup-frame--speaking': isBrainSpeaking,
         'cup-frame--presence-dimming': !isSleeping && dimSnapshot.level === 'dimming',
         'cup-frame--presence-dimmed': !isSleeping && dimSnapshot.level === 'dimmed',
         'cup-frame--static-faded': amoledSnapshot.staticElementsFaded,
@@ -845,6 +951,8 @@ defineExpose({
       data-testid="cup-frame"
       :data-sleeping="String(isSleeping)"
       :data-listening="String(listeningIndicator.active)"
+      :data-speaking="String(isBrainSpeaking)"
+      :data-brain-state="brainState ?? 'idle'"
       :data-dim-level="dimSnapshot.level"
       :data-amoled-shift="`${amoledSnapshot.shiftX},${amoledSnapshot.shiftY}`"
       :data-amoled-static-faded="String(amoledSnapshot.staticElementsFaded)"
@@ -882,6 +990,17 @@ defineExpose({
         </span>
       </header>
 
+      <!-- Dòng số liệu FPS góc màn hình (chỉ hiện khi bật ?fps=1; đọc FPS_METRICS thật từ avatarWorker, M47) -->
+      <div
+        v-if="fpsHudEnabled"
+        class="cup-fps-hud"
+        data-testid="cup-fps-hud"
+        role="status"
+        aria-live="off"
+      >
+        {{ fpsHudText }}
+      </div>
+
       <!-- Biểu ngữ cảnh báo rõ ràng khi mic đang tắt (nút phần cứng trên đế hoặc khoá mic cục bộ, M34) -->
       <div
         v-if="isMicMuted"
@@ -913,6 +1032,20 @@ defineExpose({
         <span class="cup-listening-led" data-testid="cup-listening-led" aria-hidden="true" />
         <span class="cup-listening-label">{{ listeningIndicator.label }}</span>
         <span class="cup-listening-detail">{{ listeningIndicator.detail }}</span>
+      </div>
+
+      <!-- Biểu ngữ "đang nói" trên màn hình khi LIVA đang phát lời đáp (`STATE: speaking`, K16) -->
+      <div
+        v-if="isBrainSpeaking && !listeningIndicator.active && !isMicMuted"
+        class="cup-speaking-banner"
+        data-testid="cup-speaking-indicator"
+        :data-speaking="String(isBrainSpeaking)"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="cup-speaking-led" data-testid="cup-speaking-led" aria-hidden="true" />
+        <span class="cup-speaking-label">Đang nói</span>
+        <span class="cup-speaking-detail">Lyra đang trả lời</span>
       </div>
 
       <!-- Biểu ngữ cảnh báo riêng tư khi camera sắp/đang chụp theo yêu cầu MCP (QD-D21-CUP-MCP) -->
@@ -1076,6 +1209,25 @@ defineExpose({
   user-select: none;
 }
 
+.cup-fps-hud {
+  position: absolute;
+  top: 62px;
+  right: 16px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #e2e8f0;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  z-index: 12;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+}
+
 .cup-listening-banner {
   position: absolute;
   top: 64px;
@@ -1157,6 +1309,45 @@ defineExpose({
 .cup-listening-detail {
   font-size: 11px;
   color: rgba(209, 250, 229, 0.9);
+}
+
+.cup-speaking-banner {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(12, 74, 110, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.82);
+  box-shadow: 0 0 22px rgba(14, 165, 233, 0.45);
+  color: #f0f9ff;
+  z-index: 14;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.cup-speaking-led {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 10px #38bdf8, 0 0 20px rgba(56, 189, 248, 0.9);
+  animation: cup-led-pulse 1.2s ease-in-out infinite;
+}
+
+.cup-speaking-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.cup-speaking-detail {
+  font-size: 11px;
+  color: rgba(224, 242, 254, 0.9);
 }
 
 @keyframes cup-led-pulse {
@@ -1430,6 +1621,8 @@ defineExpose({
 .cup-stage--pi .cup-listening-banner,
 .cup-stage--pi .cup-listening-banner--mic,
 .cup-stage--pi .cup-listening-led,
+.cup-stage--pi .cup-speaking-banner,
+.cup-stage--pi .cup-speaking-led,
 .cup-stage--pi .cup-pill--connected .cup-dot,
 .cup-stage--pi .cup-talk-btn--talking,
 .cup-stage--pi .cup-camera-notice,
@@ -1442,7 +1635,8 @@ defineExpose({
   outline-offset: -2px;
 }
 
-.cup-stage--pi .cup-listening-led {
+.cup-stage--pi .cup-listening-led,
+.cup-stage--pi .cup-speaking-led {
   animation: none;
 }
 
@@ -1457,7 +1651,8 @@ defineExpose({
 .cup-controls,
 .cup-status-indicator,
 .cup-mic-muted-banner,
-.cup-listening-banner {
+.cup-listening-banner,
+.cup-speaking-banner {
   opacity: var(--cup-amoled-static-opacity, 1);
   transition: opacity 1.2s ease;
 }
@@ -1466,7 +1661,8 @@ defineExpose({
 .cup-stage--pi .cup-controls,
 .cup-stage--pi .cup-status-indicator,
 .cup-stage--pi .cup-mic-muted-banner,
-.cup-stage--pi .cup-listening-banner {
+.cup-stage--pi .cup-listening-banner,
+.cup-stage--pi .cup-speaking-banner {
   transition: opacity 0.25s linear;
 }
 

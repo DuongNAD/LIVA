@@ -15,8 +15,10 @@ usage() {
   cat <<'EOF'
 Sử dụng: ./deploy/cup/soak.sh [tuỳ chọn]
 
-Thu thập định kỳ nhiệt độ SoC, cờ throttle/under-voltage (vcgencmd), %CPU & RSS của
-chromium và liva-cup-bridge, và RAM trống ra tệp CSV rồi in tóm tắt cuối lượt.
+Thu thập định kỳ nhiệt độ SoC, nhiệt PMIC (`measure_temp pmic`), xung GPU V3D
+(`measure_clock v3d`), cờ throttle/under-voltage (`get_throttled`, đạt khi `0x0`),
+%CPU & RSS của chromium và liva-cup-bridge, và RAM trống ra tệp CSV rồi in tóm tắt.
+Lưu ý: lần nghiệm thu 30 phút cần chạy khi Pi 5 đặt TRONG VỎ CỐC ĐÓNG NẮP.
 
 Tuỳ chọn:
   --minutes N         Thời lượng đo theo phút (số nguyên dương, mặc định: 30)
@@ -111,7 +113,7 @@ fi
 
 mkdir -p "$(dirname "$OUT_CSV")"
 
-CSV_HEADER="timestamp_utc,sample_idx,temp_c,throttled_hex,under_voltage_now,arm_freq_capped_now,throttled_now,soft_temp_limit_now,under_voltage_occurred,arm_freq_capped_occurred,throttled_occurred,soft_temp_limit_occurred,chromium_cpu_pct,chromium_rss_kib,bridge_cpu_pct,bridge_rss_kib,mem_available_mib,mem_free_mib"
+CSV_HEADER="timestamp_utc,sample_idx,temp_c,throttled_hex,under_voltage_now,arm_freq_capped_now,throttled_now,soft_temp_limit_now,under_voltage_occurred,arm_freq_capped_occurred,throttled_occurred,soft_temp_limit_occurred,chromium_cpu_pct,chromium_rss_kib,bridge_cpu_pct,bridge_rss_kib,mem_available_mib,mem_free_mib,v3d_clock_mhz,pmic_temp_c"
 printf '%s\n' "$CSV_HEADER" >"$OUT_CSV"
 
 read_temp_c() {
@@ -119,6 +121,26 @@ read_temp_c() {
   raw="$(vcgencmd measure_temp 2>/dev/null || true)"
   # Chuẩn Pi OS: temp=54.2'C
   printf '%s\n' "$raw" | sed -nE "s/.*temp=([0-9]+(\.[0-9]+)?).*/\1/p" | head -n 1
+}
+
+read_pmic_temp_c() {
+  local raw val
+  raw="$(vcgencmd measure_temp pmic 2>/dev/null || true)"
+  # Chuẩn Pi 5: temp=58.2'C (trả NA nếu không có cảm biến PMIC hoặc mock cũ)
+  val="$(printf '%s\n' "$raw" | sed -nE "s/.*temp=([0-9]+(\.[0-9]+)?).*/\1/p" | head -n 1)"
+  printf '%s\n' "${val:-NA}"
+}
+
+read_v3d_clock_mhz() {
+  local raw hz
+  raw="$(vcgencmd measure_clock v3d 2>/dev/null || true)"
+  # Chuẩn Pi OS: frequency(46)=910000000 hoặc frequency(0)=910000000 (Hz -> MHz)
+  hz="$(printf '%s\n' "$raw" | sed -nE 's/.*frequency\([^)]*\)=([0-9]+).*/\1/p' | head -n 1)"
+  if [[ -n "$hz" ]]; then
+    awk -v h="$hz" 'BEGIN { printf "%.1f\n", h / 1000000.0 }'
+  else
+    printf 'NA\n'
+  fi
 }
 
 read_throttled_hex() {
@@ -229,6 +251,21 @@ print_summary() {
 
       avail = $17 + 0
       if (n == 1 || avail < min_avail) min_avail = avail
+
+      if ($19 != "" && $19 != "NA") {
+        v3d = $19 + 0
+        v3d_n++
+        if (v3d_n == 1 || v3d < min_v3d) min_v3d = v3d
+        if (v3d_n == 1 || v3d > max_v3d) max_v3d = v3d
+        sum_v3d += v3d
+      }
+      if ($20 != "" && $20 != "NA") {
+        pmic = $20 + 0
+        pmic_n++
+        if (pmic_n == 1 || pmic < min_pmic) min_pmic = pmic
+        if (pmic_n == 1 || pmic > max_pmic) max_pmic = pmic
+        sum_pmic += pmic
+      }
     }
     END {
       if (n == 0) {
@@ -255,6 +292,16 @@ print_summary() {
       printf "MIN_TEMP=%.1f\n", min_temp
       printf "AVG_TEMP=%.1f\n", sum_temp / n
       printf "MAX_TEMP=%.1f\n", max_temp
+      if (pmic_n > 0) {
+        printf "PMIC_SUMMARY=%.1f°C / %.1f°C / %.1f°C\n", min_pmic, sum_pmic / pmic_n, max_pmic
+      } else {
+        print "PMIC_SUMMARY=NA"
+      }
+      if (v3d_n > 0) {
+        printf "V3D_SUMMARY=%.1f / %.1f / %.1f MHz\n", min_v3d, sum_v3d / v3d_n, max_v3d
+      } else {
+        print "V3D_SUMMARY=NA"
+      }
       printf "ANY_UV=%d\n", any_uv
       printf "ANY_THR=%d\n", any_thr
       printf "ANY_FLAG=%d\n", any_flag
@@ -267,7 +314,8 @@ print_summary() {
     }
   ' "$OUT_CSV")"
 
-  local samples=0 min_temp=0 avg_temp=0 max_temp=0 any_uv=0 any_thr=0 any_flag=0 flags="none"
+  local samples=0 min_temp=0 avg_temp=0 max_temp=0 pmic_summary="NA" v3d_summary="NA"
+  local any_uv=0 any_thr=0 any_flag=0 flags="none"
   local p95_ch=0 max_ch_mib=0 p95_br=0 max_br_mib=0 min_avail=0
   while IFS='=' read -r k v; do
     case "$k" in
@@ -275,6 +323,8 @@ print_summary() {
       MIN_TEMP) min_temp="$v" ;;
       AVG_TEMP) avg_temp="$v" ;;
       MAX_TEMP) max_temp="$v" ;;
+      PMIC_SUMMARY) pmic_summary="$v" ;;
+      V3D_SUMMARY) v3d_summary="$v" ;;
       ANY_UV) any_uv="$v" ;;
       ANY_THR) any_thr="$v" ;;
       ANY_FLAG) any_flag="$v" ;;
@@ -296,10 +346,12 @@ print_summary() {
   echo "Tệp CSV                      : $OUT_CSV"
   echo "Số mẫu đã ghi                : $samples / $TOTAL_SAMPLES (chu kỳ ${INTERVAL}s)"
   echo "Nhiệt độ SoC (min/avg/max)   : ${min_temp}°C / ${avg_temp}°C / ${max_temp}°C"
+  echo "Nhiệt độ PMIC (min/avg/max)  : ${pmic_summary}"
+  echo "Xung GPU V3D (min/avg/max)   : ${v3d_summary}"
   if [[ "$any_flag" -eq 1 ]]; then
-    echo "Cảnh báo throttle/under-volt : CÓ (under_voltage=${any_uv}, throttle=${any_thr}; bit: ${flags})"
+    echo "Cảnh báo throttle/under-volt : CÓ — KHÔNG ĐẠT 0x0 (under_voltage=${any_uv}, throttle=${any_thr}; bit: ${flags})"
   else
-    echo "Cảnh báo throttle/under-volt : KHÔNG (0x0 suốt lượt đo)"
+    echo "Cảnh báo throttle/under-volt : KHÔNG (get_throttled=0x0 suốt lượt đo)"
   fi
   echo "chromium p95 %CPU / max RSS  : ${p95_ch}% / ${max_ch_mib} MiB"
   echo "bridge   p95 %CPU / max RSS  : ${p95_br}% / ${max_br_mib} MiB"
@@ -342,18 +394,21 @@ for ((idx = 1; idx <= TOTAL_SAMPLES; idx++)); do
   thr_occ=$(( (thr_val & 0x40000) != 0 ? 1 : 0 ))
   soft_occ=$(( (thr_val & 0x80000) != 0 ? 1 : 0 ))
 
+  v3d_mhz="$(read_v3d_clock_mhz)"
+  pmic_c="$(read_pmic_temp_c)"
+
   read -r ch_cpu ch_rss br_cpu br_rss <<<"$(read_proc_stats)"
   read -r mem_avail mem_free <<<"$(read_mem_mib)"
 
-  printf '%s,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%s,%s,%s,%s\n' \
+  printf '%s,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%s,%s,%s,%s,%s,%s\n' \
     "$ts_utc" "$idx" "$temp_c" "$thr_hex" \
     "$uv_now" "$cap_now" "$thr_now" "$soft_now" \
     "$uv_occ" "$cap_occ" "$thr_occ" "$soft_occ" \
     "$ch_cpu" "$ch_rss" "$br_cpu" "$br_rss" \
-    "$mem_avail" "$mem_free" >>"$OUT_CSV"
+    "$mem_avail" "$mem_free" "$v3d_mhz" "$pmic_c" >>"$OUT_CSV"
 
-  printf '[soak %3d/%d] %s temp=%sC thr=%s chromium=%s%%(%sKiB) bridge=%s%%(%sKiB) mem_avail=%sMiB\n' \
-    "$idx" "$TOTAL_SAMPLES" "$ts_utc" "$temp_c" "$thr_hex" \
+  printf '[soak %3d/%d] %s temp=%sC pmic=%sC v3d=%sMHz thr=%s chromium=%s%%(%sKiB) bridge=%s%%(%sKiB) mem_avail=%sMiB\n' \
+    "$idx" "$TOTAL_SAMPLES" "$ts_utc" "$temp_c" "$pmic_c" "$v3d_mhz" "$thr_hex" \
     "$ch_cpu" "$ch_rss" "$br_cpu" "$br_rss" "$mem_avail"
 
   if [[ "$idx" -lt "$TOTAL_SAMPLES" ]]; then

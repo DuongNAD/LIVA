@@ -1,6 +1,6 @@
 ---
 title: "Đề xuất: avatar thay được trang phục, và nghiên cứu lỗi mô hình và hoạt ảnh"
-updated: 2026-12-05
+updated: 2026-12-06
 commit: a835ece4
 status: living
 covers:
@@ -196,6 +196,15 @@ Mỗi lỗi A1–A5, M1–M6, R1 và mỗi triệu chứng chủ dự án báo �
 chứng: "đã tìm ra nguyên nhân + cách sửa + điều kiện nghiệm thu", "không tái hiện được (kèm cách
 đã thử)", hoặc "ngoài tầm (kèm lý do)".
 ```
+
+## 5. Quyết định 06/12/2026
+
+- **Thay trang phục — không làm phương án B, không làm phương án C:** phương án C dựng lại mỗi bộ đồ thành một mô hình mới sẽ sinh ra gương mặt khác (tức tạo thêm nhân vật mới), đi ngược quyết định ngày 02/12/2026 *"21 nhân vật 3D là đủ"*; phương án B tốn nhiều công sức và rủi ro xuyên da/trọng số cao. Hiện không mở việc nào cho hai phương án này.
+- **Phương án A (biến thể texture):** chỉ làm khi có nhu cầu cụ thể; hiện chưa mở việc nào.
+- **Việc nối tiếp đo và sửa trọng số mô hình (M46):** đã duyệt, chờ máy Mac trở lại để thực hiện vì cần thư mục tài sản `LIVA-assets` trên Mac. Phạm vi cố định:
+  - chỉ sửa một file `stage_c_weights.py` trong `LIVA-assets` (lỗi `is_hair` khi thiếu `config.json`);
+  - chỉ dựng lại các mô hình bị rò trọng số từ `stage_c` trở đi bằng máy cục bộ — **không gọi Tripo, không tốn credit**, giữ bản `.vrm` cũ làm bản lưu;
+  - đo tỉ lệ `%` rò trọng số trước và sau rồi kiểm tra lại trên `anim.html`.
 
 ## Liên quan
 

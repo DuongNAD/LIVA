@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# SEC-A2-08: khoá umask 077 từ đầu để mọi tệp tạm (gồm bản thu mic_3s.wav) chỉ chủ sở hữu đọc được (0600).
+umask 077
 
 # Bộ tự kiểm phần cứng 7 bước cho ngày lắp ráp Cốc Lyra trên Raspberry Pi 5 (Thẻ M39).
 # Cài đặt thành `/usr/local/bin/liva-cup-selftest` bởi `deploy/cup/install.sh`.
@@ -19,6 +21,7 @@ NON_INTERACTIVE=0
 SKIP_AUDIO=0
 SKIP_BUTTON=0
 SKIP_LED=0
+ALLOW_LOOPBACK_FOR_TEST=0
 DISPLAY_OUTPUT="${LIVA_CUP_DISPLAY_OUTPUT:-HDMI-A-1}"
 DISPLAY_TRANSFORM="${LIVA_CUP_DISPLAY_TRANSFORM:-180}"
 GPIO_CHIP="${LIVA_CUP_MUTE_GPIO_CHIP:-gpiochip0}"
@@ -27,10 +30,17 @@ BUTTON_TIMEOUT_SECS="${LIVA_SELFTEST_BUTTON_TIMEOUT:-15}"
 WLED_URL="${LIVA_CUP_WLED_URL:-}"
 STATE_DIR="${LIVA_CUP_STATE_DIR:-/var/lib/liva-cup-bridge}"
 BRIDGE_BIN="${LIVA_CUP_BRIDGE_BIN:-liva-cup-bridge}"
+SERVICE_USER="${LIVA_CUP_SERVICE_USER:-liva}"
 AUDIO_CHECK_BIN="${LIVA_CUP_AUDIO_CHECK_BIN:-}"
 TEMP_MAX_C="${LIVA_SELFTEST_MAX_TEMP_C:-80}"
 SILENCE_DBFS_FLOOR="${LIVA_SELFTEST_SILENCE_DBFS:--80}"
 LED_HOLD_SECS="${LIVA_SELFTEST_LED_HOLD_SECS:-1}"
+
+WLED_RESOLVED_HOST=""
+WLED_RESOLVED_PORT=""
+WLED_RESOLVED_IP=""
+WLED_NORMALIZED_BASE=""
+WLED_VALIDATED=0
 
 usage() {
   cat <<'EOF'
@@ -49,7 +59,8 @@ Tuỳ chọn:
   --gpio-chip <chip>          Chip GPIO nút tắt mic (mặc định: gpiochip0)
   --gpio-line <line>          Số chân BCM GPIO nút tắt mic (mặc định: 17)
   --button-timeout <giây>     Thời gian chờ bấm nút ở bước 3 (mặc định: 15)
-  --wled-url <http://...>     URL WLED cục bộ để kiểm 3 màu LED (tuỳ chọn)
+  --wled-url <http://...>     URL WLED cục bộ để kiểm 3 màu LED (tuỳ chọn; chỉ RFC1918 hoặc *.local phân giải về RFC1918)
+  --allow-loopback-for-test   Chỉ dùng cho kiểm thử tự động: cho phép --wled-url trỏ tới 127.0.0.1 hoặc localhost (*.local vẫn bị cấm phân giải về loopback)
   --state-dir <dir>           Thư mục trạng thái cho --health (mặc định: /var/lib/liva-cup-bridge)
   --bridge-bin <lệnh/path>    Binary liva-cup-bridge (mặc định: liva-cup-bridge)
   --audio-check-bin <path>    Script liva-cup-check-audio (mặc định: tự dò trong PATH)
@@ -105,6 +116,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -n "${2:-}" ]] || { echo "[error] --wled-url cần URL." >&2; exit 2; }
       WLED_URL="$2"
       shift 2
+      ;;
+    --allow-loopback-for-test)
+      ALLOW_LOOPBACK_FOR_TEST=1
+      shift
       ;;
     --state-dir)
       [[ $# -ge 2 && -n "${2:-}" ]] || { echo "[error] --state-dir cần đường dẫn." >&2; exit 2; }
@@ -313,11 +328,83 @@ PY
   return 1
 }
 
-# Kiểm tra URL WLED hợp lệ khớp ràng buộc chống SSRF của wled.rs:
+# Kiểm tra chuỗi có phải IPv4 hợp lệ (không nhận số 0 dẫn đầu tránh nhầm bát phân) và thuộc dải RFC1918.
+is_rfc1918_ipv4() {
+  local ip="$1"
+  if [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    local r1="${BASH_REMATCH[1]}"
+    local r2="${BASH_REMATCH[2]}"
+    local r3="${BASH_REMATCH[3]}"
+    local r4="${BASH_REMATCH[4]}"
+    if [[ "$r1" =~ ^0[0-9]+$ || "$r2" =~ ^0[0-9]+$ || "$r3" =~ ^0[0-9]+$ || "$r4" =~ ^0[0-9]+$ ]]; then
+      return 1
+    fi
+    local o1=$((10#$r1))
+    local o2=$((10#$r2))
+    local o3=$((10#$r3))
+    local o4=$((10#$r4))
+    if (( o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255 )); then
+      return 1
+    fi
+    if (( o1 == 10 )) \
+      || (( o1 == 172 && o2 >= 16 && o2 <= 31 )) \
+      || (( o1 == 192 && o2 == 168 )); then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+is_loopback_127_0_0_1() {
+  local ip="$1"
+  [[ "$ip" == "127.0.0.1" ]]
+}
+
+# Phân giải trước tên miền *.local thành danh sách IP duy nhất (chống DNS/mDNS rebinding, SEC-A2-05).
+resolve_mdns_local_ips() {
+  local host_lc="$1"
+  local port="$2"
+  local raw=""
+  if command -v getent >/dev/null 2>&1; then
+    raw="$(getent ahosts "$host_lc" 2>/dev/null | awk 'NF { if (!seen[$1]++) print $1 }' || true)"
+    if [[ -z "$raw" ]]; then
+      raw="$(getent ahostsv4 "$host_lc" 2>/dev/null | awk 'NF { if (!seen[$1]++) print $1 }' || true)"
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    raw="$(python3 - "$host_lc" "$port" <<'PY' 2>/dev/null || true
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+seen = []
+for info in socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM):
+    ip = info[4][0].split("%", 1)[0]
+    if ip not in seen:
+        seen.append(ip)
+for ip in seen:
+    print(ip)
+PY
+)"
+  else
+    return 1
+  fi
+  if [[ -z "$raw" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$raw"
+  return 0
+}
+
+# Kiểm tra URL WLED hợp lệ khớp ràng buộc chống SSRF của wled.rs (SEC-CUP-01 / SEC-A2-05):
 # chỉ chấp nhận http://<host>[:<port>][/], KHÔNG userinfo (@), KHÔNG path/query/fragment,
-# và host chỉ được là IPv4 RFC1918 (10/8, 172.16/12, 192.168/16), 127.0.0.1, localhost hoặc *.local.
+# host chỉ được là IPv4 RFC1918 (10/8, 172.16/12, 192.168/16) hoặc *.local phân giải toàn bộ sang RFC1918.
+# 127.0.0.1 và localhost bị từ chối mặc định; chỉ mở khi truyền tường minh --allow-loopback-for-test.
 validate_wled_url() {
   local url="$1"
+  WLED_RESOLVED_HOST=""
+  WLED_RESOLVED_PORT=""
+  WLED_RESOLVED_IP=""
+  WLED_NORMALIZED_BASE=""
+  WLED_VALIDATED=0
+
   if [[ "$url" != http://* ]]; then
     return 1
   fi
@@ -341,30 +428,64 @@ validate_wled_url() {
       return 1
     fi
   fi
+  local effective_port="${port:-80}"
 
   local host_lc
   host_lc="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  local normalized_base="http://${host_lc}"
+  if [[ -n "$port" ]]; then
+    normalized_base="${normalized_base}:${port}"
+  fi
+
   if [[ "$host_lc" == "localhost" ]]; then
-    return 0
-  fi
-  if [[ "$host_lc" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$ ]]; then
-    return 0
-  fi
-  if [[ "$host_lc" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
-    local o1=$((10#${BASH_REMATCH[1]}))
-    local o2=$((10#${BASH_REMATCH[2]}))
-    local o3=$((10#${BASH_REMATCH[3]}))
-    local o4=$((10#${BASH_REMATCH[4]}))
-    if (( o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255 )); then
-      return 1
-    fi
-    # RFC1918 hoặc loopback 127.0.0.1 (từ chối 169.254/16, 0.0.0.0, IP công cộng).
-    if (( o1 == 10 )) \
-      || (( o1 == 172 && o2 >= 16 && o2 <= 31 )) \
-      || (( o1 == 192 && o2 == 168 )) \
-      || (( o1 == 127 && o2 == 0 && o3 == 0 && o4 == 1 )); then
+    if [[ "$ALLOW_LOOPBACK_FOR_TEST" -eq 1 ]]; then
+      WLED_RESOLVED_HOST="localhost"
+      WLED_RESOLVED_PORT="$effective_port"
+      WLED_RESOLVED_IP="127.0.0.1"
+      WLED_NORMALIZED_BASE="$normalized_base"
+      WLED_VALIDATED=1
       return 0
     fi
+    return 1
+  fi
+
+  if [[ "$host_lc" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$ ]]; then
+    local resolved_ips=""
+    if ! resolved_ips="$(resolve_mdns_local_ips "$host_lc" "$effective_port")"; then
+      return 1
+    fi
+    local first_ip=""
+    local ip=""
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      # Mọi IP phân giải của *.local đều phải thuộc RFC1918 (từ chối loopback, link-local, public, IPv6).
+      if ! is_rfc1918_ipv4 "$ip"; then
+        return 1
+      fi
+      if [[ -z "$first_ip" ]]; then
+        first_ip="$ip"
+      fi
+    done <<< "$resolved_ips"
+    if [[ -z "$first_ip" ]]; then
+      return 1
+    fi
+    WLED_RESOLVED_HOST="$host_lc"
+    WLED_RESOLVED_PORT="$effective_port"
+    WLED_RESOLVED_IP="$first_ip"
+    WLED_NORMALIZED_BASE="$normalized_base"
+    WLED_VALIDATED=1
+    return 0
+  fi
+
+  if is_rfc1918_ipv4 "$host_lc"; then
+    WLED_NORMALIZED_BASE="$normalized_base"
+    WLED_VALIDATED=1
+    return 0
+  fi
+  if [[ "$ALLOW_LOOPBACK_FOR_TEST" -eq 1 ]] && is_loopback_127_0_0_1 "$host_lc"; then
+    WLED_NORMALIZED_BASE="$normalized_base"
+    WLED_VALIDATED=1
+    return 0
   fi
   return 1
 }
@@ -595,8 +716,8 @@ step_4_led() {
 
   if ! validate_wled_url "$WLED_URL"; then
     record_step 3 "FAIL" \
-      "URL WLED không hợp lệ hoặc thuộc dải cấm SSRF: ${WLED_URL}" \
-      "Chỉ dùng địa chỉ http://<IP_LAN_hoặc_tên.local> của ESP32 WLED (không dùng link-local 169.254.x.x)."
+      "URL WLED không hợp lệ, không phân giải được về RFC1918, hoặc thuộc dải cấm SSRF: ${WLED_URL}" \
+      "Chỉ dùng địa chỉ http://<IP_LAN_RFC1918_hoặc_tên.local_về_RFC1918> của ESP32 WLED (cấm loopback 127.0.0.1/localhost và link-local 169.254.x.x ở chế độ thường)."
     return 0
   fi
 
@@ -607,17 +728,18 @@ step_4_led() {
     return 0
   fi
 
-  local base="${WLED_URL%/}"
+  local base="${WLED_NORMALIZED_BASE:-${WLED_URL%/}}"
   local color_names=("đỏ" "xanh lá" "xanh dương")
   local color_rgb=("[255,0,0]" "[0,255,0]" "[0,0,255]")
   local idx
   for idx in 0 1 2; do
     echo "Bật LED màu ${color_names[$idx]} (${LED_HOLD_SECS}s)..."
     local body="{\"on\":true,\"bri\":64,\"seg\":[{\"id\":0,\"fx\":0,\"col\":[${color_rgb[$idx]}]}]}"
-    if ! curl -fsS --max-redirs 0 --max-time 3 \
-      -H 'Content-Type: application/json' \
-      -d "$body" \
-      "${base}/json/state" >/dev/null; then
+    local curl_args=(-fsS --max-redirs 0 --max-time 3 -H 'Content-Type: application/json' -d "$body")
+    if [[ -n "$WLED_RESOLVED_HOST" && -n "$WLED_RESOLVED_PORT" && -n "$WLED_RESOLVED_IP" ]]; then
+      curl_args+=(--resolve "${WLED_RESOLVED_HOST}:${WLED_RESOLVED_PORT}:${WLED_RESOLVED_IP}")
+    fi
+    if ! curl "${curl_args[@]}" "${base}/json/state" >/dev/null; then
       record_step 3 "FAIL" \
         "Không gửi được lệnh LED màu ${color_names[$idx]} tới ${base}/json/state." \
         "Kiểm nguồn 5V vòng LED, kết nối Wi-Fi ESP32 WLED và thử 'curl ${base}/json/info'."
@@ -754,13 +876,36 @@ step_7_bridge_health() {
   fi
 
   local args=(--health --state-dir "$STATE_DIR")
-  if [[ -n "$WLED_URL" && "$SKIP_LED" -eq 0 ]]; then
+  if [[ -n "$WLED_URL" && "$SKIP_LED" -eq 0 && "$WLED_VALIDATED" -eq 1 ]]; then
     args+=(--wled-url "$WLED_URL")
+    if [[ "$ALLOW_LOOPBACK_FOR_TEST" -eq 1 ]]; then
+      args+=(--allow-loopback-wled-for-test)
+    fi
   fi
 
   local health_out=""
   local health_rc=0
-  health_out="$("$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+  # SEC-A2-08: khi chạy bằng root/sudo, luôn hạ quyền sang user dịch vụ (liva) và fail-closed nếu không hạ quyền được.
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      record_step 6 "FAIL" \
+        "Đang chạy bằng root nhưng không tồn tại user dịch vụ '${SERVICE_USER}'; từ chối gọi --health bằng root (fail-closed)." \
+        "Chạy sudo deploy/cup/install.sh để tạo user hệ thống '${SERVICE_USER}' rồi thử lại."
+      return 0
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+      health_out="$(runuser -u "$SERVICE_USER" -- "$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+    elif command -v sudo >/dev/null 2>&1; then
+      health_out="$(sudo -n -u "$SERVICE_USER" -- "$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+    else
+      record_step 6 "FAIL" \
+        "Đang chạy bằng root nhưng thiếu runuser/sudo để hạ quyền sang '${SERVICE_USER}' khi gọi --health." \
+        "Cài util-linux (runuser) hoặc chạy liva-cup-selftest dưới tài khoản thường."
+      return 0
+    fi
+  else
+    health_out="$("$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+  fi
   printf '%s\n' "$health_out"
 
   if [[ "$health_rc" -ne 0 ]]; then

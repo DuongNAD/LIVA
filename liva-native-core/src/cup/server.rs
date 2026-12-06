@@ -2466,13 +2466,16 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
             }
             let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, real_writer.shutdown()).await;
         }));
-        let handle =
-            CupSessionWriter::spawn(cup_writer_side, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
+        let handle = CupSessionWriter::spawn(
+            cup_writer_side,
+            out_seq,
+            write_timeout,
+            CONTROL_WRITE_TIMEOUT,
+        );
         _cleanup_guard.mcp_mux_abort = Some(mux_task.abort_handle());
         (handle, Some(mux_dead_rx), Some(mux_task))
     } else {
-        let handle =
-            CupSessionWriter::spawn(writer, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
+        let handle = CupSessionWriter::spawn(writer, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
         (handle, None, None)
     };
     let ctrl_tx = writer_handle.ctrl_tx.clone();

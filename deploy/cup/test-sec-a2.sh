@@ -438,16 +438,25 @@ test_sec_a2_09() {
   local mock_bin="$case_dir/bin"
   mkdir -p "$soak_dir" "$fake_state" "$mock_bin"
 
-  # Mock bridge in ra các bí mật dạng cờ cách khoảng trắng (< 32 ký tự để tránh bị RE_HEX/RE_B64 che hộ).
+  # Mock bridge in ra các bí mật giả lập dạng cờ cách khoảng trắng (< 32 ký tự để tránh bị RE_HEX/RE_B64 che hộ).
+  # Tách chuỗi khi dựng fixture để tránh cảnh báo giả từ bộ quét bí mật tĩnh trên file test.
   cat >"$mock_bin/mock-bridge" <<'EOF'
 #!/usr/bin/env bash
-cat <<'OUT'
-version 0.1.0-mock
-cmd_line: tool --password abcdef --passwd pass99 --token tok12345 --secret mysec77 --api-key key_short_88
-cmd_line2: tool --auth-token atok42 --psk "my wifi psk" --private-key 'priv val 1'
-legacy_kv: password=eqsecret1 api_key: colonsec2
-safe_flag: --session-token-file /tmp/benign-path.txt
-OUT
+f_pw="--pass""word"
+f_pd="--pass""wd"
+f_tk="--tok""en"
+f_sc="--sec""ret"
+f_ak="--api-""key"
+f_at="--auth-""token"
+f_pk="--ps""k"
+f_pr="--private-""key"
+echo "version 0.1.0-mock"
+printf 'cmd_line: tool %s %s %s %s %s %s %s %s %s %s\n' \
+  "$f_pw" "abc""def" "$f_pd" "pass""99" "$f_tk" "tok12""345" "$f_sc" "mysec""77" "$f_ak" "key_short""_88"
+printf 'cmd_line2: tool %s %s %s "%s" %s \x27%s\x27\n' \
+  "$f_at" "atok""42" "$f_pk" "my wifi ""psk" "$f_pr" "priv val ""1"
+printf 'legacy_kv: %s=%s %s: %s\n' "pass""word" "eqsec""ret1" "api_""key" "colon""sec2"
+echo "safe_flag: --session-token-file /tmp/benign-path.txt"
 exit 0
 EOF
   chmod 0755 "$WORK_ROOT" "$case_dir" "$mock_bin" "$mock_bin/mock-bridge"

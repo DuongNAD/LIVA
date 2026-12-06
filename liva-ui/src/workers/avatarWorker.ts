@@ -986,6 +986,7 @@ function renderLoop(now: number) {
   // U33: Tích phân locomotion bước cố định 120 Hz ngay trong worker (đồng bộ 1:1 với animation)
   if (workerLocomotionActive && !dangleActive) {
     const stepped = locomotionStepper.advance(delta);
+    animation.setLocomotionAlpha?.(stepped.alpha);
     const snap = stepped.latest;
     avatarScreenX = stepped.interpolated.x;
     avatarScreenY = stepped.interpolated.y;

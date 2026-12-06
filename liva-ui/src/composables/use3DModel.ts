@@ -19,6 +19,7 @@ import {
   type LocomotionState,
 } from './useAvatarAnimation';
 import { DEFAULT_MIXAMO_CLIP_PATHS, loadMixamoAnimationSet } from './mixamoClipLoader';
+import { captureFixedStepAlpha } from './fixedLocomotionStep';
 import {
   easeOutQuad,
   lerp,
@@ -1045,7 +1046,13 @@ export function use3DModel(
       const rawDelta = clock.getDelta();
       const delta = Math.min(rawDelta, 0.1);
 
-      frameUpdate?.(delta);
+      const onFrameUpdate = frameUpdate;
+      if (onFrameUpdate) {
+        captureFixedStepAlpha(
+          () => onFrameUpdate(delta),
+          (alpha) => animation.setLocomotionAlpha?.(alpha),
+        );
+      }
 
       // Quay người mượt về hướng đang đi + nghiêng thân ly tâm (turn banking / pendulum dangle)
       if (dangleActive) {

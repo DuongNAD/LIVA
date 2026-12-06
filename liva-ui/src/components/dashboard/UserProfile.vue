@@ -19,6 +19,7 @@ const form = ref({
 
 const isSaving = ref(false);
 const saveMessage = ref('');
+const saveIsError = ref(false);
 let isSyncingFromGateway = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -74,20 +75,27 @@ watch(() => gateway.userProfile.value, (newVal) => {
 const saveProfile = async () => {
   isSaving.value = true;
   saveMessage.value = '';
+  saveIsError.value = false;
 
-  gateway.saveUserProfile({ ...form.value });
-
-  // Simulate network delay for UX
-  await new Promise(r => setTimeout(r, 600));
-  isSaving.value = false;
-  const msg = t('pr_saved');
-  saveMessage.value = msg;
-  toast.success(msg);
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    saveMessage.value = '';
-    saveTimer = null;
-  }, 3000);
+  try {
+    await gateway.saveUserProfile({ ...form.value });
+    const msg = t('pr_saved');
+    saveMessage.value = msg;
+    toast.success(msg);
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveMessage.value = '';
+      saveTimer = null;
+    }, 3000);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const errMsg = t('pr_save_err', { error: detail });
+    saveIsError.value = true;
+    saveMessage.value = errMsg;
+    toast.error(errMsg);
+  } finally {
+    isSaving.value = false;
+  }
 };
 
 // Live-sync: When user changes language dropdown, immediately update
@@ -98,7 +106,10 @@ watch(() => form.value.language, (newLang, oldLang) => {
   if (newLang && newLang !== oldLang) {
     const currentGatewayLang = gateway.userProfile.value?.language;
     if (currentGatewayLang !== newLang) {
-      gateway.saveUserProfile({ ...form.value, language: newLang });
+      void Promise.resolve(gateway.saveUserProfile({ ...form.value, language: newLang })).catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        toast.error(t('pr_save_err', { error: detail }));
+      });
     }
   }
 });
@@ -191,7 +202,7 @@ watch(() => form.value.language, (newLang, oldLang) => {
       <button class="btn btn-primary" @click="saveProfile" :disabled="isSaving || !form.name || !form.birthYear || !form.nationality">
         {{ isSaving ? t('pr_saving') : t('pr_save') }}
       </button>
-      <span v-if="saveMessage" class="save-message animate-fadeIn">{{ saveMessage }}</span>
+      <span v-if="saveMessage" class="save-message animate-fadeIn" :class="{ 'is-error': saveIsError }">{{ saveMessage }}</span>
     </div>
   </div>
 </template>
@@ -265,5 +276,9 @@ watch(() => form.value.language, (newLang, oldLang) => {
   font-size: 13px;
   color: var(--color-success);
   font-weight: 500;
+}
+
+.save-message.is-error {
+  color: #ef4444;
 }
 </style>

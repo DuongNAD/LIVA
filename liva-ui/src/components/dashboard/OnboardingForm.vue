@@ -3,8 +3,19 @@ import { ref, watch, onMounted } from 'vue';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
 
+const emit = defineEmits<{
+  (e: 'complete'): void;
+  (e: 'skip'): void;
+}>();
+
 const gateway = useGateway();
-const { t } = useI18n();
+const i18n = useI18n();
+const { t } = i18n;
+const setPreviewLanguage = (lang: string | null) => {
+  if (typeof i18n.setPreviewLanguage === 'function') {
+    i18n.setPreviewLanguage(lang);
+  }
+};
 
 const form = ref({
   name: '',
@@ -29,25 +40,28 @@ function normalizeLocale(raw: string): 'vi-VN' | 'en-US' {
 }
 
 onMounted(() => {
-  // Auto-detect language from browser locale
+  // Auto-detect language from browser locale (preview only — never persist empty profile)
   if (navigator.language) {
     form.value.language = normalizeLocale(navigator.language);
   }
+  setPreviewLanguage(form.value.language);
   // Also default nationality based on language
   if (form.value.language === 'en-US') {
     form.value.nationality = '';
   }
 });
 
-// Live-preview: when user changes language dropdown, immediately sync to profile
-// so that useI18n's computed currentLang updates and all labels switch instantly
+// Live-preview: update i18n preview language locally without saving an incomplete profile
 watch(() => form.value.language, (newLang, oldLang) => {
   if (newLang && oldLang && newLang !== oldLang) {
-    if (!gateway.userProfile.value || gateway.userProfile.value.language !== newLang) {
-      gateway.saveUserProfile({ ...form.value, language: newLang });
-    }
+    setPreviewLanguage(newLang);
   }
 });
+
+const skipOnboarding = () => {
+  setPreviewLanguage(null);
+  emit('skip');
+};
 
 const submitForm = async () => {
   errorMsg.value = '';
@@ -66,10 +80,16 @@ const submitForm = async () => {
   }
 
   isSubmitting.value = true;
-  gateway.saveUserProfile({ ...form.value });
-  setTimeout(() => {
+  try {
+    await gateway.saveUserProfile({ ...form.value });
+    setPreviewLanguage(null);
+    emit('complete');
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    errorMsg.value = t('ob_save_err', { error: detail });
+  } finally {
     isSubmitting.value = false;
-  }, 1200);
+  }
 };
 </script>
 
@@ -160,6 +180,16 @@ const submitForm = async () => {
         <button type="submit" class="submit-btn" :disabled="isSubmitting">
           <span v-if="isSubmitting" class="spinner"></span>
           <span v-else>{{ t('ob_submit') }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="skip-btn"
+          data-testid="onboarding-skip-btn"
+          :disabled="isSubmitting"
+          @click="skipOnboarding"
+        >
+          {{ t('ob_skip') }}
         </button>
       </form>
     </div>
@@ -320,6 +350,27 @@ input:disabled, select:disabled, textarea:disabled {
 
 .submit-btn:disabled {
   opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.skip-btn {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  font-size: 14px;
+  cursor: pointer;
+  transition: color 0.2s, border-color 0.2s;
+}
+
+.skip-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--accent-start);
+}
+
+.skip-btn:disabled {
+  opacity: 0.6;
   cursor: not-allowed;
 }
 

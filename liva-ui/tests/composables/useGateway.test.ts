@@ -88,12 +88,16 @@ describe('useGateway — principal boundary & N4 non-Tauri guard', () => {
     gw.destroy();
   });
 
-  it('keeps local userProfile updated and returns gracefully on saveUserProfile outside Tauri', () => {
+  it('rejects saveUserProfile outside Tauri and does not falsely mutate userProfile (BL-15)', async () => {
     const gw = useGateway();
-    gw.saveUserProfile({ name: 'An', language: 'vi-VN' });
-    expect(gw.userProfile.value).toEqual({ name: 'An', language: 'vi-VN' });
-    gw.saveUserProfile({});
+    gw.userProfile.value = {};
+    await expect(gw.saveUserProfile({ name: 'An', language: 'vi-VN' })).rejects.toThrow(
+      /Chưa kết nối tới lõi LIVA/i,
+    );
     expect(gw.userProfile.value).toEqual({});
+    await expect(gw.updateConfig({ general: { language: 'en' } } as any)).rejects.toThrow(
+      /Chưa kết nối tới lõi LIVA/i,
+    );
     expect(wsConstructorSpy).not.toHaveBeenCalled();
   });
 
@@ -253,8 +257,8 @@ describe('useGateway — Tauri IPC transport & mapTauriResponse (N4)', () => {
     gw.clearExpertSuggestion();
     expect(gw.expertSuggestion.value).toBeNull();
     unsubTask();
-    gw.updateConfig({ general: { language: 'en' } } as any);
-    gw.saveUserProfile({ name: 'Minh', language: 'en' });
+    await gw.updateConfig({ general: { language: 'en' } } as any);
+    await gw.saveUserProfile({ name: 'Minh', language: 'en' });
     expect(wsConstructorSpy).not.toHaveBeenCalled();
     gw.destroy();
     expect(gw.isConnected.value).toBe(false);

@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn người dùng Cốc Lyra"
-updated: 2026-12-05
-commit: 9986dd41
+updated: 2026-12-06
+commit: 9310d97b
 status: living
 covers:
   - liva-ui/src/cup/CupApp.vue
@@ -36,7 +36,7 @@ covers:
 
 Tài liệu này hướng dẫn người dùng cuối vận hành **Cốc Lyra** ("Lyra trong cốc") trên máy để bàn Raspberry Pi 5 kết nối với LIVA trên máy tính cá nhân qua mạng LAN nội bộ: từ ghép đôi bằng mã PIN 6 chữ số, đọc ý nghĩa màn hình và vòng đèn LED, cho tới cách tắt và xoá dữ liệu quan sát thụ động U20.
 
-> Mọi mô tả dưới đây bám đúng mã nguồn hiện có trên nhánh chính (`main`) và ghi rõ những điểm đang được nối dây tiếp ở các bản cập nhật sau. Phần cài đặt phần cứng, flash thẻ nhớ và dựng dịch vụ trên Raspberry Pi 5 xem tại [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) và bản in 1 trang [deploy/cup/BRINGUP-CHECKLIST.md](../../deploy/cup/BRINGUP-CHECKLIST.md).
+> Mọi mô tả dưới đây bám đúng mã nguồn hiện có trên nhánh chính (`main`) và ghi rõ những điểm đang được nối dây tiếp ở các bản cập nhật sau. Phần cài đặt phần cứng, flash thẻ nhớ và dựng dịch vụ trên Raspberry Pi 5 xem tại [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md), hướng dẫn dựng sớm [deploy/cup/EARLY-BRINGUP.md](../../deploy/cup/EARLY-BRINGUP.md) và bản in 1 trang [deploy/cup/BRINGUP-CHECKLIST.md](../../deploy/cup/BRINGUP-CHECKLIST.md).
 
 ---
 
@@ -47,10 +47,10 @@ Cốc Lyra gồm hai phần chạy cục bộ trong mạng LAN nội bộ, khôn
 - **Trên Cốc (Raspberry Pi 5):** dịch vụ cầu nối `liva-cup-bridge` lắng nghe cục bộ trên loopback (`127.0.0.1:9444`, xem `crates/liva-cup-bridge/src/main.rs`) phục vụ trang web `cup.html` (`liva-ui/src/cup/CupApp.vue`) chạy toàn màn hình dọc `1080×2400` trên Chromium kiosk, đồng thời giữ kênh TLS 1.3 Body Link tới máy tính chạy LIVA.
 - **Trên máy tính cá nhân (LIVA Desktop):** lõi `liva-native-core` xử lý giọng nói, LLM, bộ nhớ, công cụ MCP và điều phối quyền riêng tư (`liva-ui/src/components/dashboard/ObservationConsentPanel.vue`).
 
-Trạng thái tích hợp hiện có trên nhánh `main` (đối chiếu tại `9986dd41`):
+Trạng thái tích hợp hiện có trên nhánh `main` (đối chiếu tại `9310d97b`):
 
-- **Đã có sẵn `[OK]`:** máy chủ Body Link TLS 1.3 trên `liva-native-core` (`liva-native-core/src/cup/server.rs#CupServer::start`, mặc định tắt cho tới khi đặt `LIVA_CUP_ENABLE=1`), miền lệnh IPC `cup:*` chỉ cấp cho Dashboard (`liva-native-core/src/commands/cup.rs#handle`), màn hình ghép đôi & quản lý Cốc trong Dashboard (`liva-ui/src/components/dashboard/CupView.vue`), định tuyến âm thanh tự tắt mic máy tính khi Cốc đang nối (`liva-native-core/src/cup/server.rs#CupHandle::voice_route_controller`), dịch vụ cầu nối `liva-cup-bridge` kèm kiểm tra sức khoẻ chỉ-đọc `--health` (`crates/liva-cup-bridge/src/health.rs#run_health_check`), nút tắt mic vật lý `GPIO17`, giao diện màn hình Cốc (`liva-ui/src/cup/CupApp.vue`) kèm hồ sơ nhẹ `?profile=pi` (`liva-ui/src/cup/cupRenderProfile.ts#PI_AVATAR_RENDER_PROFILE`) và bộ chống lưu ảnh AMOLED (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`), hộp thoại thông tin (`liva-ui/src/cup/CupInfoOverlay.vue`), cùng toàn bộ chuỗi quan sát thụ động U20 (thu thập chỉ-chữ UIA, bộ lọc 4 lớp, thống kê dung lượng `consent:stats`, thu hồi fail-closed kèm xoá byte `liva-native-core/src/commands/consent.rs#revoke_and_purge_at_with_runtime`).
-- **Đang hoàn thiện tiếp `[MỘT PHẦN]`:** đồng bộ hiển thị trạng thái nút tắt mic Cốc trên Dashboard (`QD-BODYLINK-MUTED`), trình hướng dẫn thiết lập 5 bước trên Dashboard (đi kèm chốt mạng `Private` trên Windows), và kiểm chứng trực tiếp trên phần cứng Raspberry Pi 5 thật.
+- **Đã có sẵn `[OK]`:** máy chủ Body Link TLS 1.3 trên `liva-native-core` (`liva-native-core/src/cup/server.rs#CupServer::start`, mặc định tắt cho tới khi đặt `LIVA_CUP_ENABLE=1`), chốt tường lửa Windows chỉ nhận mạng `Private` & giữ máy không ngủ (`#72`), miền lệnh IPC `cup:*` chỉ cấp cho Dashboard (`liva-native-core/src/commands/cup.rs#handle`), màn hình ghép đôi, trình hướng dẫn thiết lập 5 bước (`#97`) & đồng bộ hiển thị trạng thái nút tắt mic Cốc (`0x22 MicStatus`, `#148`/`#172`) trong Dashboard (`liva-ui/src/components/dashboard/CupView.vue`), định tuyến âm thanh tự tắt mic máy tính khi Cốc đang nối (`liva-native-core/src/cup/server.rs#CupHandle::voice_route_controller`), dịch vụ cầu nối `liva-cup-bridge` kèm kiểm tra sức khoẻ chỉ-đọc `--health` (`crates/liva-cup-bridge/src/health.rs#run_health_check`), nút tắt mic vật lý `GPIO17`, kịch bản cập nhật từ xa `update.sh` (`#153`), gom log chẩn đoán `collect-logs.sh` (`#155`), chế độ thử không cần Pi `npm run cup:demo` (`#164`), giao diện màn hình Cốc (`liva-ui/src/cup/CupApp.vue`) kèm hồ sơ nhẹ `?profile=pi` (`liva-ui/src/cup/cupRenderProfile.ts#PI_AVATAR_RENDER_PROFILE`), lớp phủ đo `?fps=1` opt-in (`#179`) và bộ chống lưu ảnh AMOLED (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`), hộp thoại thông tin (`liva-ui/src/cup/CupInfoOverlay.vue`), cùng toàn bộ chuỗi quan sát thụ động U20 (thu thập chỉ-chữ UIA, bộ lọc 4 lớp, thống kê dung lượng `consent:stats`, thu hồi fail-closed kèm xoá byte `liva-native-core/src/commands/consent.rs#revoke_and_purge_at_with_runtime`).
+- **Đang hoàn thiện tiếp `[MỘT PHẦN]`:** kiểm chứng trực tiếp trên phần cứng Raspberry Pi 5 thật (dự kiến sau khi nhận bộ Pi; hướng dẫn dựng sớm ở `deploy/cup/EARLY-BRINGUP.md`, `#181`).
 
 ---
 
@@ -171,7 +171,7 @@ Vòng LED chân đế giao tiếp qua hợp đồng `cup_set_led` của MCP serv
 
 - **Giới hạn bảo vệ nguồn & mạng:**
   - Trên ESP32 / WLED cần bật bộ giới hạn dòng tự động (ABL) **`500 mA`** khi cấp nguồn qua USB Raspberry Pi 5; dịch vụ cầu nối kẹp trần độ sáng `≤ 128` (`crates/liva-cup-bridge/src/wled.rs#DEFAULT_WLED_MAX_BRIGHTNESS`, `deploy/cup/RUNBOOK.md` mục 6).
-  - Lớp chống SSRF (`crates/liva-cup-bridge/src/wled.rs#ValidatedWledEndpoint::parse_and_validate`, `crates/liva-cup-bridge/src/wled.rs#is_allowed_wled_ip`) chỉ cho phép gọi hai đường dẫn `/json/state` và `/json/info` (`crates/liva-cup-bridge/src/wled.rs#WLED_ALLOWED_PATHS`, `liva-ui/src/cup/cupMcpDelegate.ts#CUP_MCP_WLED_ALLOWED_PATHS`) qua `http://` tới IPv4 nội bộ RFC1918 / loopback, IPv6 ULA (`fc00::/7`) / loopback, `localhost` hoặc tên mDNS `*.local` (mặc định `http://wled-lyra.local` ở `crates/liva-cup-bridge/src/wled.rs:66-74`); mọi địa chỉ sau phân giải DNS đều được kiểm lại để từ chối link-local (`169.254.0.0/16`, `fe80::/10`), `0.0.0.0`, IP công cộng, IPv4-mapped IPv6 và chặn mọi HTTP redirect `3xx`.
+  - Lớp chống SSRF (`crates/liva-cup-bridge/src/wled.rs#ValidatedWledEndpoint::parse_and_validate`, `crates/liva-cup-bridge/src/wled.rs#is_allowed_wled_ip`) chỉ cho phép gọi hai đường dẫn `/json/state` và `/json/info` (`crates/liva-cup-bridge/src/wled.rs#WLED_ALLOWED_PATHS`, `liva-ui/src/cup/cupMcpDelegate.ts#CUP_MCP_WLED_ALLOWED_PATHS`) qua `http://` tới IPv4 nội bộ RFC1918, IPv6 ULA (`fc00::/7`) hoặc tên mDNS `*.local` (mặc định `http://wled-lyra.local` ở `crates/liva-cup-bridge/src/wled.rs:78-84`); trong bản chạy thật (`SEC-CUP-01`, PR `#169`), mọi địa chỉ sau phân giải DNS đều được kiểm lại để **tuyệt đối chặn loopback (`127.0.0.0/8`, `::1`, `localhost`)**, link-local (`169.254.0.0/16`, `fe80::/10`), `0.0.0.0`, IP công cộng, IPv4-mapped IPv6 và chặn mọi HTTP redirect `3xx` (loopback chỉ mở trong kiểm thử qua `WledConfig::for_loopback_test`, và `*.local` không bao giờ được phân giải về loopback).
 - **Trạng thái trên `main`:** `liva-cup-bridge` đã tích hợp sẵn máy chủ MCP JSON-RPC 2.0 và client WLED (`crates/liva-cup-bridge/src/wled.rs`, `crates/liva-cup-bridge/src/mcp.rs`) với các cờ `--wled-url`, `--wled-max-brightness`, `--wled-timeout-ms` (`crates/liva-cup-bridge/src/main.rs#Cli`); xem cấu hình drop-in systemd trong [deploy/cup/RUNBOOK.md](../../deploy/cup/RUNBOOK.md) mục 6. Bảng trên được khoá tự động với mã qua test `crates/liva-cup-bridge/tests/led_state_consistency.rs`.
 
 ### 3.6 Biểu ngữ riêng tư camera

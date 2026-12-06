@@ -1,7 +1,7 @@
 ---
 title: "Cấu hình và biến môi trường"
-updated: 2026-12-05
-commit: 5a67eaac
+updated: 2026-12-06
+commit: 9310d97b
 status: living
 covers:
   - .env.example
@@ -28,7 +28,7 @@ covers:
 
 # Cấu hình và biến môi trường
 
-Tài liệu này liệt kê mọi biến môi trường mà mã Rust được build (lõi `liva-native-core`, các crate trong `crates/`, vỏ `liva-desktop/src-tauri`) thực sự đọc tại commit `5a67eaac` (đối soát `D55`), kèm giá trị mặc định và chỗ đọc trong mã. Danh mục được dựng bằng cách quét mọi lệnh `std::env::var`, `std::env::var_os` và các hàm bọc của nó (`git grep -ohE 'LIVA_[A-Z0-9_]+' -- liva-native-core/src crates liva-desktop/src-tauri`); khi tài liệu và mã khác nhau thì mã đúng. Phần cuối nói về các biến đã bỏ, biến chỉ dùng trong test/probe không build, và các biến có trong `.env.example` nhưng không có tác dụng lúc chạy.
+Tài liệu này liệt kê mọi biến môi trường mà mã Rust được build (lõi `liva-native-core`, các crate trong `crates/`, vỏ `liva-desktop/src-tauri`) thực sự đọc tại commit `9310d97b` (đối soát `D62`, tiếp nối `D55`), kèm giá trị mặc định và chỗ đọc trong mã. Danh mục được dựng bằng cách quét mọi lệnh `std::env::var`, `std::env::var_os` và các hàm bọc của nó (`git grep -ohE 'LIVA_[A-Z0-9_]+' -- liva-native-core/src crates liva-desktop/src-tauri`); khi tài liệu và mã khác nhau thì mã đúng. Phần cuối nói về các biến đã bỏ, biến chỉ dùng trong test/probe không build, và các biến có trong `.env.example` nhưng không có tác dụng lúc chạy.
 
 ## 1. Nguyên tắc nạp cấu hình
 
@@ -164,6 +164,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VIENEU_MODEL_DIR` | `models/vieneu` | Thư mục model VieNeu | `liva-native-core/src/tts/mod.rs#vieneu_model_dir` |
 | `LIVA_VIENEU_THREADS` | `4` | Luồng ONNX của VieNeu | `liva-native-core/src/tts/vieneu/mod.rs#VieNeuVoice::load` |
 | `LIVA_VIENEU_SEED` | (không đặt) | Seed cố định để tái lập kết quả | `liva-native-core/src/tts/vieneu/mod.rs#VieNeuVoice::load` |
+| `LIVA_VIENEU_CUSTOM_VOICES_PATH` | `<data_dir>/vieneu_custom_voices.json` | Đường dẫn tệp JSON lưu danh sách giọng VieNeu nhân bản tự tạo (U17b, `#92`/`#94`) | `liva-native-core/src/tts/mod.rs#vieneu_custom_voices_path` |
 | `LIVA_ESPEAK_PATH` | tìm trong `PATH`, rồi thư mục cài mặc định trên Windows | Đường dẫn `espeak-ng` cho G2P | `liva-native-core/src/tts/espeak.rs#resolve_espeak`, `liva-native-core/src/preflight.rs#thu_thap` |
 | `LIVA_ESPEAK_TIMEOUT_SECS` | `10` | Timeout gọi `espeak-ng` một lần | `liva-native-core/src/tts/espeak.rs#espeak_ipa_oneshot` |
 | `LIVA_ESPEAK_DAEMON_TIMEOUT_MS` | `1500` | Timeout của tiến trình `espeak-ng` chạy thường trực | `liva-native-core/src/tts/espeak.rs#EspeakDaemon::phonemize` |
@@ -184,7 +185,7 @@ Nhãn trạng thái chỉ ghi khi mức nối dây không hiển nhiên. Đườ
 | `LIVA_VAD_SPECULATIVE_FRAMES` | `4` | Khung im lặng trước khi chạy STT tạm (bản tạm là đầu vào của prefill trước, N25, xem `LIVA_SPECULATIVE_PREFILL`) | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_SILENCE_PROBE_ENABLED` | `true` | Bật thăm dò im lặng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_SPECULATIVE_PREFILL_ENABLED` | `true` | Bật mốc chạy STT tạm ở `LIVA_VAD_SPECULATIVE_FRAMES` (tắt thì mốc là `None`). **Không** phải công tắc prefill LLM: việc đó do `LIVA_SPECULATIVE_PREFILL` ở hàng dưới | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
-| `LIVA_SPECULATIVE_PREFILL` | tắt (chỉ `1`, `true`, `on`, `yes` — sau khi cắt khoảng trắng, không phân biệt hoa thường — mới bật; mọi giá trị khác, kể cả rỗng, là tắt) | N25: bật prefill LLM trước từ bản STT tạm (chỉ prefill, không sinh token). Tắt mặc định vì chưa có số đo trên máy thật cho thấy p50 `stt_done` → `first_token` không tăng; bật sau khi đo. Cần `LIVA_SPECULATIVE_PREFILL_ENABLED` bật (mặc định) thì mới có bản tạm | `liva-native-core/src/webrtc/prefill_ahead.rs#enabled` |
+| `LIVA_SPECULATIVE_PREFILL` | tắt (chỉ `1`, `true`, `on`, `yes` — sau khi cắt khoảng trắng, không phân biệt hoa thường — mới bật; mọi giá trị khác, kể cả rỗng, là tắt) | N25 (đã đo đạt 4/4 điều kiện trên WIN1 CPU & CUDA ở C49 PR `#176` `4447730c`, gồm trần khúc `PREFILL_AHEAD_MAX_CHUNK_TOKENS = 64`): bật prefill LLM trước từ bản STT tạm (chỉ prefill, không sinh token). Giữ tắt mặc định dạng opt-in để tránh rủi ro tranh CPU đồng thời với Parakeet STT trên máy yếu khi chưa có đo micro thật. Cần `LIVA_SPECULATIVE_PREFILL_ENABLED` bật (mặc định) thì mới có bản tạm | `liva-native-core/src/webrtc/prefill_ahead.rs#enabled` |
 | `LIVA_VAD_ENERGY_THRESHOLD` | `0.001` | Ngưỡng năng lượng | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_HIGH_CONFIDENCE_THRESHOLD` | `0.85` | Ngưỡng tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
 | `LIVA_VAD_FAST_START` | `true` | Mở lượt nhanh khi tin cậy cao | `liva-native-core/src/webrtc/vad.rs#VadConfig::from_env` |
@@ -261,7 +262,7 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 - `LIVA_WS_ALLOWED_ORIGINS` — **đã bỏ** ở commit `c10028b7` (`N4a`, hoàn tất phía UI ở PR `#65` `d86015b2`; gỡ hàm `origin_allowed` và hằng `DEFAULT_WS_ALLOWED_ORIGINS`).
 - `LIVA_TURN_SPECULATIVE_MS` — **đã bỏ** ở commit `11da2489` (`R55`, gỡ `ActiveTurnGate`).
 
-**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo 7 binary `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `wer_bench`, `token_count`, `smart_turn_eval`, `vieneu_probe` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:147-173`), nên 24 biến `LIVA_*` cùng các biến OpenAI/DeepSeek sau không ảnh hưởng tới ứng dụng:
+**Chỉ được đọc bởi binary thăm dò không được build.** `liva-native-core` đặt `autobins = false` và chỉ khai báo 8 binary `liva-native-core`, `ttft_bench`, `kv_snapshot_probe`, `wer_bench`, `token_count`, `smart_turn_eval`, `vieneu_probe`, `voice_turn_replay` (`liva-native-core/Cargo.toml:8`, `liva-native-core/Cargo.toml:149-180`), nên 24 biến `LIVA_*` cùng các biến OpenAI/DeepSeek sau không ảnh hưởng tới ứng dụng:
 
 `LIVA_LLM_MODEL_DIR` (`router_stress.rs`), `LIVA_QWENVL_DIR`, `LIVA_QWENVL_LM`, `LIVA_QWENVL_MMPROJ`, `LIVA_QWENVL_NCTX`, `LIVA_QWENVL_NGL`, `LIVA_QWENVL_SKIP_VISION` (`qwen3vl_probe.rs`), `LIVA_GEMMA4_LM`, `LIVA_GEMMA4_MMPROJ`, `LIVA_GEMMA4_NCTX`, `LIVA_GEMMA4_NGL`, `LIVA_GEMMA4_SKIP_VISION` (`gemma4_probe.rs`), `LIVA_ROUTER_LM`, `LIVA_EXPERT_LM`, `LIVA_MMPROJ`, `LIVA_PROBE_NCTX`, `LIVA_PROBE_NGL`, `LIVA_PROBE_SKIP_VISION` (`router_gate_probe.rs`), `LIVA_CMP_A`, `LIVA_CMP_B`, `LIVA_CMP_NCTX`, `LIVA_CMP_NGL` (`model_compare.rs`), `LIVA_EVAL_API_BASE`, `LIVA_EVAL_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `DEEPSEEK_API_KEY` (`liva_eval.rs`). Các file trên nằm trong `liva-native-core/src/bin/`.
 
@@ -270,6 +271,7 @@ Ngưỡng 225 ms cho quyết định kết thúc lượt là hằng số trong m
 - `LIVA_BL_REGEN_FIXTURES` (`crates/liva-body-link/tests/fixtures.rs`, `crates/liva-body-sim/src/wav.rs`): đặt `1` khi chạy test để tái sinh fixture nhị phân Body Link.
 - `LIVA_ENFORCE_PERF_ASSERTS` (`liva-native-core/src/tts/espeak.rs`): đặt `1` để ép bật assert thời gian thực trong bản debug khi chạy test `espeak`.
 - `LIVA_TEST_FLAG` (`liva-native-core/src/lib_tests.rs`): tên biến giả trong unit test của `env_flag`.
+- `LIVA_CUP_TEST_VOICE_HOOKS` / `LIVA_CUP_TEST_TTS_DELAY_MS` (`liva-native-core/src/cup/e2e_hooks.rs`): chỉ biên dịch khi bật feature kiểm thử `test-voice-hooks` cho E2E đường âm thanh Cốc cục bộ, không tồn tại trong bản phát hành mặc định.
 
 **Có trong `.env.example` nhưng không mã Rust nào đọc:**
 

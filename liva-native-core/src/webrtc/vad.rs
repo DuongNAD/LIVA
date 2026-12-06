@@ -198,10 +198,8 @@ impl VadConfig {
                 None
             };
 
-        let sample_rate = std::env::var("LIVA_VAD_SAMPLE_RATE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(base.sample_rate);
+        let sample_rate =
+            vad_sample_rate_from(std::env::var("LIVA_VAD_SAMPLE_RATE").ok().as_deref());
         let sample_rate_usize = usize::try_from(sample_rate).unwrap_or(16000);
 
         Self {
@@ -244,6 +242,30 @@ impl VadConfig {
 /// Đánh đổi: lời ngắt rất ngắn ("dừng", ~0,2 s) dưới ngưỡng sẽ không huỷ ngay
 /// trong lúc đang nói mà đi qua nhánh kiểm lệnh dừng ngắn (N35) khi kết thúc đoạn.
 pub const DEFAULT_BARGE_IN_MIN_MS: u64 = 300;
+/// Trần trên cho `LIVA_VAD_BARGE_IN_MIN_MS` (2 giây — khớp `MAX_PENDING_BARGE_IN_SAMPLES`, SEC-A2-04).
+pub const MAX_BARGE_IN_MIN_MS: u64 = 2_000;
+/// Tần số lấy mẫu mặc định của VAD (Hz).
+pub const DEFAULT_VAD_SAMPLE_RATE: i64 = 16_000;
+
+/// Phân tích `LIVA_VAD_SAMPLE_RATE`; chỉ nhận `8000 | 16000 | 32000 | 48000`.
+/// Giá trị `0`, âm hoặc không hợp lệ sẽ ghi `warn!` và rơi về `16000` để không
+/// âm thầm tắt ngưỡng barge-in N24 (`SEC-A2-13`).
+pub fn vad_sample_rate_from(raw: Option<&str>) -> i64 {
+    let Some(v) = raw else {
+        return DEFAULT_VAD_SAMPLE_RATE;
+    };
+    match v.trim().parse::<i64>() {
+        Ok(sr @ (8000 | 16000 | 32000 | 48000)) => sr,
+        _ => {
+            tracing::warn!(
+                value = %v,
+                default_sr = DEFAULT_VAD_SAMPLE_RATE,
+                "LIVA_VAD_SAMPLE_RATE không hợp lệ (chỉ nhận 8000/16000/32000/48000); dùng mặc định"
+            );
+            DEFAULT_VAD_SAMPLE_RATE
+        }
+    }
+}
 
 /// Đổi ngưỡng ms tường minh sang số khung VAD (làm tròn lên, tối thiểu 1);
 /// trả `None` nếu `min_ms == 0` hoặc tham số khung không hợp lệ.
@@ -268,7 +290,7 @@ pub fn barge_in_sustained_frames(frame_size: usize, sample_rate: usize) -> Optio
 }
 
 /// Phân tích giá trị chuỗi của `LIVA_VAD_BARGE_IN_MIN_MS`; rỗng hoặc không hợp
-/// lệ thì dùng `DEFAULT_BARGE_IN_MIN_MS`.
+/// lệ thì dùng `DEFAULT_BARGE_IN_MIN_MS`, vượt [`MAX_BARGE_IN_MIN_MS`] thì kẹp trần kèm `warn!` (SEC-A2-04).
 pub fn barge_in_min_duration_from(raw: Option<&str>) -> std::time::Duration {
     let ms = match raw {
         Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
@@ -281,7 +303,17 @@ pub fn barge_in_min_duration_from(raw: Option<&str>) -> std::time::Duration {
         }),
         None => DEFAULT_BARGE_IN_MIN_MS,
     };
-    std::time::Duration::from_millis(ms)
+    let clamped = if ms > MAX_BARGE_IN_MIN_MS {
+        tracing::warn!(
+            requested_ms = ms,
+            max_ms = MAX_BARGE_IN_MIN_MS,
+            "LIVA_VAD_BARGE_IN_MIN_MS vượt trần tối đa; kẹp về MAX_BARGE_IN_MIN_MS"
+        );
+        MAX_BARGE_IN_MIN_MS
+    } else {
+        ms
+    };
+    std::time::Duration::from_millis(clamped)
 }
 
 /// Đọc `LIVA_VAD_BARGE_IN_MIN_MS`; giá trị không hợp lệ thì dùng mặc định.
@@ -467,6 +499,15 @@ pub fn silero_context_samples(sample_rate: i64) -> usize {
     }
 }
 
+/// Lấy ra đúng một khung `frame_size` mẫu từ `residual`, trả `None` nếu
+/// `frame_size == 0` (tránh vòng lặp vô hạn `SEC-A2-13`) hoặc chưa đủ mẫu.
+fn pop_next_frame(residual: &mut Vec<f32>, frame_size: usize) -> Option<Vec<f32>> {
+    if frame_size == 0 || residual.len() < frame_size {
+        return None;
+    }
+    Some(residual.drain(0..frame_size).collect())
+}
+
 /// Concatenate `context` before `frame` (zero-padding sub-256 frames to 256 samples
 /// to preserve legacy short-frame behavior) and return `(model_input, next_context)`
 /// where `next_context` holds the trailing `context.len()` samples of `model_input`.
@@ -490,6 +531,15 @@ pub(crate) fn build_silero_input_with_context(
 impl VadEngine {
     /// Initialize a new VAD Engine with the specified ONNX model path and config.
     pub fn new<P: AsRef<Path>>(model_path: P, config: VadConfig) -> Result<Self, String> {
+        if config.frame_size == 0 {
+            return Err("Invalid VAD frame_size 0 (must be > 0)".to_string());
+        }
+        if config.sample_rate <= 0 {
+            return Err(format!(
+                "Invalid VAD sample_rate {} (must be > 0)",
+                config.sample_rate
+            ));
+        }
         if config.sample_rate == 16000 && !matches!(config.frame_size, 160 | 256 | 512) {
             return Err(format!(
                 "Unsupported frame_size {} for Silero VAD at 16kHz (supported: 160, 256, 512)",
@@ -584,10 +634,13 @@ impl VadEngine {
         self.residual_buffer.extend_from_slice(samples_to_append);
         let mut events = Vec::new();
         let frame_size = self.config.frame_size;
+        if frame_size == 0 {
+            tracing::warn!("VAD frame_size == 0; bỏ qua audio để tránh vòng lặp vô hạn");
+            self.residual_buffer.clear();
+            return Ok(events);
+        }
 
-        while self.residual_buffer.len() >= frame_size {
-            let frame: Vec<f32> = self.residual_buffer.drain(0..frame_size).collect();
-
+        while let Some(frame) = pop_next_frame(&mut self.residual_buffer, frame_size) {
             // Stage 0: Instantaneous Energy & Zero-Crossing Rate pre-filtering (<1ms)
             let stage0 = compute_stage0_metrics(
                 &frame,
@@ -792,6 +845,90 @@ mod tests {
         );
         // Ngưỡng nhỏ khác 0 luôn làm tròn lên ít nhất 1 khung.
         assert_eq!(barge_in_sustained_frames_for_ms(512, 16000, 1), Some(1));
+    }
+
+    #[test]
+    fn sec_a2_04_barge_in_min_ms_kep_tran_va_giu_mac_dinh() {
+        assert_eq!(DEFAULT_BARGE_IN_MIN_MS, 300);
+        assert_eq!(MAX_BARGE_IN_MIN_MS, 2_000);
+        assert_eq!(
+            barge_in_min_duration_from(None),
+            std::time::Duration::from_millis(300)
+        );
+        assert_eq!(
+            barge_in_min_duration_from(Some("0")),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            barge_in_min_duration_from(Some("2000")),
+            std::time::Duration::from_millis(MAX_BARGE_IN_MIN_MS)
+        );
+        assert_eq!(
+            barge_in_min_duration_from(Some("2001")),
+            std::time::Duration::from_millis(MAX_BARGE_IN_MIN_MS)
+        );
+        assert_eq!(
+            barge_in_min_duration_from(Some("9999999999")),
+            std::time::Duration::from_millis(MAX_BARGE_IN_MIN_MS)
+        );
+    }
+
+    #[test]
+    fn sec_a2_13_sample_rate_va_frame_size_bang_khong_khong_tat_nguong_hay_treo() {
+        // LIVA_VAD_SAMPLE_RATE=0 / âm / lạ phải rơi về 16000 -> không âm thầm tắt ngưỡng N24
+        for bad in ["0", "-16000", "abc", "", "12345"] {
+            let sr = vad_sample_rate_from(Some(bad));
+            assert_eq!(sr, DEFAULT_VAD_SAMPLE_RATE, "bad sample_rate={bad:?}");
+            assert_eq!(
+                barge_in_sustained_frames_for_ms(512, sr as usize, DEFAULT_BARGE_IN_MIN_MS),
+                Some(10)
+            );
+        }
+        assert_eq!(vad_sample_rate_from(None), 16_000);
+        for ok_sr in ["8000", "16000", "32000", "48000"] {
+            assert_eq!(
+                vad_sample_rate_from(Some(ok_sr)),
+                ok_sr.parse::<i64>().unwrap()
+            );
+        }
+
+        // frame_size == 0 và sample_rate <= 0 bị chặn sớm ở VadEngine::new
+        let err_fs = match VadEngine::new(
+            "nonexistent.onnx",
+            VadConfig {
+                sample_rate: 8000,
+                frame_size: 0,
+                ..VadConfig::default()
+            },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("frame_size=0 phải trả lỗi"),
+        };
+        assert!(
+            err_fs.contains("frame_size"),
+            "lỗi phải nêu frame_size: {err_fs}"
+        );
+
+        let err_sr = match VadEngine::new(
+            "nonexistent.onnx",
+            VadConfig {
+                sample_rate: 0,
+                frame_size: 512,
+                ..VadConfig::default()
+            },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("sample_rate=0 phải trả lỗi"),
+        };
+        assert!(
+            err_sr.contains("sample_rate"),
+            "lỗi phải nêu sample_rate: {err_sr}"
+        );
+
+        // pop_next_frame với frame_size=0 trả None ngay (không vòng lặp vô hạn)
+        let mut residual = vec![0.1f32; 512];
+        assert!(pop_next_frame(&mut residual, 0).is_none());
+        assert_eq!(residual.len(), 512);
     }
 
     #[test]

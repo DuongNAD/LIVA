@@ -19,10 +19,10 @@
 
 use std::path::{Path, PathBuf};
 
-static KHOA: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn nam_khoa() -> std::sync::MutexGuard<'static, ()> {
-    KHOA.lock().unwrap_or_else(|e| e.into_inner())
+    crate::common::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn thu_muc_tam(ten: &str) -> PathBuf {

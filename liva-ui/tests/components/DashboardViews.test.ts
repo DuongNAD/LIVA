@@ -444,9 +444,10 @@ describe("Dashboard Views", () => {
     expect(vm.isSaving).toBe(false);
 
     const geoBefore = vm.isGeoEnabled;
-    gatewayMock.updateConfig.mockImplementationOnce(() => { throw new Error("save failed"); });
+    vm.isGeoEnabled = !geoBefore;
+    gatewayMock.updateConfig.mockRejectedValueOnce(new Error("save failed"));
     await vm.saveSettings();
-    expect(vm.isGeoEnabled).toBe(!geoBefore);
+    expect(vm.isGeoEnabled).toBe(geoBefore);
 
     vm.openResetConfirm();
     vm.confirmReset();

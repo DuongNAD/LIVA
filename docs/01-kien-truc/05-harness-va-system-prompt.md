@@ -1,8 +1,8 @@
 ---
 title: "Harness LLM và system prompt của trợ lý"
-updated: 2026-12-05
+updated: 2026-12-06
 commit: 8dd2ec6
-stale-ok: f80b6876
+stale-ok: 9a78ad55
 status: living
 covers:
   - liva-native-core/src/webrtc/prefill_ahead.rs
@@ -151,7 +151,7 @@ Số token của persona: ghi chú trong `liva-native-core/src/llm/engine.rs` n�
 
 ## 7. Làm sạch văn bản không tin cậy
 
-`liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` thay `<` đầu của từng chuỗi trong `FORBIDDEN_SEQUENCES` (14 chuỗi: dấu lượt Gemma cổ điển và gemma-4, dấu ChatML, các dấu kênh/gọi công cụ, `</tool_result>`, `</user_task_title>`, `</user_task_description>`) bằng `&lt;`. Chỉ thay thế, không xoá, nên không ghép được chuỗi cấm mới từ phần còn lại. `liva-native-core/src/llm/prompt/mod.rs#compile_gemma_prompt` và `#compile_chatml_prompt` áp dụng cho: nội dung user, và tin `system`/`tool` **xuất hiện giữa hội thoại** (bọc `<tool_result>`). Không áp dụng cho: dãy tin `system` đứng đầu (persona, lược đồ công cụ, ký ức) và nội dung assistant. Dưới Gemma, dãy `system` đầu được gộp vào lượt user đầu tiên vì Gemma không có role system. Nơi khác dùng hàm này: `active_recall.rs`, `liva-native-core/src/commands/llm.rs` (tiêu đề/mô tả task).
+`liva-native-core/src/llm/prompt/persona.rs#sanitize_untrusted` thay `<` đầu của từng chuỗi trong `FORBIDDEN_SEQUENCES` (14 chuỗi: dấu lượt Gemma cổ điển và gemma-4, dấu ChatML, các dấu kênh/gọi công cụ, `</tool_result>`, `</user_task_title>`, `</user_task_description>`) bằng `&lt;`. Chỉ thay thế, không xoá, nên không ghép được chuỗi cấm mới từ phần còn lại. `liva-native-core/src/llm/prompt/mod.rs#compile_gemma_prompt` và `#compile_chatml_prompt` áp dụng cho: nội dung user, và tin `system`/`tool` **xuất hiện giữa hội thoại** (bọc `<tool_result>`). Không áp dụng cho: dãy tin `system` đứng đầu (persona, lược đồ công cụ, ký ức) và nội dung assistant. Dưới Gemma cho đường chat chữ (`compile_gemma_prompt`), dãy `system` đầu vẫn được gộp vào lượt `user` đầu tiên (giữ nguyên hành vi persona và JSON đã hiệu chuẩn); riêng đường thị giác (`liva-native-core/src/llm/prompt/mod.rs#compile_vision_prompt`, gọi bởi `answer_with_image`, từ C53), khi `GEMMA4_MARKERS = true` (Gemma 4 `<|turn>`), dãy `system` đầu được phát ra đúng lượt gốc `<|turn>system\n…<turn|>\n` trước `<|turn>user\n<__media__> …` (khớp `tokenizer.chat_template`, tránh gộp persona vào lượt người dùng làm hỏng nhận diện ảnh), còn mọi tin `system`/`tool` giữa hội thoại vẫn nằm nguyên vị trí trong `<|turn>user\n<tool_result>`. Nơi khác dùng hàm này: `active_recall.rs`, `liva-native-core/src/commands/llm.rs` (tiêu đề/mô tả task).
 
 ## 8. KV prefix warm-up và tái sử dụng
 

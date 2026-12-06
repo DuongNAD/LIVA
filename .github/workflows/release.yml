@@ -15,6 +15,12 @@ jobs:
     timeout-minutes: 120
     env:
       LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      # Job-level sccache env (C58): previously scoped only to the Setup sccache step,
+      # causing `compile_requests = 0` on release cargo/tauri builds (C50).
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IDLE_TIMEOUT: "0"
+      CARGO_INCREMENTAL: "0"
 
     steps:
     - name: Checkout Code
@@ -31,9 +37,6 @@ jobs:
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.8
-      env:
-        SCCACHE_GHA_ENABLED: "true"
-        RUSTC_WRAPPER: "sccache"
 
     - name: Install Dependencies
       run: npm ci

@@ -2670,42 +2670,25 @@ impl LlamaRouterManager {
             }
         };
 
-        // Đi qua `compile_prompt` để prompt thị giác dùng ĐÚNG họ template mà
-        // `swap_model` đã nhận diện, thay vì hard-code một họ.
+        // Đi qua `compile_vision_request` -> `compile_vision_prompt_for` để prompt
+        // thị giác dùng ĐÚNG họ template mà `swap_model` đã nhận diện.
         //
-        // **Bug đã sửa 02/08/2026, tìm ra bằng `gemma4_probe`.** Bản cũ ghi cứng
-        // ChatML (`<|im_start|>…<|im_end|>`) — đúng khi Qwen3-VL là model VL duy
-        // nhất, sai ngay khi có model thứ hai. Với gemma-4 nó vẫn "chạy" (model
-        // đủ khoẻ để trả lời), nên KHÔNG có lỗi nào được ném ra; triệu chứng duy
-        // nhất là chuỗi `<|im_end|>` rò vào câu trả lời người dùng đọc được, vì
-        // `VisibleOutputFilter` dựng theo đuôi prompt nên nó canh sai token dừng.
-        // Đây đúng loại hỏng "trông vẫn ổn" mà chỉ một phép khẳng định tường
-        // minh về template mới bắt được.
+        // **Bug đã sửa 02/08/2026 (`gemma4_probe`):** bản cũ ghi cứng ChatML.
+        // **Bug đã sửa 06/12/2026 (C53):** `compile_gemma_prompt` gộp `PERSONA_LIVA`
+        // vào `<|turn>user` trước `<__media__>`, phá ranh giới lượt đa phương thức
+        // của Gemma 4 (vốn có lượt `<|turn>system` gốc trong `tokenizer.chat_template`),
+        // khiến `gemma-4-E4B` từ chối mô tả ảnh trên cả CPU lẫn CUDA. Dùng
+        // `compile_vision_prompt_for` phát `<|turn>system\n{PERSONA_LIVA}<turn|>\n`
+        // riêng cho đường thị giác mà không đổi đường chat chữ (`model_compare`).
         //
         // Marker media để TRẦN: mtmd tự bọc nó bằng token thị giác của model —
         // đừng viết tay `<|vision_start|>…`.
-        use super::prompt::dynamic_prompt::{ContextTokenBudget, DynamicPromptAssembler};
-        let messages = [
-            super::ChatMessage {
-                role: "system".to_string(),
-                content: super::persona::PERSONA_LIVA.to_string(),
-            },
-            super::ChatMessage {
-                role: "user".to_string(),
-                content: format!("{} {}", mtmd_default_marker(), question),
-            },
-        ];
-        let budget = ContextTokenBudget::new(self.n_ctx, RESERVE_FOR_COMPLETION)
-            .map_err(|error| error.to_string())?;
-        let (slices, selection) = DynamicPromptAssembler::select_chat_messages(&messages)
-            .map_err(|error| error.to_string())?;
-        // Both slices are mandatory. Never substitute a text-only measurement,
-        // remove the image marker, or trim the current question to make it fit.
-        let compiled = DynamicPromptAssembler::compile_exact_budgeted_prompt(
-            &slices,
-            &selection,
-            &budget,
-            super::prompt::compile_prompt,
+        let prompt = compile_vision_request(
+            question,
+            mtmd_default_marker(),
+            self.n_ctx,
+            super::prompt::CHATML.load(std::sync::atomic::Ordering::Relaxed),
+            super::prompt::GEMMA4_MARKERS.load(std::sync::atomic::Ordering::Relaxed),
             |prompt| {
                 mtmd.tokenize(
                     MtmdInputText {
@@ -2718,9 +2701,7 @@ impl LlamaRouterManager {
                 .map(|chunks| chunks.total_tokens())
                 .map_err(|_| "Multimodal token measurement failed".to_string())
             },
-        )
-        .map_err(|error| error.to_string())?;
-        let prompt = compiled.prompt;
+        )?;
         let mut output_filter =
             super::output_filter::VisibleOutputFilter::from_prompt_tail(&prompt);
         let input = MtmdInputText {
@@ -2814,6 +2795,45 @@ impl LlamaRouterManager {
     }
 }
 
+/// Dựng và biên dịch prompt đa phương thức cho [`LlamaRouterManager::answer_with_image`].
+/// Tách thành hàm thuần để unit test khoá chặt định dạng `<|turn>system` gốc trên
+/// Gemma 4 (`C53`) mà không cần nạp GGUF/mmproj hay chạm cờ atomic toàn cục.
+fn compile_vision_request(
+    question: &str,
+    media_marker: &str,
+    n_ctx: usize,
+    is_chatml: bool,
+    gemma4_markers: bool,
+    measure_tokens: impl FnMut(&str) -> Result<usize, String>,
+) -> Result<String, String> {
+    use super::prompt::dynamic_prompt::{ContextTokenBudget, DynamicPromptAssembler};
+    let messages = [
+        super::ChatMessage {
+            role: "system".to_string(),
+            content: super::persona::PERSONA_LIVA.to_string(),
+        },
+        super::ChatMessage {
+            role: "user".to_string(),
+            content: format!("{media_marker} {question}"),
+        },
+    ];
+    let budget = ContextTokenBudget::new(n_ctx, RESERVE_FOR_COMPLETION)
+        .map_err(|error| error.to_string())?;
+    let (slices, selection) = DynamicPromptAssembler::select_chat_messages(&messages)
+        .map_err(|error| error.to_string())?;
+    // Both slices are mandatory. Never substitute a text-only measurement,
+    // remove the image marker, or trim the current question to make it fit.
+    DynamicPromptAssembler::compile_exact_budgeted_prompt(
+        &slices,
+        &selection,
+        &budget,
+        |msgs| super::prompt::compile_vision_prompt_for(msgs, is_chatml, gemma4_markers),
+        measure_tokens,
+    )
+    .map(|compiled| compiled.prompt)
+    .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2835,6 +2855,32 @@ mod tests {
         assert_eq!(reusable_prefix_len(&t(&[1, 2]), &t(&[1, 2, 5, 6])), 2);
         // Lệch giữa chừng.
         assert_eq!(reusable_prefix_len(&t(&[1, 2, 7]), &t(&[1, 2, 3])), 2);
+    }
+
+    /// C53: `answer_with_image` phải đi qua `compile_vision_prompt_for` để trên Gemma 4
+    /// (`gemma4_markers = true`), `PERSONA_LIVA` nằm trong lượt `<|turn>system` gốc,
+    /// còn `<__media__>` nằm ngay đầu `<|turn>user`. Trả `compile_vision_request` về
+    /// `compile_prompt` (gộp vào `<|turn>user`) làm test này đỏ ngay.
+    #[test]
+    fn answer_with_image_uses_gemma4_native_system_turn() {
+        let prompt = compile_vision_request(
+            "Trong ảnh có hình gì ở góc trên bên trái?",
+            "<__media__>",
+            4096,
+            false,
+            true,
+            |_| Ok(729),
+        )
+        .expect("compile vision request");
+        assert!(
+            prompt.starts_with("<|turn>system\n"),
+            "Gemma 4 vision prompt phải mở bằng <|turn>system, thấy: {:?}",
+            &prompt[..prompt.len().min(60)]
+        );
+        assert!(
+            prompt.contains("<turn|>\n<|turn>user\n<__media__> Trong ảnh có hình gì ở góc trên bên trái?<turn|>\n<|turn>model\n"),
+            "Marker ảnh phải nằm ngay đầu lượt <|turn>user sau <|turn>system"
+        );
     }
 
     #[test]

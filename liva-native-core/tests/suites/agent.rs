@@ -10,6 +10,8 @@ pub mod agent_orchestration_flow_integration_tests;
 pub mod anti_hallucination_adversarial_stress;
 #[path = "../challenger_agent_router_empirical_tests.rs"]
 pub mod challenger_agent_router_empirical_tests;
+#[path = "../chat_complexity_embedder_tests.rs"]
+pub mod chat_complexity_embedder_tests;
 #[path = "../continuous_stress_1000_rounds.rs"]
 pub mod continuous_stress_1000_rounds;
 #[path = "../interrupted_turn_history_tests.rs"]

@@ -589,6 +589,15 @@ fn log_chat_prompt_budget(
     }
 }
 
+/// N2-T2: Phân loại độ khó đường chat; dùng lại `embedder` có sẵn nếu đã nạp
+/// (tương tự đường thoại ở `agent::graph::pipeline`), còn `None` giữ nguyên heuristic cũ.
+pub fn phan_loai_do_kho_chat(
+    text: &str,
+    embedder: Option<&dyn llm::tool_calling::ToolEmbedder>,
+) -> agent::graph::DoKho {
+    agent::graph::phan_loai_do_kho_with_embedder(text, embedder)
+}
+
 /// Điểm vào chung của đường chữ. `entry_path` là một trong
 /// `turn_record::{CHAT,TELEGRAM,OPENAI}_ENTRY_PATH`; được ghi vào cả
 /// `turn_telemetry` lẫn `turn_ledger`.
@@ -726,7 +735,13 @@ pub async fn handle_chat_completion_scoped(
             return Err(err);
         }
     };
-    let do_kho = crate::agent::graph::phan_loai_do_kho(&last_user_text);
+    let do_kho = phan_loai_do_kho_chat(
+        &last_user_text,
+        state
+            .embedder
+            .as_deref()
+            .map(|e| e as &dyn llm::tool_calling::ToolEmbedder),
+    );
 
     let start_instant = std::time::Instant::now();
     let (model_tx, model_rx) = tokio::sync::oneshot::channel();

@@ -846,6 +846,9 @@ export function useGateway() {
     }
   };
 
+  const cancelLlm = (): boolean => sendMsg('llm:cancel', {});
+  const emergencyStopCua = (): boolean => sendMsg('cua:emergency_stop', {});
+
   return {
     init,
     destroy,
@@ -883,6 +886,8 @@ export function useGateway() {
     updateConfig,
     saveUserProfile,
     sendMsg,
+    cancelLlm,
+    emergencyStopCua,
     getRawWs,
     onTaskPlanReply,
     offTaskPlanReply,

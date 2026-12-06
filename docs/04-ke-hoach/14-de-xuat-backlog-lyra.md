@@ -1,5 +1,5 @@
 ---
-title: "Đề xuất backlog Lyra (06/12/2026): Mốc 4–6 và ánh xạ N37–N79"
+title: "Đề xuất backlog Lyra (06/12/2026): Mốc 4–6 và ánh xạ N37–N81"
 updated: 2026-12-06
 commit: 9310d97b
 status: living
@@ -10,12 +10,12 @@ covers:
 
 # Đề xuất backlog Lyra (06/12/2026)
 
-Tài liệu này lưu đầy đủ nguồn gốc, bằng chứng kiểm trên mã và bảng ánh xạ của đợt rà soát backlog ngày 06/12/2026 (`QD-BACKLOG-1206`, `QD-BACKLOG-OWNER`).
+Tài liệu này lưu đầy đủ nguồn gốc, bằng chứng kiểm trên mã và bảng ánh xạ của đợt rà soát backlog ngày 06/12/2026 (`QD-BACKLOG-1206`, `QD-BACKLOG-OWNER`, và bổ sung `QD-EVAL-1206` lúc 22:55 ICT).
 
-- **Trạng thái duyệt:** chủ dự án đã duyệt ngày 06/12/2026 (`QD-BACKLOG-OWNER`):
+- **Trạng thái duyệt:** chủ dự án đã duyệt ngày 06/12/2026 (`QD-BACKLOG-OWNER`, `QD-EVAL-1206`):
   1. thêm Mốc 4–6 vào [lộ trình](./01-lo-trinh.md) (giữ nguyên danh sách việc Mốc 1–3);
-  2. nới quy tắc hạn mức (§1 bước 5 lộ trình) cho đề xuất về an ninh, giấy phép hoặc sửa chỗ giao diện/tài liệu nói sai — lần đầu áp cho `R3-4` (`BL-21`), `R6-8` (`BL-38`), `R6-10` (`BL-39`), `R6-9` (`BL-41`).
-- **Quy tắc một nguồn sự thật:** bảng §3 của [lộ trình](./01-lo-trinh.md) vẫn là nơi duy nhất giữ các việc đang mở (§5.1 "Đừng mở backlog thứ hai"). Tài liệu này là **đề xuất nguồn** và giữ nguyên mã `BL-01..BL-59` để đối chiếu. `covers` được đặt hẹp có chủ ý (chỉ hai file cấu hình manifest/đóng gói ít đổi) vì trạng thái sống của từng hạng mục được theo dõi trong lộ trình.
+  2. nới quy tắc hạn mức (§1 bước 5 lộ trình) cho đề xuất về an ninh, giấy phép hoặc sửa chỗ giao diện/tài liệu nói sai — lần đầu áp cho `R3-4` (`BL-21`), `R6-8` (`BL-38`), `R6-10` (`BL-39`), `R6-9` (`BL-41`), cùng `BL-61` (`N81`); và duyệt trực tiếp `BL-60` (`N80`, bộ đánh giá thật cho Lyra).
+- **Quy tắc một nguồn sự thật:** bảng §3 của [lộ trình](./01-lo-trinh.md) vẫn là nơi duy nhất giữ các việc đang mở (§5.1 "Đừng mở backlog thứ hai"). Tài liệu này là **đề xuất nguồn** và giữ nguyên mã `BL-01..BL-61` để đối chiếu. `covers` được đặt hẹp có chủ ý (chỉ hai file cấu hình manifest/đóng gói ít đổi) vì trạng thái sống của từng hạng mục được theo dõi trong lộ trình.
 - **Đối chiếu trên mã:** mọi bằng chứng dưới đây đã được kiểm lại trực tiếp trên `origin/main` tại `9310d97b` và chuẩn hoá sang neo `đường/dẫn#ký_hiệu` (hoặc đường dẫn đầy đủ cho tệp không có chỉ mục ký hiệu). Danh sách các điểm đã đính chính đường dẫn/dòng so với bản thảo gốc ghi ở [mục 1.1](#11-đính-chính-bằng-chứng-khi-kiểm-trên-main-9310d97b).
 
 ---
@@ -94,6 +94,7 @@ Thứ tự trong mốc theo §1 bước 2 của [lộ trình](./01-lo-trinh.md):
 | BL-20 | Hướng dẫn kiểu lập trình viên trong bản cài | `liva-ui/src/components/dashboard/VisionView.vue#errorText` (`cargo build --release`), `liva-ui/src/components/dashboard/VoiceManagementView.vue:452` (`npm run doctor`), `liva-ui/src/components/dashboard/cup/CupOnboardingWizard.vue:240` (đặt env), `liva-native-core/src/preflight.rs#muc_vision` và `liva-native-core/src/preflight.rs#thu_thap` | K35 |
 | BL-21 | Giao diện còn hiện số RTF lỗi thời "~1,75" (`R3-4`, miễn hạn mức theo `QD-BACKLOG-OWNER`) | `liva-ui/src/components/dashboard/VoiceManagementView.vue:432`, `data/models-manifest.json:91` | K35 |
 | BL-22 | Tài liệu nói sai: `docs/01-kien-truc/01-tong-quan-va-tam-nhin.md:55` ghi tường lửa Q8 chưa làm, nhưng `liva-native-core/src/cup/win_net.rs#ManagedFirewallGuard::new` đã có | Đã sửa ngay trong PR 1 của D63 | D63 (đã sửa) |
+| BL-61 | Mã nói sai (thêm 22:55 ICT, `QD-EVAL-1206`): module `eval/` trông như bộ đánh giá Lyra nhưng không đo lõi thật. Bộ "470 ca + 35 canary" chấm `DeterministicToolRouter`, mà runtime không dùng bộ định tuyến này; các ca sinh theo khuôn. `liva_eval` ghi "Local GGUF models" nhưng chỉ có provider giả và provider cloud; ví dụ `--suite benchmarks/core.json` trỏ vào thư mục không tồn tại | `liva-native-core/src/eval/vietnamese_suite.rs#DeterministicToolRouter::new` (`:918`, `:1440`), `liva-native-core/src/eval/runner.rs#EvaluationProvider` (chỉ có `MockProvider` `:153` và `CloudApiProvider` `:200`), `liva-native-core/src/bin/liva_eval.rs:1-20`. Ngoài `src/eval/` chỉ `liva-native-core/tests/liva_eval_tests.rs` gọi tới | K45 |
 
 ### 4b. Ứng dụng chạy nền
 
@@ -135,6 +136,14 @@ Thứ tự trong mốc theo §1 bước 2 của [lộ trình](./01-lo-trinh.md):
 | BL-47 | Ngân sách thời gian cho mỗi lần sinh (Telegram, OpenAI); trần token cho đường thị giác (`TK E`) | `docs/04-ke-hoach/02-de-xuat-harness-va-prompt.md:241`, `docs/04-ke-hoach/02-de-xuat-harness-va-prompt.md:248` | — | — |
 | BL-48 | `VisualGovernor` báo nên gỡ nhưng không gỡ gì. Giá trị thấp: thị giác dùng chung model LLM, chỉ có projector để gỡ | `liva-native-core/src/governor.rs#VisualGovernor::should_unload_vlm` chỉ được đọc ở `liva-native-core/src/commands/vision.rs#handle` (`:23`) | — | — |
 
+### 4e. Đo chất lượng câu trả lời (thêm 22:55 ICT, `QD-EVAL-1206`)
+
+Lyra chỉ "tin được" khi đo được: đổi model, đổi prompt hay bật định tuyến lát prompt có làm câu trả lời tốt lên hay tệ đi. Hiện chưa có bộ nào làm việc đó.
+
+| ID | Việc | Bằng chứng (`1dd8240f`) | Cỡ | Cần | Thẻ |
+|---|---|---|---|---|---|
+| BL-60 | **Bộ đánh giá thật cho Lyra.** 30–50 việc kiểu nói tiếng Việt, chạy qua binary thật bằng stdin. Chấm bằng code: độ dài, đáp án, từ chối khi không biết, không nhại lại prompt. Mỗi việc chạy k lần, báo `pass@1`, `pass^k`, token và thời gian. Lần chạy đầu chỉ lấy mốc gốc, chưa đặt ngưỡng | Không công cụ nào hiện có chấm câu trả lời của model thật: `liva-native-core/src/bin/model_compare.rs:20` ghi "Bộ này **không chấm điểm**"; `scripts/llm-turn-bench.mjs` chỉ đo token và KV; `scripts/e2e-gateway-ci.mjs` chỉ kiểm có câu trả lời thật hay không; `liva-native-core/src/eval/` không chạy model cục bộ (`BL-61`). Bộ việc này dùng lại được cho `R4-6` và cho bộ câu có nhãn ở [đề xuất harness](./02-de-xuat-harness-va-prompt.md) §2.4 | M | máy có model | K44 |
+
 ---
 
 ## 5. Mốc 6. Bạn đồng hành khác biệt
@@ -170,9 +179,9 @@ Ba việc đầu là ba khác biệt lớn nhất theo lần rà C.
 
 ---
 
-## 7. Ánh xạ `BL` → hàng lộ trình (`N37`–`N79`)
+## 7. Ánh xạ `BL` → hàng lộ trình (`N37`–`N81`)
 
-Theo `QD-BACKLOG-OWNER`, `43` dòng `BL` được ánh xạ vào `N37`–`N79` (Mốc 4: `8`, Mốc 5: `30`, Mốc 6: `5`), đưa lên [lộ trình](./01-lo-trinh.md) ở PR 2 của D63.
+Theo `QD-BACKLOG-OWNER` và `QD-EVAL-1206`, `45` dòng `BL` được ánh xạ vào `N37`–`N81` (Mốc 4: `8`, Mốc 5: `32`, Mốc 6: `5`; hai hàng `N80`, `N81` thuộc Mốc 5 thêm lúc 22:55 ICT và đánh số nối tiếp sau `N79`), đưa lên [lộ trình](./01-lo-trinh.md) ở PR 2 của D63.
 
 | Hàng | BL | Việc | Mốc | Thẻ |
 |---|---|---|---|---|
@@ -219,6 +228,8 @@ Theo `QD-BACKLOG-OWNER`, `43` dòng `BL` được ánh xạ vào `N37`–`N79` (
 | N77 | BL-53 | Ký ức có nhãn nguồn gốc, xoá tận gốc | Mốc 6 | — |
 | N78 | BL-54 | Đọc chữ app đang mở khi được hỏi | Mốc 6 | sau N75 |
 | N79 | BL-58 | Nhận ra người nói (nghiên cứu) | Mốc 6 | — |
+| N80 | BL-60 | Bộ đánh giá thật cho Lyra | Mốc 5 | K44 |
+| N81 | BL-61 | Module `eval/` ghi đúng thứ nó đo | Mốc 5 | K45 |
 
 **Không thành hàng mới:**
 - **Ghi vào hàng có sẵn (PR 2 của D63):** `BL-07` và `BL-56` vào `U29`; `BL-42` (`R7-3`) vào `U2`.

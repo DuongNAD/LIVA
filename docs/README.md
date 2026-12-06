@@ -57,7 +57,7 @@ docs/
 │   ├── 11-doi-chieu-nghien-cuu-nguon-thu-hai.md # Đối chiếu ba báo cáo nghiên cứu ngoài với 05, 06, 09; đề xuất R7-1…R7-8, prompt cho câu hỏi còn mở
 │   ├── 12-so-sanh-liva-cua-va-cua-driver.md   # So sánh N21: giữ liva-cua hay thay driver cấp thấp bằng Cua Driver
 │   ├── 13-de-xuat-avatar-trang-phuc-va-loi-hoat-anh.md # Đề xuất avatar thay trang phục; lỗi mô hình và hoạt ảnh đã biết, prompt nghiên cứu
-│   └── 14-de-xuat-backlog-lyra.md             # Đề xuất backlog Lyra (06/12/2026): Mốc 4–6, bằng chứng BL-01..BL-59, ánh xạ N37–N79
+│   └── 14-de-xuat-backlog-lyra.md             # Đề xuất backlog Lyra (06/12/2026): Mốc 4–6, bằng chứng BL-01..BL-61, ánh xạ N37–N81
 └── 99-luu-tru/                            # Kho lưu trữ ĐÓNG BĂNG — không sửa, không dùng làm sự thật
 ```
 

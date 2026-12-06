@@ -172,8 +172,8 @@ fi
 if [[ ! "$HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] || (( HEALTH_TIMEOUT < 1 || HEALTH_TIMEOUT > 600 )); then
   die "Giá trị --health-timeout phải là số nguyên từ 1 đến 600 giây: $HEALTH_TIMEOUT"
 fi
-if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
-  die "Tên dịch vụ không hợp lệ: $SERVICE_NAME"
+if [[ "$SERVICE_NAME" == -* || ! "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
+  die "Tên dịch vụ không hợp lệ (không được bắt đầu bằng '-'): $SERVICE_NAME"
 fi
 
 validate_remote_path() {
@@ -270,20 +270,29 @@ run_root() {
 
 run_health_once() {
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-    if ! run_root systemctl is-active --quiet "$SERVICE_NAME"; then
+    if ! run_root systemctl is-active --quiet -- "$SERVICE_NAME"; then
       return 1
     fi
   fi
-  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
-    if command -v runuser >/dev/null 2>&1; then
-      run_root runuser -u "$SERVICE_USER" -- "$BIN_DEST" --health --state-dir "$STATE_DIR"
-    else
-      run_root sudo -n -u "$SERVICE_USER" "$BIN_DEST" --health --state-dir "$STATE_DIR"
-    fi
+  # SEC-A2-10: fail-closed, tuyệt đối không fallback chạy --health bằng quyền root.
+  if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    echo "[error] Không tồn tại user dịch vụ '${SERVICE_USER}' trên Pi; từ chối chạy --health bằng root (fail-closed)." >&2
+    return 1
+  fi
+  if command -v runuser >/dev/null 2>&1; then
+    run_root runuser -u "$SERVICE_USER" -- "$BIN_DEST" --health --state-dir "$STATE_DIR"
+  elif command -v sudo >/dev/null 2>&1; then
+    run_root sudo -n -u "$SERVICE_USER" -- "$BIN_DEST" --health --state-dir "$STATE_DIR"
   else
-    run_root "$BIN_DEST" --health --state-dir "$STATE_DIR"
+    echo "[error] Thiếu runuser/sudo để hạ quyền sang '${SERVICE_USER}'; từ chối chạy --health bằng root (fail-closed)." >&2
+    return 1
   fi
 }
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+  echo "[error] Không tồn tại user dịch vụ '${SERVICE_USER}' trên Pi; dừng quay lui an toàn (không chạy --health bằng root)." >&2
+  exit 1
+fi
 
 wait_healthy() {
   local timeout="$1"
@@ -342,7 +351,7 @@ fi
 
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
   echo "[info] Khởi động lại ${SERVICE_NAME}..."
-  run_root systemctl restart "$SERVICE_NAME"
+  run_root systemctl restart -- "$SERVICE_NAME"
 fi
 
 echo "[info] Kiểm tra --health sau quay lui (tối đa ${HEALTH_TIMEOUT}s)..."
@@ -444,20 +453,29 @@ run_root() {
 
 run_health_once() {
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-    if ! run_root systemctl is-active --quiet "$SERVICE_NAME"; then
+    if ! run_root systemctl is-active --quiet -- "$SERVICE_NAME"; then
       return 1
     fi
   fi
-  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
-    if command -v runuser >/dev/null 2>&1; then
-      run_root runuser -u "$SERVICE_USER" -- "$BIN_DEST" --health --state-dir "$STATE_DIR"
-    else
-      run_root sudo -n -u "$SERVICE_USER" "$BIN_DEST" --health --state-dir "$STATE_DIR"
-    fi
+  # SEC-A2-10: fail-closed, tuyệt đối không fallback chạy --health bằng quyền root.
+  if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    echo "[error] Không tồn tại user dịch vụ '${SERVICE_USER}' trên Pi; từ chối chạy --health bằng root (fail-closed)." >&2
+    return 1
+  fi
+  if command -v runuser >/dev/null 2>&1; then
+    run_root runuser -u "$SERVICE_USER" -- "$BIN_DEST" --health --state-dir "$STATE_DIR"
+  elif command -v sudo >/dev/null 2>&1; then
+    run_root sudo -n -u "$SERVICE_USER" -- "$BIN_DEST" --health --state-dir "$STATE_DIR"
   else
-    run_root "$BIN_DEST" --health --state-dir "$STATE_DIR"
+    echo "[error] Thiếu runuser/sudo để hạ quyền sang '${SERVICE_USER}'; từ chối chạy --health bằng root (fail-closed)." >&2
+    return 1
   fi
 }
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+  echo "[error] Không tồn tại user dịch vụ '${SERVICE_USER}' trên Pi; dừng cập nhật an toàn (không chạy --health bằng root; chạy deploy/cup/install.sh để tạo user trước)." >&2
+  exit 1
+fi
 
 wait_healthy() {
   local timeout="$1"
@@ -530,7 +548,7 @@ rollback_auto() {
   fi
 
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-    run_root systemctl restart "$SERVICE_NAME" || true
+    run_root systemctl restart -- "$SERVICE_NAME" || true
   fi
 
   echo "[warn] Kiểm tra lại --health của bản cũ sau quay lui..." >&2
@@ -583,7 +601,7 @@ fi
 
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
   echo "[5/5] Khởi động lại ${SERVICE_NAME} và chờ --health (${HEALTH_TIMEOUT}s)..."
-  run_root systemctl restart "$SERVICE_NAME" || true
+  run_root systemctl restart -- "$SERVICE_NAME" || true
 else
   echo "[5/5] Không có systemd PID 1; kiểm tra trực tiếp --health (${HEALTH_TIMEOUT}s)..."
 fi

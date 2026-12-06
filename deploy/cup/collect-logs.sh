@@ -18,6 +18,8 @@ AUDIO_CHECK_BIN="/usr/local/bin/liva-cup-check-audio"
 SERVICE_USER="liva"
 WLED_URL=""
 OUT_FILE=""
+# SEC-A2-09: trần kích thước tối đa cho tệp soak CSV trong /var/tmp (20 MiB = 20971520 byte).
+MAX_SOAK_CSV_BYTES=$((20 * 1024 * 1024))
 
 usage() {
   cat <<'EOF'
@@ -216,20 +218,69 @@ else
   echo "(không tìm thấy wlr-randr)" >"${BUNDLE_DIR}/07-wlr-randr.txt"
 fi
 
-# 7. CSV soak gần nhất nếu có (chỉ lấy tệp thường, từ chối symlink để tránh lộ tệp hệ thống/state dir).
+# 7. CSV soak gần nhất nếu có (chỉ lấy tệp thường <= 20 MiB, từ chối symlink để tránh lộ tệp hệ thống/state dir hoặc cạn RAM, SEC-A2-09).
+file_size_bytes() {
+  local f="$1"
+  if stat -c '%s' "$f" >/dev/null 2>&1; then
+    stat -c '%s' "$f"
+  elif stat -f '%z' "$f" >/dev/null 2>&1; then
+    stat -f '%z' "$f"
+  else
+    wc -c < "$f" | tr -d '[:space:]'
+  fi
+}
+
+list_soak_candidates_by_mtime() {
+  local dir="$1"
+  local max_bytes="$2"
+  local limit_c=$((max_bytes + 1))
+  local out=""
+  if out="$(find "$dir" -maxdepth 1 -type f ! -type l -name 'liva-cup-soak-*.csv' -size "-${limit_c}c" -printf '%T@ %p\n' 2>/dev/null)"; then
+    if [[ -n "$out" ]]; then
+      printf '%s\n' "$out" | sort -rn | cut -d' ' -f2-
+    fi
+    return 0
+  fi
+  # Dự phòng cho BSD find (macOS không có -printf).
+  local f=""
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    local mtime="0"
+    mtime="$(stat -f '%m' "$f" 2>/dev/null || echo 0)"
+    printf '%s %s\n' "$mtime" "$f"
+  done < <(find "$dir" -maxdepth 1 -type f ! -type l -name 'liva-cup-soak-*.csv' -size "-${limit_c}c" 2>/dev/null) | sort -rn | cut -d' ' -f2-
+}
+
 LATEST_SOAK=""
+SKIPPED_OVERSIZE_SOAK=0
 if [[ -d "$SOAK_DIR" ]]; then
+  if [[ -n "$(find "$SOAK_DIR" -maxdepth 1 -type f ! -type l -name 'liva-cup-soak-*.csv' -size "+${MAX_SOAK_CSV_BYTES}c" 2>/dev/null | head -n 1)" ]]; then
+    SKIPPED_OVERSIZE_SOAK=1
+  fi
   while IFS= read -r candidate; do
     if [[ -n "$candidate" && -f "$candidate" && ! -L "$candidate" ]]; then
-      LATEST_SOAK="$candidate"
-      break
+      local_sz="$(file_size_bytes "$candidate" 2>/dev/null || echo "$((MAX_SOAK_CSV_BYTES + 1))")"
+      if [[ "$local_sz" =~ ^[0-9]+$ ]] && (( local_sz <= MAX_SOAK_CSV_BYTES )); then
+        LATEST_SOAK="$candidate"
+        break
+      else
+        SKIPPED_OVERSIZE_SOAK=1
+      fi
     fi
-  done < <(find "$SOAK_DIR" -maxdepth 1 -type f -name 'liva-cup-soak-*.csv' -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+  done < <(list_soak_candidates_by_mtime "$SOAK_DIR" "$MAX_SOAK_CSV_BYTES")
 fi
 
 if [[ -n "$LATEST_SOAK" ]]; then
   cp -P -- "$LATEST_SOAK" "${BUNDLE_DIR}/08-soak-latest.csv"
-  chmod 0600 "${BUNDLE_DIR}/08-soak-latest.csv"
+  copied_sz="$(file_size_bytes "${BUNDLE_DIR}/08-soak-latest.csv" 2>/dev/null || echo "$((MAX_SOAK_CSV_BYTES + 1))")"
+  if [[ -L "${BUNDLE_DIR}/08-soak-latest.csv" || ! "$copied_sz" =~ ^[0-9]+$ ]] || (( copied_sz > MAX_SOAK_CSV_BYTES )); then
+    rm -f "${BUNDLE_DIR}/08-soak-latest.csv"
+    echo "(đã bỏ qua tệp liva-cup-soak-*.csv vượt quá giới hạn 20 MiB hoặc thay đổi lúc sao chép trong ${SOAK_DIR})" >"${BUNDLE_DIR}/08-soak-latest.txt"
+  else
+    chmod 0600 "${BUNDLE_DIR}/08-soak-latest.csv"
+  fi
+elif [[ "$SKIPPED_OVERSIZE_SOAK" -eq 1 ]]; then
+  echo "(đã bỏ qua tệp liva-cup-soak-*.csv vượt quá giới hạn 20 MiB trong ${SOAK_DIR})" >"${BUNDLE_DIR}/08-soak-latest.txt"
 else
   echo "(chưa có tệp liva-cup-soak-*.csv trong ${SOAK_DIR})" >"${BUNDLE_DIR}/08-soak-latest.txt"
 fi
@@ -272,9 +323,19 @@ RE_LIVA_TOKEN = re.compile(r"(?i)\bliva-token\.([^\s\"'<>`,;]+)")
 RE_PIN = re.compile(
     r"""(?i)\b(PIN(?:[ _-]?code)?|pair(?:ing)?[_-]?code|code)\b(["']?[ \t:=#-]*["']?)([0-9]{3}[- ]?[0-9]{3})(?![0-9])"""
 )
-# 7. Cặp khoá-giá trị bí mật thường gặp (Wi-Fi psk, password, token, secret, api_key; cả JSON, query ?token=, ngoặc kép/đơn)
+# 7. Cặp khoá-giá trị bí mật thường gặp (Wi-Fi psk, password, token, secret, api_key;
+#    cả JSON, query ?token=, ngoặc kép/đơn, lẫn cờ dòng lệnh cách khoảng trắng như --password abcdef, SEC-A2-09).
+_SECRET_KEY_NAMES = (
+    r"psk|password|passwd|wifi[_-]?pass(?:word)?|"
+    r"auth[_-]?token|session[_-]?token|device[_-]?token|"
+    r"api[_-]?key|client[_-]?secret|private[_-]?key|secret|token"
+)
 RE_KV_SECRET = re.compile(
-    r"""(?i)\b(psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|token)\b(["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;&)}\]]+)"""
+    r"""(?i)((?:--(?:"""
+    + _SECRET_KEY_NAMES
+    + r""")[ \t]+|\b(?:"""
+    + _SECRET_KEY_NAMES
+    + r""")\b["']?[ \t]*[:=][ \t]*))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;&)}\]]+)"""
 )
 # 8. Đường dẫn state dir (cả mặc định /var/lib/liva-cup-bridge lẫn --state-dir tuỳ chỉnh)
 state_patterns = [re.escape("/var/lib/liva-cup-bridge")]
@@ -315,7 +376,7 @@ def redact_text(text: str) -> str:
     text = RE_BEARER.sub(r"\1 [REDACTED_TOKEN]", text)
     text = RE_LIVA_TOKEN.sub("liva-token.[REDACTED_TOKEN]", text)
     text = RE_PIN.sub(r"\1\2[REDACTED_PIN]", text)
-    text = RE_KV_SECRET.sub(r"\1\2[REDACTED_SECRET]", text)
+    text = RE_KV_SECRET.sub(r"\1[REDACTED_SECRET]", text)
     text = RE_STATE_PATH.sub("[REDACTED_STATE_DIR]", text)
     text = RE_SECRET_FILE.sub("[REDACTED_SECRET_FILE]", text)
     text = RE_HEX.sub("[REDACTED_TOKEN]", text)
@@ -347,7 +408,7 @@ PY
         s/\b(Bearer)[ \t]+[^\s"\x27<>`,;]+/$1 [REDACTED_TOKEN]/gi;
         s/\bliva-token\.[^\s"\x27<>`,;]+/liva-token.[REDACTED_TOKEN]/gi;
         s/\b(PIN(?:[ _-]?code)?|pair(?:ing)?[_-]?code|code)\b(["\x27]?[ \t:=#-]*["\x27]?)[0-9]{3}[- ]?[0-9]{3}(?![0-9])/$1$2[REDACTED_PIN]/gi;
-        s/\b(psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|token)\b(["\x27]?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\s"\x27,;&)}\]]+)/$1$2[REDACTED_SECRET]/gi;
+        s/((?:--(?:psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|token)[ \t]+|\b(?:psk|password|passwd|wifi[_-]?pass(?:word)?|auth[_-]?token|session[_-]?token|device[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|secret|token)\b["\x27]?[ \t]*[:=][ \t]*))(?:"[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\s"\x27,;&)}\]]+)/${1}[REDACTED_SECRET]/gi;
         s!\Q/var/lib/liva-cup-bridge\E(?:/[^\s"\x27<>`,;)}\]]*)?![REDACTED_STATE_DIR]!g;
         if (length($sd) && $sd ne "/var/lib/liva-cup-bridge") {
           s!\Q$sd\E(?:/[^\s"\x27<>`,;)}\]]*)?![REDACTED_STATE_DIR]!g;

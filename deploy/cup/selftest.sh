@@ -680,10 +680,18 @@ step_3_button() {
 
   echo "Hãy bấm nút tắt mic trên đế (chân 11 / GPIO${GPIO_LINE}) trong ${wait_secs} giây..."
   local mon_rc=0
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "${wait_secs}s" gpiomon --bias=pull-up -n 1 -f "$GPIO_CHIP" "$GPIO_LINE" >/dev/null 2>&1 || mon_rc=$?
+  local -a gpiomon_cmd
+  # libgpiod v2 (Trixie: gpiomon v2.x) đổi cú pháp: dùng -c <chip>, --edges=falling, --num-events=1.
+  # libgpiod v1.6 (Bookworm: gpiomon v1.x) dùng -n 1 -f <chip> <line>.
+  if gpiomon --version 2>&1 | grep -qE '(^|[[:space:]])v?2\.[0-9]'; then
+    gpiomon_cmd=(gpiomon -c "$GPIO_CHIP" --bias=pull-up --edges=falling --num-events=1 "$GPIO_LINE")
   else
-    gpiomon --bias=pull-up -n 1 -f "$GPIO_CHIP" "$GPIO_LINE" >/dev/null 2>&1 || mon_rc=$?
+    gpiomon_cmd=(gpiomon --bias=pull-up -n 1 -f "$GPIO_CHIP" "$GPIO_LINE")
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${wait_secs}s" "${gpiomon_cmd[@]}" >/dev/null 2>&1 || mon_rc=$?
+  else
+    "${gpiomon_cmd[@]}" >/dev/null 2>&1 || mon_rc=$?
   fi
 
   if [[ "$mon_rc" -eq 0 ]]; then
@@ -801,7 +809,7 @@ step_6_thermal_power() {
   if ! command -v vcgencmd >/dev/null 2>&1; then
     record_step 5 "FAIL" \
       "Không tìm thấy lệnh vcgencmd." \
-      "Kiểm cài đặt raspi-utils trên Raspberry Pi OS Bookworm (sudo apt-get install -y raspi-utils)."
+      "Kiểm cài đặt raspi-utils trên Raspberry Pi OS Trixie / Bookworm (sudo apt-get install -y raspi-utils)."
     return 0
   fi
 

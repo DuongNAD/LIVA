@@ -354,6 +354,7 @@ const enUS = {
   pr_hobbies_ph: 'e.g. Tech enthusiast, loves coding, humorous...',
   pr_saved: '✓ Profile updated and AI Context synced!',
   pr_save_err: 'Could not save profile: {error}',
+  pr_voice_lang_err: 'Failed to sync voice language (STT/TTS) with core: {error}',
   
   // Settings View
   set_title: 'System Settings',
@@ -772,6 +773,7 @@ const viVN = {
   pr_hobbies_ph: 'Ví dụ: Đam mê công nghệ, thích code, nói chuyện hài hước...',
   pr_saved: '✓ Đã cập nhật hồ sơ cá nhân và đồng bộ AI Context!',
   pr_save_err: 'Không thể lưu hồ sơ: {error}',
+  pr_voice_lang_err: 'Không thể đồng bộ ngôn ngữ nghe/nói (STT/TTS) với lõi: {error}',
   
   // Settings View
   set_title: 'System Settings',

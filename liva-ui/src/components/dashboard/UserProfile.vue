@@ -3,6 +3,7 @@ import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
 import { useToast } from '../../composables/useToast';
+import { mapUiLanguageToVoiceCore } from '../../utils/voiceLanguage';
 
 const gateway = useGateway();
 const { t } = useI18n();
@@ -21,6 +22,7 @@ const isSaving = ref(false);
 const saveMessage = ref('');
 const saveIsError = ref(false);
 let isSyncingFromGateway = false;
+let lastSyncedVoiceLang: string | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 const applyProfileToForm = (profile: Record<string, unknown>) => {
@@ -79,6 +81,30 @@ const saveProfile = async () => {
 
   try {
     await gateway.saveUserProfile({ ...form.value });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const errMsg = t('pr_save_err', { error: detail });
+    saveIsError.value = true;
+    saveMessage.value = errMsg;
+    toast.error(errMsg);
+    isSaving.value = false;
+    return;
+  }
+
+  try {
+    const targetCore = mapUiLanguageToVoiceCore(form.value.language);
+    const alreadySynced =
+      lastSyncedVoiceLang === form.value.language ||
+      (targetCore !== null && gateway.lastSyncedVoiceLanguage?.value === targetCore);
+    if (
+      form.value.language &&
+      typeof gateway.setVoiceLanguage === 'function' &&
+      !alreadySynced
+    ) {
+      await gateway.setVoiceLanguage(form.value.language);
+      lastSyncedVoiceLang = form.value.language;
+    }
+
     const msg = t('pr_saved');
     saveMessage.value = msg;
     toast.success(msg);
@@ -89,7 +115,7 @@ const saveProfile = async () => {
     }, 3000);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    const errMsg = t('pr_save_err', { error: detail });
+    const errMsg = t('pr_voice_lang_err', { error: detail });
     saveIsError.value = true;
     saveMessage.value = errMsg;
     toast.error(errMsg);
@@ -99,17 +125,31 @@ const saveProfile = async () => {
 };
 
 // Live-sync: When user changes language dropdown, immediately update
-// the gateway profile so useI18n re-computes and all labels switch in real-time.
+// the gateway profile so useI18n re-computes and sync STT/TTS via voice:set_language (K47).
 // Guarded with isSyncingFromGateway and strict equality to break circular reactive ping-pong.
 watch(() => form.value.language, (newLang, oldLang) => {
   if (isSyncingFromGateway || isSaving.value) return;
   if (newLang && newLang !== oldLang) {
     const currentGatewayLang = gateway.userProfile.value?.language;
     if (currentGatewayLang !== newLang) {
-      void Promise.resolve(gateway.saveUserProfile({ ...form.value, language: newLang })).catch((err) => {
-        const detail = err instanceof Error ? err.message : String(err);
-        toast.error(t('pr_save_err', { error: detail }));
-      });
+      void (async () => {
+        try {
+          await gateway.saveUserProfile({ ...form.value, language: newLang });
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          toast.error(t('pr_save_err', { error: detail }));
+          return;
+        }
+        if (typeof gateway.setVoiceLanguage === 'function') {
+          try {
+            await gateway.setVoiceLanguage(newLang);
+            lastSyncedVoiceLang = newLang;
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            toast.error(t('pr_voice_lang_err', { error: detail }));
+          }
+        }
+      })();
     }
   }
 });

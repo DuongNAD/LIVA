@@ -83,7 +83,9 @@ describe("FootPlantIK", () => {
     }
 
     expect(switched).toEqual({ x: 0, y: 0, z: 0 });
-    expect(after.x).toBe(0);
+    // D64 (U33e): khi chân trụ phải chạm đất ở `run` và trượt từ 0.25 -> 0.29 (+0.04 m),
+    // trục X giữ nhẹ ngược chiều (-0.04 m, nằm trong giới hạn MAX_RUN_CORRECTION_X) để triệt trượt ngang.
+    expect(after.x).toBeCloseTo(-0.04, 4);
     expect(after.z).toBe(0);
   });
 

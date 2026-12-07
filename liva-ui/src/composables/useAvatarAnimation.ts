@@ -47,7 +47,7 @@ export {
 export const STRIDE_HZ: Record<LocomotionState, number> = {
   idle: 0,
   walk: 1.05,
-  run: 1.9,
+  run: 1.8,
   jump: 0,
   dangle: 0,
 };
@@ -68,7 +68,7 @@ export const LOCOMOTION_SPEED: Record<LocomotionState, number> = {
 export const STRIDE_LENGTH: Record<LocomotionState, number> = {
   idle: 0,
   walk: WALK_SPEED / 1.05,
-  run: RUN_SPEED / 1.9,
+  run: RUN_SPEED / 1.8,
   jump: 0,
   dangle: 0,
 };

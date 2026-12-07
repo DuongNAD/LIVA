@@ -118,6 +118,8 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "get_memory_data",
     "memory:set_fact",
     "memory:get_fact",
+    "memory:update_fact",
+    "memory:preview_profile_block",
     "delete_memory_fact",
     "memory:delete_conversation",
     "memory:delete_subject",
@@ -421,6 +423,30 @@ mod tests {
                 authorize_command(denied, cmd).is_err(),
                 "{denied:?} phải bị từ chối với {cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn profile_memory_commands_chi_mo_cho_dashboard() {
+        for cmd in ["memory:update_fact", "memory:preview_profile_block"] {
+            assert!(
+                is_known_command(cmd),
+                "{cmd} phải nằm trong is_known_command"
+            );
+            assert!(
+                authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok(),
+                "TauriDashboard phải được phép gọi {cmd}"
+            );
+            for denied in [
+                CommandPrincipal::TauriWidget,
+                CommandPrincipal::TauriSetup,
+                CommandPrincipal::Telegram,
+            ] {
+                assert!(
+                    authorize_command(denied, cmd).is_err(),
+                    "{denied:?} phải bị từ chối với {cmd}"
+                );
+            }
         }
     }
 }

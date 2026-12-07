@@ -17,6 +17,8 @@ export type {
     VoiceProfile,
     UIConfig,
     SystemConfig,
+    MemoryProfileConfig,
+    ProfileMemoryMode,
     SystemStatus,
     SkillInfo,
     TaskItem,

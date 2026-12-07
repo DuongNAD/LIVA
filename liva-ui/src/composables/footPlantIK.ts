@@ -18,6 +18,19 @@ type FootSide = "left" | "right";
 /** Vận tốc bù dọc cực đại của hông (m/s) — ở 60 Hz tương đương <= 0.00367 m/khung (< 4 mm). */
 export const MAX_PELVIS_SPEED = 0.22;
 
+/**
+ * D64 (U33e): Giữ nhẹ trục X của bàn chân trụ trong pha chạy chạm đất (`run`).
+ * - Chỉ neo `xAnchor` đúng thời điểm bàn chân chạm vùng sát sàn (không neo khi chân còn bay trên không),
+ *   và nhả mượt về 0 bằng lò xo giảm chấn khi chân nhấc vào pha bay.
+ * - Không đụng trục X của `walk` để bảo toàn tuyệt đối kết quả `pure_walk` (< 1 px).
+ */
+export const MAX_RUN_CORRECTION_X = 0.05;
+export const MAX_PELVIS_SPEED_X = 0.85;
+export const RUN_GROUNDED_X_THRESHOLD = 0.042;
+const RUN_X_RELEASE_RESPONSE = 18;
+const RUN_X_RELEASE_MAX_SPEED = 0.45;
+const RUN_X_TELEPORT_RESET_M = 0.25;
+
 const ZERO = (): Point3 => ({ x: 0, y: 0, z: 0 });
 
 /**
@@ -67,14 +80,19 @@ export class FootPlantIK {
   private lockedSide: FootSide | null = null;
   private anchor: Point3 | null = null;
   private groundY: number | null = null;
+  private runAnchorX: number | null = null;
   private lockTime = 0;
   private currentCorrection: Point3 = ZERO();
+  private correctionVelocityX = 0;
   private correctionVelocityY = 0;
   private readonly liftThreshold: number;
   private readonly minimumLockSeconds: number;
   private readonly maximumCorrection: number;
   private readonly correctionResponse: number;
   private readonly maxPelvisSpeed: number;
+  private readonly maxRunCorrectionX: number;
+  private readonly maxPelvisSpeedX: number;
+  private readonly runGroundedXThreshold: number;
 
   constructor(
     liftThreshold = 0.025,
@@ -82,55 +100,112 @@ export class FootPlantIK {
     maximumCorrection = 0.14,
     correctionResponse = 18,
     maxPelvisSpeed = MAX_PELVIS_SPEED,
+    maxRunCorrectionX = MAX_RUN_CORRECTION_X,
+    maxPelvisSpeedX = MAX_PELVIS_SPEED_X,
+    runGroundedXThreshold = RUN_GROUNDED_X_THRESHOLD,
   ) {
     this.liftThreshold = liftThreshold;
     this.minimumLockSeconds = minimumLockSeconds;
     this.maximumCorrection = maximumCorrection;
     this.correctionResponse = correctionResponse;
     this.maxPelvisSpeed = maxPelvisSpeed;
+    this.maxRunCorrectionX = maxRunCorrectionX;
+    this.maxPelvisSpeedX = maxPelvisSpeedX;
+    this.runGroundedXThreshold = runGroundedXThreshold;
   }
 
   reset() {
     this.lockedSide = null;
     this.anchor = null;
     this.groundY = null;
+    this.runAnchorX = null;
     this.lockTime = 0;
     this.currentCorrection = ZERO();
+    this.correctionVelocityX = 0;
     this.correctionVelocityY = 0;
+  }
+
+  private dampAxis(
+    current: number,
+    velocity: number,
+    target: number,
+    omega: number,
+    maxSpeed: number,
+    safeDelta: number,
+  ): { value: number; velocity: number } {
+    const displacement = current - target;
+    const temp = (velocity + omega * displacement) * safeDelta;
+    const exp = Math.exp(-omega * safeDelta);
+    let nextVelocity = (velocity - omega * temp) * exp;
+    let nextValue = target + (displacement + temp) * exp;
+
+    const maxStep = maxSpeed * safeDelta;
+    const step = nextValue - current;
+    if (Math.abs(step) > maxStep) {
+      const sign = Math.sign(step);
+      nextValue = current + sign * maxStep;
+      nextVelocity = sign * maxSpeed;
+    }
+
+    if (Math.abs(nextValue - target) < 1e-6 && Math.abs(nextVelocity) < 1e-5) {
+      nextValue = target;
+      nextVelocity = 0;
+    }
+
+    return { value: nextValue, velocity: nextVelocity };
   }
 
   /**
    * Giảm chấn bậc 2 (critically damped spring) kết hợp giới hạn vận tốc tối đa
-   * `maxPelvisSpeed` để tránh giật hông (pelvis pop) khi đổi chân trụ.
+   * `maxPelvisSpeed` (trục Y) và `maxPelvisSpeedX` (trục X chỉ cho pha `run` chạm đất)
+   * để tránh giật hông (pelvis pop) khi đổi chân trụ.
    */
-  private dampCorrection(target: Point3, delta: number): Point3 {
+  private dampCorrection(target: Point3, delta: number, xHolding = false): Point3 {
     const safeDelta = Number.isFinite(delta) && delta > 0 ? delta : 0;
     if (safeDelta <= 0) {
       return { ...this.currentCorrection };
     }
 
-    const omega = this.correctionResponse;
-    const displacement = this.currentCorrection.y - target.y;
-    const temp = (this.correctionVelocityY + omega * displacement) * safeDelta;
-    const exp = Math.exp(-omega * safeDelta);
-    let nextVelocity = (this.correctionVelocityY - omega * temp) * exp;
-    let nextY = target.y + (displacement + temp) * exp;
-
-    const maxStep = this.maxPelvisSpeed * safeDelta;
-    const dy = nextY - this.currentCorrection.y;
-    if (Math.abs(dy) > maxStep) {
-      const sign = Math.sign(dy);
-      nextY = this.currentCorrection.y + sign * maxStep;
-      nextVelocity = sign * this.maxPelvisSpeed;
+    const nextY = this.dampAxis(
+      this.currentCorrection.y,
+      this.correctionVelocityY,
+      target.y,
+      this.correctionResponse,
+      this.maxPelvisSpeed,
+      safeDelta,
+    );
+    let nextX: { value: number; velocity: number };
+    if (
+      this.maxRunCorrectionX > 0 &&
+      (target.x !== 0 || this.currentCorrection.x !== 0 || this.correctionVelocityX !== 0)
+    ) {
+      if (xHolding) {
+        // Khi chân trụ đang bám sàn (`runAnchorX` nối liên tục từ `currentCorrection.x` nên không nhảy bậc):
+        // bám thẳng `target.x` có giới hạn tốc độ `maxPelvisSpeedX` để triệt độ trễ pha ở cả 60–144 Hz.
+        const maxStepX = this.maxPelvisSpeedX * safeDelta;
+        const deltaX = target.x - this.currentCorrection.x;
+        const clampedStepX = Math.min(Math.max(deltaX, -maxStepX), maxStepX);
+        const value = this.currentCorrection.x + clampedStepX;
+        const velocity = clampedStepX / safeDelta;
+        nextX = { value, velocity };
+      } else {
+        // Khi chân nhấc vào pha bay hoặc đổi chân trụ: nhả mượt về 0 bằng lò xo giảm chấn.
+        nextX = this.dampAxis(
+          this.currentCorrection.x,
+          this.correctionVelocityX,
+          target.x,
+          RUN_X_RELEASE_RESPONSE,
+          Math.min(this.maxPelvisSpeedX, RUN_X_RELEASE_MAX_SPEED),
+          safeDelta,
+        );
+      }
+    } else {
+      nextX = { value: 0, velocity: 0 };
     }
 
-    if (Math.abs(nextY - target.y) < 1e-6 && Math.abs(nextVelocity) < 1e-5) {
-      nextY = target.y;
-      nextVelocity = 0;
-    }
-
-    this.correctionVelocityY = nextVelocity;
-    this.currentCorrection = { x: 0, y: nextY, z: 0 };
+    this.correctionVelocityX = nextX.velocity;
+    this.correctionVelocityY = nextY.velocity;
+    this.currentCorrection = { x: nextX.value, y: nextY.value, z: 0 };
     return { ...this.currentCorrection };
   }
 
@@ -171,6 +246,33 @@ export class FootPlantIK {
       return frame.state === "run" ? Math.max(0, raw) : raw;
     };
 
+    const clampX = (value: number) =>
+      Math.min(Math.max(value, -this.maxRunCorrectionX), this.maxRunCorrectionX);
+    const computeRunTargetX = (foot: Point3): { targetX: number; holding: boolean } => {
+      if (frame.state !== "run" || this.maxRunCorrectionX <= 0) {
+        this.runAnchorX = null;
+        return { targetX: 0, holding: false };
+      }
+      // Chỉ giữ X khi chân trụ thực sự nằm trong vùng chạm sàn (`<= runGroundedXThreshold`);
+      // khi chân bay trên không thì xoá neo để nhả mượt về 0 và neo mới đúng lúc tiếp đất.
+      const isGroundedForX = foot.y <= this.groundY! + this.runGroundedXThreshold;
+      if (!isGroundedForX) {
+        this.runAnchorX = null;
+        return { targetX: 0, holding: false };
+      }
+      if (this.runAnchorX === null) {
+        // Neo liên tục tại vị trí đang hiển thị của chân lúc chạm vùng sát sàn (không giật bậc).
+        this.runAnchorX = foot.x + this.currentCorrection.x;
+        return { targetX: clampX(this.currentCorrection.x), holding: true };
+      }
+      const raw = this.runAnchorX - foot.x;
+      if (!Number.isFinite(raw) || Math.abs(raw) > RUN_X_TELEPORT_RESET_M) {
+        this.runAnchorX = foot.x;
+        return { targetX: 0, holding: false };
+      }
+      return { targetX: clampX(raw), holding: true };
+    };
+
     if (
       candidate !== this.lockedSide &&
       this.lockTime >= this.minimumLockSeconds &&
@@ -180,28 +282,33 @@ export class FootPlantIK {
       // chỉ trượt nhẹ mặt phẳng sàn về chân mới khi chân mới thực sự gần sàn (không đang bay).
       this.lockedSide = candidate;
       this.anchor = { ...candidatePoint };
+      this.runAnchorX = null;
       this.lockTime = 0;
       if (!inRunFlightPhase) {
         const planeBlend = 1 - Math.exp(-3 * safeDelta);
         this.groundY = this.groundY + (candidatePoint.y - this.groundY) * planeBlend;
       }
+      const { targetX, holding } = computeRunTargetX(candidatePoint);
       return this.dampCorrection(
         {
-          x: 0,
+          x: targetX,
           y: clamp(runAwareTargetY(candidatePoint.y)),
           z: 0,
         },
         safeDelta,
+        holding,
       );
     }
 
+    const { targetX, holding } = computeRunTargetX(lockedPoint);
     return this.dampCorrection(
       {
-        x: 0,
+        x: targetX,
         y: clamp(runAwareTargetY(lockedPoint.y)),
         z: 0,
       },
       safeDelta,
+      holding,
     );
   }
 }

@@ -70,7 +70,13 @@ vi.mock("../../src/composables/useGateway", () => ({
 // Mock useI18n
 vi.mock("../../src/composables/useI18n", () => ({
   useI18n: () => ({
-    t: (key: string) => key,
+    t: (key: string, params?: Record<string, string | number>) => {
+      if (!params) return key;
+      const suffix = Object.entries(params)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(",");
+      return `${key}(${suffix})`;
+    },
     currentLang: ref("en-US"),
   }),
 }));
@@ -153,14 +159,14 @@ describe("DashboardApp.vue", () => {
 
     expect(initMock).toHaveBeenCalledTimes(1);
     const syncBadge = wrapper.get(".dashboard-sync-badge");
-    expect(syncBadge.text()).toContain("Local GGUF");
-    expect(syncBadge.text()).toContain("4/7 services");
+    expect(syncBadge.text()).toContain("dash_provider_local");
+    expect(syncBadge.text()).toContain("dash_services_ratio(online=4,total=7)");
 
     configDataRef.value = { ai: { provider: "cloud" } };
     systemStatusRef.value = {};
     await nextTick();
-    expect(syncBadge.text()).toContain("Cloud API");
-    expect(syncBadge.text()).toContain("0/7 services");
+    expect(syncBadge.text()).toContain("dash_provider_cloud");
+    expect(syncBadge.text()).toContain("dash_services_ratio(online=0,total=7)");
 
     wrapper.unmount();
     expect(destroyMock).toHaveBeenCalledTimes(1);
@@ -248,13 +254,13 @@ describe("DashboardApp.vue", () => {
     await nextTick();
 
     expect(loggerErrorMock).toHaveBeenCalledWith("DASHBOARD CRASH:", expect.any(Error), expect.any(String));
-    expect(wrapper.text()).toContain("Dashboard Error Captured");
+    expect(wrapper.text()).toContain("dash_error_title");
     expect(wrapper.text()).toContain("Simulated SkillsView boom");
 
     shouldCrash = false;
     await wrapper.get("main button").trigger("click");
     await nextTick();
-    expect(wrapper.text()).not.toContain("Dashboard Error Captured");
+    expect(wrapper.text()).not.toContain("dash_error_title");
     expect(wrapper.find("[data-testid='skills-recovered']").exists()).toBe(true);
 
     wrapper.unmount();

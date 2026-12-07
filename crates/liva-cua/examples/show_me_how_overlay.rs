@@ -9,9 +9,9 @@
 
 use std::time::Duration;
 
-use liva_cua::overlay::{
-    has_required_click_through_ex_style, ShowMeOverlayController, ShowMeOverlayRequest,
-};
+#[cfg(windows)]
+use liva_cua::overlay::has_required_click_through_ex_style;
+use liva_cua::overlay::{ShowMeOverlayController, ShowMeOverlayRequest};
 use liva_cua::perception::types::UiRole;
 use liva_cua::uia_finder::{
     enable_per_monitor_dpi_awareness, find_open_window, find_uia_elements_in_window,

@@ -11,7 +11,9 @@
 //! - Auto-dismisses after a bounded fixed duration (`duration_ms`, clamped `[200, 30_000]`, default
 //!   `5_000` ms) and supports immediate programmatic dismissal via [`ShowMeOverlayController::dismiss`].
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -281,6 +283,7 @@ impl ShowMeOverlayController {
         let duration_ms = clamp_overlay_duration_ms(Some(req.duration_ms));
         let padding_px = clamp_overlay_padding_px(Some(req.padding_px));
         let border_width_px = clamp_overlay_border_width_px(Some(req.border_width_px));
+        #[cfg(windows)]
         let border_colorref = if req.border_colorref == OVERLAY_COLORKEY_MAGENTA {
             DEFAULT_OVERLAY_BORDER_COLORREF
         } else {

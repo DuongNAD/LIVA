@@ -32,6 +32,21 @@ pub const DEFAULT_RAG_MIN_SIMILARITY: f64 = 0.832;
 /// `LIVA_RAG_EXCLUDE_RECENT_TURNS` (`0..=50`, đặt `0` để tắt).
 pub const DEFAULT_RAG_EXCLUDE_RECENT_TURNS: usize = 5;
 
+/// Bật/tắt việc chèn khối đồ thị tri thức L3 (`[HippoRAG Knowledge Graph]`)
+/// trên đường truy hồi RAG khi trả lời (K58 / `QD-MEMORY-0712` mục 4).
+///
+/// Mặc định **tắt (`false`)** theo kết quả đo A/B K58 trên bộ K50 (`data/eval/memory_vi.json`,
+/// 60 kịch bản × 3 lượt = 360 lượt gọi `gemma-4-E4B-it-qat-UD-Q4_K_XL`):
+/// khối L3 chỉ kích hoạt trên 5/60 kịch bản, không tăng độ đúng ở bất kỳ nhóm nào
+/// (`maj≥2/3`: 55/60 vs 55/60; `pass^3`: 54/60 vs 54/60; trên 5 kịch bản có đồ thị:
+/// 15/15 vs 15/15), nhưng chèn thêm +26.6 token/lượt (3/5 là cạnh nhiễu lạc đề).
+/// Worker trích bộ ba nền (`memory_consolidation`) vẫn chạy bình thường để đo lại về sau.
+///
+/// Đổi qua biến môi trường `LIVA_L3_GRAPH_RECALL` (`1`/`true`/`on`/`yes` hoặc
+/// `0`/`false`/`off`/`no`, ưu tiên cao nhất) hoặc khoá `/memory/l3GraphRecall`
+/// (hoặc `/memory/l3_graph_recall`) trong `liva-config.json`.
+pub const DEFAULT_L3_GRAPH_RECALL_ENABLED: bool = false;
+
 fn parse_rag_min_similarity(raw: Option<&str>) -> f64 {
     raw.and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
@@ -42,6 +57,55 @@ fn parse_rag_exclude_recent_turns(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n <= 50)
         .unwrap_or(DEFAULT_RAG_EXCLUDE_RECENT_TURNS)
+}
+
+fn parse_l3_graph_recall_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Đọc cờ bật/tắt khối đồ thị L3 từ tệp cấu hình JSON cụ thể.
+/// Chấp nhận `/memory/l3GraphRecall` hoặc `/memory/l3_graph_recall` (bool hoặc chuỗi).
+/// Thiếu tệp / lỗi JSON / không hợp lệ → trả [`DEFAULT_L3_GRAPH_RECALL_ENABLED`] (`false`).
+pub fn load_l3_graph_recall_enabled_from(path: &std::path::Path) -> bool {
+    if !path.exists() {
+        return DEFAULT_L3_GRAPH_RECALL_ENABLED;
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return DEFAULT_L3_GRAPH_RECALL_ENABLED;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return DEFAULT_L3_GRAPH_RECALL_ENABLED;
+    };
+    let raw = val
+        .pointer("/memory/l3GraphRecall")
+        .or_else(|| val.pointer("/memory/l3_graph_recall"));
+    match raw {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::String(s)) => {
+            parse_l3_graph_recall_str(s).unwrap_or(DEFAULT_L3_GRAPH_RECALL_ENABLED)
+        }
+        _ => DEFAULT_L3_GRAPH_RECALL_ENABLED,
+    }
+}
+
+fn resolve_l3_graph_recall_enabled(env_val: Option<&str>, config_path: &std::path::Path) -> bool {
+    if let Some(raw) = env_val
+        && let Some(flag) = parse_l3_graph_recall_str(raw)
+    {
+        return flag;
+    }
+    load_l3_graph_recall_enabled_from(config_path)
+}
+
+/// Trạng thái cờ bật/tắt khối đồ thị L3 hiện hành trên đường trả lời
+/// (ưu tiên `LIVA_L3_GRAPH_RECALL`, sau đó `liva-config.json`, mặc định `false`).
+pub fn l3_graph_recall_enabled() -> bool {
+    let env_val = std::env::var("LIVA_L3_GRAPH_RECALL").ok();
+    resolve_l3_graph_recall_enabled(env_val.as_deref(), &crate::config_file_path())
 }
 
 pub(super) fn rag_min_similarity() -> f64 {
@@ -294,6 +358,20 @@ impl ConversationMemoryScope {
             rag_min_similarity(),
             rag_exclude_recent_turns(),
         )
+    }
+
+    /// Dựng khối đồ thị tri thức L3 đã lọc chặt theo đúng phạm vi này (K51/K58).
+    pub fn graph_context_block(
+        &self,
+        graph: &crate::db::csr_graph::CsrGraph,
+        query: &str,
+    ) -> String {
+        graph_context_block_scoped(graph, query, self)
+    }
+
+    /// Ghép phần RAG và khối đồ thị tri thức theo đúng luật trần `MAX_RECALLED_MEMORY_CHARS`.
+    pub fn combine_memory_parts(rag_text: &str, graph_context: &str) -> String {
+        combine_memory_parts(rag_text, graph_context)
     }
 }
 
@@ -599,10 +677,81 @@ pub async fn recall_context(state: &Arc<AppState>, query: &str) -> Option<String
     recall_context_scoped(state, query, &scope).await
 }
 
+/// Bước truy hồi L2 RAG + (tuỳ chọn) khối đồ thị L3 từ SQLite/CSR sau khi đã có vector câu hỏi.
+///
+/// Khi `l3_graph_recall == false` (mặc định từ K58 / `QD-MEMORY-0712` mục 4),
+/// bỏ qua hoàn toàn bước đọc đồ thị CSR (`get_compiled_csr_graph` / PPR) và chỉ trả phần RAG.
+/// Worker trích bộ ba nền (`memory_consolidation`) không bị tắt bởi cờ này.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recall_memory_from_db(
+    db: &crate::db::DatabasePool,
+    crypto: &crate::crypto::EncryptionEngine,
+    query: &str,
+    vector: &[f32],
+    scope: &ConversationMemoryScope,
+    top_k: usize,
+    min_similarity: f64,
+    exclude_recent_turns: usize,
+    l3_graph_recall: bool,
+) -> Option<String> {
+    let conn = db.readers.get().ok()?;
+    let hits = match scope.search_recalled_hits(
+        &conn,
+        crypto,
+        query,
+        vector,
+        top_k,
+        min_similarity,
+        exclude_recent_turns,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("[RAG] search_recalled_hits that bai: {}", e);
+            Vec::new()
+        }
+    };
+
+    // 1. Dynamic Reinforcement: non-blocking touch of recalled memory vectors
+    if !hits.is_empty() {
+        let recalled_vec_ids: Vec<String> = hits.iter().map(|h| h.vec_id.clone()).collect();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        db.writer_actor.reinforce_memories(recalled_vec_ids, now_ms);
+    }
+
+    // 2. HippoRAG Knowledge Graph multi-hop retrieval (K51: lọc chặt theo phạm vi;
+    //    K58: mặc định tắt trên đường trả lời, bật lại qua `LIVA_L3_GRAPH_RECALL` / `liva-config.json`)
+    let graph_context = if l3_graph_recall {
+        let graph = db.get_compiled_csr_graph();
+        graph_context_block_scoped(&graph, query, scope)
+    } else {
+        String::new()
+    };
+
+    if hits.is_empty() && graph_context.is_empty() {
+        return None;
+    }
+
+    let rag_text = ConversationMemoryScope::format_recalled_hits(&hits);
+
+    Some(combine_memory_parts(&rag_text, &graph_context))
+}
+
 pub async fn recall_context_scoped(
     state: &Arc<AppState>,
     query: &str,
     scope: &ConversationMemoryScope,
+) -> Option<String> {
+    recall_context_scoped_with_graph(state, query, scope, l3_graph_recall_enabled()).await
+}
+
+pub async fn recall_context_scoped_with_graph(
+    state: &Arc<AppState>,
+    query: &str,
+    scope: &ConversationMemoryScope,
+    l3_graph_recall: bool,
 ) -> Option<String> {
     if query.trim().is_empty() {
         return None;
@@ -627,49 +776,17 @@ pub async fn recall_context_scoped(
             }
         };
 
-        let conn = state.db.readers.get().ok()?;
-        let hits = match scope.search_recalled_hits(
-            &conn,
+        recall_memory_from_db(
+            &state.db,
             &state.crypto,
             &query,
             &vector,
+            &scope,
             top_k,
             min_similarity,
             exclude_recent_turns,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("[RAG] search_recalled_hits that bai: {}", e);
-                Vec::new()
-            }
-        };
-
-        // 1. Dynamic Reinforcement: non-blocking touch of recalled memory vectors
-        if !hits.is_empty() {
-            let recalled_vec_ids: Vec<String> = hits.iter().map(|h| h.vec_id.clone()).collect();
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            state
-                .db
-                .writer_actor
-                .reinforce_memories(recalled_vec_ids, now_ms);
-        }
-
-        // 2. HippoRAG Knowledge Graph multi-hop retrieval (K51: lọc chặt theo phạm vi)
-        let graph_context = {
-            let graph = state.db.get_compiled_csr_graph();
-            graph_context_block_scoped(&graph, &query, &scope)
-        };
-
-        if hits.is_empty() && graph_context.is_empty() {
-            return None;
-        }
-
-        let rag_text = ConversationMemoryScope::format_recalled_hits(&hits);
-
-        Some(combine_memory_parts(&rag_text, &graph_context))
+            l3_graph_recall,
+        )
     })
     .await
     .ok()
@@ -1315,6 +1432,219 @@ mod tests {
         assert!(
             ids.contains("other_conv_turn"),
             "Phải giữ lượt của hội thoại khác: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn k58_co_l3_mac_dinh_tat_va_doc_tu_cau_hinh_va_env() {
+        use super::{
+            DEFAULT_L3_GRAPH_RECALL_ENABLED, load_l3_graph_recall_enabled_from,
+            resolve_l3_graph_recall_enabled,
+        };
+
+        // Mặc định cứng theo QD-MEMORY-0712 mục 4 & số đo K58 phải là TẮT.
+        assert!(
+            !std::hint::black_box(DEFAULT_L3_GRAPH_RECALL_ENABLED),
+            "K58: khối đồ thị L3 trên đường trả lời mặc định phải tắt"
+        );
+
+        let dir = std::env::temp_dir().join(format!("liva_k58_cfg_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg = dir.join("liva-config.json");
+
+        // 1. Không có tệp cấu hình và không có env -> mặc định tắt
+        assert!(!load_l3_graph_recall_enabled_from(&cfg));
+        assert!(!resolve_l3_graph_recall_enabled(None, &cfg));
+
+        // 2. Bật qua /memory/l3GraphRecall (bool)
+        std::fs::write(&cfg, r#"{"memory":{"l3GraphRecall":true}}"#).unwrap();
+        assert!(load_l3_graph_recall_enabled_from(&cfg));
+        assert!(resolve_l3_graph_recall_enabled(None, &cfg));
+
+        // 3. Env ưu tiên cao hơn tệp cấu hình (tắt khi tệp đang bật)
+        assert!(!resolve_l3_graph_recall_enabled(Some("0"), &cfg));
+        assert!(!resolve_l3_graph_recall_enabled(Some("false"), &cfg));
+        assert!(!resolve_l3_graph_recall_enabled(Some("off"), &cfg));
+
+        // 4. Env không hợp lệ -> rơi về tệp cấu hình
+        assert!(resolve_l3_graph_recall_enabled(Some("khong_hop_le"), &cfg));
+
+        // 5. Tắt qua tệp cấu hình, bật đè qua env
+        std::fs::write(&cfg, r#"{"memory":{"l3GraphRecall":false}}"#).unwrap();
+        assert!(!load_l3_graph_recall_enabled_from(&cfg));
+        assert!(resolve_l3_graph_recall_enabled(Some("1"), &cfg));
+        assert!(resolve_l3_graph_recall_enabled(Some("true"), &cfg));
+        assert!(resolve_l3_graph_recall_enabled(Some("ON"), &cfg));
+
+        // 6. Hỗ trợ khoá snake_case /memory/l3_graph_recall và giá trị chuỗi
+        std::fs::write(&cfg, r#"{"memory":{"l3_graph_recall":"yes"}}"#).unwrap();
+        assert!(load_l3_graph_recall_enabled_from(&cfg));
+
+        // 7. JSON lỗi hoặc giá trị sai kiểu -> rơi về mặc định tắt (fail-safe)
+        std::fs::write(&cfg, r#"{"memory":{"l3GraphRecall":"invalid"}}"#).unwrap();
+        assert!(!load_l3_graph_recall_enabled_from(&cfg));
+        std::fs::write(&cfg, "{not json").unwrap();
+        assert!(!load_l3_graph_recall_enabled_from(&cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn k58_co_l3_tat_bo_khoi_do_thi_nhung_giu_rag_va_worker_l3_con_co_bat_chen_du_tri_thuc() {
+        use super::{
+            ConversationMemoryScope, DEFAULT_L3_GRAPH_RECALL_ENABLED, graph_context_block_scoped,
+            recall_memory_from_db,
+        };
+
+        let pool = crate::db::DatabasePool::new_in_memory().expect("in-memory db");
+        let crypto = crate::crypto::EncryptionEngine::new("k58-l3-flag-unit-key-32-bytes!!!");
+        let scope = ConversationMemoryScope::new("local", "conv_k58_history").unwrap();
+        let probe_scope = ConversationMemoryScope::new("local", "conv_k58_now").unwrap();
+        let other_scope =
+            ConversationMemoryScope::new_audience_scoped("telegram:42", "telegram_chat:-10058")
+                .unwrap();
+
+        let match_vec = unit_basis_vec(7);
+        let unrelated_vec = unit_basis_vec(99);
+        {
+            let conn = pool.writer.get().expect("writer");
+            crate::db::persist_conversation_event_vector(
+                &conn,
+                &crypto,
+                "k58_turn_1",
+                "User: Trâm làm việc tại Zeta Labs. Zeta Labs nằm ở Đà Lạt.\nAssistant: Đã ghi nhớ.",
+                &match_vec,
+                scope.storage_domain(),
+                scope.storage_category(),
+            )
+            .expect("persist turn");
+        }
+
+        // Worker trích bộ ba L3 vẫn chạy bình thường và tạo cạnh trong DB + CSR.
+        let batch = crate::memory_consolidation::consume_pending_once(&pool, &crypto, 25)
+            .await
+            .expect("consolidate L3");
+        assert!(
+            batch.l3_triples_extracted >= 2,
+            "Worker trích bộ ba L3 phải tiếp tục hoạt động, nhận {}",
+            batch.l3_triples_extracted
+        );
+        let raw_graph_block = graph_context_block_scoped(
+            &pool.get_compiled_csr_graph(),
+            "Trâm làm ở đâu?",
+            &probe_scope,
+        );
+        assert!(
+            raw_graph_block.contains("Trâm works_at Zeta Labs"),
+            "Đồ thị CSR phải vẫn chứa bộ ba sau consolidation:\n{raw_graph_block}"
+        );
+
+        // Trạng thái 1 (MẶC ĐỊNH = TẮT): vẫn trả ký ức RAG, tuyệt đối KHÔNG chèn khối đồ thị L3.
+        let default_recall = recall_memory_from_db(
+            &pool,
+            &crypto,
+            "Trâm làm ở đâu?",
+            &match_vec,
+            &probe_scope,
+            3,
+            ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+            0,
+            DEFAULT_L3_GRAPH_RECALL_ENABLED,
+        )
+        .expect("RAG vẫn phải trả về khi L3 tắt");
+        assert!(
+            default_recall.contains("Zeta Labs"),
+            "Phải giữ nội dung RAG:\n{default_recall}"
+        );
+        assert!(
+            !default_recall.contains("[HippoRAG Knowledge Graph]"),
+            "Khi cờ mặc định tắt, không được chèn khối đồ thị L3:\n{default_recall}"
+        );
+        assert!(
+            !default_recall.contains("- [Tri thức]"),
+            "Khi cờ mặc định tắt, không được chèn dòng cạnh L3:\n{default_recall}"
+        );
+
+        // Khi RAG không có kết quả và cờ TẮT -> trả None (không rò khối L3 đơn lẻ).
+        let off_no_rag = recall_memory_from_db(
+            &pool,
+            &crypto,
+            "Trâm làm ở đâu?",
+            &unrelated_vec,
+            &probe_scope,
+            3,
+            ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+            0,
+            false,
+        );
+        assert!(
+            off_no_rag.is_none(),
+            "Cờ L3 tắt + 0 RAG hit phải trả None, nhận: {off_no_rag:?}"
+        );
+
+        // Trạng thái 2 (BẬT): trả CẢ RAG lẫn khối [HippoRAG Knowledge Graph] đúng thứ tự (RAG trước, đồ thị sau).
+        let enabled_recall = recall_memory_from_db(
+            &pool,
+            &crypto,
+            "Trâm làm ở đâu?",
+            &match_vec,
+            &probe_scope,
+            3,
+            ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+            0,
+            true,
+        )
+        .expect("Khi bật cờ phải trả cả RAG + L3");
+        let rag_idx = enabled_recall.find("Zeta Labs").expect("thiếu RAG");
+        let graph_idx = enabled_recall
+            .find("[HippoRAG Knowledge Graph]")
+            .expect("thiếu khối đồ thị khi cờ bật");
+        assert!(
+            rag_idx < graph_idx,
+            "RAG phải đứng trước đồ thị:\n{enabled_recall}"
+        );
+        assert!(
+            enabled_recall.contains("Trâm works_at Zeta Labs"),
+            "{enabled_recall}"
+        );
+        assert!(
+            enabled_recall.contains("Zeta Labs located_in Đà Lạt"),
+            "{enabled_recall}"
+        );
+
+        // Khi RAG không có kết quả nhưng cờ BẬT -> vẫn trả khối L3 khớp phạm vi.
+        let on_graph_only = recall_memory_from_db(
+            &pool,
+            &crypto,
+            "Trâm làm ở đâu?",
+            &unrelated_vec,
+            &probe_scope,
+            3,
+            ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+            0,
+            true,
+        )
+        .expect("Cờ L3 bật phải trả khối đồ thị ngay cả khi 0 RAG hit");
+        assert!(
+            on_graph_only.contains("[HippoRAG Knowledge Graph]"),
+            "{on_graph_only}"
+        );
+
+        // Phạm vi khác (Telegram group) kể cả khi bật cờ vẫn bị K51 cô lập rỗng.
+        let cross_scope = recall_memory_from_db(
+            &pool,
+            &crypto,
+            "Trâm làm ở đâu?",
+            &match_vec,
+            &other_scope,
+            3,
+            ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+            0,
+            true,
+        );
+        assert!(
+            cross_scope.is_none(),
+            "Cô lập phạm vi K51 vẫn phải giữ khi bật cờ L3: {cross_scope:?}"
         );
     }
 }

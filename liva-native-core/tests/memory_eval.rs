@@ -1918,3 +1918,311 @@ fn k52_relevance_gate_live_e5_curve_and_before_after() {
         );
     }
 }
+
+/// K58 (`L3-DEFAULT`): Đo A/B độ đúng câu trả lời và số token ký ức mỗi lượt trên bộ K50
+/// (`data/eval/memory_vi.json`, 60 kịch bản / 5 nhóm) với model chat GGUF thật (`n >= 3` mỗi câu):
+/// - Chế độ `with_graph`: đúng đường runtime có khối `[HippoRAG Knowledge Graph]` (`combine_memory_parts`).
+/// - Chế độ `without_graph`: đúng đường runtime khi tắt khối đồ thị trên đường trả lời (chỉ giữ RAG K52).
+///
+/// Chạy bằng:
+/// `cargo test -j 2 --release --features cuda -p liva-native-core --test harness storage::memory_eval::k58_l3_graph_ab_live_llm_eval -- --ignored --nocapture --test-threads 1`
+#[test]
+#[ignore = "K58 live GPU benchmark cần model GGUF thật và model embedding e5"]
+fn k58_l3_graph_ab_live_llm_eval() {
+    use liva_native_core::llm::ChatMessage;
+    use liva_native_core::llm::prompt::chat_prompt::build_chat_prompt_slices;
+    use liva_native_core::llm::prompt::persona::{TEMP_DEFAULT, TOP_P_DEFAULT};
+    use std::io::Write;
+
+    let model_dir = resolve_model_dir();
+    let onnx_path = model_dir.join("model.onnx");
+    let tok_path = model_dir.join("tokenizer.json");
+    assert!(
+        onnx_path.is_file() && tok_path.is_file(),
+        "Thiếu model embedding e5 tại {:?} (đặt LIVA_EMBEDDING_MODEL_DIR)",
+        model_dir
+    );
+
+    let gguf_path = std::env::var("LIVA_K58_GGUF")
+        .or_else(|_| std::env::var("LIVA_EVAL_TOKENIZER_GGUF"))
+        .map(PathBuf::from)
+        .expect(
+            "Thiếu biến môi trường LIVA_K58_GGUF (hoặc LIVA_EVAL_TOKENIZER_GGUF) trỏ tới tệp GGUF thật",
+        );
+    assert!(
+        gguf_path.is_file(),
+        "Thiếu model GGUF tại {:?} (đặt LIVA_K58_GGUF)",
+        gguf_path
+    );
+
+    let trials: usize = std::env::var("LIVA_K58_TRIALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(3);
+    let n_gpu_layers: u32 = std::env::var("LIVA_K58_NGL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(99);
+    let n_ctx: usize = std::env::var("LIVA_K58_NCTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096);
+    let out_path = std::env::var("LIVA_K58_OUT_JSONL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("liva_k58_eval_raw.jsonl"));
+
+    let dataset = load_dataset();
+    let embedder = EmbeddingEngine::load(&model_dir).expect("Nạp EmbeddingEngine thất bại");
+    let _ = embedder.embed_query("khởi động e5 K58").expect("warm-up");
+
+    let pool = DatabasePool::new_in_memory().expect("SQLite in-memory pool");
+    let conn = pool.writer.get().expect("writer conn");
+    let crypto = EncryptionEngine::new("k58-l3-default-eval-key-32bytes!");
+
+    let _ = persist_dataset_turns(&conn, &crypto, &dataset, |text| {
+        embedder.embed_passage(text).expect("embed_passage")
+    });
+    for t in &dataset.turns {
+        conn.execute(
+            "UPDATE vectors_meta SET created_at = ?1 WHERE vec_id = ?2",
+            rusqlite::params![t.created_at_ms, &t.vec_id],
+        )
+        .expect("cập nhật created_at lịch sử");
+        conn.execute(
+            "UPDATE events SET timestamp = ?1 WHERE eventId = ?2",
+            rusqlite::params![t.created_at_ms, &t.vec_id],
+        )
+        .expect("cập nhật events.timestamp lịch sử");
+    }
+
+    // Chạy worker trích bộ ba L3 thật trên toàn bộ 101 lượt pending
+    let mut total_consolidated = 0usize;
+    let mut total_triples = 0usize;
+    loop {
+        let batch = liva_native_core::memory_consolidation::process_pending_batch(
+            &conn, &crypto, "k58-eval", 100,
+        )
+        .expect("process_pending_batch");
+        total_consolidated += batch.consolidated;
+        total_triples += batch.l3_triples_extracted;
+        if batch.processed == 0 {
+            break;
+        }
+    }
+
+    // Liệt kê mọi cạnh L3 đã trích xuất
+    let mut edge_stmt = conn
+        .prepare(
+            "SELECT source, relation, target, owner_domain, category, source_vec_id \
+             FROM l3_edges WHERE obsolete = 0 ORDER BY rowid ASC",
+        )
+        .expect("prepare l3_edges");
+    let edges: Vec<(String, String, String, String, String, String)> = edge_stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .expect("query l3_edges")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect l3_edges");
+    println!(
+        "\n[K58] Đã consolidate {total_consolidated} lượt -> trích xuất {total_triples} bộ ba ({} cạnh hiện hành trong l3_edges):",
+        edges.len()
+    );
+    for (s, r, o, dom, cat, src) in &edges {
+        println!("  L3_EDGE: ({s}) --[{r}]--> ({o}) | dom={dom} cat={cat} src={src}");
+    }
+
+    let mut csr_graph = db::csr_graph::CsrGraph::from_db(&conn).expect("CsrGraph::from_db");
+    csr_graph.compile_csr();
+
+    let probe_scope = ConversationMemoryScope::new(&dataset.owner_id, "eval_probe")
+        .expect("Phạm vi truy vấn hợp lệ");
+
+    // Tiền tính khối ký ức cho cả 2 chế độ trên tất cả 60 kịch bản
+    struct ScenarioPrep {
+        id: String,
+        group: String,
+        query: String,
+        rag_hit_ids: Vec<String>,
+        rag_text: String,
+        graph_context: String,
+        mem_with_graph: Option<String>,
+        mem_without_graph: Option<String>,
+    }
+    let mut preps = Vec::with_capacity(dataset.scenarios.len());
+    let mut graph_nonempty_cnt = 0usize;
+    for sc in &dataset.scenarios {
+        let qvec = embedder.embed_query(&sc.query).expect("embed_query");
+        let hits = probe_scope
+            .search_recalled_hits(
+                &conn,
+                &crypto,
+                &sc.query,
+                &qvec,
+                RUNTIME_DEFAULT_TOP_K,
+                ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+                ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+            )
+            .expect("search_recalled_hits");
+        let rag_hit_ids: Vec<String> = hits.iter().map(|h| h.vec_id.clone()).collect();
+        let rag_text = ConversationMemoryScope::format_recalled_hits(&hits);
+        let graph_context = probe_scope.graph_context_block(&csr_graph, &sc.query);
+        if !graph_context.is_empty() {
+            graph_nonempty_cnt += 1;
+            println!(
+                "  [K58 GRAPH HIT] {} ({}): {} ký tự | rag_hits={:?}\n{}",
+                sc.id,
+                sc.group,
+                graph_context.chars().count(),
+                rag_hit_ids,
+                graph_context
+            );
+        }
+        let mem_with_graph = if rag_text.is_empty() && graph_context.is_empty() {
+            None
+        } else {
+            Some(ConversationMemoryScope::combine_memory_parts(
+                &rag_text,
+                &graph_context,
+            ))
+        };
+        let mem_without_graph = if rag_text.is_empty() {
+            None
+        } else {
+            Some(rag_text.clone())
+        };
+        preps.push(ScenarioPrep {
+            id: sc.id.clone(),
+            group: sc.group.clone(),
+            query: sc.query.clone(),
+            rag_hit_ids,
+            rag_text,
+            graph_context,
+            mem_with_graph,
+            mem_without_graph,
+        });
+    }
+    println!(
+        "\n[K58] Tổng kịch bản có khối L3 graph khác rỗng: {graph_nonempty_cnt}/{}",
+        preps.len()
+    );
+
+    // Nạp model GGUF thật trên GPU CUDA
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let mut llm = rt.block_on(async {
+        let mut mgr = LlamaRouterManager::new(n_ctx, n_gpu_layers).expect("LlamaRouterManager");
+        mgr.swap_model(&gguf_path, Some(n_ctx), Some(n_gpu_layers), Some(false))
+            .await
+            .expect("swap_model live GGUF");
+        mgr
+    });
+    println!(
+        "[K58] Đã nạp GGUF thật: {} (n_ctx={n_ctx}, ngl={n_gpu_layers}, temp={TEMP_DEFAULT}, top_p={TOP_P_DEFAULT}, trials={trials})",
+        gguf_path.display()
+    );
+
+    let count_mem_tokens = |mgr: &LlamaRouterManager, mem: Option<&str>| -> usize {
+        let Some(m) = mem else {
+            return 0;
+        };
+        let block = recalled_memory_block(m);
+        mgr.engine
+            .as_ref()
+            .and_then(|eng| eng.model.str_to_token(&block, AddBos::Never).ok())
+            .map(|t| t.len())
+            .unwrap_or(0)
+    };
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::File::create(&out_path).expect("tạo file JSONL đầu ra K58");
+
+    let modes = ["with_graph", "without_graph"];
+    for mode in modes {
+        let t_mode = Instant::now();
+        let mut mode_mem_tokens: Vec<f64> = Vec::with_capacity(preps.len());
+        println!(
+            "\n========== [K58] BẮT ĐẦU CHẾ ĐỘ: {mode} ({} kịch bản × {trials} lượt) ==========",
+            preps.len()
+        );
+        for (idx, p) in preps.iter().enumerate() {
+            let mem = if mode == "with_graph" {
+                p.mem_with_graph.as_deref()
+            } else {
+                p.mem_without_graph.as_deref()
+            };
+            let mem_tokens = count_mem_tokens(&llm, mem);
+            mode_mem_tokens.push(mem_tokens as f64);
+
+            for trial in 1..=trials {
+                let raw_messages = vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: p.query.clone(),
+                }];
+                let chat_slices = build_chat_prompt_slices(raw_messages, 0, mem, None);
+                llm.request_max_tokens = Some(256);
+                let t0 = Instant::now();
+                let out = llm
+                    .generate_budgeted_completion_from_slices_dual_channel(
+                        &chat_slices.slices,
+                        &chat_slices.selection,
+                        TEMP_DEFAULT,
+                        TOP_P_DEFAULT,
+                        |_, _| true,
+                    )
+                    .expect("generate_budgeted_completion_from_slices_dual_channel");
+                llm.request_max_tokens = None;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let rec = serde_json::json!({
+                    "mode": mode,
+                    "scenario_id": p.id,
+                    "group": p.group,
+                    "trial": trial,
+                    "query": p.query,
+                    "rag_hit_ids": p.rag_hit_ids,
+                    "has_rag": !p.rag_text.is_empty(),
+                    "has_graph": mode == "with_graph" && !p.graph_context.is_empty(),
+                    "graph_chars": if mode == "with_graph" { p.graph_context.chars().count() } else { 0 },
+                    "mem_tokens": mem_tokens,
+                    "prompt_tokens": out.prompt_tokens,
+                    "completion_tokens": out.completion_tokens,
+                    "elapsed_ms": elapsed_ms,
+                    "answer": out.text.trim(),
+                });
+                writeln!(file, "{rec}").expect("ghi dòng JSONL");
+            }
+            if (idx + 1) % 10 == 0 || idx + 1 == preps.len() {
+                println!(
+                    "  [{mode}] tiến độ {}/{} ({:.1}s, mem_tok_tb={:.1})",
+                    idx + 1,
+                    preps.len(),
+                    t_mode.elapsed().as_secs_f64(),
+                    mean(&mode_mem_tokens),
+                );
+            }
+        }
+        println!(
+            "[K58] XONG {mode} trong {:.1}s | mem_tokens TB={:.2}, p50={:.0}, p95={:.0}, max={:.0}",
+            t_mode.elapsed().as_secs_f64(),
+            mean(&mode_mem_tokens),
+            percentile(&mode_mem_tokens, 50.0),
+            percentile(&mode_mem_tokens, 95.0),
+            percentile(&mode_mem_tokens, 100.0),
+        );
+    }
+    file.flush().expect("flush JSONL");
+    println!("[K58] Đã ghi 360 lượt đo sống vào: {}", out_path.display());
+}

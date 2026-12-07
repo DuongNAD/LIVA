@@ -2,7 +2,7 @@
 title: "Thành phần liva-ui: giao diện Vue 3"
 updated: 2026-12-05
 commit: cbd1020
-stale-ok: b798f253
+stale-ok: a6fb63be
 status: living
 covers:
   - liva-ui/package.json
@@ -60,14 +60,14 @@ Cấu hình khác trong `liva-ui/vite.config.ts`:
 
 ### 3.1 Phát hiện Tauri và adapter
 
-`liva-ui/src/platform/index.ts#detectPlatform` trả `TauriAdapter` khi có `window.__TAURI_INTERNALS__`, ngược lại trả `MockWebAdapter`. `WidgetApp.vue` và `App.vue` lấy adapter bằng `inject('platform')`; dashboard không inject mà `AISettings.vue` và `ApiManagementView.vue` tự gọi `detectPlatform()` (`liva-ui/src/components/dashboard/AISettings.vue#platform`, `liva-ui/src/components/dashboard/ApiManagementView.vue#platform`). Không phải mọi đường đều đi qua adapter: `liva-ui/src/composables/useGateway.ts#isTauri` tự kiểm biến toàn cục đó, và `useVoicePipeline.ts` cũng kiểm trực tiếp qua `isTauriRuntime()` trước khi gọi `voice_mic_chunk` (`liva-ui/src/composables/useVoicePipeline.ts:759-767`).
+`liva-ui/src/platform/index.ts#detectPlatform` trả `TauriAdapter` khi có `window.__TAURI_INTERNALS__`, ngược lại trả `MockWebAdapter`. `WidgetApp.vue` và `App.vue` lấy adapter bằng `inject('platform')`; dashboard không inject mà `ApiManagementView.vue` tự gọi `detectPlatform()` (`liva-ui/src/components/dashboard/ApiManagementView.vue#platform`, còn `AISettings.vue` đã tắt mục Cloud API nên không gọi Stronghold kể từ K34). Không phải mọi đường đều đi qua adapter: `liva-ui/src/composables/useGateway.ts#isTauri` tự kiểm biến toàn cục đó, và `useVoicePipeline.ts` cũng kiểm trực tiếp qua `isTauriRuntime()` trước khi gọi `voice_mic_chunk` (`liva-ui/src/composables/useVoicePipeline.ts:759-767`).
 
 Giao diện chung là `liva-ui/src/platform/IPlatformAdapter.ts#IPlatformAdapter`:
 
 | Phương thức | `TauriAdapter` | `MockWebAdapter` | Nơi gọi ngoài `platform/` |
 |---|---|---|---|
 | `invokeBackend` | `invoke(command, args)` của `@tauri-apps/api/core` | Trả `{ success: true }` cho `voice_subscribe` và `native_ipc_call` (riêng `cup:status`, `cup:pair_start`, `cup:pair_cancel`, `cup:unpair` mô phỏng trạng thái Cốc cho xem trước web mà không ghi log mã/QR), `null` cho lệnh khác | `WidgetApp.vue`, `useWidgetTransport.ts`, `useWidgetWindow.ts`, `App.vue`, `useReports.ts`, `useCup.ts` |
-| `hasVaultSecret`, `storeVaultSecret` | `vault_secret_present`, `store_vault_secret` | Nhớ tên khoá trong một `Set`, không lưu giá trị | `AISettings.vue`, `ApiManagementView.vue` |
+| `hasVaultSecret`, `storeVaultSecret` | `vault_secret_present`, `store_vault_secret` | Nhớ tên khoá trong một `Set`, không lưu giá trị | `ApiManagementView.vue` (chỉ gọi `hasVaultSecret` sau K34) |
 | `deleteVaultSecret` | `delete_vault_secret` | Xoá khỏi `Set` | Không có |
 | `toggleGhostMode` | `toggle_ghost_mode` | Ghi log | Chỉ `App.vue` (trang không được build) |
 | `onGatewayReady` | Nghe sự kiện `gateway-ready` | Gọi lại `(0, null)` sau 1000 ms | Chỉ `App.vue` |

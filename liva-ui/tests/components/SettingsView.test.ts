@@ -106,7 +106,7 @@ describe("SettingsView.vue — proactive digests, config sync, error rollback & 
     wrapper.unmount();
   });
 
-  it("saves updated focus & interests digest schedules, delivery channels, topics, and rolls back geolocation on error", async () => {
+  it("disables unread digest controls without saving, and saves/rolls back active geolocationEnabled", async () => {
     configDataRef.value = {
       system: {
         geolocationEnabled: false,
@@ -120,83 +120,44 @@ describe("SettingsView.vue — proactive digests, config sync, error rollback & 
     await nextTick();
     expect(sendMsgMock).not.toHaveBeenCalledWith("get_config");
 
-    // Edit Focus Digest schedule, delivery channels, and topics
-    await wrapper.get("#digestFocusHour").setValue(21);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusMinute").setValue(30);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusDeliverUI").setValue(false);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusDeliverTelegram").setValue(false);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusDeliverZalo").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusDeliverEmail").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusTopics").setValue("AI Safety");
-    await wrapper.get("#digestFocusTopics").trigger("blur");
-    await vi.advanceTimersByTimeAsync(600);
+    // All unread digest inputs must be disabled and must not trigger updateConfig
+    const digestIds = [
+      "#digestFocusEnabled",
+      "#digestFocusHour",
+      "#digestFocusMinute",
+      "#digestFocusDeliverUI",
+      "#digestFocusDeliverTelegram",
+      "#digestFocusDeliverZalo",
+      "#digestFocusDeliverEmail",
+      "#digestFocusTopics",
+      "#digestInterestsEnabled",
+      "#digestInterestsHour",
+      "#digestInterestsMinute",
+      "#digestInterestsDeliverUI",
+      "#digestInterestsDeliverTelegram",
+      "#digestInterestsDeliverZalo",
+      "#digestInterestsDeliverEmail",
+    ];
+    for (const sel of digestIds) {
+      expect((wrapper.get(sel).element as HTMLInputElement).disabled).toBe(true);
+    }
+    expect(updateConfigMock).not.toHaveBeenCalled();
 
-    // Edit Interests Digest schedule & all 4 delivery channels
-    await wrapper.get("#digestInterestsHour").setValue(6);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsMinute").setValue(10);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsDeliverUI").setValue(false);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsDeliverTelegram").setValue(false);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsDeliverZalo").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsDeliverEmail").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
-
-    expect(updateConfigMock).toHaveBeenLastCalledWith({
-      system: expect.objectContaining({
-        digestFocusEnabled: true,
-        digestFocusHour: 21,
-        digestFocusMinute: 30,
-        digestFocusDeliverUI: false,
-        digestFocusDeliverTelegram: false,
-        digestFocusDeliverZalo: true,
-        digestFocusDeliverEmail: true,
-        digestFocusTopics: "AI Safety",
-        digestInterestsEnabled: true,
-        digestInterestsHour: 6,
-        digestInterestsMinute: 10,
-        digestInterestsDeliverUI: false,
-        digestInterestsDeliverTelegram: false,
-        digestInterestsDeliverZalo: true,
-        digestInterestsDeliverEmail: true,
-      }),
-    });
-
-    // Toggle Focus & Interests master checkboxes off and back on to exercise their v-model handlers
-    await wrapper.get("#digestFocusEnabled").setValue(false);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestFocusEnabled").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsEnabled").setValue(false);
-    await vi.advanceTimersByTimeAsync(600);
-    await wrapper.get("#digestInterestsEnabled").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
-    await nextTick();
-
-    // Error on updateConfig -> rolls back isGeoEnabled reactive state (verified via next save payload)
-    updateConfigMock.mockImplementationOnce(() => {
-      throw new Error("IPC write rejected");
-    });
+    // Active geolocation toggle saves only geolocationEnabled
     await wrapper.get("#isGeoEnabled").setValue(true);
-    await vi.advanceTimersByTimeAsync(600);
     await nextTick();
-    // Subsequent save sends rolled-back geolocationEnabled: false
-    await wrapper.get("#digestFocusTopics").trigger("blur");
-    await vi.advanceTimersByTimeAsync(600);
     expect(updateConfigMock).toHaveBeenLastCalledWith({
-      system: expect.objectContaining({
-        geolocationEnabled: false,
-      }),
+      system: { geolocationEnabled: true },
     });
+    expect(toastSuccessMock).toHaveBeenCalledWith("set_saved");
+
+    // Error on updateConfig -> rolls back isGeoEnabled reactive state
+    updateConfigMock.mockRejectedValueOnce(new Error("IPC write rejected"));
+    await wrapper.get("#isGeoEnabled").setValue(false);
+    await vi.waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith("set_save_err:IPC write rejected");
+    });
+    expect((wrapper.get("#isGeoEnabled").element as HTMLInputElement).checked).toBe(true);
 
     wrapper.unmount();
   });

@@ -42,3 +42,6 @@ pub mod cup_mcp;
 
 #[path = "suites/cup_announce.rs"]
 pub mod cup_announce;
+
+#[path = "suites/timer_tests.rs"]
+pub mod timer_tests;

@@ -625,11 +625,11 @@ describe("useAvatarAnimation", () => {
   });
 
   describe("Distance-Based Stride Phase Calibration (Slice A2)", () => {
-    it("độ dài bước walk được chuẩn hoá đúng WALK_SPEED / 1.05", () => {
+    it("độ dài bước walk được chuẩn hoá đúng WALK_SPEED / 1.05 và run đúng RUN_SPEED / 1.8 (D64 U33e)", () => {
       expect(STRIDE_LENGTH.walk).toBeCloseTo(WALK_SPEED / 1.05, 6);
-      expect(STRIDE_LENGTH.run).toBeCloseTo(RUN_SPEED / 1.9, 6);
+      expect(STRIDE_LENGTH.run).toBeCloseTo(RUN_SPEED / 1.8, 6);
       expect(STRIDE_HZ.walk).toBe(1.05);
-      expect(STRIDE_HZ.run).toBe(1.9);
+      expect(STRIDE_HZ.run).toBe(1.8);
     });
 
     it("stridePhase đóng băng khi currentSpeed == 0 (motionWeight == 0) dù state là walk", () => {
@@ -1207,7 +1207,8 @@ describe("useAvatarAnimation", () => {
         expect(synced.maxFrameJumpY).toBeLessThan(0.02);
 
         // Đối chứng với chế độ cũ không blendspace (lấy mẫu theo stateTime): lệch pha mạnh (> 10× U33b)
-        expect(legacy.maxHipsError).toBeGreaterThan(0.05);
+        expect(legacy.maxHipsError).toBeGreaterThan(0.04);
+        expect(legacy.maxHipsError).toBeGreaterThan(synced.maxHipsError * 10);
       } finally {
         if (prevFlag === undefined) delete globalFlags.LIVA_FOOT_PLANT;
         else globalFlags.LIVA_FOOT_PLANT = prevFlag;

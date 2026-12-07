@@ -2,6 +2,7 @@
 title: "Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá"
 updated: 2026-12-07
 commit: fd48b5e2
+stale-ok: a1847b4a
 status: living
 covers:
   - crates/liva-tools/Cargo.toml
@@ -92,7 +93,7 @@ Không kiểm CUDA/VRAM. Cờ `--check-models` được khai báo nhưng không 
 
 ### 3.4. `eval`
 
-`eval` không kèm đích chạy `recall`, `retrieval`, `stress`, `tool_calling`, `vietnamese` (`crates/liva-tools/src/main.rs#run_eval`). Các đích nhận tham số riêng: `tool_calling --dataset`, `recall --suite` (alias `liva`), `retrieval --queries`, `stress --rounds`, `vietnamese --out-markdown` (alias `vi`) (`crates/liva-tools/src/main.rs#EvalTarget`).
+`eval` không kèm đích chạy `recall`, `retrieval`, `stress`, `tool_calling`, `vietnamese` (`crates/liva-tools/src/main.rs#run_eval`). Các đích nhận tham số riêng: `tool_calling --dataset`, `recall --suite` (alias `liva`), `retrieval --queries`, `stress --rounds`, `vietnamese --out-markdown` (alias `vi`) (`crates/liva-tools/src/main.rs#EvalTarget`). Lưu ý: đích `vietnamese` gọi `liva-native-core/src/eval/vietnamese_suite.rs#run_vietnamese_evaluation_suite`, chỉ chấm bộ định tuyến mẫu `DeterministicToolRouter` trên các ca sinh theo khuôn (không chấm đường xử lý thật của lõi hay model GGUF cục bộ); riêng `eval retrieval` được đánh dấu rõ là kiểm khói đồ chơi dùng bảng tạm `knowledge_items` + `LIKE` trên 5 câu tiếng Anh, **không** đo `vec_idx` thật (để đo mốc truy hồi bộ nhớ tiếng Việt thật của K50, dùng `cargo test -p liva-native-core --test harness memory_eval -- --nocapture`, mã ở `liva-native-core/tests/memory_eval.rs`).
 
 ## 4. Quan hệ với `liva-native-core/src/bin/`
 

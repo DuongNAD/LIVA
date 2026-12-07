@@ -1,5 +1,12 @@
 import { ref } from "vue";
 import { logger } from "../utils/logger";
+import { useToast } from "./useToast";
+import {
+  DEFAULT_VOICE_CORE_LANGUAGE,
+  formatVoiceLanguageSyncError,
+  mapUiLanguageToVoiceCore,
+  type VoiceCoreLanguageCode,
+} from "../utils/voiceLanguage";
 import {
   createConsentStateSync,
   createInitialObservationConsentState,
@@ -289,6 +296,8 @@ const emitExpertSuggestion = (payload: ExpertSuggestionPayload) => {
 // User Profile & Onboarding State
 const userProfile = ref<Record<string, unknown> | null>(null);
 const isProfileLoading = ref<boolean>(true);
+const lastSyncedVoiceLanguage = ref<VoiceCoreLanguageCode | null>(null);
+let hasSyncedStartupVoiceLang = false;
 
 let isTearingDown = false;
 
@@ -348,10 +357,21 @@ const mapTauriResponse = (
     case 'get_skills_list':
       skillsList.value = ((res as { skills?: SkillInfo[] })?.skills || (res as SkillInfo[]) || []) as SkillInfo[];
       break;
-    case 'get_user_profile':
-      userProfile.value = (res as Record<string, unknown>) ?? {};
+    case 'get_user_profile': {
+      const loadedProfile = (res as Record<string, unknown>) ?? {};
+      userProfile.value = loadedProfile;
       isProfileLoading.value = false;
+      // K47 (BL-28): đồng bộ ngôn ngữ nghe/nói (STT/TTS) đúng 1 lần sau khi nạp hồ sơ lúc mở app.
+      // Chỉ chạy trên Dashboard vì `authorization/mod.rs:144` cấp `voice:set_language` cho DASHBOARD_COMMANDS.
+      if (gatewayPrincipal === 'dashboard' && !hasSyncedStartupVoiceLang) {
+        hasSyncedStartupVoiceLang = true;
+        const rawLang = typeof loadedProfile.language === 'string' && loadedProfile.language.trim()
+          ? loadedProfile.language
+          : DEFAULT_VOICE_CORE_LANGUAGE;
+        void syncStartupVoiceLanguage(rawLang);
+      }
       break;
+    }
     case 'update_user_profile':
       // Prevent { success: true } from wiping userProfile store
       if (res && typeof res === 'object' && !Array.isArray(res) && ('name' in res || 'language' in res || 'preferences' in res)) {
@@ -658,6 +678,26 @@ const sendMsg = (event: IpcClientCommand | string, payload: unknown = {}): boole
   return true;
 };
 
+const setVoiceLanguageCore = async (uiLang: string): Promise<VoiceCoreLanguageCode> => {
+  const coreCode = mapUiLanguageToVoiceCore(uiLang);
+  if (!coreCode) {
+    throw new Error(`Ngôn ngữ giọng nói không được hỗ trợ: ${String(uiLang)}`);
+  }
+  await sendMsgAsync('voice:set_language', { language: coreCode });
+  lastSyncedVoiceLanguage.value = coreCode;
+  return coreCode;
+};
+
+const syncStartupVoiceLanguage = async (uiLang: string): Promise<void> => {
+  try {
+    await setVoiceLanguageCore(uiLang);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    logger.error('[useGateway] Failed to sync voice language after profile load:', err);
+    useToast().error(formatVoiceLanguageSyncError(uiLang, detail));
+  }
+};
+
 const connect = () => {
   isTearingDown = false;
   if (isTauri) {
@@ -691,6 +731,8 @@ export function useGateway() {
   const destroy = () => {
     isTearingDown = true;
     isConnected.value = false;
+    hasSyncedStartupVoiceLang = false;
+    lastSyncedVoiceLanguage.value = null;
     stopWatchTimer();
     if (visionTimeout) {
       clearTimeout(visionTimeout);
@@ -735,6 +777,9 @@ export function useGateway() {
     await sendMsgAsync('update_user_profile', profile);
     userProfile.value = { ...(profile ?? {}) };
   };
+
+  const setVoiceLanguage = async (uiLang: string): Promise<VoiceCoreLanguageCode> =>
+    setVoiceLanguageCore(uiLang);
 
   /** Giữ chữ ký tương thích ngược; luôn trả `null` sau khi gỡ đường WebSocket (N4). */
   const getRawWs = (): null => null;
@@ -901,6 +946,8 @@ export function useGateway() {
     askVision,
     updateConfig,
     saveUserProfile,
+    setVoiceLanguage,
+    lastSyncedVoiceLanguage,
     sendMsg,
     cancelLlm,
     emergencyStopCua,

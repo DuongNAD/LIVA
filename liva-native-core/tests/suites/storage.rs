@@ -14,6 +14,8 @@ pub mod crypto_boot_e2e;
 pub mod duong_dan_ban_cai;
 #[path = "../hipporag_m1_adversarial_benchmark.rs"]
 pub mod hipporag_m1_adversarial_benchmark;
+#[path = "../history_ipc_export.rs"]
+pub mod history_ipc_export;
 #[path = "../history_storage.rs"]
 pub mod history_storage;
 #[path = "../learning_hub_tests.rs"]

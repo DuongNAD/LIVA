@@ -48,6 +48,7 @@ pub mod integrations;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+pub mod memory_export;
 pub mod messaging;
 pub mod reports;
 pub mod setup;

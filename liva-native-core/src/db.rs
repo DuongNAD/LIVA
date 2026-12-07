@@ -431,7 +431,9 @@ fn init_schemas(conn: &Connection) -> Result<(), rusqlite::Error> {
             priority TEXT DEFAULT 'medium',
             result TEXT DEFAULT '',
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            due_at INTEGER,
+            due_reminded_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at DESC);
 
@@ -612,8 +614,33 @@ fn init_schemas(conn: &Connection) -> Result<(), rusqlite::Error> {
     }
 
     run_migrations(conn)?;
+    migrate_tasks_due_columns(conn)?;
     ensure_foreign_key_integrity(conn)?;
 
+    Ok(())
+}
+
+/// Migration idempotent (K71 `TASK-DUE`): bổ sung hai cột `due_at` (UNIX giây, có thể trống)
+/// và `due_reminded_at` (UNIX giây, chống nhắc lặp) lên bảng `tasks` cho các DB cũ trước K71.
+/// Chạy an toàn theo `PRAGMA table_info(tasks)` để không tranh số `PRAGMA user_version` với
+/// chuỗi migration L3/embedding/lịch sử đang chờ gộp song song.
+pub(crate) fn migrate_tasks_due_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<_, _>>()?
+    };
+
+    if !existing_cols.contains("due_at") {
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN due_at INTEGER;")?;
+    }
+    if !existing_cols.contains("due_reminded_at") {
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN due_reminded_at INTEGER;")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_due_pending \
+         ON tasks(due_at) WHERE due_at IS NOT NULL AND due_reminded_at IS NULL;",
+    )?;
     Ok(())
 }
 

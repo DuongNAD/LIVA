@@ -172,6 +172,14 @@ const enUS = {
   tm_empty_all: 'No tasks yet. Add a new task or use Quick Actions!',
   tm_empty_filter: 'No tasks in "{status}" status.',
   tm_ai_plan_start: 'I want to start executing this plan. Please guide me step-by-step.',
+  tm_due_label: 'Due date',
+  tm_due_hint: '(optional — reminds once when due)',
+  tm_due_prefix: 'Due',
+  tm_overdue: 'Overdue',
+  tm_due_set: 'Set due',
+  tm_due_edit: 'Edit due',
+  tm_due_save: 'Save',
+  tm_due_clear: 'Clear due',
   lang_code: 'en-US',
   
   // Onboarding & General
@@ -807,6 +815,14 @@ const viVN = {
   tm_empty_all: 'Chưa có công việc nào. Thêm task mới hoặc dùng Quick Actions!',
   tm_empty_filter: 'Không có task nào trong trạng thái "{status}".',
   tm_ai_plan_start: 'Tôi muốn bắt đầu thực hiện kế hoạch này. Hãy hướng dẫn tôi từng bước.',
+  tm_due_label: 'Hạn hoàn thành',
+  tm_due_hint: '(tuỳ chọn — nhắc 1 lần khi tới hạn)',
+  tm_due_prefix: 'Hạn',
+  tm_overdue: 'Quá hạn',
+  tm_due_set: 'Đặt hạn',
+  tm_due_edit: 'Đổi hạn',
+  tm_due_save: 'Lưu',
+  tm_due_clear: 'Xoá hạn',
   lang_code: 'vi-VN',
 
   // Onboarding & General

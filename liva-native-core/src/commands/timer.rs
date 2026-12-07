@@ -539,7 +539,24 @@ fn configured_tick_ms() -> u64 {
         .unwrap_or(DEFAULT_TIMER_TICK_MS)
 }
 
-/// Chạy vòng lặp nền quét các hẹn giờ/báo thức đến hạn trong SQLite.
+/// Quét đồng thời hẹn giờ/báo thức (K27) và công việc đến hạn (K71) trong cùng một nhịp,
+/// dùng chung trạng thái kết nối Cốc và kênh thông báo [`publish_timer_event`] (K27/K64).
+pub async fn tick_all_due_with_cup(
+    db: &DatabasePool,
+    now_ms: i64,
+    cup_connected: bool,
+    cup_device_id: Option<String>,
+) -> Result<Vec<TimerFiredEvent>, String> {
+    let mut events =
+        tick_due_timers_with_cup(db, now_ms, cup_connected, cup_device_id.clone()).await?;
+    let task_events =
+        crate::commands::task::tick_due_tasks_with_cup(db, now_ms, cup_connected, cup_device_id)
+            .await?;
+    events.extend(task_events);
+    Ok(events)
+}
+
+/// Chạy vòng lặp nền quét các hẹn giờ/báo thức (K27) và công việc đến hạn (K71) trong SQLite.
 /// Gọi từ `boot::spawn_background_services`; dừng sạch khi `JoinHandle::abort()` lúc tắt lõi.
 pub fn spawn_timer_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     let tick_ms = configured_tick_ms();
@@ -548,8 +565,12 @@ pub fn spawn_timer_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if let Err(err) = tick_due_timers(&state.db, now_ms()).await {
+            let now = now_ms();
+            if let Err(err) = tick_due_timers(&state.db, now).await {
                 tracing::warn!("Vòng đếm giờ gặp lỗi đọc/cập nhật SQLite: {err}");
+            }
+            if let Err(err) = crate::commands::task::tick_due_tasks(&state.db, now).await {
+                tracing::warn!("Vòng đếm giờ gặp lỗi kiểm tra hạn công việc: {err}");
             }
         }
     })

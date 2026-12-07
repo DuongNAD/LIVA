@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-12-07
-commit: 9310d97b
+commit: cd35fd54
 status: living
 covers:
   - .github/workflows/test.yml

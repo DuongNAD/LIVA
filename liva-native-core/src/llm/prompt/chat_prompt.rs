@@ -7,6 +7,7 @@
 //! người dùng MỚI NHẤT, SAU câu hỏi, trong một khối có thẻ bao.
 
 use super::dynamic_prompt::{PromptSelection, PromptSlice, SlicePriority};
+use super::profile_block::{USER_PROFILE_CLOSE, USER_PROFILE_OPEN};
 use super::{ChatMessage, persona};
 
 /// Thẻ mở/đóng của khối ký ức trong lượt người dùng cuối.
@@ -61,11 +62,16 @@ pub fn cap_tool_result(text: &str) -> String {
     cap_tool_result_to(text, MAX_TOOL_RESULT_CHARS)
 }
 
-/// Vô hiệu hoá thẻ mở/đóng của khối ký ức (không phân biệt hoa thường) bằng
+/// Vô hiệu hoá thẻ mở/đóng của khối ký ức và khối hồ sơ (không phân biệt hoa thường) bằng
 /// cách thay `<` đầu thẻ thành `&lt;` — cùng cách `persona::sanitize_untrusted`.
 pub(crate) fn neutralize_block_tags(text: &str) -> String {
     let mut out = text.to_string();
-    for tag in [RECALLED_MEMORY_CLOSE, RECALLED_MEMORY_OPEN] {
+    for tag in [
+        RECALLED_MEMORY_CLOSE,
+        RECALLED_MEMORY_OPEN,
+        USER_PROFILE_CLOSE,
+        USER_PROFILE_OPEN,
+    ] {
         let escaped = tag.replacen('<', "&lt;", 1);
         // `to_ascii_lowercase` giữ nguyên độ dài byte nên chỉ số khớp nhau.
         loop {
@@ -140,6 +146,30 @@ pub fn build_chat_prompt_slices(
     memories: Option<&str>,
     tools_schema: Option<String>,
 ) -> ChatPromptSlices {
+    build_chat_prompt_slices_with_profile(
+        raw_messages,
+        latest_user_idx,
+        memories,
+        tools_schema,
+        None,
+    )
+}
+
+/// Dựng lát prompt cho một lượt chat kèm khối hồ sơ người dùng `p2_user_profile` (`seq = 2`).
+///
+/// - Khối `p2_user_profile` nằm ở phần hệ thống cố định ngay sau `p0_core_persona` (`seq = 0`)
+///   và `p1_active_tool_schemas` (`seq = 1`), TRƯỚC lịch sử `turn_0..turn_{k-1}` (`seq = 11..`):
+///   khi hồ sơ không đổi, toàn bộ tiền tố `[p0 + p1 + p2_user_profile + lịch sử]` khớp 100%
+///   từng byte để KV-cache tái sử dụng trọn vẹn.
+/// - Tách ngân sách hoàn toàn khỏi `MAX_RECALLED_MEMORY_CHARS = 1500` của `<recalled_memory>`.
+/// - Giữ hàm [`build_chat_prompt_slices`] tương thích ngược cho mọi nơi gọi chưa truyền hồ sơ (`chờ #41`).
+pub fn build_chat_prompt_slices_with_profile(
+    raw_messages: Vec<ChatMessage>,
+    latest_user_idx: usize,
+    memories: Option<&str>,
+    tools_schema: Option<String>,
+    user_profile: Option<&str>,
+) -> ChatPromptSlices {
     let core_persona_content = raw_messages
         .iter()
         .find(|m| m.role == "system")
@@ -168,6 +198,20 @@ pub fn build_chat_prompt_slices(
             ChatMessage {
                 role: "system".to_string(),
                 content,
+            },
+        ));
+    }
+
+    if let Some(profile) = user_profile
+        && !profile.trim().is_empty()
+    {
+        slices.push(PromptSlice::new(
+            "p2_user_profile",
+            SlicePriority::P1_BaseCapabilities,
+            2,
+            ChatMessage {
+                role: "system".to_string(),
+                content: profile.to_string(),
             },
         ));
     }

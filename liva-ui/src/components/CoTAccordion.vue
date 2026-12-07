@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { renderSafeRichText } from '../utils/richText';
+import { useI18n } from '../composables/useI18n';
+
+const { t } = useI18n();
 
 const props = defineProps<{
   thinking: string;
@@ -112,14 +115,14 @@ defineExpose({
         <span class="font-medium flex items-center gap-1.5">
           <span class="cot-pulse-dot" v-if="isStreaming" data-testid="cot-pulse-dot"></span>
           <span data-testid="cot-status-text">
-            {{ isStreaming ? 'Reasoning Process...' : 'Reasoning Process' }}
+            {{ isStreaming ? t('cot_reasoning_streaming') : t('cot_reasoning_done') }}
           </span>
         </span>
       </div>
       <div class="flex items-center gap-2 text-[11px] text-purple-400/80 font-mono">
         <span data-testid="cot-elapsed">{{ formattedElapsed }}</span>
         <span>•</span>
-        <span data-testid="cot-tokens">{{ estimatedTokens }} tokens</span>
+        <span data-testid="cot-tokens">{{ t('cot_tokens', { count: estimatedTokens }) }}</span>
       </div>
     </button>
 

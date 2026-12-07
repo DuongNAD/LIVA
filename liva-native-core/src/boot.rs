@@ -658,6 +658,10 @@ pub fn spawn_background_services(
         }));
     }
 
+    // 5d. K27 (BL-02): vòng đếm giờ / báo thức đọc bảng SQLite `timers`,
+    //     phát `TimerFiredEvent` khi hết giờ tới UI và gắn trạng thái kết nối Cốc.
+    tasks.push(crate::commands::timer::spawn_timer_loop(state.clone()));
+
     // 6. Multi-Model Idle Memory Reclamation (TTS & STT).
     //
     //    Periodically checks both TTS (Kokoro ~80MB, VieNeu ~500MB) and STT (Parakeet ~2.4GB)

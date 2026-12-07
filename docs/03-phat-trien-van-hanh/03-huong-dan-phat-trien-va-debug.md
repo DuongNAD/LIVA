@@ -1,7 +1,7 @@
 ---
 title: "Hướng dẫn môi trường phát triển và debug"
-updated: 2026-12-06
-commit: 9310d97b
+updated: 2026-12-07
+commit: fd48b5e2
 status: living
 covers:
   - liva-native-core/src/logging.rs

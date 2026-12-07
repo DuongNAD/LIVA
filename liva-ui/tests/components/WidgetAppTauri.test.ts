@@ -410,17 +410,25 @@ describe('WidgetApp.vue trong Tauri (không MockWebSocket)', () => {
     );
   });
 
-  it('lõi trả lỗi: lỗi hiện trong bong bóng thay vì bị nuốt', async () => {
+  it('lõi trả lỗi: lỗi No model loaded đổi sang tiếng Việt kèm nút open_setup thay vì bị nuốt', async () => {
     const { w, vm } = await mountTauriWidget();
     const call = await typeAndSend(w, 'Có ai không?');
 
     // `handle_chat_completion_scoped` không gửi mảnh `done` khi lỗi; `invoke` bị từ chối bằng chuỗi.
     call.reject('No model loaded');
 
-    await vi.waitFor(() => expect(lastAssistantBubble(w)).toContain('No model loaded'));
-    expect(lastAssistantBubble(w)).toContain('⚠️');
+    await vi.waitFor(() => expect(lastAssistantBubble(w)).toContain('wg_no_model_loaded'));
+    expect(lastAssistantBubble(w)).not.toContain('No model loaded');
     expect(vm.isThinking).toBe(false);
     expect(tauri.unlisteners.get(`ipc-stream:${call.reqId}`)).toHaveBeenCalledTimes(1);
+
+    // K35 (BL-19): nút mở màn tải model gọi `open_setup` (nếu bị từ chối quyền ở widget thì lùi về `open_dashboard`)
+    const setupBtn = w.get('[data-testid="open-setup-btn"]');
+    expect(setupBtn.text()).toContain('wg_open_setup_btn');
+    await setupBtn.trigger('click');
+    await vi.waitFor(() =>
+      expect(tauri.invoke.mock.calls.some((c) => c[0] === 'open_setup')).toBe(true),
+    );
   });
 
   it('kết quả lệnh khác tới đúng nhánh của widget: cấu hình avatar và thẻ xác nhận gửi tin', async () => {

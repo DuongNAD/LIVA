@@ -231,6 +231,8 @@ onUnmounted(() => {
         <button
           @click="sendMessage"
           :disabled="!inputText.trim()"
+          :title="t('wg_send')"
+          :aria-label="t('wg_send')"
           class="absolute right-2 top-1/2 transform -translate-y-1/2 w-8 h-8 rounded-full bg-white text-purple-600 hover:bg-purple-100 disabled:opacity-30 disabled:bg-white/20 flex justify-center items-center font-bold transition-all disabled:cursor-not-allowed"
         >
           ↑

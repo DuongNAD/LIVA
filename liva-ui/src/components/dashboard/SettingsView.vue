@@ -3,6 +3,7 @@ import { ref, watch, onActivated, onMounted, onDeactivated, onUnmounted } from '
 import type { LivaConfig } from 'liva-common';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
+import { useFontSize, type FontSizeLevel } from '../../composables/useFontSize';
 import { useToast } from '../../composables/useToast';
 import { logger } from '../../utils/logger';
 // U20 bước 1 — công tắc đồng ý quan sát thụ động. Đặt ở Cài đặt vì đây là quyết
@@ -15,7 +16,13 @@ let resetTimeout: ReturnType<typeof setTimeout> | null = null;
 
 const gateway = useGateway();
 const { t, currentLang } = useI18n();
+const { fontSize, options: fontSizeOptions, initFontSize, setFontSize } = useFontSize();
 const toast = useToast();
+
+const selectFontSize = (level: FontSizeLevel) => {
+    const applied = setFontSize(level);
+    toast.success(t('set_font_size_toast', { size: t(applied.labelKey) }));
+};
 const isOpeningSetup = ref(false);
 const isDesktopTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -212,6 +219,7 @@ const syncConfig = () => {
 // ANTI-ZOMBIE RAM (Rule 4.8): Component trong <KeepAlive> phải sync dữ liệu khi quay lại tab
 onMounted(() => {
     settingsUnmounted = false;
+    initFontSize();
     // If config isn't loaded yet, request it
     if (!gateway.configData.value || Object.keys(gateway.configData.value).length === 0) {
         gateway.sendMsg('get_config');
@@ -377,6 +385,36 @@ const cancelReset = () => {
     </div>
 
     <ObservationConsentPanel />
+
+    <!-- K68 (N62 phần 2): Tuỳ chọn cỡ chữ 3 mức (Nhỏ / Mặc định / Lớn) qua biến CSS gốc & localStorage -->
+    <div class="card settings-section animate-fadeIn" data-testid="font-size-setting-card">
+        <h2 class="section-subtitle mb-2">{{ t('set_font_size_section') }}</h2>
+        <div class="font-size-row">
+            <div class="flex flex-col gap-1">
+                <span id="fontSizeGroupLabel" class="font-medium">{{ t('set_font_size_label') }}</span>
+                <p class="form-help text-xs">{{ t('set_font_size_desc') }}</p>
+            </div>
+            <div
+                class="font-size-group"
+                role="radiogroup"
+                aria-labelledby="fontSizeGroupLabel"
+                data-testid="font-size-radiogroup"
+            >
+                <button
+                    v-for="opt in fontSizeOptions"
+                    :key="opt.id"
+                    type="button"
+                    role="radio"
+                    :aria-checked="fontSize === opt.id ? 'true' : 'false'"
+                    :data-testid="`font-size-btn-${opt.id}`"
+                    :class="['font-size-btn', { 'font-size-btn--active': fontSize === opt.id }]"
+                    @click="selectFontSize(opt.id)"
+                >
+                    {{ t(opt.labelKey) }}
+                </button>
+            </div>
+        </div>
+    </div>
 
     <!-- K49 (BL-26 phần 1): Khởi động cùng Windows (mặc định tắt) & Phím tắt toàn cục Ctrl+Shift+S -->
     <div class="card settings-section animate-fadeIn" data-testid="desktop-startup-hotkey-card">
@@ -985,5 +1023,44 @@ const cancelReset = () => {
     background: rgba(34, 197, 94, 0.15);
     border: 1px solid rgba(34, 197, 94, 0.35);
     color: #86efac;
+}
+.font-size-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+.font-size-group {
+    display: inline-flex;
+    gap: 6px;
+    padding: 4px;
+    border-radius: var(--radius-sm, 8px);
+    background: var(--bg-inset, rgba(0, 0, 0, 0.25));
+    border: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
+}
+.font-size-btn {
+    padding: 6px 14px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary, #94a3b8);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+.font-size-btn:hover {
+    color: var(--text-primary, #f1f5f9);
+    background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+.font-size-btn:focus-visible {
+    outline: 2px solid var(--accent-start, #a855f7);
+    outline-offset: 2px;
+}
+.font-size-btn--active {
+    background: var(--accent-gradient, linear-gradient(135deg, #a855f7, #6366f1));
+    color: #ffffff;
+    box-shadow: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.4));
 }
 </style>

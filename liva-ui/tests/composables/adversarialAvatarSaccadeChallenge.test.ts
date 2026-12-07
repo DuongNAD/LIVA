@@ -10,7 +10,8 @@ function createSeededRandom(seed: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-import { use3DModel } from "../../src/composables/use3DModel";
+import { use3DModel, ECO_FRAME_INTERVAL_MS } from "../../src/composables/use3DModel";
+const SIM_FRAME_STEP_MS = ECO_FRAME_INTERVAL_MS + 1;
 import {
   MAX_SACCADE_AMPLITUDE_DEG,
   SACCADE_JUMP_DURATION_S,
@@ -132,6 +133,7 @@ vi.mock("@pixiv/three-vrm", () => ({
 describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(performance, "now").mockReturnValue(0);
     vi.spyOn(Math, "random").mockImplementation(createSeededRandom(0x5eed1234));
   });
 
@@ -181,9 +183,9 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
       const TOTAL_FRAMES = 1000;
       const history: Array<{ frame: number; yaw: number; pitch: number; mag: number }> = [];
 
-      let simTime = 1000.0;
+      let simTime = 0;
       for (let f = 1; f <= TOTAL_FRAMES; f++) {
-        simTime += dt * 1000;
+        simTime += SIM_FRAME_STEP_MS;
         rafCallback!(simTime);
 
         const offset = model.getSaccadeOffset();
@@ -201,6 +203,9 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
         expect(Math.abs(offset.yaw)).toBeLessThanOrEqual(MAX_SACCADE_AMPLITUDE_DEG + 1e-5);
         expect(Math.abs(offset.pitch)).toBeLessThanOrEqual(MAX_SACCADE_AMPLITUDE_DEG + 1e-5);
       }
+
+      // Chống PASS giả do tiết lưu idle: khung #0 + đủ 1 000 khung đều phải chạy `vrmInstance.update`
+      expect(vrmInstance.update).toHaveBeenCalledTimes(1 + TOTAL_FRAMES);
 
       // 2. Saccade Event Frequency Analysis (2 to 4 Hz interval: T in [0.25s, 0.50s])
       // Detect jump initiation events by observing ballistic acceleration (progress from drift to jump)
@@ -267,9 +272,9 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
       model.startRenderLoop();
 
       // Run 1,000 frames
-      let simTime = 2000.0;
+      let simTime = 0;
       for (let f = 1; f <= 1000; f++) {
-        simTime += dt * 1000;
+        simTime += SIM_FRAME_STEP_MS;
         rafCallback!(simTime);
       }
 
@@ -277,9 +282,12 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
       model.setSaccadesEnabled(false);
       // Run 60 more frames for spring lookAt to settle completely to target
       for (let f = 1; f <= 60; f++) {
-        simTime += dt * 1000;
+        simTime += SIM_FRAME_STEP_MS;
         rafCallback!(simTime);
       }
+
+      // Chống PASS giả: toàn bộ khung #0 + 1 000 + 60 khung đều chạy thực sự
+      expect(vrmInstance.update).toHaveBeenCalledTimes(1 + 1000 + 60);
 
       // Saccade offset is exactly (0, 0)
       expect(model.getSaccadeOffset()).toEqual({ yaw: 0, pitch: 0 });
@@ -346,9 +354,9 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
 
         model.startRenderLoop();
 
-        let simTime = 3000.0;
+        let simTime = 0;
         for (let f = 1; f <= 100; f++) {
-          simTime += dt * 1000;
+          simTime += SIM_FRAME_STEP_MS;
           rafCallback!(simTime);
         }
 
@@ -360,18 +368,23 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
           };
         }
 
+        const updateCalls = vrmInstance.update.mock.calls.length;
         model.stopRenderLoop();
         model.dispose();
-        return snapshot;
+        return { snapshot, updateCalls };
       }
 
       const withSaccades = await simulateBoneTrajectory(true);
       const withoutSaccades = await simulateBoneTrajectory(false);
 
+      // Chống PASS giả & lệch khung do idle throttle: cả hai quỹ đạo phải chạy đủ khung #0 + 100 khung
+      expect(withSaccades.updateCalls).toBe(101);
+      expect(withoutSaccades.updateCalls).toBe(101);
+
       // Verify that head, neck, spine, chest, and hips (pelvis) are 100% bitwise identical
       for (const bone of ["head", "neck", "spine", "chest", "hips"]) {
-        expect(withSaccades[bone].pos).toEqual(withoutSaccades[bone].pos);
-        expect(withSaccades[bone].rot).toEqual(withoutSaccades[bone].rot);
+        expect(withSaccades.snapshot[bone].pos).toEqual(withoutSaccades.snapshot[bone].pos);
+        expect(withSaccades.snapshot[bone].rot).toEqual(withoutSaccades.snapshot[bone].rot);
       }
     });
   });
@@ -419,10 +432,10 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
         0.0001,     // sub-millisecond tick
       ];
 
-      let simNow = 1000.0;
+      let simNow = 0;
       for (const deltaVal of adversarialDeltas) {
         currentDelta = deltaVal;
-        simNow += 16.6667;
+        simNow += SIM_FRAME_STEP_MS;
         rafCallback!(simNow);
 
         const offset = model.getSaccadeOffset();
@@ -431,6 +444,11 @@ describe("Adversarial Benchmark & Stress Challenge: Feature 10 & 11", () => {
         expect(Math.abs(offset.yaw)).toBeLessThanOrEqual(MAX_SACCADE_AMPLITUDE_DEG + 1e-5);
         expect(Math.abs(offset.pitch)).toBeLessThanOrEqual(MAX_SACCADE_AMPLITUDE_DEG + 1e-5);
       }
+
+      // Chống PASS giả: mọi delta khắc nghiệt (NaN, Infinity, âm, 2.0s...) đều phải chạm tới vòng lặp render
+      // (`animation.update` chạy 1 lần/khung = 8; `vrmInstance.update` sub-step 2× cho 0.50/2.00/Infinity và bỏ qua NaN = 10)
+      expect(animationUpdateMock).toHaveBeenCalledTimes(1 + adversarialDeltas.length);
+      expect(vrmInstance.update).toHaveBeenCalledTimes(10);
 
       model.stopRenderLoop();
       model.dispose();

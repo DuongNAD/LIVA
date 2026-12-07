@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-05
-commit: 42db9c27
+updated: 2026-12-06
+commit: 9310d97b
 status: living
 covers:
   - .github/workflows/test.yml
@@ -32,7 +32,7 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 
 | Crate | Cách tổ chức | Nguồn |
 |---|---|---|
-| `liva-native-core` | `autotests = false`, đúng một target `harness`. `tests/harness.rs` gom 7 module suite (storage, llm, voice, vision, agent, security, adversarial); mỗi suite kéo các tệp `tests/*.rs` vào bằng `#[path]` | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:150-152`, `liva-native-core/tests/harness.rs:10-29` |
+| `liva-native-core` | `autotests = false`, hai target: `harness` (`tests/harness.rs` gom 7 module suite kéo `tests/*.rs` bằng `#[path]`) và `cup_audio_route` (`tests/cup_audio_route.rs`, chạy với feature `test-voice-hooks`) | `liva-native-core/Cargo.toml:7`, `liva-native-core/Cargo.toml:181-188`, `liva-native-core/tests/harness.rs:10-29` |
 | `liva-cua` | `autotests = false`, 5 target: `cua_harness`, `perception_tests`, `som_perception_challenge`, `execution_profile_tests`, `adb_driver_tests` | `crates/liva-cua/Cargo.toml:38-56` |
 | `liva-storage`, `liva-llm` | Để `autotests` mặc định: mỗi tệp trong `tests/` là một target riêng (6 tệp mỗi crate) | thư mục `crates/liva-storage/tests/`, `crates/liva-llm/tests/` |
 
@@ -67,7 +67,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Chỉ test đơn vị của lõi | `cargo test -p liva-native-core --lib -j 2 -- --test-threads 2` | — |
 | Chỉ harness tích hợp | `cargo test -p liva-native-core --test harness -j 2 -- --test-threads 2` | — |
 | Test vỏ Tauri | `cargo test -p liva-desktop -j 2 -- --test-threads 2` | Có (Windows) |
-| Test `liva-cua` | `cargo test -p liva-cua -j 2 -- --test-threads 2` | Có (Windows) — bước mới, **chưa chạy lần nào trên CI** |
+| Test `liva-cua` | `cargo test -p liva-cua -j 2 -- --test-threads 2` | Có (Windows — đã chạy xanh trên PR thật, xem §5) |
 | Test `liva-storage` / `liva-llm` | `cargo test -p <crate> -j 2 -- --test-threads 2` | **Không** |
 | Đo `llm turn` nhiều lượt với model thật (token dùng lại, `prefill_ms`, `wall_ms`; kịch bản A: cùng hội thoại, B: hội thoại mới) | `node scripts/llm-turn-bench.mjs --bin target/debug/liva-native-core --turns 6` (thêm `--json`, `--timeout-s`; thoát 2 nếu không có model). Số đo mẫu ở [Harness §8](../01-kien-truc/05-harness-va-system-prompt.md#8-kv-prefix-warm-up-và-tái-sử-dụng) | **Không** (cần model thật) |
 | Test của chính script đo trên | `node --test scripts/llm-turn-bench.test.mjs` (không có script npm; kiểm bộ đọc dòng log, không cần model) | **Không** |
@@ -80,7 +80,8 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Test giao diện + độ phủ | `npm run test:coverage -w liva-ui` | Có |
 | ESLint | `cd liva-ui; npx eslint . --max-warnings 0 --no-warn-ignored` | Có |
 | Bộ gom độ trễ lượt thoại | `npm run test:voice-turn` | Có |
-| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51-52`) | Có |
+| Cổng dấu xung đột git | `npm run test:conflict-markers` (`package.json:67`) | Có |
+| Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
 | Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--vision-image`, `--vision-expect`, `--require-live`, `--json`; chạy `scripts/e2e-live-models.mjs`) | Có (bấm tay / theo lịch ở `.github/workflows/e2e-live-models.yml`; không chạy trên PR) |
@@ -92,7 +93,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 
 ## 3. Workflow `test.yml` — 4 job
 
-Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`; trên `main` đặt `false` để không huỷ lượt đang chạy, còn lượt đang chờ có thể bị lượt mới hơn thay theo ngữ nghĩa `concurrency` của GitHub). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:166`).
+Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`; trên `main` đặt `false` để không huỷ lượt đang chạy, còn lượt đang chờ có thể bị lượt mới hơn thay theo ngữ nghĩa `concurrency` của GitHub). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:175`).
 
 ```
 lint-and-docs (ubuntu) ─┐
@@ -102,10 +103,10 @@ rust-check    (ubuntu) ─┘
 
 | Job | Các bước theo thứ tự | Nguồn |
 |---|---|---|
-| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → ESLint trong `liva-ui` | `.github/workflows/test.yml:14-65` |
-| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → `check-ui-dist` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:67-104` |
-| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` | `.github/workflows/test.yml:106-162` |
-| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci --ignore-scripts` → build `liva-ui` → `check-ui-dist` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", đã xanh trên PR thật — xem §5) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:164-233` |
+| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → `npm run test:conflict-markers` → ESLint trong `liva-ui` | `.github/workflows/test.yml:14-68` |
+| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → `check-ui-dist` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:70-107` |
+| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` → Clippy & `cargo test --test cup_audio_route` với `--features test-voice-hooks` | `.github/workflows/test.yml:109-171` |
+| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci --ignore-scripts` → build `liva-ui` → `check-ui-dist` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", đã xanh trên PR thật — xem §5) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:173-242` |
 
 Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:60-61`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
 
@@ -172,7 +173,7 @@ Các số trong hai bảng trên là số của ngày 28/11/2026, trước các 
 - **[THIẾU]** `npm run test:e2e` dùng gateway WebSocket đã xoá; kiểm thử đầu-cuối còn sống là `npm run e2e:gateway`.
 - **Chạy e2e hay đo `llm turn` với model thật trên máy không phải Windows phải đổi tạm cấu hình.** `data/liva-config.json` đặt `ai.localModelsDir` là `E:\AI_Models` (cũng là `DEFAULT_MODELS_DIR` ở `liva-native-core/src/paths.rs`), và lõi đọc vị trí model chat từ file đó; grep `LIVA_MODELS_DIR` và `MODELS_DIR` trong `*.rs`, `*.mjs` không thấy biến môi trường nào ghi đè. Ngày 30/11/2026 trên macOS phải tạm đổi `ai.localModelsDir` sang thư mục chứa model rồi trả lại sau khi đo (ghi theo lời người điều phối, chưa dựng lại trong đợt này).
 - **macOS ghi file `._<tên>` (metadata AppleDouble) cạnh model trên ổ exFAT.** Quan sát ngày 30/11/2026 với model nằm trên SSD ngoài: vô hại với việc chạy, xoá được bằng `dot_clean`.
-- **Test vòng đời `trust_cache` ghi một dòng vào `data/db.sqlite` thật nếu máy có file đó.** Do phản biện của T5 nêu; đã chấp nhận vì không đổi kết quả test. Chưa kiểm lại bằng chạy.
+- **Đường dẫn DB của `trust_cache` đã được sửa ở M18 (`e34b1cf9`):** `liva-native-core/src/llm/trust_cache.rs` nay dùng `liva-native-core/src/paths.rs#database_path` thay vì `data/db.sqlite` cố định (ghi chú cũ về `data/db.sqlite` không còn đúng ở `9310d97b`).
 - **Ghim `overrides.tar` lên `8.0.5` để vượt cổng `npm audit --audit-level=high` (C20, `QD-LEAD-HANDOFF`).** Nếu `gitnexus` hay `@ladybugdb/core` cài lỗi `dest.on is not a function` (khi phải build addon native từ mã nguồn qua `lib/downloader.js` của `cmake-js`, dòng 86–87), nguyên nhân là `overrides.tar` đang ghim `8.0.5`; gỡ ghim khi `cmake-js` hỗ trợ `tar` 8.
 
 ## Liên quan

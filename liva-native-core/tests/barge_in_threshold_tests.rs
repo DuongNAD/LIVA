@@ -9,10 +9,12 @@
 use liva_native_core::crypto::EncryptionEngine;
 use liva_native_core::webrtc::frame::{OP_FLUSH, VoiceFrame};
 use liva_native_core::webrtc::pipeline::{
-    PipelineEvent, PipelineState, VoiceOutbound, WebRTCActor, WebRTCPipelineHandle,
+    MAX_PENDING_BARGE_IN_SAMPLES, PipelineEvent, PipelineState, VoiceOutbound, WebRTCActor,
+    WebRTCPipelineHandle,
 };
 use liva_native_core::webrtc::vad::{
-    DEFAULT_BARGE_IN_MIN_MS, barge_in_min_duration_from, barge_in_sustained_frames_for_ms,
+    DEFAULT_BARGE_IN_MIN_MS, DEFAULT_VAD_SAMPLE_RATE, MAX_BARGE_IN_MIN_MS,
+    barge_in_min_duration_from, barge_in_sustained_frames_for_ms, vad_sample_rate_from,
 };
 use liva_native_core::{AppState, db, stt, tts};
 use std::sync::Arc;
@@ -237,5 +239,24 @@ async fn verify_duplex_actor_preemption_and_stale_session_safety() {
         handle.state(),
         PipelineState::VadStart,
         "callback STT của session_id cũ không được đổi trạng thái"
+    );
+}
+
+#[test]
+fn sec_a2_04_va_13_hang_tran_va_canh_bao_env() {
+    assert_eq!(MAX_BARGE_IN_MIN_MS, 2_000);
+    assert_eq!(MAX_PENDING_BARGE_IN_SAMPLES, 32_000);
+    assert_eq!(
+        barge_in_min_duration_from(Some("9999999999")),
+        Duration::from_millis(MAX_BARGE_IN_MIN_MS)
+    );
+    assert_eq!(vad_sample_rate_from(Some("0")), DEFAULT_VAD_SAMPLE_RATE);
+    assert_eq!(
+        barge_in_sustained_frames_for_ms(
+            512,
+            vad_sample_rate_from(Some("0")) as usize,
+            DEFAULT_BARGE_IN_MIN_MS
+        ),
+        Some(10)
     );
 }

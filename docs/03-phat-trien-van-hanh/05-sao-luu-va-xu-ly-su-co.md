@@ -1,7 +1,7 @@
 ---
 title: "Sao lưu dữ liệu và xử lý sự cố"
-updated: 2026-12-02
-commit: 2c441c3b
+updated: 2026-12-06
+commit: 9310d97b
 status: living
 covers:
   - liva-native-core/src/persistence_backup.rs
@@ -23,7 +23,7 @@ Tài liệu này mô tả dữ liệu cần giữ (database SQLite và khoá mã
 
 | Câu hỏi | Trả lời | Nguồn |
 |---|---|---|
-| Tệp nằm ở đâu | `LIVA_DB_PATH` nếu đặt; nếu không là `<data_dir>/agents/liva_core/structured_memory.sqlite` | `liva-native-core/src/boot.rs#build_app_state` |
+| Tệp nằm ở đâu | `LIVA_DB_PATH` nếu đặt; nếu không là `<data_dir>/agents/liva_core/structured_memory.sqlite` | `liva-native-core/src/paths.rs#database_path`, `liva-native-core/src/paths.rs#default_database_path`, `liva-native-core/src/boot.rs#build_app_state` |
 | `data_dir` là gì | Trong cây nguồn: thư mục `data/` chứa `data/liva-config.json` (dò ở thư mục hiện tại, `..`, `../..`). Ngoài cây nguồn: `<home>/data`, với `home` lần lượt là `LIVA_HOME`, `%LOCALAPPDATA%\com.liva.cognitive-os`, hoặc neo cũ `%LOCALAPPDATA%\LIVA` nếu dữ liệu thật còn ở đó | `liva-native-core/src/paths.rs#data_dir`, `liva-native-core/src/paths.rs#user_home_dir` |
 | Chế độ journal | WAL, `wal_autocheckpoint = 1000`, `busy_timeout = 5000` ms | `crates/liva-storage/src/pragmas.rs#configure_connection` |
 
@@ -104,7 +104,7 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 
 ### 4.5. Không kích hoạt bằng giọng nói, hoặc micro không phản hồi
 
-- **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid`. Cụm từ mặc định là `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`, so khớp theo ranh giới từ), đổi bằng `LIVA_WAKE_PHRASES`.
+- **Wake word tắt mặc định.** `LIVA_WAKE_MODE` không đặt thì chế độ là `off` (`liva-native-core/src/wake.rs#WakeGate::from_env`). Các giá trị bật: `asr_prefix`, `trained_model`, `hybrid` (nếu thiếu file classifier cục bộ thì `trained_model`/`hybrid` tự lùi về `asr_prefix` kèm dòng `WARN`). Cụm từ mặc định là `hey lyra,lyra,hey lira,hai lyra,hey laira,laira,lire,lyra oi,chao lyra,hey liva` (`liva-native-core/src/wake.rs#DEFAULT_WAKE_PHRASES`, so khớp theo ranh giới từ), đổi bằng `LIVA_WAKE_PHRASES`. Model opt-in cục bộ `wake_lyra_best_medium.onnx` yêu cầu tự đặt `LIVA_WAKE_THRESHOLD=0.85` (mặc định giữ `0,58`).
 - **Micro được thu trong WebView**, qua `navigator.mediaDevices.getUserMedia` (`liva-ui/src/composables/useVoicePipeline.ts#useVoicePipeline`), không phải trong lõi Rust. Lỗi quyền được phân loại và hiện trên giao diện (`liva-ui/src/composables/useVoicePipeline.ts#classifyMicError`). Trên Windows, mở Settings → Privacy & security → Microphone và kiểm cả quyền cho ứng dụng desktop.
 - **`liva-tools probe stt` không dùng micro.** Nó chạy model Parakeet trên tệp WAV truyền qua `--clip`, hoặc trên 1 giây im lặng nếu không có `--clip`. Thiếu model Parakeet thì nó chỉ in kết quả giả lập rồi thoát thành công (`crates/liva-tools/src/main.rs#run_probe`). Chỉ dùng nó để kiểm model STT với một tệp ghi âm sẵn.
 
@@ -113,8 +113,9 @@ Chạy `--preflight` để xem lõi quyết định số lớp GPU thế nào tr
 - Mỗi lượt thoại mở một dòng bảng `turn_ledger` lúc bắt đầu và đóng lúc kết thúc (`liva-native-core/src/db/turn_ledger.rs#open_turn`, `liva-native-core/src/db/turn_ledger.rs#close_turn`). Tiến trình chết giữa lượt thì dòng đó còn mở.
 - Lần khởi động sau, `liva-native-core/src/boot.rs#build_app_state` gọi `liva-native-core/src/db/turn_ledger.rs#repair_open_turns`: mọi dòng chưa đóng thành `outcome = 'interrupted'`, `ended_at` = giờ lúc khởi động, và log `INFO` ghi số dòng đã đóng. Không xoá dòng nào. Lỗi khi sửa chỉ ghi `WARN`, lõi vẫn khởi động.
 - **Giả định một tiến trình chủ trên một file DB.** Hàm sửa đóng *mọi* lượt còn mở, nên chạy một phiên LIVA thứ hai (hoặc dựng `AppState` bằng công cụ khác) trên cùng file lúc phiên đầu đang trả lời sẽ đóng nhầm lượt đang chạy thật. Vì vậy việc sửa chỉ nằm ở `build_app_state`, không nằm trong `Database::new`.
-- Từ N13c (`7fad0203`) lượt chat văn bản, Telegram và API OpenAI cũng ghi sổ này (`entry_path` = `chat`, `telegram`, `openai`), nên chết giữa các lượt đó cũng để lại dòng mở để `repair_open_turns` đóng thành `interrupted`. Lượt chữ mà đường vào bị huỷ giữa chừng (guard bị drop, không phải tiến trình chết) được đóng thành `aborted`. Lượt trả lời bằng Active Recall (không qua LLM) không mở dòng nào. **[MỘT PHẦN]**: lượt `aborted` của đường thoại mang nhãn lý do huỷ trong `err_kind` từ N13f (`d00da2c2`; `session_cancelled`, `user_cancelled`, `cancelled_before_generation`) nên khi đọc sổ phải lọc lỗi theo `outcome = 'error'`, không theo `err_kind` khác rỗng; `err_kind` của lượt `aborted` ở đường chữ vẫn trống; `dropped_slices` luôn trống, và `partial_reply` chỉ có giá trị ở đường thoại khi người dùng đã nghe ≥ 1 mệnh đề trước lúc bị ngắt (N23; điều kiện này cần khung `OP_ACK_PLAYING` mà client chưa gửi) (xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 10 điểm 11 và 17).
+- Từ N13c (`7fad0203`) lượt chat văn bản, Telegram và API OpenAI cũng ghi sổ này (`entry_path` = `chat`, `telegram`, `openai`), nên chết giữa các lượt đó cũng để lại dòng mở để `repair_open_turns` đóng thành `interrupted`. Lượt chữ mà đường vào bị huỷ giữa chừng (guard bị drop, không phải tiến trình chết) được đóng thành `aborted`. Lượt trả lời bằng Active Recall (không qua LLM) không mở dòng nào. **[MỘT PHẦN]**: lượt `aborted` của đường thoại mang nhãn lý do huỷ trong `err_kind` từ N13f (`d00da2c2`; `session_cancelled`, `user_cancelled`, `cancelled_before_generation`) nên khi đọc sổ phải lọc lỗi theo `outcome = 'error'`, không theo `err_kind` khác rỗng; `err_kind` của lượt `aborted` ở đường chữ vẫn trống; `dropped_slices` luôn trống, và `partial_reply` chỉ có giá trị ở đường thoại khi người dùng đã nghe ≥ 1 mệnh đề trước lúc bị ngắt (N23: đường xác nhận đã nối production trên widget desktop `#44`/`#45` qua `voice:ack_playing`, Cốc `#73`/`#121` qua `AckPlaying`, và hậu-LLM M44 `#170`, nhưng vẫn thiếu lượt đo đầu-cuối trên giọng nói thật qua ứng dụng desktop; xem [harness](../01-kien-truc/05-harness-va-system-prompt.md) mục 10 điểm 11 và 17).
 - Từ N13e (`f5a00a85`) lõi còn đóng các câu hỏi xác nhận quá hạn từ lần chạy trước thành `expired` trong bảng `turn_events` lúc `build_app_state` (log `INFO` ghi số câu hỏi; lỗi chỉ ghi `WARN`). Không xoá dòng nào.
+- **Ghim chốt đồng ý U20 lúc khởi động (`U20-FU`, `#129`):** `liva-native-core/src/boot.rs#build_app_state` ghim đường dẫn tuyệt đối của `consent.json` theo đường dẫn DB và nạp chốt thu hồi tồn đọng từ bảng `visual_consent_guard` / tệp đánh dấu vào RAM trước khi chạy các dịch vụ nền (gồm cổng Body Link `LIVA_CUP_ENABLE` và bộ thu thập U20 tắt mặc định).
 - **File KV persona là bộ nhớ đệm, không phải dữ liệu cần sao lưu (N16).** `data/kv_cache/*.kvseq` (khoảng 15,9 MB mỗi file với persona 545 token trên gemma-4-E4B, số đo ngày 30/11/2026) được dựng lại bằng warm-up nếu mất; file lạ hoặc không khớp tiền tố persona bị lõi xoá và dựng lại. Từ G1 (`d8c97e6a`) `.gitignore` bỏ qua `data/kv_cache/`, nên các file này không vào git. Xoá cả thư mục là an toàn, lần khởi động kế tiếp chậm hơn một lần warm-up. Tắt hẳn bằng `LIVA_KV_CACHE_FILE=0`.
 
 ### 4.7. Không có model khi khởi động

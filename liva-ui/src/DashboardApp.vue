@@ -107,9 +107,17 @@ const aiProviderLabel = computed(() => gateway.configData.value?.ai?.provider ==
 
 const gpuSetupStatus = computed(() => gateway.gpuSetupStatus.value);
 const isProfileLoading = computed(() => gateway.isProfileLoading.value);
+const onboardingDismissed = ref(false);
+const dismissOnboarding = () => {
+  onboardingDismissed.value = true;
+};
+
 const needsOnboarding = computed(() => {
+  if (onboardingDismissed.value) return false;
   const profile = gateway.userProfile.value;
-  return !profile || Object.keys(profile).length === 0;
+  if (!profile || Object.keys(profile).length === 0) return true;
+  const name = typeof profile.name === 'string' ? profile.name.trim() : '';
+  return name.length === 0;
 });
 
 onMounted(() => {
@@ -171,7 +179,7 @@ onUnmounted(() => {
 
     <!-- Onboarding Required (non-blocking overlay) -->
     <div v-if="profileChecked && needsOnboarding && !isProfileLoading" class="onboarding-overlay">
-      <OnboardingForm />
+      <OnboardingForm @complete="dismissOnboarding" @skip="dismissOnboarding" />
     </div>
 
     <!-- GPU Setup Splash Screen (Overlay) -->

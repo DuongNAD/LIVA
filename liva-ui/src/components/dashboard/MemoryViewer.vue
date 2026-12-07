@@ -143,13 +143,54 @@ const filteredVectors = computed(() => {
   );
 });
 
+interface NormalizedL0Entry {
+  key: string;
+  role: string;
+  content: string;
+  timestamp?: number;
+}
+
 // Statistics
-const filteredL0 = computed(() => {
+const normalizedL0 = computed<NormalizedL0Entry[]>(() => {
   const list = Array.isArray(gateway.memoryData.value?.l0) ? gateway.memoryData.value.l0 : [];
-  const validList = list.filter((m: MemoryL0Item) => m && typeof m === 'object');
-  if (!l0Query.value.trim()) return validList;
+  const entries: NormalizedL0Entry[] = [];
+  list.forEach((m: MemoryL0Item, idx: number) => {
+    if (!m || typeof m !== 'object') return;
+    const hasTurnPair = typeof m.userMsg === 'string' || typeof m.aiReply === 'string';
+    if (hasTurnPair) {
+      const baseKey = m.id ? String(m.id) : `turn-${idx}`;
+      if (typeof m.userMsg === 'string' && m.userMsg.length > 0) {
+        entries.push({
+          key: `${baseKey}-user`,
+          role: 'user',
+          content: m.userMsg,
+          timestamp: m.timestamp,
+        });
+      }
+      if (typeof m.aiReply === 'string' && m.aiReply.length > 0) {
+        entries.push({
+          key: `${baseKey}-assistant`,
+          role: 'assistant',
+          content: m.aiReply,
+          timestamp: m.timestamp,
+        });
+      }
+      return;
+    }
+    entries.push({
+      key: m.id ? String(m.id) : `msg-${idx}`,
+      role: typeof m.role === 'string' ? m.role : '',
+      content: typeof m.content === 'string' ? m.content : '',
+      timestamp: m.timestamp,
+    });
+  });
+  return entries;
+});
+
+const filteredL0 = computed(() => {
+  if (!l0Query.value.trim()) return normalizedL0.value;
   const q = l0Query.value.toLowerCase();
-  return validList.filter((m: MemoryL0Item) =>
+  return normalizedL0.value.filter((m: NormalizedL0Entry) =>
     String(m.content || "").toLowerCase().includes(q) || 
     String(m.role || "").toLowerCase().includes(q)
   );
@@ -346,8 +387,8 @@ onDeactivated(() => {
 
       <div v-else class="l0-timeline">
         <div 
-          v-for="(msg, idx) in filteredL0" 
-          :key="idx" 
+          v-for="msg in filteredL0" 
+          :key="msg.key" 
           class="l0-message-card"
           :class="msg.role || 'system'"
         >

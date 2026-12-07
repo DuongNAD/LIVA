@@ -151,12 +151,19 @@ const saveConfig = async () => {
 
   try {
     if (cloudApiKey.value) {
-      await platform.storeVaultSecret('ai/cloud_api_key', cloudApiKey.value);
-      cloudApiKey.value = '';
-      cloudApiKeyConfigured.value = true;
+      try {
+        await platform.storeVaultSecret('ai/cloud_api_key', cloudApiKey.value);
+        cloudApiKey.value = '';
+        cloudApiKeyConfigured.value = true;
+      } catch (vaultErr) {
+        const errMsg = `Không thể lưu secret: ${String(vaultErr)}`;
+        saveMessage.value = errMsg;
+        toast.error(errMsg);
+        return;
+      }
     }
 
-    gateway.updateConfig({
+    await gateway.updateConfig({
       ai: {
         provider: provider.value,
         cloudBaseUrl: cloudBaseUrl.value,
@@ -175,7 +182,8 @@ const saveConfig = async () => {
     toast.success(msg);
     setTimeout(() => { saveMessage.value = ''; }, 3000);
   } catch (error) {
-    const errMsg = `Không thể lưu secret: ${String(error)}`;
+    const detail = error instanceof Error ? error.message : String(error);
+    const errMsg = t('ai_save_err', { error: detail });
     saveMessage.value = errMsg;
     toast.error(errMsg);
   } finally {

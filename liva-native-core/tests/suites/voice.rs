@@ -42,6 +42,8 @@ pub mod vieneu_enroll_tests;
 pub mod voice_clone_ipc_tests;
 #[path = "../voice_coordinator_adversarial_stress.rs"]
 pub mod voice_coordinator_adversarial_stress;
+#[path = "../voice_ipc_commands.rs"]
+pub mod voice_ipc_commands;
 #[path = "../voice_messaging_dialogue.rs"]
 pub mod voice_messaging_dialogue;
 #[path = "../voice_runtime_components.rs"]

@@ -1,8 +1,7 @@
 ---
 title: "Tổng quan kiến trúc LIVA"
-updated: 2026-12-03
-commit: ada0cf7b
-stale-ok: 7f7e7592
+updated: 2026-12-06
+commit: 9310d97b
 status: living
 covers:
   - Cargo.toml
@@ -52,7 +51,7 @@ Cả ba dựng `AppState` qua cùng `liva-native-core/src/boot.rs#build_app_stat
 |---|---|---|
 | Vỏ Tauri `liva-desktop` | Gọi hàm trong tiến trình qua `liva-native-core/src/lib.rs#handle_command_as`, có kiểm quyền theo cửa sổ | **[OK]** |
 | Binary độc lập `liva-native-core` | Mỗi dòng stdin là một JSON `{id, command, payload}` (`liva-native-core/src/main.rs#IpcRequest`), đi qua `handle_command_as(CommandPrincipal::LocalCli, ...)` (`liva-native-core/src/main.rs#async_main`, cho phép mọi lệnh trừ nhóm `cup:*`), trả một dòng `{id, status, data?, error?}` trên stdout (`liva-native-core/src/main.rs#IpcResponse`); thoát khi stdin đóng (EOF) | **[OK]** |
-| Máy chủ Body Link v1 (`cup`) | Kết nối phần cứng ngoài qua TLS 1.3 + mTLS và ghép đôi SPAKE2 (`liva-native-core/src/cup/server.rs#CupServer::start`); chỉ mở khi `LIVA_CUP_ENABLE` bật, mặc định bind `127.0.0.1:9443` (`liva-native-core/src/cup/mod.rs#configured_bind_addr`) cho tới khi bước cài đặt cấu hình tường lửa (Q8) | **[MỘT PHẦN]** — tắt mặc định |
+| Máy chủ Body Link v1 (`cup`) | Kết nối phần cứng ngoài qua TLS 1.3 + mTLS và ghép đôi SPAKE2 (`liva-native-core/src/cup/server.rs#CupServer::start`); chỉ mở khi `LIVA_CUP_ENABLE` bật, mặc định bind `127.0.0.1:9443` (`liva-native-core/src/cup/mod.rs#configured_bind_addr`). Khi đặt `LIVA_CUP_BIND=lan` / `lan:<port>` trên Windows, lõi chọn IPv4 RFC1918 trên mạng `Private` (`liva-native-core/src/cup/win_net.rs#resolve_cup_bind_addr`), quản lý quy tắc Windows Firewall chỉ cho profile `Private` và `remoteip=localsubnet` (`liva-native-core/src/cup/win_net.rs#ManagedFirewallGuard::new`, đã hoàn tất Q8 ở PR #72 `d3ed19e5`), và giữ máy không ngủ khi có phiên Cốc (`liva-native-core/src/cup/win_net.rs#WinSleepInhibitor::new`) | **[MỘT PHẦN]** — tắt mặc định |
 | API HTTP tương thích OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/audio/speech`; chỉ mở khi đặt `LIVA_OPENAI_PORT` kèm `LIVA_OPENAI_TOKEN` (tối thiểu 32 ký tự, xác thực Bearer so theo thời gian hằng), host lấy từ `LIVA_SERVER_HOST`, mặc định `127.0.0.1` (`liva-native-core/src/openai_api.rs#configured_addr`); từ chối request có `Origin`, kiểm `Host` loopback khi bind loopback, bắt buộc `Content-Type: application/json` và cắt thân request vượt 4 MiB theo từng chunk (`liva-native-core/src/openai_api.rs#read_body_with_limit`). Request có `max_completion_tokens` (ưu tiên) hoặc `max_tokens` thì giá trị đó là trần token sinh, và lượt dừng vì chạm trần trả `finish_reason: "length"` (`liva-native-core/src/openai_api.rs#doc_tran_token`, `liva-native-core/src/openai_api.rs#finish_reason`) | **[MỘT PHẦN]** — tắt mặc định |
 
 Cổng WebSocket 8002 cũ đã bị xoá ở `f041c08` (21/09/2026); không còn đường nào dùng nó.

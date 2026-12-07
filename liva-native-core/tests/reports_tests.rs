@@ -1,10 +1,13 @@
 //! Sổ báo cáo Lyra: ghi → `reports:list`, mã hoá lúc lưu, đánh dấu đã đọc,
 //! giới hạn, và không có Telegram thì không đẩy. Không test nào gọi mạng.
 
-use liva_native_core::reports::{PushConfig, PushTarget, ReportLevel, record_with};
+use liva_native_core::reports::{
+    PushAttemptLimiter, PushConfig, PushTarget, ReportLevel, record_with, record_with_transport,
+};
 use liva_native_core::{AppState, handle_command};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn state() -> Arc<AppState> {
     let capturer = Arc::new(liva_native_core::vision::capture::MockScreenCapturer::new(
@@ -353,4 +356,180 @@ async fn export_daily_summary_co_tat_dry_run_va_chong_traversal() {
     let md = preview["markdown"].as_str().unwrap();
     assert!(md.contains("Kiểm tra báo cáo ngày"));
     assert!(!md.contains("SECRET-PLAINTEXT-BODY-999"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sec_a2_03_hai_muoi_lan_gui_loi_khong_vuot_han_muc_per_hour() {
+    let s = state();
+    let limiter = Arc::new(PushAttemptLimiter::new());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let cfg = PushConfig {
+        enabled: true,
+        quiet: (0, 0),
+        per_hour: 6,
+    };
+    let secret_token = "987654321:AAH_TEST_SECRET_TOKEN_123456";
+    let target = PushTarget::from_values(Some(secret_token), Some("1001, 1001, 1002"));
+    assert_eq!(target.chat_ids, vec![1001, 1002]);
+
+    for i in 0..20 {
+        let attempts_c = attempts.clone();
+        let texts_c = seen_texts.clone();
+        let (_id, join) = record_with_transport(
+            &s,
+            "sec_test",
+            ReportLevel::Urgent,
+            &format!("Sự cố lần {i} Bearer eyJSECRETTOKEN999"),
+            "chi-tiet-noi-bo",
+            "test",
+            cfg,
+            target.clone(),
+            limiter.clone(),
+            move |_t, text| {
+                attempts_c.fetch_add(1, Ordering::SeqCst);
+                texts_c.lock().unwrap().push(text);
+                Box::pin(async move {
+                    Err(format!(
+                        "simulated network error on /bot{secret_token}/sendMessage"
+                    ))
+                })
+            },
+        )
+        .await
+        .expect("record_with_transport phải ghi được báo cáo");
+
+        // Chờ tác vụ đẩy kết thúc hoàn toàn (clear_pushed đã chạy trên SQLite)
+        // trước lượt ghi kế tiếp để tái hiện chính xác kịch bản SEC-A2-03.
+        if let Some(h) = join {
+            h.await.unwrap();
+        }
+    }
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        6,
+        "20 lần ghi liên tiếp khi Telegram luôn lỗi không được vượt hạn mức per_hour=6"
+    );
+
+    // Toàn bộ 20 báo cáo vẫn nằm trong SQLite và mang trạng thái chưa đẩy (pushedAt = null).
+    let rows = list(&s, json!({ "limit": 50 })).await;
+    assert_eq!(rows.len(), 20);
+    assert!(
+        rows.iter().all(|r| r["pushedAt"].is_null()),
+        "báo cáo gửi lỗi không được ghi sai là đã đẩy"
+    );
+
+    // Kiểm kèm SEC-A2-06: tiêu đề gửi sang kênh đẩy đã bị che Bearer token.
+    let pushed_texts = seen_texts.lock().unwrap();
+    assert_eq!(pushed_texts.len(), 6);
+    assert!(
+        pushed_texts
+            .iter()
+            .all(|t| !t.contains("eyJSECRETTOKEN999") && t.contains("Bearer [REDACTED]")),
+        "tiêu đề đẩy phải che Bearer token: {pushed_texts:?}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct LogCaptureBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct LogCaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCaptureBuf {
+    type Writer = LogCaptureWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        LogCaptureWriter(Arc::clone(&self.0))
+    }
+}
+
+#[test]
+fn sec_a2_01_va_02_log_warn_khi_gia_tri_la_va_che_token_khi_gui_loi() {
+    let buf = LogCaptureBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(buf.clone())
+        .finish();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    let secret_token = "555666777:AAH_SUPER_SECRET_LOG_LEAK_CHECK";
+    tracing::subscriber::with_default(subscriber, || {
+        // SEC-A2-01: giá trị tắt hợp lệ ("false", "off", "no") tắt sạch, KHÔNG ghi warn.
+        for valid_off in ["0", "false", "FALSE", " off ", "no"] {
+            assert!(!PushConfig::from_values(Some(valid_off), None, None).enabled);
+        }
+        // SEC-A2-01: giá trị không hiểu phải tắt (fail-closed) và ghi WARN nêu giá trị đó.
+        let bad = PushConfig::from_values(Some("bogus-mode"), None, None);
+        assert!(!bad.enabled);
+
+        // SEC-A2-02: lỗi đẩy chứa token thô phải bị redact trước khi ghi WARN.
+        rt.block_on(async {
+            let s = state();
+            let limiter = Arc::new(PushAttemptLimiter::new());
+            let cfg = PushConfig {
+                enabled: true,
+                quiet: (0, 0),
+                per_hour: 6,
+            };
+            let target = PushTarget::from_values(Some(secret_token), Some("42"));
+            let (_id, join) = record_with_transport(
+                &s,
+                "sec_log",
+                ReportLevel::Urgent,
+                "Kiểm che token trong log lỗi",
+                "",
+                "test",
+                cfg,
+                target,
+                limiter,
+                move |_t, _text| {
+                    Box::pin(async move {
+                        Err(format!(
+                            "proxy failure for token={secret_token} url=https://api.telegram.org/bot{secret_token}/sendMessage"
+                        ))
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            if let Some(h) = join {
+                h.await.unwrap();
+            }
+        });
+    });
+
+    let captured = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    assert!(
+        captured.contains("bogus-mode"),
+        "SEC-A2-01: phải ghi warn nêu giá trị không hợp lệ: {captured}"
+    );
+    assert!(
+        !captured.contains("LIVA_REPORT_PUSH='false'")
+            && !captured.contains("LIVA_REPORT_PUSH=' off '")
+            && !captured.contains("LIVA_REPORT_PUSH='no'"),
+        "SEC-A2-01: giá trị tắt hợp lệ không được ghi warn là không hợp lệ: {captured}"
+    );
+    assert!(
+        !captured.contains(secret_token),
+        "SEC-A2-02: log WARN tuyệt đối không được chứa token thô: {captured}"
+    );
+    assert!(
+        captured.contains("[REDACTED]"),
+        "SEC-A2-02: log WARN lỗi đẩy phải chứa [REDACTED]: {captured}"
+    );
 }

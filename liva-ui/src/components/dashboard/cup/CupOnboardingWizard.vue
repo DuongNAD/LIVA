@@ -232,14 +232,14 @@ const markMicIssue = () => {
       </p>
 
       <div v-if="isStep1Done" class="wizard-alert is-ok" data-test="wizard-step1-ok">
-        ✅ Tính năng Cốc đã được bật (<code>LIVA_CUP_ENABLE=true</code>).
+        ✅ Tính năng Cốc đã sẵn sàng.
       </div>
       <div v-else class="wizard-alert is-error" role="alert" data-test="wizard-step1-error">
         <strong>Tính năng Cốc đang tắt.</strong>
         <ol class="wizard-fix-list">
-          <li>Đặt biến môi trường <code>LIVA_CUP_ENABLE=true</code> và <code>LIVA_CUP_BIND=lan:9443</code>.</li>
-          <li>Khởi động lại ứng dụng Lyra (trên Windows sẽ hiện UAC 1 lần để tạo quy tắc tường lửa chỉ cho mạng Private).</li>
-          <li>Nhấn <strong>Kiểm tra lại</strong> để xác nhận máy chủ đã bật.</li>
+          <li>Bản cài hiện tại chưa có công tắc bật tính năng Cốc trực tiếp trên giao diện — cần bản cài mới hỗ trợ bật Cốc trong Cài đặt.</li>
+          <li>Khi tính năng Cốc được bật, hãy khởi động lại ứng dụng Lyra (trên Windows sẽ hiện cửa sổ UAC 1 lần để mở tường lửa cho Wi-Fi nhà).</li>
+          <li>Nhấn <strong>Kiểm tra lại</strong> để xác nhận máy chủ Cốc đã sẵn sàng.</li>
         </ol>
       </div>
 

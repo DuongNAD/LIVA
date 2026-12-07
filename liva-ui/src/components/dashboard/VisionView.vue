@@ -8,12 +8,14 @@
  */
 import { ref } from 'vue';
 import { useGateway } from '../../composables/useGateway';
+import { useI18n } from '../../composables/useI18n';
 
 const {
   askVision, visionAnswer, visionBusy, visionError, isConnected,
   watchActive, watchStarting, watchError, watchLastDiff, watchEvents,
   startScreenWatch, stopScreenWatch,
 } = useGateway();
+const { t } = useI18n();
 const question = ref('');
 
 const onAsk = () => {
@@ -23,18 +25,15 @@ const onAsk = () => {
 
 const errorText = (code: string): string => {
   if (code === 'timeout') {
-    return 'Hết thời gian chờ. Đảm bảo Lyra Core chạy bản release (vision cần release).';
+    return t('vis_err_timeout');
   }
-  if (code === 'not_connected') return 'Chưa kết nối tới Lyra Core.';
-  // Lõi nay trả về lý do thật thay vì để client chờ hết giờ. Trường hợp hay
-  // gặp nhất là chạy bản debug — dịch sang tiếng Việt kèm cách khắc phục,
-  // thay vì ném nguyên văn tiếng Anh của llama.cpp vào giao diện.
+  if (code === 'not_connected') return t('vis_err_not_connected');
+  // K35 (BL-20): dịch sang hướng dẫn cho người dùng bản cài, không đưa lệnh cargo/JSON nội bộ.
   if (code.includes('requires a release build')) {
-    return 'Vision cần bản build release. Chạy lõi bằng `cargo build --release` rồi thử lại '
-      + '(bản debug bung assert trong bộ nạp mmproj của llama.cpp).';
+    return t('vis_err_release_only');
   }
   if (code.includes('mmproj')) {
-    return 'Chưa cấu hình mô hình thị giác. Kiểm tra `ai.mmprojModel` trong data/liva-config.json.';
+    return t('vis_err_missing_mmproj');
   }
   return code;
 };
@@ -43,10 +42,9 @@ const errorText = (code: string): string => {
 <template>
   <div class="vision-view">
     <header class="vision-header">
-      <h2>Nhìn màn hình</h2>
+      <h2>{{ t('vis_title') }}</h2>
       <p class="vision-sub">
-        Lyra dùng lõi Qwen3-VL đọc màn hình của bạn. Khi có game chạy toàn màn hình,
-        ảnh được cắt nhỏ quanh con trỏ chuột để nhẹ máy — không làm tụt FPS.
+        {{ t('vis_sub') }}
       </p>
     </header>
 
@@ -55,25 +53,24 @@ const errorText = (code: string): string => {
         v-model="question"
         class="vision-input"
         rows="2"
-        placeholder="Hỏi gì về màn hình? (để trống = mô tả nhanh)"
+        :placeholder="t('vis_input_ph')"
         :disabled="visionBusy"
         @keydown.enter.exact.prevent="onAsk"
       ></textarea>
       <button class="vision-btn" :disabled="visionBusy || !isConnected" @click="onAsk">
         <span v-if="visionBusy" class="spinner" aria-hidden="true"></span>
-        <span>{{ visionBusy ? 'Đang nhìn…' : 'Nhìn màn hình' }}</span>
+        <span>{{ visionBusy ? t('vis_btn_busy') : t('vis_btn_ask') }}</span>
       </button>
     </div>
 
     <div v-if="visionError" class="vision-error">{{ errorText(visionError) }}</div>
 
     <div v-if="visionAnswer" class="vision-answer">
-      <div class="vision-answer-label">Lyra thấy</div>
+      <div class="vision-answer-label">{{ t('vis_answer_label') }}</div>
       <p>{{ visionAnswer }}</p>
     </div>
     <div v-else-if="!visionBusy && !visionError" class="vision-hint">
-      Bấm “Nhìn màn hình” để Lyra chụp và mô tả những gì đang hiển thị. Bạn cũng có
-      thể ra lệnh bằng giọng nói: <em>“Lyra, nhìn màn hình xem có gì.”</em>
+      {{ t('vis_hint_prefix') }} <em>{{ t('vis_hint_voice_cmd') }}</em>
     </div>
 
     <!-- Canh chừng màn hình: diff vùng mỗi 3 giây, KHÔNG gọi model — chỉ so
@@ -81,11 +78,9 @@ const errorText = (code: string): string => {
     <section class="watch-card">
       <div class="watch-head">
         <div>
-          <h3>Canh chừng màn hình</h3>
+          <h3>{{ t('vis_watch_title') }}</h3>
           <p class="watch-sub">
-            So khung hình mỗi 3 giây và ghi lại lúc màn hình thay đổi — không dùng
-            model, không tốn GPU. Hữu ích khi chờ build xong, render xong, hay một
-            trang web đổi nội dung.
+            {{ t('vis_watch_sub') }}
           </p>
         </div>
         <button
@@ -95,7 +90,7 @@ const errorText = (code: string): string => {
           @click="watchActive ? stopScreenWatch() : startScreenWatch()"
         >
           <span v-if="watchStarting" class="spinner" aria-hidden="true"></span>
-          <span>{{ watchStarting ? 'Đang bật…' : watchActive ? 'Dừng canh chừng' : 'Bắt đầu canh chừng' }}</span>
+          <span>{{ watchStarting ? t('vis_watch_starting') : watchActive ? t('vis_watch_stop') : t('vis_watch_start') }}</span>
         </button>
       </div>
 
@@ -103,16 +98,16 @@ const errorText = (code: string): string => {
 
       <div v-if="watchActive" class="watch-status">
         <span class="watch-dot" aria-hidden="true"></span>
-        Đang canh chừng — thay đổi khung gần nhất: {{ (watchLastDiff * 100).toFixed(1) }}%
+        {{ t('vis_watch_active', { pct: (watchLastDiff * 100).toFixed(1) }) }}
       </div>
 
       <ul v-if="watchEvents.length" class="watch-events">
         <li v-for="(ev, i) in watchEvents" :key="`${ev.time}-${i}`">
           <span class="watch-time">{{ ev.time }}</span>
-          <span>màn hình thay đổi {{ (ev.difference * 100).toFixed(1) }}%</span>
+          <span>{{ t('vis_watch_event', { pct: (ev.difference * 100).toFixed(1) }) }}</span>
         </li>
       </ul>
-      <p v-else-if="watchActive" class="vision-hint">Chưa ghi nhận thay đổi nào.</p>
+      <p v-else-if="watchActive" class="vision-hint">{{ t('vis_watch_empty') }}</p>
     </section>
   </div>
 </template>

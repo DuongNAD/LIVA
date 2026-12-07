@@ -120,9 +120,10 @@ fn muc_vision(la_debug: bool, co_cuda: bool, co_gpu: bool, n_gpu_layers: u32) ->
         );
     }
     if !co_cuda {
-        return Muc::moi(TEN, Some(false), "release nhưng build KHÔNG có CUDA")
-            .vi("~80 s mỗi lượt trên CPU. Build lại với `--features cuda` \
-             (ghim `CUDAARCHS` cho GPU của bạn để binary không phình 202 MB).");
+        return Muc::moi(TEN, Some(false), "bản cài CPU (chưa bật tăng tốc GPU CUDA)").vi(
+            "~80 s mỗi lượt trên CPU. Nếu máy có card đồ hoạ NVIDIA, hãy tải bản cài mới \
+             hỗ trợ CUDA để tăng tốc Nhìn màn hình.",
+        );
     }
     if !co_gpu {
         return Muc::moi(TEN, Some(false), "có CUDA nhưng KHÔNG thấy GPU").vi(
@@ -320,8 +321,10 @@ pub fn thu_thap() -> Vec<Muc> {
         Some(p) if p.is_file() => Muc::moi("Model chat (router GGUF)", Some(true), gon(&p)),
         Some(p) => Muc::moi("Model chat (router GGUF)", Some(false), gon(&p))
             .vi("Không có file ⇒ không có não: `chat:completion` và cả vision đều lỗi."),
-        None => Muc::moi("Model chat (router GGUF)", Some(false), "chưa cấu hình")
-            .vi("Đặt `ai.localModelsDir` + `ai.routerModel` trong `data/liva-config.json`."),
+        None => Muc::moi("Model chat (router GGUF)", Some(false), "chưa cấu hình").vi(
+            "Chưa chọn mô hình AI cục bộ. Mở Cài đặt AI để chọn model (.gguf), hoặc tải model \
+             từ màn hình thiết lập.",
+        ),
     });
 
     let mmproj = crate::configured_mmproj_path();
@@ -329,8 +332,10 @@ pub fn thu_thap() -> Vec<Muc> {
         Some(p) if p.is_file() => Muc::moi("Bộ chiếu thị giác (mmproj)", Some(true), gon(&p)),
         Some(p) => Muc::moi("Bộ chiếu thị giác (mmproj)", Some(false), gon(&p))
             .vi("Thiếu ⇒ `vision:ask` lỗi ngay cả trên build release có GPU."),
-        None => Muc::moi("Bộ chiếu thị giác (mmproj)", Some(false), "chưa cấu hình")
-            .vi("Đặt `ai.mmprojModel` trong `data/liva-config.json` nếu muốn dùng vision."),
+        None => Muc::moi("Bộ chiếu thị giác (mmproj)", Some(false), "chưa cấu hình").vi(
+            "Chưa cài đặt gói mô hình thị giác. Hãy tải gói thị giác qua màn hình thiết lập \
+             hoặc cập nhật bản cài mới nếu muốn dùng Nhìn màn hình.",
+        ),
     });
 
     // ── Telegram ────────────────────────────────────────────────────────
@@ -554,5 +559,24 @@ mod tests {
         let m = muc_vision(false, true, true, 0);
         assert_eq!(m.ok, Some(false));
         assert!(m.he_qua.contains("LIVA_LLM_N_GPU_LAYERS"), "{}", m.he_qua);
+    }
+
+    #[test]
+    fn k35_thong_bao_khong_chua_lenh_build_lap_trinh_vien() {
+        // K35 (BL-20): bản cài phát hành không có CUDA không được hướng dẫn `--features cuda` / `CUDAARCHS` / `cargo`.
+        let m = muc_vision(false, false, true, 0);
+        assert_eq!(m.ok, Some(false));
+        assert!(
+            !m.he_qua.contains("--features")
+                && !m.he_qua.contains("CUDAARCHS")
+                && !m.he_qua.contains("cargo"),
+            "thông báo người dùng vẫn còn lệnh lập trình viên: {}",
+            m.he_qua
+        );
+        assert!(
+            m.he_qua.contains("bản cài mới"),
+            "cần hướng dẫn người dùng dùng bản cài mới hỗ trợ CUDA: {}",
+            m.he_qua
+        );
     }
 }

@@ -769,15 +769,49 @@ mod tests {
         let llm_dir = tmp.path().join("llm");
         let res_root = tmp.path().join("res");
 
-        let start_gen = SETUP_CANCEL_GEN.load(Ordering::SeqCst);
-        let first_done = Arc::new(std::sync::Mutex::new(None::<String>));
-        let first_done_ref = Arc::clone(&first_done);
-        let fetch_fut = setup::fetch_missing(
+        // Đường production `setup::fetch_missing` vẫn PHẢI từ chối manifest loopback giả (K41 fail-closed).
+        let prod_summary = setup::fetch_missing(
             &synthetic_manifest,
             "full",
             &llm_dir,
             &res_root,
             false,
+            |_| {},
+        )
+        .await;
+        assert_eq!(
+            prod_summary.downloaded, 0,
+            "production fetch_missing không được tải URL loopback ngoài EMBEDDED_MANIFEST"
+        );
+        assert_eq!(prod_summary.failed.len(), 2);
+
+        let url1 = format!("http://{addr}/file1");
+        let url2 = format!("http://{addr}/file2");
+        let sha1_trust = synthetic_manifest.files[0].sha256.clone().unwrap();
+        let sha2_trust = synthetic_manifest.files[1].sha256.clone().unwrap();
+
+        let start_gen = SETUP_CANCEL_GEN.load(Ordering::SeqCst);
+        let first_done = Arc::new(std::sync::Mutex::new(None::<String>));
+        let first_done_ref = Arc::clone(&first_done);
+        let fetch_fut = setup::fetch_missing_for_test_with_trust(
+            &synthetic_manifest,
+            "full",
+            &llm_dir,
+            &res_root,
+            false,
+            move |dest| match dest {
+                "models/parakeet_vi_vocab.json" => {
+                    Ok(crate::artifact_trust::EmbeddedDownloadSpec {
+                        url: url1.clone(),
+                        sha256: sha1_trust.clone(),
+                    })
+                }
+                "models/parakeet_vi.onnx" => Ok(crate::artifact_trust::EmbeddedDownloadSpec {
+                    url: url2.clone(),
+                    sha256: sha2_trust.clone(),
+                }),
+                other => Err(format!("dest lạ ngoài manifest test: {other}")),
+            },
             move |p: setup::Progress| {
                 if p.index == 1 && p.total > 0 && p.downloaded >= p.total {
                     *first_done_ref.lock().unwrap() = Some(p.dest.clone());

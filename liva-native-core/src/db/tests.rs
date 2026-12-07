@@ -1688,7 +1688,7 @@ mod tests {
     fn turn_ledger_db_moi_co_bang_va_version_13() {
         let pool = DatabasePool::new_in_memory().expect("db");
         let conn = pool.writer.get().unwrap();
-        assert_eq!(SCHEMA_VERSION, 19);
+        assert_eq!(SCHEMA_VERSION, 20);
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();

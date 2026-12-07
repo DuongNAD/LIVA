@@ -3,6 +3,7 @@ pub mod bitemporal;
 pub mod csr_graph;
 mod deletion;
 pub mod fts_vietnamese;
+pub mod history;
 pub mod reports;
 pub mod turn_events;
 pub mod turn_ledger;
@@ -12,6 +13,10 @@ pub use deletion::{
     ConversationDeletionCounts, ConversationDeletionReport, RetentionSweepReport,
     SubjectDeletionCounts, SubjectDeletionReport, delete_conversation, delete_subject,
     sweep_conversation_retention,
+};
+pub use history::{
+    ConversationDetail, ConversationMessage, ConversationPage, ConversationSummary,
+    HistoryRetentionSweepReport, sweep_history_retention,
 };
 
 use crate::crypto::EncryptionEngine;
@@ -738,8 +743,9 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// vào [`MIGRATIONS`].
 ///
 /// Lưu ý: migration 18 thuộc K51 (`L3-SCOPE-DELETE`, PR #223); migration 19 thuộc
-/// K56 (`EMBED-MODEL-VERSION`).
-pub const SCHEMA_VERSION: i64 = 19;
+/// K56 (`EMBED-MODEL-VERSION`, PR #225); migration 20 thuộc K59 PR 1
+/// (`HISTORY-BUILD`, `QD-K46-0712`).
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1258,6 +1264,43 @@ const MIGRATIONS: &[(i64, &str)] = &[
     // model (ví dụ bản lượng tử int8 hoặc model 384 chiều khác). Thực thi idempotent
     // trong `migrate_v19_vectors_meta_embed_model`.
     (19, ""),
+    // Migration 20 (K59 PR 1 / QD-K46-0712): hai bảng lịch sử hội thoại hiển thị
+    // tách biệt khỏi chỉ mục RAG (`events`, `vectors_meta`, `facts`).
+    // - Mọi nội dung người dùng (`title_enc`, `content_enc`) mã hoá AES-256-GCM v2.
+    // - KHÔNG tạo bảng FTS5 plaintext cho nội dung hội thoại.
+    // - KHÔNG có cột `thinking_enc`: `QD-K46-0712` mục 4 chốt không lưu phần suy nghĩ.
+    (
+        20,
+        "CREATE TABLE IF NOT EXISTS conversations (
+             conversation_id TEXT PRIMARY KEY,
+             owner_domain TEXT NOT NULL DEFAULT 'memory_owner:local',
+             channel TEXT NOT NULL DEFAULT 'widget',
+             title_enc TEXT NOT NULL DEFAULT '',
+             message_count INTEGER NOT NULL DEFAULT 0,
+             created_at_ms INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1))
+         );
+         CREATE INDEX IF NOT EXISTS idx_conversations_owner_updated
+             ON conversations(owner_domain, updated_at_ms DESC, conversation_id);
+
+         CREATE TABLE IF NOT EXISTS conversation_messages (
+             message_id TEXT PRIMARY KEY,
+             conversation_id TEXT NOT NULL,
+             owner_domain TEXT NOT NULL DEFAULT 'memory_owner:local',
+             seq INTEGER NOT NULL,
+             role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+             content_enc TEXT NOT NULL,
+             source_event_id TEXT,
+             model_id TEXT,
+             created_at_ms INTEGER NOT NULL,
+             UNIQUE(conversation_id, seq)
+         );
+         CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_seq
+             ON conversation_messages(owner_domain, conversation_id, seq ASC);
+         CREATE INDEX IF NOT EXISTS idx_conv_messages_created
+             ON conversation_messages(owner_domain, created_at_ms DESC);",
+    ),
 ];
 
 fn migrate_v18_l3_edges_scope(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
@@ -1767,6 +1810,8 @@ pub fn rekey_personal_data_encryption(
     };
     let mut checkpoint_updates = Vec::<(String, String, String)>::new();
     let mut conversation_updates = Vec::<(i64, String, String)>::new();
+    let mut history_title_updates = Vec::<(String, String, String)>::new();
+    let mut history_msg_updates = Vec::<(String, String, String)>::new();
     let mut report = PersonalDataRekeyReport::default();
 
     {
@@ -1817,6 +1862,53 @@ pub fn rekey_personal_data_encryption(
         }
     }
 
+    {
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, title_enc FROM conversations \
+             WHERE title_enc != '' ORDER BY conversation_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (conv_id, original) = row?;
+            match replacement(&original, live, extra_decryptors) {
+                Ok(Some(encrypted)) => history_title_updates.push((conv_id, original, encrypted)),
+                Ok(None) => {}
+                Err(true) => {
+                    report.locked += 1;
+                    tracing::warn!(
+                        "rekey_personal_data_encryption: conversation title '{conv_id}' bị khóa; giữ nguyên"
+                    );
+                }
+                Err(false) => return Err(encryption_error()),
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, content_enc FROM conversation_messages ORDER BY message_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (msg_id, original) = row?;
+            match replacement(&original, live, extra_decryptors) {
+                Ok(Some(encrypted)) => history_msg_updates.push((msg_id, original, encrypted)),
+                Ok(None) => {}
+                Err(true) => {
+                    report.locked += 1;
+                    tracing::warn!(
+                        "rekey_personal_data_encryption: conversation message '{msg_id}' bị khóa; giữ nguyên"
+                    );
+                }
+                Err(false) => return Err(encryption_error()),
+            }
+        }
+    }
+
     conn.execute_batch("PRAGMA secure_delete = ON;")?;
     let tx = conn.unchecked_transaction()?;
     {
@@ -1833,6 +1925,24 @@ pub fn rekey_personal_data_encryption(
             tx.prepare("UPDATE vectors_meta SET content = ?1 WHERE id = ?2 AND content = ?3")?;
         for (id, original, encrypted) in &conversation_updates {
             report.rekeyed += update_conversation.execute((encrypted, id, original))?;
+        }
+    }
+    {
+        let mut update_title = tx.prepare(
+            "UPDATE conversations SET title_enc = ?1 \
+             WHERE conversation_id = ?2 AND title_enc = ?3",
+        )?;
+        for (conv_id, original, encrypted) in &history_title_updates {
+            report.rekeyed += update_title.execute((encrypted, conv_id, original))?;
+        }
+    }
+    {
+        let mut update_msg = tx.prepare(
+            "UPDATE conversation_messages SET content_enc = ?1 \
+             WHERE message_id = ?2 AND content_enc = ?3",
+        )?;
+        for (msg_id, original, encrypted) in &history_msg_updates {
+            report.rekeyed += update_msg.execute((encrypted, msg_id, original))?;
         }
     }
     report.fts_removed = tx.execute(

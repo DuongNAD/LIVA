@@ -16,6 +16,8 @@ pub mod duong_dan_ban_cai;
 pub mod embed_model_version;
 #[path = "../hipporag_m1_adversarial_benchmark.rs"]
 pub mod hipporag_m1_adversarial_benchmark;
+#[path = "../history_storage.rs"]
+pub mod history_storage;
 #[path = "../l3_scope_delete.rs"]
 pub mod l3_scope_delete;
 #[path = "../l3_supersede.rs"]

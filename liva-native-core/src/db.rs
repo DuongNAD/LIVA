@@ -641,7 +641,10 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 17;
+///
+/// Lưu ý: migration 18 được dành cho K51 (`L3-SCOPE-DELETE`, PR #223); K56
+/// (`EMBED-MODEL-VERSION`) đánh số 19 để rebase sạch sau khi K51 vào `main`.
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1149,7 +1152,57 @@ const MIGRATIONS: &[(i64, &str)] = &[
              reason TEXT
          );",
     ),
+    // Migration 18 được dành cho K51 (L3-SCOPE-DELETE, PR #223). Khi K51 vào `main`,
+    // bước rebase sẽ chèn (18, ...) ngay trước mục 19 này mà không đổi số hiệu.
+    //
+    // K56 (EMBED-MODEL-VERSION): gắn định danh model embedding (`<tên>@<sha256>`)
+    // cho từng vector trong `vectors_meta` để tránh trộn không gian vector khi đổi
+    // model (ví dụ bản lượng tử int8 hoặc model 384 chiều khác). Thực thi idempotent
+    // trong `migrate_v19_vectors_meta_embed_model`.
+    (19, ""),
 ];
+
+fn sql_default_embedding_model_id() -> &'static str {
+    let id = crate::llm::embedder::default_embedding_model_id();
+    assert!(
+        !id.is_empty() && !id.contains('\''),
+        "default_embedding_model_id khong hop le cho SQL DEFAULT: {id:?}"
+    );
+    id
+}
+
+/// Migration 19 (K56): bổ sung cột `embedding_model_id` cho `vectors_meta`,
+/// gán định danh model mặc định từ `data/models-manifest.json` cho toàn bộ
+/// vector cũ chưa có nhãn, và tạo chỉ mục lọc nhanh theo model.
+///
+/// Idempotent: kiểm tra `PRAGMA table_info(vectors_meta)` trước khi `ALTER TABLE`
+/// nên an toàn khi chạy lại (ví dụ test hạ `PRAGMA user_version`).
+fn migrate_v19_vectors_meta_embed_model(tx: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = tx.prepare("PRAGMA table_info(vectors_meta)")?;
+    let has_col = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == "embedding_model_id");
+    drop(stmt);
+
+    let default_model_id = sql_default_embedding_model_id();
+    if !has_col {
+        tx.execute_batch(&format!(
+            "ALTER TABLE vectors_meta ADD COLUMN embedding_model_id TEXT NOT NULL DEFAULT '{default_model_id}';"
+        ))?;
+    }
+
+    tx.execute(
+        "UPDATE vectors_meta SET embedding_model_id = ?1 WHERE embedding_model_id IS NULL OR trim(embedding_model_id) = ''",
+        [default_model_id],
+    )?;
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_vectors_meta_embed_model ON vectors_meta(embedding_model_id);",
+    )?;
+
+    Ok(())
+}
 
 /// Đưa schema từ phiên bản hiện tại của DB lên [`SCHEMA_VERSION`].
 ///
@@ -1187,6 +1240,9 @@ fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
         if version < target {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(sql)?;
+            if target == 19 {
+                migrate_v19_vectors_meta_embed_model(&tx)?;
+            }
             tx.execute_batch(&format!("PRAGMA user_version = {target};"))?;
             tx.commit()?;
             version = target;
@@ -1798,7 +1854,48 @@ pub fn upsert_vector(
     file_target: Option<&str>,
     source_event_ids: Option<&[String]>,
 ) -> Result<(), rusqlite::Error> {
+    let model_id = crate::llm::embedder::active_embedding_model_id();
+    upsert_vector_with_model(
+        conn,
+        engine,
+        vec_id,
+        r#type,
+        content,
+        vector,
+        domain,
+        category,
+        trace_keywords,
+        file_target,
+        source_event_ids,
+        &model_id,
+    )
+}
+
+/// Biến thể [`upsert_vector`] cho phép truyền tường minh `embedding_model_id`
+/// (`<tên>@<sha256>` của model đã tạo ra vector). Dùng khi nạp nhiều model trong
+/// kiểm thử hoặc quy trình nhúng lại (re-embed) về sau.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_vector_with_model(
+    conn: &Connection,
+    engine: &EncryptionEngine,
+    vec_id: &str,
+    r#type: &str,
+    content: &str,
+    vector: &[f32],
+    domain: Option<&str>,
+    category: Option<&str>,
+    trace_keywords: Option<&[String]>,
+    file_target: Option<&str>,
+    source_event_ids: Option<&[String]>,
+    embedding_model_id: &str,
+) -> Result<(), rusqlite::Error> {
     check_vector_dim(vector, "upsert_vector")?;
+    let embedding_model_id = embedding_model_id.trim();
+    if embedding_model_id.is_empty() {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other("upsert_vector: embedding_model_id khong duoc rong"),
+        )));
+    }
     let stored_content = if r#type == "conversation_turn" {
         engine.encrypt(content).map_err(|error| {
             rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error)))
@@ -1832,8 +1929,8 @@ pub fn upsert_vector(
 
     // 1. Insert or ignore into vectors_meta
     let changes = conn.execute(
-        "INSERT OR IGNORE INTO vectors_meta (vec_id, type, content, domain, category, trace_keywords, file_target, source_event_ids, created_at, last_accessed_at, decay_weight, access_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1.0, 0)",
+        "INSERT OR IGNORE INTO vectors_meta (vec_id, type, content, domain, category, trace_keywords, file_target, source_event_ids, created_at, last_accessed_at, decay_weight, access_count, embedding_model_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1.0, 0, ?10)",
         (
             vec_id,
             r#type,
@@ -1844,6 +1941,7 @@ pub fn upsert_vector(
             &file_target,
             &source_event_ids_json,
             now,
+            embedding_model_id,
         ),
     )?;
 
@@ -1854,11 +1952,11 @@ pub fn upsert_vector(
         |row| row.get(0),
     )?;
 
-    // 3. If INSERT was ignored, force UPDATE
+    // 3. If INSERT was ignored, force UPDATE (including embedding_model_id)
     if changes == 0 {
         conn.execute(
-            "UPDATE vectors_meta SET type=?1, content=?2, domain=?3, category=?4, trace_keywords=?5, file_target=?6, source_event_ids=?7, last_accessed_at=?8, decay_weight=1.0, access_count=access_count+1
-             WHERE id=?9",
+            "UPDATE vectors_meta SET type=?1, content=?2, domain=?3, category=?4, trace_keywords=?5, file_target=?6, source_event_ids=?7, last_accessed_at=?8, decay_weight=1.0, access_count=access_count+1, embedding_model_id=?9
+             WHERE id=?10",
             (
                 r#type,
                 &stored_content,
@@ -1868,6 +1966,7 @@ pub fn upsert_vector(
                 &file_target,
                 &source_event_ids_json,
                 now,
+                embedding_model_id,
                 row_id,
             ),
         )?;
@@ -2045,6 +2144,40 @@ fn persist_conversation_event_vectors_batch_tx(
     Ok(())
 }
 
+fn count_mismatched_embedding_vectors_with_conds(
+    conn: &Connection,
+    meta_conditions: &str,
+    meta_params: &[Value],
+    embedding_model_id: &str,
+) -> Result<usize, rusqlite::Error> {
+    let sql = format!(
+        "SELECT COUNT(*) \
+         FROM vectors_meta m \
+         WHERE ({meta_conditions}) \
+           AND (m.embedding_model_id IS NULL OR m.embedding_model_id != ?)"
+    );
+    let mut params = meta_params.to_vec();
+    params.push(Value::Text(embedding_model_id.to_string()));
+    let refs: Vec<&dyn ToSql> = params.iter().map(|p| p as &dyn ToSql).collect();
+    let count: i64 = conn.query_row(&sql, &refs[..], |row| row.get(0))?;
+    Ok(count.max(0) as usize)
+}
+
+/// Đếm số vector khớp `filter` nhưng thuộc model embedding KHÁC với `embedding_model_id`.
+pub fn count_mismatched_embedding_vectors(
+    conn: &Connection,
+    filter: &MetadataFilter,
+    embedding_model_id: &str,
+) -> Result<usize, rusqlite::Error> {
+    let (meta_conditions, meta_params) = build_metadata_conditions(filter);
+    count_mismatched_embedding_vectors_with_conds(
+        conn,
+        &meta_conditions,
+        &meta_params,
+        embedding_model_id,
+    )
+}
+
 pub fn search_similar_vectors(
     conn: &Connection,
     engine: &EncryptionEngine,
@@ -2052,15 +2185,57 @@ pub fn search_similar_vectors(
     top_k: usize,
     filter: &MetadataFilter,
 ) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
+    let model_id = crate::llm::embedder::active_embedding_model_id();
+    search_similar_vectors_for_model(conn, engine, query_vector, top_k, filter, &model_id)
+}
+
+/// Tìm vector gần nhất nhưng CHỈ xét các vector được tạo bởi đúng `embedding_model_id`.
+///
+/// Nếu trong phạm vi `filter` có vector thuộc model khác, hàm bỏ qua chúng và ghi
+/// log mức `WARN` kèm số lượng để người vận hành biết cần nhúng lại (re-embed).
+pub fn search_similar_vectors_for_model(
+    conn: &Connection,
+    engine: &EncryptionEngine,
+    query_vector: &[f32],
+    top_k: usize,
+    filter: &MetadataFilter,
+    embedding_model_id: &str,
+) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
     check_vector_dim(query_vector, "search_similar_vectors")?;
+    let embedding_model_id = embedding_model_id.trim();
+    if embedding_model_id.is_empty() {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other("search_similar_vectors: embedding_model_id khong duoc rong"),
+        )));
+    }
     let blob = bytemuck::cast_slice::<f32, u8>(query_vector);
 
-    // As in JS: if there are filter conditions, fetch top_k * 3 to allow post-filtering.
-    let has_filter =
-        filter.r#type.is_some() || filter.domain.is_some() || filter.category.is_some();
-    let fetch_k = if has_filter { top_k * 3 } else { top_k };
-
     let (meta_conditions, meta_params) = build_metadata_conditions(filter);
+    let mismatched_count = count_mismatched_embedding_vectors_with_conds(
+        conn,
+        &meta_conditions,
+        &meta_params,
+        embedding_model_id,
+    )?;
+    if mismatched_count > 0 {
+        tracing::warn!(
+            skipped_vectors = mismatched_count,
+            active_embedding_model = %embedding_model_id,
+            "Bo qua {} vector thuoc model embedding khac voi model dang nap ({}); can nhung lai (re-embed) de truy hoi cac vector cu",
+            mismatched_count,
+            embedding_model_id,
+        );
+    }
+
+    // As in JS: if there are filter conditions (or skipped mismatched vectors), fetch top_k * 3
+    // to leave headroom for Ebbinghaus decay re-ranking and locked-row skipping.
+    let has_filter = filter.r#type.is_some()
+        || filter.domain.is_some()
+        || filter.category.is_some()
+        || filter.created_after.is_some()
+        || filter.created_before.is_some()
+        || mismatched_count > 0;
+    let fetch_k = if has_filter { top_k * 3 } else { top_k };
 
     let sql = format!(
         "SELECT v.rowid, v.distance, m.vec_id, m.content, m.type, m.domain, m.category, m.trace_keywords, m.source_event_ids, m.decay_weight, m.created_at, m.last_accessed_at, m.access_count \
@@ -2068,14 +2243,19 @@ pub fn search_similar_vectors(
          INNER JOIN vectors_meta m ON m.id = v.rowid \
          WHERE v.embedding MATCH vec_quantize_int8(?, 'unit') \
            AND v.k = ? \
-           AND v.rowid IN (SELECT id FROM vectors_meta m WHERE {})",
-        meta_conditions
+           AND m.embedding_model_id = ? \
+           AND v.rowid IN (SELECT id FROM vectors_meta m WHERE ({meta_conditions}) AND m.embedding_model_id = ?)"
     );
 
     let mut stmt = conn.prepare(&sql)?;
 
-    let mut params: Vec<Value> = vec![Value::Blob(blob.to_vec()), Value::Integer(fetch_k as i64)];
+    let mut params: Vec<Value> = vec![
+        Value::Blob(blob.to_vec()),
+        Value::Integer(fetch_k as i64),
+        Value::Text(embedding_model_id.to_string()),
+    ];
     params.extend(meta_params);
+    params.push(Value::Text(embedding_model_id.to_string()));
 
     let params_refs: Vec<&dyn ToSql> = params.iter().map(|p| p as &dyn ToSql).collect();
     let mut rows = stmt.query(&params_refs[..])?;
@@ -2306,9 +2486,44 @@ pub fn search_hybrid_vectors(
     dense_weight: f64,
     sparse_weight: f64,
 ) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
+    let model_id = crate::llm::embedder::active_embedding_model_id();
+    search_hybrid_vectors_for_model(
+        conn,
+        engine,
+        query_text,
+        query_vector,
+        top_k,
+        filter,
+        dense_weight,
+        sparse_weight,
+        &model_id,
+    )
+}
+
+/// Biến thể [`search_hybrid_vectors`] truyền tường minh `embedding_model_id` cho nhánh dense.
+/// Nhánh sparse FTS là tìm từ khoá trên văn bản (không phụ thuộc không gian vector).
+#[allow(clippy::too_many_arguments)]
+pub fn search_hybrid_vectors_for_model(
+    conn: &Connection,
+    engine: &EncryptionEngine,
+    query_text: &str,
+    query_vector: &[f32],
+    top_k: usize,
+    filter: &MetadataFilter,
+    dense_weight: f64,
+    sparse_weight: f64,
+    embedding_model_id: &str,
+) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
     // In hybrid search, we want to fetch a larger pool for fusion, top_k * 3
     let fusion_limit = top_k * 3;
-    let dense_results = search_similar_vectors(conn, engine, query_vector, fusion_limit, filter)?;
+    let dense_results = search_similar_vectors_for_model(
+        conn,
+        engine,
+        query_vector,
+        fusion_limit,
+        filter,
+        embedding_model_id,
+    )?;
     let sparse_results = search_fts_vectors(conn, query_text, fusion_limit, filter)?;
 
     let mut results: Vec<VectorSearchResult> = Vec::new();

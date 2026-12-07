@@ -35,12 +35,237 @@
 //! có hướng khắc phục, và tầng gọi được phép chạy tiếp mà không có RAG.
 
 use ort::{session::Session, value::Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use tokenizers::Tokenizer;
 
 /// Số chiều vector bộ nhớ. Phải khớp `db::MEMORY_VECTOR_DIM` và cột
 /// `vec_idx(embedding int8[384])`.
 pub const EMBEDDING_DIM: usize = 384;
+
+/// Đường dẫn đích mặc định của file ONNX embedding trong `data/models-manifest.json`.
+pub const EMBEDDING_MANIFEST_DEST: &str = "models/embedding/model.onnx";
+
+const EMBEDDED_MANIFEST: &str = include_str!("../../../data/models-manifest.json");
+const FALLBACK_EMBEDDING_MODEL_NAME: &str = "intfloat/multilingual-e5-small";
+
+struct ManifestEmbeddingInfo {
+    default_model_id: String,
+    known_by_sha256: HashMap<String, String>,
+}
+
+fn extract_manifest_model_name(url: Option<&str>, dest: &str) -> String {
+    if let Some(raw_url) = url
+        && let Some(rest) = raw_url.strip_prefix("https://huggingface.co/")
+    {
+        let mut parts = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(org), Some(repo)) = (parts.next(), parts.next())
+            && !matches!(repo, "resolve" | "blob" | "raw")
+        {
+            return format!("{org}/{repo}");
+        }
+    }
+    let trimmed = dest
+        .trim_start_matches("models/")
+        .trim_end_matches("/model.onnx")
+        .trim_end_matches(".onnx");
+    if trimmed.is_empty() {
+        FALLBACK_EMBEDDING_MODEL_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn manifest_embedding_info() -> &'static ManifestEmbeddingInfo {
+    static INFO: OnceLock<ManifestEmbeddingInfo> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let mut known_by_sha256 = HashMap::new();
+        let mut default_model_id = None;
+
+        if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(EMBEDDED_MANIFEST)
+            && let Some(files) = manifest["files"].as_array()
+        {
+            for file in files {
+                let Some(dest) = file["dest"].as_str() else {
+                    continue;
+                };
+                if !dest.ends_with(".onnx") {
+                    continue;
+                }
+                let Some(sha) = file["sha256"].as_str() else {
+                    continue;
+                };
+                if !crate::setup::la_hex_sha256(sha) {
+                    continue;
+                }
+                let sha_lower = sha.to_ascii_lowercase();
+                let name = extract_manifest_model_name(file["url"].as_str(), dest);
+                if dest == EMBEDDING_MANIFEST_DEST {
+                    default_model_id = Some(format!("{name}@{sha_lower}"));
+                }
+                known_by_sha256.insert(sha_lower, name);
+            }
+        }
+
+        let default_model_id = default_model_id.unwrap_or_else(|| {
+            let fallback_sha = crate::artifact_trust::embedded_file_hash(EMBEDDING_MANIFEST_DEST)
+                .unwrap_or_else(|_| "unknown".to_string());
+            format!("{FALLBACK_EMBEDDING_MODEL_NAME}@{fallback_sha}")
+        });
+
+        ManifestEmbeddingInfo {
+            default_model_id,
+            known_by_sha256,
+        }
+    })
+}
+
+/// Định danh chuẩn (`<tên>@<sha256>`) của model embedding mặc định lấy trực tiếp
+/// từ `data/models-manifest.json` (`models/embedding/model.onnx`). Dùng làm giá trị
+/// gán cho vector cũ khi migrate lên schema K56 và làm fallback khi chưa nạp
+/// `EmbeddingEngine` trong tiến trình (ví dụ unit test DB thuần).
+pub fn default_embedding_model_id() -> &'static str {
+    &manifest_embedding_info().default_model_id
+}
+
+fn active_model_id_cell() -> &'static RwLock<Option<String>> {
+    static ACTIVE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(None))
+}
+
+/// Lấy định danh model embedding đang hoạt động trong tiến trình.
+///
+/// Khi [`EmbeddingEngine::load`] nạp thành công một file `model.onnx`, định danh
+/// `<tên>@<sha256>` của file đó tự động được cập nhật vào đây. Nếu chưa nạp model
+/// nào trong tiến trình, hàm trả về [`default_embedding_model_id`].
+pub fn active_embedding_model_id() -> String {
+    if let Ok(guard) = active_model_id_cell().read()
+        && let Some(ref id) = *guard
+        && !id.trim().is_empty()
+    {
+        return id.clone();
+    }
+    default_embedding_model_id().to_string()
+}
+
+/// Cập nhật định danh model embedding đang hoạt động trong tiến trình.
+pub fn set_active_embedding_model_id(model_id: impl Into<String>) {
+    let trimmed = model_id.into().trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = active_model_id_cell().write() {
+        *guard = Some(trimmed);
+    }
+}
+
+/// Đặt lại định danh model embedding đang hoạt động về mặc định từ manifest.
+pub fn reset_active_embedding_model_id() {
+    if let Ok(mut guard) = active_model_id_cell().write() {
+        *guard = None;
+    }
+}
+
+fn sanitize_custom_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "onnx".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("Khong mo duoc file model {:?}: {}", path, e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Khong doc duoc file model {:?}: {}", path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct FileFingerprint {
+    path: PathBuf,
+    size: u64,
+    mtime_nanos: u128,
+}
+
+fn model_id_file_cache() -> &'static RwLock<HashMap<FileFingerprint, String>> {
+    static CACHE: OnceLock<RwLock<HashMap<FileFingerprint, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Tính định danh `<tên>@<sha256>` trực tiếp từ file `model.onnx` đang nạp.
+///
+/// - Nếu SHA-256 trùng một mục `.onnx` trong `data/models-manifest.json`, lấy đúng
+///   tên chuẩn từ manifest (ví dụ `intfloat/multilingual-e5-small@ca456c06...`).
+/// - Nếu là file model tuỳ chỉnh chưa khai báo trong manifest, gắn nhãn
+///   `custom:<tên_thư_mục_hoặc_file>@<sha256>` để vẫn phân biệt tuyệt đối theo nội dung.
+pub fn compute_model_id_from_file(onnx_path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(onnx_path)
+        .map_err(|e| format!("Khong doc duoc metadata {:?}: {}", onnx_path, e))?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canonical = onnx_path
+        .canonicalize()
+        .unwrap_or_else(|_| onnx_path.to_path_buf());
+    let fingerprint = FileFingerprint {
+        path: canonical,
+        size: meta.len(),
+        mtime_nanos,
+    };
+
+    if let Ok(guard) = model_id_file_cache().read()
+        && let Some(cached) = guard.get(&fingerprint)
+    {
+        return Ok(cached.clone());
+    }
+
+    let sha256 = sha256_file_hex(onnx_path)?;
+    let info = manifest_embedding_info();
+    let model_id = if let Some(known_name) = info.known_by_sha256.get(&sha256) {
+        format!("{known_name}@{sha256}")
+    } else {
+        let dir_label = onnx_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "embedding");
+        let file_label = onnx_path.file_stem().and_then(|s| s.to_str());
+        let label = sanitize_custom_label(dir_label.or(file_label).unwrap_or("onnx"));
+        format!("custom:{label}@{sha256}")
+    };
+
+    if let Ok(mut guard) = model_id_file_cache().write() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(fingerprint, model_id.clone());
+    }
+
+    Ok(model_id)
+}
 
 /// Cắt bớt token đầu vào. Model họ E5 huấn luyện ở 512; dài hơn không giúp gì
 /// mà còn chậm.
@@ -102,6 +327,7 @@ pub struct EmbeddingEngine {
     session: ThreadSafeSession,
     tokenizer: Tokenizer,
     model_dir: PathBuf,
+    model_id: String,
     /// Model có KHAI BÁO input `token_type_ids` hay không. Nhiều bản export ONNX
     /// của họ BERT/RoBERTa (kể cả multilingual-e5-small chính thức trên HF) vẫn
     /// giữ `token_type_embeddings` trong graph nên bắt buộc phải cấp input này —
@@ -153,10 +379,14 @@ impl EmbeddingEngine {
             .iter()
             .any(|i| i.name() == "token_type_ids");
 
+        let model_id = compute_model_id_from_file(&onnx_path)?;
+        set_active_embedding_model_id(&model_id);
+
         Ok(Self {
             session: ThreadSafeSession::new(session),
             tokenizer,
             model_dir: model_dir.to_path_buf(),
+            model_id,
             needs_token_type_ids,
             query_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         })
@@ -164,6 +394,11 @@ impl EmbeddingEngine {
 
     pub fn model_dir(&self) -> &Path {
         &self.model_dir
+    }
+
+    /// Định danh `<tên>@<sha256>` của file `model.onnx` đang được nạp.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
     }
 
     /// Embedding cho **câu truy vấn**. Với họ E5 phải có tiền tố `query: `.
@@ -437,6 +672,12 @@ mod tests {
             return;
         }
         let eng = EmbeddingEngine::load(&dir).expect("nap model embedding");
+        assert_eq!(
+            eng.model_id(),
+            default_embedding_model_id(),
+            "model mặc định trên đĩa phải khớp tên + SHA-256 trong data/models-manifest.json"
+        );
+        assert_eq!(active_embedding_model_id(), eng.model_id());
 
         let a = eng.embed_passage("con mèo đang ngủ trên ghế").unwrap();
         assert_eq!(a.len(), EMBEDDING_DIM);
@@ -474,5 +715,48 @@ mod tests {
         for h in handles {
             h.join().expect("thread join failed");
         }
+    }
+
+    #[test]
+    fn manifest_default_embedding_model_id_khop_manifest() {
+        let id = default_embedding_model_id();
+        let expected_sha = crate::artifact_trust::embedded_file_hash(EMBEDDING_MANIFEST_DEST)
+            .expect("manifest must have models/embedding/model.onnx sha256");
+        assert_eq!(
+            id,
+            format!("intfloat/multilingual-e5-small@{expected_sha}"),
+            "định danh mặc định phải ghép tên model + SHA-256 từ data/models-manifest.json"
+        );
+    }
+
+    #[test]
+    fn compute_model_id_tu_file_tuy_chinh_va_doi_khi_noi_dung_doi() {
+        let dir = std::env::temp_dir().join(format!(
+            "liva_k56_custom_embed_int8_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let onnx = dir.join("model.onnx");
+        std::fs::write(&onnx, b"fake-onnx-bytes-v1").unwrap();
+
+        let id1 = compute_model_id_from_file(&onnx).expect("compute v1");
+        let sha1 = hex::encode(Sha256::digest(b"fake-onnx-bytes-v1"));
+        assert!(
+            id1.starts_with("custom:liva_k56_custom_embed_int8_"),
+            "file ngoài manifest phải mang nhãn custom:<thư_mục>: {id1}"
+        );
+        assert!(
+            id1.ends_with(&format!("@{sha1}")),
+            "phải kết thúc bằng @<sha256> đúng của nội dung file: {id1}"
+        );
+
+        // Đổi nội dung (khác độ dài) phải tính lại SHA-256 mới, không dùng cache cũ.
+        std::fs::write(&onnx, b"fake-onnx-bytes-v2-different-len").unwrap();
+        let id2 = compute_model_id_from_file(&onnx).expect("compute v2");
+        let sha2 = hex::encode(Sha256::digest(b"fake-onnx-bytes-v2-different-len"));
+        assert_ne!(id1, id2);
+        assert!(id2.ends_with(&format!("@{sha2}")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

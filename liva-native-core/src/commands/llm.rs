@@ -60,7 +60,9 @@ pub async fn handle(
         "llm:context_info" => context_info(state).await,
         "llm:cancel" => cancel(state).await,
         "chat:completion" => {
-            let memory_scope = agent::graph::ConversationMemoryScope::new("local", "default")?;
+            let conversation_id = resolve_chat_conversation_id(&payload)?;
+            let memory_scope =
+                agent::graph::ConversationMemoryScope::new("local", &conversation_id)?;
             handle_chat_completion_scoped(
                 state,
                 payload,
@@ -74,6 +76,28 @@ pub async fn handle(
         "task_plan_chat" => task_plan_chat(state, payload, tx).await,
         "telemetry:summary" => telemetry_summary(state, payload).await,
         _ => Err(format!("Unknown command: {command}")),
+    }
+}
+
+/// Tách và kiểm tra `conversationId` tuỳ chọn từ payload `chat:completion` (K59 PR 3a).
+///
+/// - Thiếu trường, `null`, hoặc chuỗi rỗng/khoảng trắng -> giữ mặc định `"default"` để
+///   tương thích ngược 100% với mọi client cũ.
+/// - Chuỗi không rỗng -> kiểm tra chặt theo allowlist `db::history::validate_conversation_id`.
+/// - Kiểu khác chuỗi (số, object, mảng...) -> trả `Err` fail-closed.
+pub fn resolve_chat_conversation_id(payload: &Value) -> Result<String, String> {
+    match payload.get("conversationId") {
+        None | Some(Value::Null) => Ok("default".to_string()),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok("default".to_string());
+            }
+            crate::db::history::validate_conversation_id(trimmed)
+                .map(str::to_string)
+                .map_err(|e| format!("Invalid 'conversationId': {e}"))
+        }
+        Some(_) => Err("Invalid 'conversationId': expected string".to_string()),
     }
 }
 

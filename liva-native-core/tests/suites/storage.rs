@@ -18,6 +18,8 @@ pub mod hipporag_m1_adversarial_benchmark;
 pub mod history_ipc_export;
 #[path = "../history_storage.rs"]
 pub mod history_storage;
+#[path = "../history_wiring.rs"]
+pub mod history_wiring;
 #[path = "../learning_hub_tests.rs"]
 pub mod learning_hub_tests;
 #[path = "../m1_active_recall_concurrency_challenge.rs"]

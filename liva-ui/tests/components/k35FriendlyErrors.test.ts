@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { mount, flushPromises } from "@vue/test-utils";
 import { ref } from "vue";
 import type { IPlatformAdapter } from "../../src/platform/IPlatformAdapter";
@@ -196,16 +198,27 @@ describe("K35 FRIENDLY-ERRORS (BL-19, BL-20)", () => {
     w2.unmount();
   });
 
-  it("BL-20: VoiceManagementView omits npm run doctor when VieNeu voice list is empty", async () => {
+  it("BL-20 & BL-21: VoiceManagementView omits npm run doctor and outdated debug RTF ~1,75 (also in models-manifest.json)", async () => {
     vieneuVoicesRef.value = [];
     const wrapper = mount(VoiceManagementView);
     await flushPromises();
+
+    const intro = wrapper.get('[data-testid="vieneu-intro-hint"]').text();
+    expect(intro).not.toMatch(/1[,.]75/);
 
     const hint = wrapper.get('[data-testid="vieneu-missing-hint"]').text();
     expect(hint).toContain("màn hình tải model");
     expect(hint).not.toContain("npm run doctor");
     expect(hint).not.toContain("models/vieneu/");
     wrapper.unmount();
+
+    const manifestPath = resolve(__dirname, "../../../data/models-manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      groups: Record<string, { note?: string }>;
+    };
+    const note = manifest.groups["tts-premium"]?.note ?? "";
+    expect(note.length).toBeGreaterThan(0);
+    expect(note).not.toMatch(/1[,.]75/);
   });
 
   it("BL-20: CupOnboardingWizard Step 1 explains installer path without LIVA_CUP_ENABLE or LIVA_CUP_BIND", () => {

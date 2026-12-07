@@ -467,7 +467,7 @@ fn k51_migration_v17_to_v18_tags_legacy_edges_and_is_idempotent() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, db::SCHEMA_VERSION);
-        assert_eq!(ver, 18);
+        assert!(ver >= 18);
 
         let (owner, cat, src_vec, created_at): (String, String, String, i64) = conn
             .query_row(
@@ -513,7 +513,7 @@ fn k51_migration_v17_to_v18_tags_legacy_edges_and_is_idempotent() {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 18);
+        assert_eq!(ver, db::SCHEMA_VERSION);
     }
 
     cleanup_db_files(&path);

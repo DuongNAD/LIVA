@@ -39,3 +39,6 @@ pub mod cup_win_net_tests;
 
 #[path = "suites/cup_mcp.rs"]
 pub mod cup_mcp;
+
+#[path = "suites/cup_announce.rs"]
+pub mod cup_announce;

@@ -12,6 +12,7 @@
 //! - Hỗ trợ cả handle toàn cục cho `boot.rs` lẫn handle cô lập theo task (`with_scoped_handle`)
 //!   để test song song không giẫm lên nhau.
 
+pub mod announce;
 pub mod audio;
 #[cfg(feature = "test-voice-hooks")]
 mod e2e_hooks;
@@ -32,6 +33,11 @@ use tracing::{error, warn};
 use crate::AppState;
 use crate::crypto::EncryptionEngine;
 
+pub use announce::{
+    CUP_ANNOUNCE_ENV, CupAnnounceConfig, CupAnnounceOutcome, announce_report_on_handle,
+    cup_announce_enabled, cup_announce_enabled_from, sanitize_announcement_text,
+    should_announce_report_level,
+};
 pub use audio::{
     ActiveVoiceRoute, VoiceRouteController, VoiceRouteLease, active_voice_route,
     is_cup_route_active, subscribe_voice_route,

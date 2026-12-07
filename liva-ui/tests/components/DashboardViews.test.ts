@@ -248,28 +248,26 @@ describe("Dashboard Views", () => {
     const wrapper = mount(AISettings);
     expect(wrapper.exists()).toBe(true);
 
-    // Click provider buttons to toggle
+    // Cloud provider button is disabled; clicking keeps local provider active
     const providerBtns = wrapper.findAll(".provider-btn");
     if (providerBtns.length >= 2) {
-      await providerBtns[1].trigger("click"); // Switch to cloud
-      expect(wrapper.vm.provider).toBe("cloud");
-      await providerBtns[0].trigger("click"); // Switch back to local
+      expect((providerBtns[1].element as HTMLButtonElement).disabled).toBe(true);
+      await providerBtns[1].trigger("click");
+      expect(wrapper.vm.provider).toBe("local");
+      await providerBtns[0].trigger("click");
       expect(wrapper.vm.provider).toBe("local");
     }
 
-    // Save config
+    // Save config writes only active local fields
     const saveBtn = wrapper.find(".btn-primary");
     if (saveBtn.exists()) {
-      (wrapper.vm as any).cloudApiKey = "new-cloud-secret";
       await saveBtn.trigger("click");
       await flushPromises();
       expect(gatewayMock.updateConfig).toHaveBeenCalled();
       const configPatch = gatewayMock.updateConfig.mock.calls.at(-1)?.[0];
+      expect(configPatch.ai.provider).toBe("local");
       expect(configPatch.ai).not.toHaveProperty("cloudApiKey");
-      expect(platformMock.storeVaultSecret).toHaveBeenCalledWith(
-        "ai/cloud_api_key",
-        "new-cloud-secret",
-      );
+      expect(platformMock.storeVaultSecret).not.toHaveBeenCalled();
     }
   });
 
@@ -281,21 +279,16 @@ describe("Dashboard Views", () => {
     expect(platformMock.hasVaultSecret).toHaveBeenCalledWith("ai/cloud_api_key");
 
     const saveBtn = wrapper.find(".btn-primary");
-    if (saveBtn.exists()) {
-      (wrapper.vm as any).useCloudAI = true;
-      (wrapper.vm as any).aiApiKey = "new-ai-secret";
-      await saveBtn.trigger("click");
-      await flushPromises();
-      expect(platformMock.storeVaultSecret).toHaveBeenCalledWith(
-        "ai/cloud_api_key",
-        "new-ai-secret",
-      );
-      expect(gatewayMock.updateConfig).toHaveBeenCalled();
-      expect(gatewayMock.sendMsg).not.toHaveBeenCalledWith(
-        "save_env_config",
-        expect.any(Object),
-      );
-    }
+    expect(saveBtn.exists()).toBe(true);
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true);
+    await saveBtn.trigger("click");
+    await flushPromises();
+    expect(platformMock.storeVaultSecret).not.toHaveBeenCalled();
+    expect(gatewayMock.updateConfig).not.toHaveBeenCalled();
+    expect(gatewayMock.sendMsg).not.toHaveBeenCalledWith(
+      "save_env_config",
+      expect.any(Object),
+    );
   });
 
   it("should mount and exercise AvatarGallery.vue", async () => {
@@ -389,13 +382,20 @@ describe("Dashboard Views", () => {
   it("should mount and exercise SettingsView.vue", async () => {
     const wrapper = mount(SettingsView);
     expect(wrapper.exists()).toBe(true);
+    await flushPromises();
 
-    // Trigger settings change to save settings
-    const input = wrapper.find('input[type="number"]');
-    if (input.exists()) {
-      await input.setValue(22);
-      await input.trigger("change");
-      expect(gatewayMock.updateConfig).toHaveBeenCalled();
+    // Digest inputs are disabled (unread by core); active geolocation toggle triggers save
+    const digestInput = wrapper.find('input[type="number"]');
+    if (digestInput.exists()) {
+      expect((digestInput.element as HTMLInputElement).disabled).toBe(true);
+    }
+    const geoCheckbox = wrapper.find("#isGeoEnabled");
+    if (geoCheckbox.exists()) {
+      await geoCheckbox.setValue(false);
+      await flushPromises();
+      expect(gatewayMock.updateConfig).toHaveBeenCalledWith({
+        system: { geolocationEnabled: false },
+      });
     }
 
     // Trigger memory reset confirmations
@@ -424,18 +424,9 @@ describe("Dashboard Views", () => {
     const wrapper = mount(SettingsView);
     const vm = wrapper.vm as any;
 
-    for (const [index, input] of wrapper.findAll(".settings-section input").slice(0, 7).entries()) {
-      if (input.attributes("type") === "checkbox") {
-        await input.setValue(!input.element.checked);
-      } else {
-        await input.setValue(index + 1);
-      }
-      await vi.advanceTimersByTimeAsync(600);
-    }
-    const topics = wrapper.find("#digestFocusTopics");
-    await topics.setValue("AI, Rust");
-    await topics.trigger("blur");
-    await vi.advanceTimersByTimeAsync(600);
+    // Unread digest inputs remain disabled
+    expect((wrapper.get("#digestFocusEnabled").element as HTMLInputElement).disabled).toBe(true);
+    expect((wrapper.get("#digestInterestsEnabled").element as HTMLInputElement).disabled).toBe(true);
 
     const saving = vm.saveSettings();
     await vi.advanceTimersByTimeAsync(600);

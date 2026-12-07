@@ -8,11 +8,10 @@
  */
 import { ref, computed, onMounted, watch } from "vue";
 import type { ModelFormat } from "../../composables/use3DModel";
-import type { AIProvider } from "liva-common";
+import type { AIProvider, LivaConfig } from "liva-common";
 import { useGateway } from "../../composables/useGateway";
 import { useI18n } from "../../composables/useI18n";
 import { useToast } from "../../composables/useToast";
-import { detectPlatform } from "../../platform";
 import { logger } from "../../utils/logger";
 
 // Props from parent (DashboardApp passes currentModelFormat)
@@ -23,33 +22,28 @@ const props = defineProps<{
 // Computed: is current model FBX? (disables VRM-only features)
 const isFBX = computed(() => props.currentModelFormat === 'fbx');
 
-// AI Provider
+// AI Provider — Cloud API is disabled until core supports a cloud chat client (K34 / BL-17)
 const provider = ref<AIProvider>('local');
-
-// Cloud Settings
-const cloudBaseUrl = ref('');
-const cloudApiKey = ref('');
-const cloudApiKeyConfigured = ref(false);
-const cloudModel = ref('');
-const showApiKey = ref(false);
+const legacyCloudConfigured = ref(false);
 
 // Local Settings
 const localModelsDir = ref('E:\\AI_Models');
 const routerModel = ref('gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf');
 const expertModel = ref('gemma-4-12B-it-qat-UD-Q4_K_XL.gguf');
 
-// Parameters
-const temperature = ref(0.7);
-const maxTokens = ref(4096);
+// Parameters (displayed read-only — not yet read from liva-config.json by core)
+const temperature = ref(0.3);
+const maxTokens = ref(2048);
 const topP = ref(0.9);
 
 // State
 const isSaving = ref(false);
 const saveMessage = ref('');
 
-// Toggle provider
+// Toggle provider (Cloud API disabled in K34 / BL-17)
 const toggleProvider = (p: AIProvider) => {
-  provider.value = p;
+  if (p !== 'local') return;
+  provider.value = 'local';
 };
 
 // Open file picker for local models
@@ -127,56 +121,37 @@ const onFileSelected = (e: Event) => {
 const gateway = useGateway();
 const { t } = useI18n();
 const toast = useToast();
-const platform = detectPlatform();
 
 // Watch for external config updates (e.g. from backend on initial load)
 watch(() => gateway.configData.value, (newVal) => {
   if (newVal && newVal.ai) {
-    provider.value = newVal.ai.provider || 'local';
-    cloudBaseUrl.value = newVal.ai.cloudBaseUrl || '';
-    cloudModel.value = newVal.ai.cloudModel || '';
+    legacyCloudConfigured.value = newVal.ai.provider === 'cloud';
+    provider.value = 'local';
     localModelsDir.value = newVal.ai.localModelsDir || 'E:\\AI_Models';
     routerModel.value = newVal.ai.routerModel || 'gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf';
     expertModel.value = newVal.ai.expertModel || 'gemma-4-12B-it-qat-UD-Q4_K_XL.gguf';
-    temperature.value = newVal.ai.temperature || 0.7;
-    maxTokens.value = newVal.ai.maxTokens || 4096;
-    topP.value = newVal.ai.topP || 0.9;
+    temperature.value = newVal.ai.temperature ?? 0.3;
+    maxTokens.value = newVal.ai.maxTokens ?? 2048;
+    topP.value = newVal.ai.topP ?? 0.9;
   }
 }, { immediate: true, deep: true });
 
-// Save config
+// Save config — only persists active local GGUF fields read by core
 const saveConfig = async () => {
   isSaving.value = true;
   saveMessage.value = '';
 
   try {
-    if (cloudApiKey.value) {
-      try {
-        await platform.storeVaultSecret('ai/cloud_api_key', cloudApiKey.value);
-        cloudApiKey.value = '';
-        cloudApiKeyConfigured.value = true;
-      } catch (vaultErr) {
-        const errMsg = `Không thể lưu secret: ${String(vaultErr)}`;
-        saveMessage.value = errMsg;
-        toast.error(errMsg);
-        return;
-      }
-    }
-
     await gateway.updateConfig({
       ai: {
-        provider: provider.value,
-        cloudBaseUrl: cloudBaseUrl.value,
-        cloudModel: cloudModel.value,
+        provider: 'local',
         localModelsDir: localModelsDir.value,
         routerModel: routerModel.value,
         expertModel: expertModel.value,
-        temperature: temperature.value,
-        maxTokens: maxTokens.value,
-        topP: topP.value,
       }
-    });
+    } as unknown as Partial<LivaConfig>);
 
+    legacyCloudConfigured.value = false;
     const msg = t('ai_saved');
     saveMessage.value = msg;
     toast.success(msg);
@@ -191,9 +166,7 @@ const saveConfig = async () => {
   }
 };
 
-onMounted(async () => {
-  cloudApiKeyConfigured.value =
-    await platform.hasVaultSecret('ai/cloud_api_key');
+onMounted(() => {
   // If config isn't loaded yet, request it
   if (!gateway.configData.value || Object.keys(gateway.configData.value).length === 0) {
     gateway.sendMsg('get_config');
@@ -213,6 +186,8 @@ onMounted(async () => {
       <span class="section-subtitle">{{ t('ai_provider') }}</span>
       <div class="provider-toggle">
         <button
+          type="button"
+          data-testid="provider-local-btn"
           :class="['provider-btn', { active: provider === 'local' }]"
           @click="toggleProvider('local')"
         >
@@ -221,51 +196,30 @@ onMounted(async () => {
           <span class="provider-desc">{{ t('ai_local_desc') }}</span>
         </button>
         <button
-          :class="['provider-btn', { active: provider === 'cloud' }]"
-          @click="toggleProvider('cloud')"
+          type="button"
+          data-testid="provider-cloud-btn"
+          class="provider-btn provider-btn-disabled"
+          disabled
+          aria-disabled="true"
         >
           <span class="provider-icon">☁️</span>
-          <span class="provider-name">{{ t('ai_cloud_title') }}</span>
+          <span class="provider-name">
+            {{ t('ai_cloud_title') }}
+            <span class="badge badge-muted">{{ t('not_active_badge') }}</span>
+          </span>
           <span class="provider-desc">{{ t('ai_cloud_desc') }}</span>
         </button>
       </div>
-    </div>
-
-    <!-- Cloud Settings -->
-    <div v-if="provider === 'cloud'" class="card settings-section animate-fadeIn">
-      <span class="section-subtitle">{{ t('ai_cloud_config') }}</span>
-
-      <div class="form-group">
-        <label class="form-label" for="cloud-base-url">API Base URL</label>
-        <input id="cloud-base-url" v-model="cloudBaseUrl" class="input" placeholder="https://api.openai.com/v1" />
-        <span class="form-help">{{ t('ai_cloud_endpoint') }}</span>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label" for="cloud-api-key">API Key</label>
-        <div class="input-with-toggle">
-          <input
-            id="cloud-api-key"
-            v-model="cloudApiKey"
-            :type="showApiKey ? 'text' : 'password'"
-            class="input"
-            :placeholder="cloudApiKeyConfigured ? 'Đã cấu hình — nhập để thay thế' : 'sk-...'"
-          />
-          <button class="btn btn-ghost toggle-visibility" @click="showApiKey = !showApiKey">
-            {{ showApiKey ? '🙈' : '👁️' }}
-          </button>
-        </div>
-        <span v-if="cloudApiKeyConfigured" class="form-help">Secret đang được bảo vệ trong Stronghold.</span>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label" for="cloud-model">Model Name</label>
-        <input id="cloud-model" v-model="cloudModel" class="input" placeholder="gpt-4o-mini" />
-      </div>
+      <p class="provider-hint" data-testid="ai-cloud-unsupported-hint">
+        {{ t('ai_cloud_unsupported_hint') }}
+      </p>
+      <p v-if="legacyCloudConfigured" class="legacy-cloud-warning" data-testid="ai-legacy-cloud-warning" role="alert">
+        {{ t('ai_legacy_cloud_warning') }}
+      </p>
     </div>
 
     <!-- Local Settings -->
-    <div v-if="provider === 'local'" class="card settings-section animate-fadeIn">
+    <div class="card settings-section animate-fadeIn">
       <span class="section-subtitle">{{ t('ai_local_config') }}</span>
 
       <div class="form-group">
@@ -303,9 +257,13 @@ onMounted(async () => {
       @change="onFileSelected" 
     />
 
-    <!-- Parameters -->
-    <div class="card settings-section">
-      <span class="section-subtitle">{{ t('ai_inference') }}</span>
+    <!-- Parameters (not yet read from liva-config.json by core) -->
+    <div class="card settings-section settings-section-inactive" data-testid="ai-inference-section">
+      <div class="section-header-row">
+        <span class="section-subtitle">{{ t('ai_inference') }}</span>
+        <span class="badge badge-muted" data-testid="ai-inference-not-active-badge">{{ t('not_active_badge') }}</span>
+      </div>
+      <p class="not-active-hint" data-testid="ai-inference-not-active-hint">{{ t('ai_inference_not_active_hint') }}</p>
 
       <div class="grid-3">
         <div class="form-group">
@@ -314,20 +272,22 @@ onMounted(async () => {
             <input
               id="temp-slider"
               type="range"
-              v-model.number="temperature"
+              :value="temperature"
               min="0"
               max="1.5"
               step="0.1"
               class="slider"
+              disabled
+              aria-disabled="true"
             />
-            <span class="slider-value" :class="{'text-warning': temperature > 0.8}">{{ temperature }}</span>
+            <span class="slider-value">{{ temperature }}</span>
           </div>
           <span class="form-help">{{ t('ai_temp_hint') }}</span>
         </div>
 
         <div class="form-group">
           <label class="form-label" for="max-tokens">{{ t('ai_max_tokens') }}</label>
-          <input id="max-tokens" v-model.number="maxTokens" type="number" class="input" min="256" max="32768" />
+          <input id="max-tokens" :value="maxTokens" type="number" class="input" min="256" max="32768" disabled aria-disabled="true" />
         </div>
 
         <div class="form-group">
@@ -336,11 +296,13 @@ onMounted(async () => {
             <input
               id="top-p-slider"
               type="range"
-              v-model.number="topP"
+              :value="topP"
               min="0"
               max="1"
               step="0.05"
               class="slider"
+              disabled
+              aria-disabled="true"
             />
             <span class="slider-value">{{ topP }}</span>
           </div>
@@ -473,6 +435,44 @@ onMounted(async () => {
   border-color: var(--accent-start);
   background: rgba(124, 58, 237, 0.08);
   color: var(--text-primary);
+}
+
+.provider-btn-disabled,
+.provider-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.provider-btn:disabled:hover {
+  border-color: var(--border-default);
+}
+
+.provider-hint,
+.not-active-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.legacy-cloud-warning {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(217, 119, 6, 0.08);
+  border-left: 3px solid #d97706;
+  font-size: 12px;
+  color: #d97706;
+}
+
+.section-header-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.settings-section-inactive {
+  opacity: 0.78;
 }
 
 .provider-icon { font-size: 24px; }

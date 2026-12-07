@@ -1,6 +1,6 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-06
+updated: 2026-12-07
 commit: 9310d97b
 status: living
 covers:
@@ -10,6 +10,7 @@ covers:
   - scripts/check-dll-deps.mjs
   - scripts/dll-allowlist.json
   - scripts/stage-vc-runtime.mjs
+  - scripts/stage-cuda-redist.mjs
   - liva-native-core/tests/harness.rs
   - liva-native-core/Cargo.toml
   - crates/liva-cua/Cargo.toml
@@ -17,6 +18,10 @@ covers:
   - scripts/e2e-gateway-ci.mjs
   - scripts/e2e-live-models.mjs
   - scripts/e2e-live-models.test.mjs
+  - scripts/eval-lyra.mjs
+  - scripts/eval/graders.mjs
+  - scripts/eval/graders.test.mjs
+  - scripts/eval/lyra-tasks.json
   - scripts/llm-turn-bench.mjs
 ---
 
@@ -39,6 +44,8 @@ Tài liệu này mô tả cách tổ chức kiểm thử trong repo, lệnh ch�
 Lý do gom target trong `liva-native-core` là giảm số lần liên kết và dung lượng `target/`; mức tiết kiệm chưa được đo.
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
+
+**Đánh giá chất lượng câu trả lời của Lyra trên model cục bộ thật (N80 / K44 — `scripts/eval-lyra.mjs`)** — chạy tay trên máy có model GGUF cục bộ (**không** chạy trong CI thường vì runner không có weights). Script khởi động binary `liva-native-core` thật qua IPC stdin/stdout với `LIVA_DB_IN_MEMORY=1` (`scripts/eval-lyra.mjs#chay`), đọc bộ 36 việc chia 6 nhóm trong `scripts/eval/lyra-tasks.json` (trả lời ngắn kiểu nói, đáp án kiểm được, nên từ chối / nói không biết, không nên từ chối, nhiều lượt cùng hội thoại, chống chèn lệnh) và chấm hoàn toàn bằng mã cục bộ trong `scripts/eval/graders.mjs#chamViec` (không dùng API hay model chấm). Mỗi việc chạy mặc định `k = 3` lần (`--trials`), ghép dòng log `llm turn` ở stderr để tính `pass@1`, `pass^k`, số token sinh trung bình, `prefill_ms` và thời gian lượt trung bình theo từng nhóm và tổng thể. Hỗ trợ `--bin <đường dẫn>`, `--release`, `--trials <k>`, `--temperature <số>`, `--group <nhóm>`, `--limit <n>`, `--timeout-s <giây>`, `--cwd <thư mục>` và `--json` (in JSON ra stdout, không ghi tệp vào repo). Nếu máy không có model cục bộ, script thoát mã `2` và ghi rõ lý do. Bộ unit test cho hàm chấm nằm ở `scripts/eval/graders.test.mjs`, chạy độc lập bằng `node --test scripts/eval/graders.test.mjs`.
 
 **Kiểm thử nội dung TTS và vision với model thật (G3.7 đuôi — `scripts/e2e-live-models.mjs`, PR `#66` / `5efddc62` và mở rộng C46)** — chạy bằng workflow bấm tay / theo lịch `.github/workflows/e2e-live-models.yml` (`workflow_dispatch` + `schedule` hằng tuần lúc 04:00 UTC thứ Hai, **không** kích hoạt trên `pull_request` hay `push` để CI thường không bị buộc có model weights) hoặc chạy tay trên máy có model:
 - **Phạm vi kiểm:** khởi động binary `liva-native-core` với `LIVA_DB_IN_MEMORY=1`, `LIVA_SERVER_HOST=127.0.0.1`, cổng loopback rảnh (`LIVA_OPENAI_PORT`) và token ngẫu nhiên 64 ký tự hex (`LIVA_OPENAI_TOKEN`, không in log) (`scripts/e2e-live-models.mjs#main`).
@@ -84,6 +91,8 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
+| Đánh giá chất lượng trả lời model thật (N80 / K44) | `node scripts/eval-lyra.mjs --release --trials 3` (thêm `--bin`, `--temperature`, `--group`, `--json`; thoát 2 nếu không có model) | **Không** (cần model thật) |
+| Unit test hàm chấm eval Lyra | `node --test scripts/eval/graders.test.mjs` (không cần model/binary) | **Không** |
 | Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--vision-image`, `--vision-expect`, `--require-live`, `--json`; chạy `scripts/e2e-live-models.mjs`) | Có (bấm tay / theo lịch ở `.github/workflows/e2e-live-models.yml`; không chạy trên PR) |
 | Unit test của script `e2e-live-models.mjs` | `npm run test:e2e-live-models` (chạy `node --test scripts/e2e-live-models.test.mjs`, không cần model/binary) | Có (trong `.github/workflows/e2e-live-models.yml`) |
 | Tài liệu | `node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` | Có |
@@ -128,7 +137,7 @@ Kích hoạt khi push tag `v*`, khi chạy tay (`workflow_dispatch`), và hằng
    - **Bằng chứng CI xanh & quyết định N36 phần (3)–(4) (C23, 02/12/2026):** Run `46639136875` của `release.yml` (`workflow_dispatch`, commit `e599a22e`, `01/12/2026`, `conclusion: success`) kiểm `check-dll-deps.mjs` xanh 100%: `target/release/liva-native-core.exe` cần **38 DLL** (`38/38 [ok]`), `target/release/liva-desktop.exe` cần **39 DLL** (`39/39 [ok]`), 4 DLL VC++ đóng kèm (`msvcp140.dll` 14, `msvcp140_1.dll` 15, `vcruntime140.dll` 6, `vcruntime140_1.dll` 7) đều `[ok]`, 0 DLL ngoài danh sách. Quyết định chính thức từ danh sách thật: (a) **VC++ Redistributable (`vc_redist.x64.exe`) — không yêu cầu người dùng cài thêm**, vì bộ cài đóng kèm app-local 4 DLL retail x64 cạnh `liva-desktop.exe` (`QD-VCRT` phương án A), đã kiểm thực nghiệm trên Windows Sandbox sạch `VC++ ABSENT` cả bản CPU lẫn CUDA (C3b, PR `#51`); (b) **`onnxruntime.dll` — không phải đóng gói**, vì `ort`/`ort-sys` liên kết tĩnh vào hai binary (bỏ `copy-dylibs` ở `8780714a`) và bảng import PE có 0 phụ thuộc `onnxruntime.dll`; (c) riêng bản CUDA (C3/C3b) import tĩnh `nvcuda.dll` (11 ký hiệu Driver API, không delay-load) cùng 3 DLL CUDA 12.8 đóng kèm (`cublas64_12.dll`, `cublasLt64_12.dll`, `cudart64_12.dll`), nên bản phát hành tách riêng bộ cài CPU và CUDA.
 7. Kiểm chỉ sinh bộ cài NSIS (không MSI), tạo `SHA256SUMS.txt`, tải bộ cài và binary lõi lên làm artifact.
 
-Nguồn: `.github/workflows/release.yml:38-145`.
+Nguồn: `.github/workflows/release.yml:16-149` (từ C58, các biến `RUSTC_WRAPPER=sccache`, `SCCACHE_GHA_ENABLED="true"`, `SCCACHE_IDLE_TIMEOUT="0"`, `CARGO_INCREMENTAL="0"` đặt ở cấp job kèm `mozilla-actions/sccache-action@v0.0.11` để bật `ACTIONS_CACHE_SERVICE_V2=on` cho GHA Cache v2).
 
 **Kiểm tra bắt buộc delay-load `nvcuda.dll` cho bản CUDA (C36b, PR `#103` / `58723b3b`, `QD-C36`):**
 
@@ -137,6 +146,41 @@ Nguồn: `.github/workflows/release.yml:38-145`.
 - **Vì sao cần delay-load (`QD-C36`):** `nvcuda.dll` đi kèm driver NVIDIA, không có sẵn trên Windows hay trong bộ cài. Nếu `nvcuda.dll` nằm trong bảng `IMPORT` tĩnh, trình nạp PE trên máy không có driver NVIDIA sẽ chấm dứt tiến trình với lỗi `0xC0000135` (`STATUS_DLL_NOT_FOUND`) trước khi vào `main()`; chuyển sang delay-load cho phép binary khởi động tới `main()`, phát hiện không có thiết bị CUDA và tự lùi về chạy CPU sạch.
 - **Hai `build.rs` gắn cờ có điều kiện:** cả `liva-native-core/build.rs#main` và `liva-desktop/src-tauri/build.rs#main` đều chỉ phát `cargo:rustc-link-lib=delayimp` và `cargo:rustc-link-arg=/DELAYLOAD:nvcuda.dll` khi **đồng thời** `CARGO_CFG_TARGET_ENV == "msvc"` và có biến môi trường `CARGO_FEATURE_CUDA` (kèm `cargo:rerun-if-env-changed=CARGO_FEATURE_CUDA`), không tác động tới bản CPU hay Linux/macOS.
 - **Giới hạn phạm vi CI & bằng chứng thực nghiệm:** job Windows của `test.yml` và `release.yml` build bản **không bật feature `cuda`** (bước 2 ở trên), nên CI không chạy nhánh `/DELAYLOAD:nvcuda.dll` trên binary CUDA thật (chỉ chạy bộ unit test PE tổng hợp `scripts/check-dll-deps.test.mjs` qua `npm run test:installer`). Bằng chứng kiểm chứng trên binary CUDA thật và Windows Sandbox sạch không có `nvcuda.dll` nằm ở PR `#103` (`58723b3b`) và báo cáo C36b (`test_runs/liva-case_C36b_report.md` trên hub).
+
+**Quy trình đóng gói bộ cài Windows CUDA thủ công (Lối C, `QD-SANG-0712` / `QD-C36`):**
+
+- **Vì sao giữ đóng gói CUDA thủ công trên máy phát hành Windows (`WIN1`) thay vì thêm job CI:**
+  - Không dùng runner tự host (`self-hosted`) chừng nào kho `DuongNAD/LIVA` ở chế độ công khai (`PUBLIC`) do rủi ro thực thi mã tuỳ ý từ PR ngoài lên máy cá nhân và mạng LAN.
+  - Chưa thêm job cài CUDA Toolkit trên runner `windows-latest` vì dung lượng đỉnh biên dịch multi-arch CUDA sát trần `~14 GB` đĩa trống của runner, thời gian biên dịch `nvcc` 9 kiến trúc trên 4 vCPU dài (`~60–95 phút`), và image `windows-2025-vs2026` dùng MSVC VC145 có rủi ro tương thích `nvcc` CUDA 12.8.
+- **SOP 5 bước bắt buộc khi cắt bản phát hành `vX.Y.Z` (trên máy Windows có CUDA Toolkit 12.8+ và VS Build Tools):**
+  1. **Tạo worktree sạch đúng tag `vX.Y.Z` và để trống `CUDAARCHS`:**
+     ```powershell
+     git fetch origin --tags
+     git worktree add E:\teamwork_projects\release-cuda-vX.Y.Z vX.Y.Z
+     Set-Location E:\teamwork_projects\release-cuda-vX.Y.Z
+     Remove-Item Env:CUDAARCHS -ErrorAction SilentlyContinue
+     ```
+     *Bắt buộc để trống `CUDAARCHS`* để `llama-cpp-sys-2` biên dịch đủ dải kiến trúc phát hành (`sm_50`–`sm_120a`, gồm RTX 30xx `sm_86`, RTX 40xx `sm_89`, RTX 50xx `sm_120a`; xem `liva-desktop/src-tauri/Cargo.toml:25-37`).
+  2. **Kiểm tiền điều kiện & dàn dựng trước DLL runtime:**
+     ```powershell
+     npm ci
+     npm run check:installer
+     npm run test:installer
+     node scripts/stage-vc-runtime.mjs
+     node scripts/stage-vc-runtime.mjs --verify-staged
+     node scripts/stage-cuda-redist.mjs --check
+     ```
+  3. **Biên dịch & đóng gói NSIS bản CUDA (`--features cuda`):**
+     ```powershell
+     npm run installer:windows:cuda
+     ```
+     Lệnh này (script `installer:windows:cuda` ở `package.json` gốc) lần lượt chạy `check:installer`, `scripts/stage-vc-runtime.mjs` (4 DLL VC++ retail), `scripts/stage-cuda-redist.mjs` (3 DLL CUDA 12.8: `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`, tổng `~752 MB`), `npm run build:ui`, và `npx tauri build -- --features cuda` (kích hoạt `/DELAYLOAD:nvcuda.dll` qua `liva-desktop/src-tauri/build.rs#main`). Nếu phát hành kèm binary gateway bản CUDA độc lập, biên dịch thêm `cargo build --release -j 2 --features cuda` trong `liva-native-core` (kích hoạt `/DELAYLOAD:nvcuda.dll` qua `liva-native-core/build.rs#main`).
+  4. **Kiểm chặt `installer.nsi` và bảng import PE bằng `scripts/check-dll-deps.mjs`:**
+     - Xác nhận `target/release/nsis/x64/installer.nsi` có đủ 4 DLL VC++ (`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) và 3 DLL CUDA (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) đóng vào gốc `$INSTDIR`.
+     - Chạy `node scripts/check-dll-deps.mjs` trên `target/release/liva-desktop.exe` (và `target/release/liva-native-core.exe` nếu có), 4 DLL trong `liva-desktop/src-tauri/vc-runtime/` và 3 DLL trong `liva-desktop/src-tauri/cuda-redist/`. Yêu cầu: thoát mã **`0`**, `0` DLL `[LẠ]`, `0` dòng `[PHẢI DELAY-LOAD]`, và `nvcuda.dll` hiển thị **`[ok, delay-load]`**.
+  5. **Xuất cặp bộ cài tách biệt, `SHA256SUMS.txt` và smoke test sạch:**
+     - Ghép cặp bộ cài CPU từ artifact `release.yml` CI của đúng tag `vX.Y.Z` (`Lyra_<ver>_x64-cpu-setup.exe`) với bộ cài CUDA vừa đóng (`Lyra_<ver>_x64-cuda-setup.exe`) và sinh `SHA256SUMS.txt` bằng `Get-FileHash -Algorithm SHA256`.
+     - Chạy smoke test cài đặt & khởi động trên **Windows Sandbox sạch** (không cài sẵn `vc_redist.x64.exe`, không có `nvcuda.dll` để xác nhận tự lùi về CPU sạch, theo bộ script `scripts/u2-sandbox/`), rồi mới đính kèm lên GitHub Release `vX.Y.Z` và gỡ worktree tạm (kèm `node scripts/stage-cuda-redist.mjs --clean` nếu tái dùng).
 
 ## 5. Hiện trạng đo được
 

@@ -5,6 +5,7 @@
  */
 import { computed, onActivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { useGateway } from "../../composables/useGateway";
+import { useI18n } from "../../composables/useI18n";
 import { useVieneuClone, type VieNeuVoiceEntry } from "./voice/useVieneuClone";
 import {
   concatFloat32Chunks,
@@ -27,6 +28,7 @@ interface ProfileLike {
 }
 
 const gateway = useGateway();
+const { t } = useI18n();
 const clone = useVieneuClone();
 const activeProfile = ref("vi-VN-HoaiMyNeural");
 const provider = ref("hybrid");
@@ -59,8 +61,6 @@ const vieneuBusy = computed(
   () => clone.loadingList.value || clone.switching.value || clone.enrolling.value || Boolean(clone.deletingName.value),
 );
 
-const CAU_NGHE_THU = "Xin chào, mình là Lyra. Đây là giọng bạn vừa chọn.";
-
 const refreshVieneu = async () => {
   gateway.sendMsg("voice:list_vieneu_voices");
   await clone.refreshVoices();
@@ -78,11 +78,13 @@ const batTatVieneu = async (on: boolean) => {
 };
 
 const ngheThu = async () => {
-  gateway.sendMsg("voice:tts_speak", { text: CAU_NGHE_THU, flush: true });
-  await clone.previewVoice(CAU_NGHE_THU);
+  const sampleText = t("vm_preview_sentence");
+  gateway.sendMsg("voice:tts_speak", { text: sampleText, flush: true });
+  await clone.previewVoice(sampleText);
 };
 
-const nhanGioiTinh = (gender: string) => (gender === "female" ? "Nữ" : gender === "male" ? "Nam" : "—");
+const nhanGioiTinh = (gender: string) =>
+  gender === "female" ? t("vm_gender_female") : gender === "male" ? t("vm_gender_male") : "—";
 
 // ── Trạng thái luồng Clone giọng dưới 2 phút (D25 / QD-U17B) ──────────────
 const cloneVoiceName = ref("");
@@ -182,19 +184,19 @@ const stopRecording = () => {
 
   const merged = concatFloat32Chunks(chunks);
   if (merged.length === 0) {
-    cloneLocalError.value = "Chưa thu được tín hiệu âm thanh từ micro. Vui lòng thử lại.";
+    cloneLocalError.value = t("vm_err_no_mic_signal");
     return;
   }
   const wav = encodePcm16MonoWav(merged, rate);
   const secs = Number((merged.length / Math.max(rate, 1)).toFixed(1));
-  setSampleWav(wav, `Bản thu micro (${secs}s)`, secs);
+  setSampleWav(wav, t("vm_clone_mic_label", { sec: secs }), secs);
 };
 
 const startRecording = async () => {
   cloneLocalError.value = null;
   clone.error.value = null;
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-    cloneLocalError.value = "Trình duyệt hoặc thiết bị không hỗ trợ thu micro. Hãy chọn tệp .wav có sẵn.";
+    cloneLocalError.value = t("vm_err_no_mic_support");
     return;
   }
   try {
@@ -203,8 +205,8 @@ const startRecording = async () => {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtxCtor) {
-      for (const t of stream.getTracks()) t.stop();
-      cloneLocalError.value = "Không khởi tạo được AudioContext để mã hoá WAV.";
+      for (const track of stream.getTracks()) track.stop();
+      cloneLocalError.value = t("vm_err_no_audio_ctx");
       return;
     }
     const ctx = new AudioCtxCtor();
@@ -237,7 +239,9 @@ const startRecording = async () => {
     stopRecordingResources();
     isRecording.value = false;
     cloneLocalError.value =
-      err instanceof Error ? `Không mở được micro: ${err.message}` : "Không mở được micro.";
+      err instanceof Error
+        ? t("vm_err_mic_open_detail", { error: err.message })
+        : t("vm_err_mic_open");
   }
 };
 
@@ -248,7 +252,7 @@ const readFileAsBytes = async (file: File): Promise<Uint8Array> => {
   return await new Promise<Uint8Array>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
-    reader.onerror = () => reject(new Error("Không đọc được tệp WAV đã chọn."));
+    reader.onerror = () => reject(new Error(t("vm_err_read_wav_selected")));
     reader.readAsArrayBuffer(file);
   });
 };
@@ -261,7 +265,7 @@ const onWavFileSelected = async (event: Event) => {
     const bytes = await readFileAsBytes(file);
     setSampleWav(bytes, file.name, null);
   } catch (err) {
-    cloneLocalError.value = err instanceof Error ? err.message : "Không đọc được tệp WAV.";
+    cloneLocalError.value = err instanceof Error ? err.message : t("vm_err_read_wav");
   } finally {
     if (input) input.value = "";
   }
@@ -285,8 +289,7 @@ const displayedCloneError = computed(() => cloneLocalError.value || clone.error.
 const submitCloneVoice = async () => {
   cloneLocalError.value = null;
   if (!cloneConsentConfirmed.value) {
-    cloneLocalError.value =
-      "Bắt buộc tích xác nhận đồng ý của chủ giọng trước khi nhân bản.";
+    cloneLocalError.value = t("vm_err_consent_required");
     return;
   }
   const nameErr = validateVoiceCloneName(cloneVoiceName.value);
@@ -355,7 +358,7 @@ const saveVoice = () => {
       language: language.value,
     },
   });
-  statusMessage.value = "✅ Đã lưu cấu hình voice.";
+  statusMessage.value = t("vm_toast_saved");
   setTimeout(() => { statusMessage.value = ""; }, 3000);
 };
 
@@ -372,7 +375,7 @@ const selectProfile = (id: string) => {
   gateway.sendMsg("select_voice_profile", { profile: id });
   const profileInfo = profiles.value.find((p: ProfileLike) => (p.id || p.name || p) === id);
   const displayName = profileInfo ? String(profileInfo.name || id) : id;
-  statusMessage.value = `🎤 Đã chuyển sang giọng: ${displayName}`;
+  statusMessage.value = t("vm_toast_switched", { name: displayName });
   setTimeout(() => { statusMessage.value = ""; }, 3000);
 };
 
@@ -421,15 +424,14 @@ onUnmounted(() => {
 <template>
   <div class="voice-view animate-fadeIn">
     <div class="page-header">
-      <h1 class="section-title">🎙️ Voice Management</h1>
-      <p class="page-desc">Quản lý voice profile, giọng VieNeu cục bộ, nhân bản giọng và cấu hình STT/TTS.</p>
+      <h1 class="section-title">🎙️ {{ t('vm_title') }}</h1>
+      <p class="page-desc">{{ t('vm_desc') }}</p>
     </div>
 
     <div class="card section">
-      <div class="section-subtitle">🇻🇳 Giọng VieNeu — tổng hợp ngay trên máy</div>
+      <div class="section-subtitle">🇻🇳 {{ t('vm_vieneu_title') }}</div>
       <p class="hint" data-testid="vieneu-intro-hint">
-        Giọng tiếng Việt chất lượng cao, chạy hoàn toàn cục bộ. Tốn CPU hơn Piper nên Piper
-        vẫn là giọng thường trực khi máy đang bận — VieNeu là tầng chất lượng tuỳ chọn.
+        {{ t('vm_vieneu_intro') }}
       </p>
 
       <div class="actions">
@@ -440,16 +442,16 @@ onUnmounted(() => {
             :disabled="vieneuBusy"
             @change="batTatVieneu(($event.target as HTMLInputElement).checked)"
           />
-          Dùng giọng VieNeu
+          {{ t('vm_vieneu_enable') }}
         </label>
-        <button class="btn btn-secondary" :disabled="vieneuBusy" @click="refreshVieneu">🔄 Tải lại danh sách</button>
-        <button class="btn btn-primary" :disabled="!vieneuEnabled || vieneuBusy" @click="ngheThu">🔊 Nghe thử</button>
+        <button class="btn btn-secondary" :disabled="vieneuBusy" @click="refreshVieneu">🔄 {{ t('vm_vieneu_refresh') }}</button>
+        <button class="btn btn-primary" :disabled="!vieneuEnabled || vieneuBusy" @click="ngheThu">🔊 {{ t('vm_vieneu_preview') }}</button>
       </div>
 
-      <p v-if="vieneuBusy" class="hint">⏳ Đang xử lý… (lần bật đầu tiên phải nạp ~500 MB trọng số)</p>
+      <p v-if="vieneuBusy" class="hint">⏳ {{ t('vm_vieneu_busy') }}</p>
       <p v-else-if="vieneuNotice" class="hint" data-testid="vieneu-notice">ℹ️ {{ vieneuNotice }}</p>
       <p v-if="vieneuVoices.length === 0" class="hint" data-testid="vieneu-missing-hint">
-        Chưa tìm thấy gói giọng VieNeu trên máy. Hãy tải bổ sung gói giọng nói từ màn hình tải model (hoặc cần bản cài mới có kèm gói VieNeu), rồi bấm "Tải lại danh sách".
+        {{ t('vm_vieneu_missing') }}
       </p>
 
       <div class="profile-grid">
@@ -469,19 +471,19 @@ onUnmounted(() => {
             <div class="profile-header">
               <span class="profile-flag">{{ v.source === 'custom' ? '🧬' : '🇻🇳' }}</span>
               <span class="voice-badges">
-                <span v-if="v.source === 'custom'" class="voice-source-badge custom">Tuỳ chỉnh</span>
-                <span v-else class="voice-source-badge preset">Mặc định</span>
-                <span v-if="v.name === vieneuCurrent" class="profile-active-badge">✓ Đang dùng</span>
+                <span v-if="v.source === 'custom'" class="voice-source-badge custom">{{ t('vm_badge_custom') }}</span>
+                <span v-else class="voice-source-badge preset">{{ t('vm_badge_preset') }}</span>
+                <span v-if="v.name === vieneuCurrent" class="profile-active-badge">{{ t('vm_badge_active') }}</span>
               </span>
             </div>
             <strong class="profile-name">{{ v.name }}</strong>
             <span class="profile-desc">{{ v.description || `${nhanGioiTinh(v.gender)} · ${v.region}` }}</span>
-            <span class="profile-id">{{ nhanGioiTinh(v.gender) }} · {{ v.region || 'cục bộ' }}</span>
+            <span class="profile-id">{{ nhanGioiTinh(v.gender) }} · {{ v.region || t('vm_region_local') }}</span>
           </button>
 
           <div v-if="v.source === 'custom'" class="vieneu-custom-actions">
             <template v-if="pendingDeleteName === v.name">
-              <span class="confirm-label">Xoá vĩnh viễn?</span>
+              <span class="confirm-label">{{ t('vm_delete_confirm_q') }}</span>
               <button
                 type="button"
                 class="clone-delete-confirm-btn"
@@ -489,7 +491,7 @@ onUnmounted(() => {
                 :disabled="vieneuBusy"
                 @click="confirmDeleteCustomVoice(v.name)"
               >
-                Xác nhận xoá
+                {{ t('vm_delete_confirm_btn') }}
               </button>
               <button
                 type="button"
@@ -497,7 +499,7 @@ onUnmounted(() => {
                 :disabled="vieneuBusy"
                 @click="cancelDeleteCustomVoice"
               >
-                Huỷ
+                {{ t('vm_delete_cancel_btn') }}
               </button>
             </template>
             <button
@@ -508,7 +510,7 @@ onUnmounted(() => {
               :disabled="vieneuBusy"
               @click="requestDeleteCustomVoice(v.name)"
             >
-              🗑️ Xoá giọng
+              🗑️ {{ t('vm_delete_voice_btn') }}
             </button>
           </div>
         </div>
@@ -517,10 +519,10 @@ onUnmounted(() => {
 
     <!-- D25 / QD-U17B: Luồng nhân bản giọng VieNeu dưới 2 phút (100% cục bộ) -->
     <div class="card section clone-section" data-testid="voice-clone-section">
-      <div class="section-subtitle">🧬 Clone giọng VieNeu (dưới 2 phút — 100% cục bộ)</div>
+      <div class="section-subtitle">🧬 {{ t('vm_clone_title') }}</div>
       <p class="hint">
-        Tạo giọng nói tuỳ chỉnh ngay trên máy từ 3–15 giây mẫu giọng sạch. Mọi trọng số và embedding chỉ lưu cục bộ trong
-        <code>vieneu_custom_voices.json</code>, không bao giờ gửi ra mạng và không hỗ trợ xuất tệp.
+        {{ t('vm_clone_desc_before') }}
+        <code>vieneu_custom_voices.json</code>{{ t('vm_clone_desc_after') }}
       </p>
 
       <!-- Trạng thái gói model tuỳ chọn tts-voice-clone (+116 MB) -->
@@ -529,34 +531,34 @@ onUnmounted(() => {
         class="clone-status-banner ready"
         data-testid="clone-models-ready"
       >
-        ✅ Nhóm model <code>tts-voice-clone</code> đã sẵn sàng trên máy (gồm <code>denoiser.onnx</code>).
+        ✅ {{ t('vm_clone_models_ready_before') }} <code>tts-voice-clone</code> {{ t('vm_clone_models_ready_mid') }} <code>denoiser.onnx</code>).
       </div>
       <div
         v-else-if="vieneuCloneModels && vieneuCloneModels.core_ready && !vieneuCloneModels.denoiser_ready"
         class="clone-status-banner warn"
         data-testid="clone-models-partial"
       >
-        ⚠️ Model nhân bản lõi đã sẵn sàng nhưng thiếu <code>denoiser.onnx</code> ({{ vieneuCloneModels.missing.join(', ') }}).
-        Bạn có thể tắt tuỳ chọn lọc nhiễu bên dưới hoặc tải đủ nhóm <code>tts-voice-clone</code> (+116 MB).
+        ⚠️ {{ t('vm_clone_models_partial_before') }} <code>denoiser.onnx</code> ({{ vieneuCloneModels.missing.join(', ') }}).
+        {{ t('vm_clone_models_partial_after') }} <code>tts-voice-clone</code> (+116 MB).
       </div>
       <div
         v-else-if="vieneuCloneModels && !vieneuCloneModels.core_ready"
         class="clone-status-banner missing"
         data-testid="clone-models-missing"
       >
-        <strong>Thiếu model tuỳ chọn <code>tts-voice-clone</code> (+116 MB)</strong>
+        <strong>{{ t('vm_clone_models_missing_title') }} <code>tts-voice-clone</code> (+116 MB)</strong>
         <p class="hint">
-          Các tệp còn thiếu: <code>{{ vieneuCloneModels.missing.join(', ') || 'tts-voice-clone' }}</code>.
-          Hãy tải bằng trình chuẩn bị model (Setup) hoặc chạy lệnh
-          <code>node scripts/models.mjs fetch --group tts-voice-clone</code>, rồi nhấn <strong>Tải lại danh sách</strong>.
+          {{ t('vm_clone_models_missing_files') }} <code>{{ vieneuCloneModels.missing.join(', ') || 'tts-voice-clone' }}</code>.
+          {{ t('vm_clone_models_missing_hint_before') }}
+          <code>node scripts/models.mjs fetch --group tts-voice-clone</code>{{ t('vm_clone_models_missing_hint_after') }} <strong>{{ t('vm_vieneu_refresh') }}</strong>.
         </p>
       </div>
 
       <!-- Bước 1: Thu âm trực tiếp hoặc chọn tệp .wav -->
       <div class="clone-step">
-        <div class="clone-step-title">Bước 1 · Chọn mẫu giọng (3–15 giây, tệp .wav tối đa 10 MB)</div>
+        <div class="clone-step-title">{{ t('vm_clone_step1_title') }}</div>
         <p class="hint" data-testid="clone-reading-prompt">
-          Câu mẫu gợi ý đọc khoảng 5 giây: <em>“Xin chào, hôm nay trời thật đẹp. Mình đang thu mẫu giọng để trò chuyện cùng Lyra.”</em>
+          {{ t('vm_clone_reading_label') }} <em>{{ t('vm_clone_reading_sample') }}</em>
         </p>
         <div class="actions">
           <button
@@ -567,7 +569,7 @@ onUnmounted(() => {
             :disabled="clone.enrolling.value || cloneModelsBlocking"
             @click="startRecording"
           >
-            🎙️ Thu trực tiếp từ micro
+            🎙️ {{ t('vm_clone_record_btn') }}
           </button>
           <button
             v-else
@@ -576,11 +578,11 @@ onUnmounted(() => {
             data-testid="clone-stop-record-btn"
             @click="stopRecording"
           >
-            ⏹️ Dừng thu ({{ recordingSec }}s / {{ MAX_CLONE_SECS }}s)
+            ⏹️ {{ t('vm_clone_stop_record_btn', { sec: recordingSec, max: MAX_CLONE_SECS }) }}
           </button>
 
           <label class="btn btn-secondary clone-file-label">
-            📁 Chọn tệp .wav
+            📁 {{ t('vm_clone_choose_wav') }}
             <input
               type="file"
               accept=".wav,audio/wav"
@@ -599,7 +601,7 @@ onUnmounted(() => {
             :disabled="clone.enrolling.value"
             @click="clearSampleWav"
           >
-            ✕ Bỏ mẫu
+            ✕ {{ t('vm_clone_clear_sample') }}
           </button>
         </div>
 
@@ -619,29 +621,29 @@ onUnmounted(() => {
 
       <!-- Bước 2: Đặt tên, ghi chú và công tắc denoiser.onnx -->
       <div class="clone-step">
-        <div class="clone-step-title">Bước 2 · Đặt tên giọng và tuỳ chọn lọc nhiễu</div>
+        <div class="clone-step-title">{{ t('vm_clone_step2_title') }}</div>
         <div class="grid-2">
           <div class="form-group">
-            <label class="form-label" for="clone-voice-name">Tên giọng (bắt buộc, tối đa {{ MAX_VOICE_NAME_LEN }} ký tự)</label>
+            <label class="form-label" for="clone-voice-name">{{ t('vm_clone_name_label', { max: MAX_VOICE_NAME_LEN }) }}</label>
             <input
               id="clone-voice-name"
               v-model="cloneVoiceName"
               class="input"
               data-testid="clone-name-input"
               :maxlength="MAX_VOICE_NAME_LEN"
-              placeholder="VD: GiongCuaToi"
+              :placeholder="t('vm_clone_name_ph')"
               :disabled="clone.enrolling.value"
             />
           </div>
           <div class="form-group">
-            <label class="form-label" for="clone-voice-desc">Ghi chú tuỳ chọn (tối đa {{ MAX_VOICE_DESC_LEN }} ký tự)</label>
+            <label class="form-label" for="clone-voice-desc">{{ t('vm_clone_desc_label', { max: MAX_VOICE_DESC_LEN }) }}</label>
             <input
               id="clone-voice-desc"
               v-model="cloneVoiceDesc"
               class="input"
               data-testid="clone-desc-input"
               :maxlength="MAX_VOICE_DESC_LEN"
-              placeholder="VD: Thu trong phòng yên tĩnh"
+              :placeholder="t('vm_clone_desc_ph')"
               :disabled="clone.enrolling.value"
             />
           </div>
@@ -654,7 +656,7 @@ onUnmounted(() => {
             data-testid="clone-denoise-checkbox"
             :disabled="clone.enrolling.value"
           />
-          Bật lọc nhiễu <code>denoiser.onnx</code> trước khi trích xuất đặc trưng (khuyên bật mặc định)
+          {{ t('vm_clone_denoise_before') }} <code>denoiser.onnx</code> {{ t('vm_clone_denoise_after') }}
         </label>
       </div>
 
@@ -668,9 +670,7 @@ onUnmounted(() => {
             :disabled="clone.enrolling.value"
           />
           <span>
-            <strong>Xác nhận đồng ý của chủ giọng (bắt buộc):</strong> Tôi xác nhận mẫu âm thanh này là giọng của chính tôi
-            hoặc đã được chủ giọng đồng ý rõ ràng. Mọi xử lý diễn ra 100% cục bộ trên máy này; giọng và embedding không bao giờ
-            được gửi ra ngoài và không có lệnh xuất.
+            <strong>{{ t('vm_clone_consent_strong') }}</strong> {{ t('vm_clone_consent_body') }}
           </span>
         </label>
       </div>
@@ -683,7 +683,7 @@ onUnmounted(() => {
           :disabled="!canSubmitClone"
           @click="submitCloneVoice"
         >
-          {{ clone.enrolling.value ? '⏳ Đang nhân bản giọng cục bộ…' : '🧬 Nhân bản giọng & Lưu' }}
+          {{ clone.enrolling.value ? `⏳ ${t('vm_clone_enrolling')}` : `🧬 ${t('vm_clone_submit')}` }}
         </button>
       </div>
 
@@ -701,7 +701,7 @@ onUnmounted(() => {
         class="clone-alert success"
         data-testid="clone-success"
       >
-        <span>✅ Đã lưu giọng <strong>{{ clone.lastEnrolledVoice.value.name }}</strong> ngay trên máy.</span>
+        <span>✅ {{ t('vm_clone_saved_before') }} <strong>{{ clone.lastEnrolledVoice.value.name }}</strong> {{ t('vm_clone_saved_after') }}</span>
         <div class="actions">
           <button
             type="button"
@@ -710,7 +710,7 @@ onUnmounted(() => {
             :disabled="vieneuBusy"
             @click="chonGiong(clone.lastEnrolledVoice.value!.name)"
           >
-            ✨ Chọn giọng này
+            ✨ {{ t('vm_clone_select_new') }}
           </button>
           <button
             type="button"
@@ -719,35 +719,35 @@ onUnmounted(() => {
             :disabled="vieneuBusy"
             @click="previewEnrolledVoice(clone.lastEnrolledVoice.value!.name)"
           >
-            🔊 Nghe thử ngay
+            🔊 {{ t('vm_clone_preview_new') }}
           </button>
         </div>
       </div>
     </div>
 
     <div class="card section">
-      <div class="section-subtitle">Current Voice</div>
+      <div class="section-subtitle">{{ t('vm_current_voice_title') }}</div>
       <div class="grid-2">
-        <div class="form-group"><label class="form-label">Provider</label><input v-model="provider" class="input" /></div>
-        <div class="form-group"><label class="form-label">Active Profile</label><input v-model="activeProfile" class="input" readonly /></div>
-        <div class="form-group"><label class="form-label">Language</label><input v-model="language" class="input" /></div>
-        <div class="form-group"><label class="form-label">Sample Rate</label><input v-model.number="sampleRate" class="input" type="number" min="8000" max="48000" step="1000" /></div>
+        <div class="form-group"><label class="form-label">{{ t('vm_label_provider') }}</label><input v-model="provider" class="input" /></div>
+        <div class="form-group"><label class="form-label">{{ t('vm_label_active_profile') }}</label><input v-model="activeProfile" class="input" readonly /></div>
+        <div class="form-group"><label class="form-label">{{ t('vm_label_language') }}</label><input v-model="language" class="input" /></div>
+        <div class="form-group"><label class="form-label">{{ t('vm_label_sample_rate') }}</label><input v-model.number="sampleRate" class="input" type="number" min="8000" max="48000" step="1000" /></div>
       </div>
-      <label class="toggle-row"><input type="checkbox" v-model="trainingEnabled" /> Enable training mode</label>
+      <label class="toggle-row"><input type="checkbox" v-model="trainingEnabled" /> {{ t('vm_enable_training') }}</label>
       <div class="actions">
-        <button class="btn btn-primary" @click="saveVoice">💾 Lưu voice</button>
-        <button class="btn btn-secondary" @click="refreshProfiles">🔄 Refresh profiles</button>
+        <button class="btn btn-primary" @click="saveVoice">💾 {{ t('vm_save_voice') }}</button>
+        <button class="btn btn-secondary" @click="refreshProfiles">🔄 {{ t('vm_refresh_profiles') }}</button>
       </div>
     </div>
 
     <div class="card section">
-      <div class="section-subtitle">Training Control</div>
-      <p class="hint" data-testid="training-unavailable">Huấn luyện giọng đang phát triển: lõi chưa có lệnh huấn luyện nên giao diện không gửi yêu cầu nào.</p>
+      <div class="section-subtitle">{{ t('vm_training_title') }}</div>
+      <p class="hint" data-testid="training-unavailable">{{ t('vm_training_unavailable') }}</p>
     </div>
 
     <div class="card section">
-      <div class="section-subtitle">Voice Profiles</div>
-      <p class="hint" v-if="profiles.length === 0">Chưa có profile nào. Nhấn Refresh.</p>
+      <div class="section-subtitle">{{ t('vm_profiles_title') }}</div>
+      <p class="hint" v-if="profiles.length === 0">{{ t('vm_profiles_empty') }}</p>
       <div class="profile-grid">
         <button
           v-for="profile in profiles"
@@ -758,10 +758,10 @@ onUnmounted(() => {
         >
           <div class="profile-header">
             <span class="profile-flag">{{ getLangFlag(getProfileLang(profile)) }}</span>
-            <span class="profile-active-badge" v-if="activeProfile === getProfileId(profile)">✓ Active</span>
+            <span class="profile-active-badge" v-if="activeProfile === getProfileId(profile)">{{ t('vm_profile_active_badge') }}</span>
           </div>
           <strong class="profile-name">{{ String(profile.name ?? profile.id ?? profile) }}</strong>
-          <span class="profile-desc">{{ profile.description || getProfileLang(profile) || 'voice profile' }}</span>
+          <span class="profile-desc">{{ profile.description || getProfileLang(profile) || t('vm_profile_fallback_desc') }}</span>
           <span class="profile-id">{{ getProfileId(profile) }}</span>
         </button>
       </div>

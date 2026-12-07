@@ -149,6 +149,11 @@ impl ConversationMemoryScope {
         &self.conversation_category
     }
 
+    /// Trả `true` khi phạm vi bị khoá vào một nhóm/khán giả cụ thể (ví dụ Telegram group/supergroup/channel).
+    pub fn is_audience_scoped(&self) -> bool {
+        self.recall_category.is_some()
+    }
+
     /// Ngưỡng độ tương đồng mặc định của cổng lọc K52 (`DEFAULT_RAG_MIN_SIMILARITY`).
     pub const DEFAULT_RAG_MIN_SIMILARITY: f64 = DEFAULT_RAG_MIN_SIMILARITY;
 
@@ -283,6 +288,143 @@ impl ConversationMemoryScope {
             rag_min_similarity(),
             rag_exclude_recent_turns(),
         )
+    }
+}
+
+/// Mức độ uỷ quyền ghi hồ sơ cá nhân (`scope = "personal"`) cho một lượt hội thoại.
+///
+/// Thực thi trực tiếp `QD-MEMORY-0712` mục 3:
+/// - Chủ máy cục bộ (`memory_owner:local`, không phải nhóm) -> được ghi.
+/// - Tin riêng (DM) của chủ máy trên Telegram (`!is_audience_scoped()`, UID nằm trong `TELEGRAM_ALLOWED_IDS`,
+///   chat ID dương không phải nhóm) -> được ghi vào hồ sơ chủ máy.
+/// - Mọi nhóm/kênh Telegram, người lạ ngoài allowlist, hay tenant API khác (`openai_api`) -> CHẶN TUYỆT ĐỐI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileWriteClearance {
+    LocalOwner,
+    TelegramOwnerDm,
+    UntrustedBlocked,
+}
+
+/// Phân loại quyền ghi hồ sơ chủ máy từ `ConversationMemoryScope` và tập `TELEGRAM_ALLOWED_IDS`.
+pub fn classify_profile_write_clearance(
+    scope: &ConversationMemoryScope,
+    telegram_allowed_ids: Option<&std::collections::HashSet<String>>,
+) -> ProfileWriteClearance {
+    // Bất biến 1: Mọi phạm vi đa khán giả (Telegram group / supergroup / channel) TUYỆT ĐỐI bị chặn.
+    if scope.is_audience_scoped() {
+        return ProfileWriteClearance::UntrustedBlocked;
+    }
+
+    let domain = scope.storage_domain();
+    if domain == "memory_owner:local" {
+        return ProfileWriteClearance::LocalOwner;
+    }
+
+    if let Some(tg_uid) = domain.strip_prefix("memory_owner:telegram:") {
+        let tg_uid = tg_uid.trim();
+        if tg_uid.is_empty() {
+            return ProfileWriteClearance::UntrustedBlocked;
+        }
+        // Fail-closed: nếu chưa cấu hình TELEGRAM_ALLOWED_IDS hoặc UID không nằm trong danh sách chủ máy -> chặn.
+        let allowed = telegram_allowed_ids.is_some_and(|set| set.contains(tg_uid));
+        if !allowed {
+            return ProfileWriteClearance::UntrustedBlocked;
+        }
+        // Phòng vệ chiều sâu: chat ID Telegram của nhóm/siêu nhóm/kênh luôn là số âm (`-...`).
+        if let Some(chat_id) = scope
+            .storage_category()
+            .strip_prefix("conversation:telegram_chat:")
+            && chat_id.trim().starts_with('-')
+        {
+            return ProfileWriteClearance::UntrustedBlocked;
+        }
+        return ProfileWriteClearance::TelegramOwnerDm;
+    }
+
+    ProfileWriteClearance::UntrustedBlocked
+}
+
+fn load_telegram_allowed_ids_from_env() -> Option<std::collections::HashSet<String>> {
+    let raw = std::env::var("TELEGRAM_ALLOWED_IDS").ok()?;
+    let ids: std::collections::HashSet<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
+/// Thực thi F16 (`DeterministicPostTurnWriter::process_turn_encrypted`) qua `DbActor`
+/// theo đúng phân loại bảo mật `ProfileWriteClearance` và `ProfileMemoryMode`.
+pub async fn persist_profile_facts_for_turn(
+    state: &Arc<AppState>,
+    user_text: &str,
+    reply: &str,
+    scope: &ConversationMemoryScope,
+    turn_id: &str,
+    mode: crate::cognitive::deterministic_writer::ProfileMemoryMode,
+    telegram_allowed_ids: Option<&std::collections::HashSet<String>>,
+) -> Vec<crate::cognitive::deterministic_writer::ReconciliationOutcome> {
+    use crate::cognitive::deterministic_writer::{DeterministicPostTurnWriter, ProfileMemoryMode};
+    use crate::db::bitemporal::SourceChannel;
+    use liva_core_types::CommandPrincipal;
+
+    if mode == ProfileMemoryMode::Off || user_text.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let (source_channel, principal, is_untrusted) =
+        match classify_profile_write_clearance(scope, telegram_allowed_ids) {
+            ProfileWriteClearance::LocalOwner => (
+                SourceChannel::Tauri,
+                CommandPrincipal::TauriDashboard,
+                false,
+            ),
+            ProfileWriteClearance::TelegramOwnerDm => (
+                SourceChannel::TelegramOwnerDm,
+                CommandPrincipal::TauriDashboard,
+                false,
+            ),
+            ProfileWriteClearance::UntrustedBlocked => return Vec::new(),
+        };
+
+    // Kiểm tra nhanh bằng regex thuần (< 1ms) để không chạm SQLite ở các lượt hội thoại thường.
+    if !DeterministicPostTurnWriter::has_profile_signals(user_text, mode) {
+        return Vec::new();
+    }
+
+    let crypto = state.crypto.clone();
+    let user_owned = user_text.to_string();
+    let reply_owned = reply.to_string();
+    let session_id = scope.storage_category().to_string();
+    let turn_id_owned = turn_id.to_string();
+
+    match state
+        .db
+        .writer_actor
+        .execute(move |conn| {
+            DeterministicPostTurnWriter::process_turn_encrypted(
+                conn,
+                &crypto,
+                &user_owned,
+                &reply_owned,
+                principal,
+                source_channel,
+                is_untrusted,
+                mode,
+                Some(&session_id),
+                Some(&turn_id_owned),
+            )
+            .map_err(|e| format!("F16 process_turn_encrypted failed: {e}"))
+        })
+        .await
+    {
+        Ok(outcomes) => outcomes,
+        Err(err) => {
+            tracing::warn!("[F16] Ghi hồ sơ người dùng thất bại: {err}");
+            Vec::new()
+        }
     }
 }
 
@@ -549,6 +691,23 @@ pub async fn persist_turn_scoped(
     }
     let state = Arc::clone(state);
     let scope = scope.clone();
+    let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
+
+    // F16 chạy TRƯỚC cổng `state.embedder == None` để người dùng chưa tải model embedding
+    // vẫn ghi nhớ được hồ sơ và lệnh "Nhớ là..." / "Quên..." (K53 §1.1, QD-MEMORY-0712).
+    let profile_mode = crate::commands::config::load_profile_memory_mode();
+    let telegram_allowed_ids = load_telegram_allowed_ids_from_env();
+    let _ = persist_profile_facts_for_turn(
+        &state,
+        user_text,
+        reply,
+        &scope,
+        &turn_id,
+        profile_mode,
+        telegram_allowed_ids.as_ref(),
+    )
+    .await;
+
     let content = format!("Người dùng: {}\nLIVA: {}", user_text.trim(), reply.trim());
 
     let engine = match state.embedder.as_ref() {
@@ -574,7 +733,7 @@ pub async fn persist_turn_scoped(
     if let Err(e) = state
         .db
         .writer_actor
-        .persist_turn(scope, content, vector, crypto)
+        .persist_turn_with_id(turn_id, scope, content, vector, crypto)
         .await
     {
         tracing::warn!("[RAG] DbActor persist_turn that bai: {}", e);

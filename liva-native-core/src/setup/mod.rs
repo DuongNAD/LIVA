@@ -513,6 +513,7 @@ async fn doc_vao_hash(p: &Path, h: &mut sha2::Sha256) -> Result<(), String> {
 /// Chọn lối **từ chối cả URL lẫn SHA-256 lệch** (fail-closed) thay vì âm thầm lấy URL nhúng:
 /// nếu manifest trên đĩa đã bị sửa sang host lạ, phải chặn ngay trước khi mở kết nối mạng
 /// để không rò request ra ngoài và báo rõ bất thường cho người dùng.
+#[cfg(test)]
 fn doi_chieu_manifest_nhung(
     f: &ModelFile,
 ) -> Result<crate::artifact_trust::EmbeddedDownloadSpec, String> {
@@ -547,13 +548,58 @@ fn doi_chieu_voi_neo(
 /// Tải mọi file còn thiếu của `profile`.
 ///
 /// `bao_tien_do` được gọi rất nhiều lần; người gọi tự giảm tần suất trước khi
-/// đẩy ra socket.
+/// đẩy ra socket. Luôn đối chiếu URL và SHA-256 với `EMBEDDED_MANIFEST` nhúng trong binary (K41).
 pub async fn fetch_missing(
     m: &Manifest,
     profile: &str,
     llm_dir: &Path,
     resource_root: &Path,
     force: bool,
+    bao_tien_do: impl FnMut(Progress),
+) -> FetchSummary {
+    fetch_missing_with_trust_resolver(
+        m,
+        profile,
+        llm_dir,
+        resource_root,
+        force,
+        crate::artifact_trust::embedded_download_spec,
+        bao_tien_do,
+    )
+    .await
+}
+
+/// Chỉ biên dịch trong `#[cfg(test)]`: cho phép test cục bộ (như `k36_full_profile_fetch_stops_cleanly_after_first_file`)
+/// nạp bảng neo tin cậy khớp mock HTTP server nội bộ mà không làm yếu ranh giới K41 của bản phát hành.
+#[cfg(test)]
+pub(crate) async fn fetch_missing_for_test_with_trust(
+    m: &Manifest,
+    profile: &str,
+    llm_dir: &Path,
+    resource_root: &Path,
+    force: bool,
+    tra_neo: impl Fn(&str) -> Result<crate::artifact_trust::EmbeddedDownloadSpec, String>,
+    bao_tien_do: impl FnMut(Progress),
+) -> FetchSummary {
+    fetch_missing_with_trust_resolver(
+        m,
+        profile,
+        llm_dir,
+        resource_root,
+        force,
+        tra_neo,
+        bao_tien_do,
+    )
+    .await
+}
+
+async fn fetch_missing_with_trust_resolver(
+    m: &Manifest,
+    profile: &str,
+    llm_dir: &Path,
+    resource_root: &Path,
+    force: bool,
+    tra_neo: impl Fn(&str) -> Result<crate::artifact_trust::EmbeddedDownloadSpec, String>,
     mut bao_tien_do: impl FnMut(Progress),
 ) -> FetchSummary {
     let ds = for_profile(m, profile);
@@ -592,9 +638,9 @@ pub async fn fetch_missing(
         let dest = f.dest.clone();
 
         // K41 (BL-38 / R6-8): Manifest trên đĩa nằm trong thư mục cài người dùng ghi được.
-        // Đối chiếu sự tồn tại, SHA-256 và URL với `EMBEDDED_MANIFEST` nhúng trong binary
-        // TRƯỚC khi gửi bất kỳ yêu cầu HTTP nào, rồi chỉ dùng URL và hash từ manifest nhúng.
-        let trusted = match doi_chieu_manifest_nhung(f) {
+        // Đối chiếu sự tồn tại, SHA-256 và URL với neo tin cậy nhúng trong binary
+        // TRƯỚC khi gửi bất kỳ yêu cầu HTTP nào, rồi chỉ dùng URL và hash từ neo tin cậy.
+        let trusted = match doi_chieu_voi_neo(f, &tra_neo) {
             Ok(spec) => spec,
             Err(e) => {
                 overall_done += f.bytes;

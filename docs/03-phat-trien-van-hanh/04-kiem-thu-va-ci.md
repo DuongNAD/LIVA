@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
 updated: 2026-12-07
-commit: 9310d97b
+commit: cd35fd54
 status: living
 covers:
   - .github/workflows/test.yml
@@ -88,6 +88,8 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | ESLint | `cd liva-ui; npx eslint . --max-warnings 0 --no-warn-ignored` | Có |
 | Bộ gom độ trễ lượt thoại | `npm run test:voice-turn` | Có |
 | Cổng dấu xung đột git | `npm run test:conflict-markers` (`package.json:67`) | Có |
+| Kiểm cấu hình bộ cài & CSP `setup.html` | `npm run check:installer` (`package.json` gốc) | Có (từ K83) |
+| Unit test bộ kiểm bộ cài (3 tệp: cấu hình, VC++ runtime, DLL PE) | `npm run test:installer` (`package.json` gốc) | Có (từ K83) |
 | Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
@@ -103,7 +105,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 
 ## 3. Workflow `test.yml` — 4 job
 
-Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`; trên `main` đặt `false` để không huỷ lượt đang chạy, còn lượt đang chờ có thể bị lượt mới hơn thay theo ngữ nghĩa `concurrency` của GitHub). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:175`).
+Kích hoạt khi push hoặc mở PR vào `main` (file còn liệt kê `master`, nhánh này không tồn tại) (`.github/workflows/test.yml:3-7`). Khối `concurrency` ở đầu workflow (`.github/workflows/test.yml:9-11`) tự huỷ lượt chạy cũ của cùng một PR khi có commit mới (`cancel-in-progress` chỉ bật cho sự kiện `pull_request`; trên `main` đặt `false` để không huỷ lượt đang chạy, còn lượt đang chờ có thể bị lượt mới hơn thay theo ngữ nghĩa `concurrency` của GitHub). Ba job đầu chạy song song trên `ubuntu-latest`; job Windows chỉ chạy khi cả ba xanh (`.github/workflows/test.yml:181`).
 
 ```
 lint-and-docs (ubuntu) ─┐
@@ -113,12 +115,12 @@ rust-check    (ubuntu) ─┘
 
 | Job | Các bước theo thứ tự | Nguồn |
 |---|---|---|
-| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → `npm run test:conflict-markers` → ESLint trong `liva-ui` | `.github/workflows/test.yml:14-68` |
-| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → `check-ui-dist` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:70-107` |
-| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` → Clippy & `cargo test --test cup_audio_route` với `--features test-voice-hooks` | `.github/workflows/test.yml:109-171` |
-| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci --ignore-scripts` → build `liva-ui` → `check-ui-dist` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", đã xanh trên PR thật — xem §5) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:173-242` |
+| `lint-and-docs` | checkout đủ lịch sử → `docs-check --strict-stale=docs/01-kien-truc,docs/02-thanh-phan` → `docs-citations --max-unchecked=207` → `npm ci` → `npm run devkit:lint` (gồm actionlint) → `npm audit --audit-level=high` → `cargo fmt --all -- --check` → `npm run test:voice-turn` → `npm run test:conflict-markers` → `npm run check:installer` → `npm run test:installer` → ESLint trong `liva-ui` | `.github/workflows/test.yml:14-74` |
+| `web-and-ui` | `npm ci` → `vue-tsc --noEmit -p tsconfig.app.json` → `npm run test:coverage -w liva-ui` → build `liva-ui`, `liva-desktop`, `liva-mobile-client` → `check-ui-dist` → typecheck và test `obsidian-llm-wiki` | `.github/workflows/test.yml:76-113` |
+| `rust-check` | cài thư viện hệ thống Linux bằng `apt-get` (GTK/WebKitGTK cho Tauri, ALSA, PipeWire/libspa, gbm/drm/wayland/dbus cho `xcap`, clang) → cài `cargo-deny` → `cargo deny check …` → `cargo check --workspace -j 2` → `cargo clippy --all-targets -- -D warnings` trong `liva-native-core` → `cargo check --all-targets --features experimental` → Clippy & `cargo test --test cup_audio_route` với `--features test-voice-hooks` | `.github/workflows/test.yml:115-177` |
+| `native-core-and-tauri` | `LIBCLANG_PATH`, sccache, `choco install llvm` → `npm ci --ignore-scripts` → build `liva-ui` → `check-ui-dist` → `cargo test -p liva-native-core` → `cargo test -p liva-cua` (bước "Run CUA Tests", đã xanh trên PR thật — xem §5) → `cargo test -p liva-desktop` → `cargo check -p liva-desktop` → `cargo build --bin liva-native-core` → `node scripts/e2e-gateway-ci.mjs` | `.github/workflows/test.yml:179-248` |
 
-Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:60-61`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`.
+Bước `npm run test:voice-turn` được thêm vào `lint-and-docs` ở commit `2772cf35` (`.github/workflows/test.yml:60-61`); nó chạy `node --test scripts/voice-turn-latency.test.mjs`. Từ K83 (`QD-CI-INSTALLER-0712`), hai bước `npm run check:installer` và `npm run test:installer` được thêm vào `lint-and-docs` (`.github/workflows/test.yml:66-70`) ngay trên CI của mọi PR để chặn sớm lỗi cấu hình bộ cài và vi phạm CSP trong `liva-ui/public/setup.html` thay vì để lọt tới lịch chạy `release.yml` (vẫn giữ nguyên hai bước này trong `release.yml`).
 
 Phạm vi mà CI **không** phủ:
 

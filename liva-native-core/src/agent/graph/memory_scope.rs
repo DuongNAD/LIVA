@@ -149,6 +149,12 @@ impl ConversationMemoryScope {
         &self.conversation_category
     }
 
+    /// Trả `Some(category)` khi phạm vi bị khoá vào một audience/nhóm cụ thể
+    /// (ví dụ nhóm Telegram), hoặc `None` khi được phép nhớ xuyên hội thoại của cùng chủ.
+    pub fn recall_category(&self) -> Option<&str> {
+        self.recall_category.as_deref()
+    }
+
     /// Trả `true` khi phạm vi bị khoá vào một nhóm/khán giả cụ thể (ví dụ Telegram group/supergroup/channel).
     pub fn is_audience_scoped(&self) -> bool {
         self.recall_category.is_some()
@@ -488,17 +494,23 @@ const GRAPH_PPR_ITERATIONS: usize = 4;
 const GRAPH_PPR_TOP_K: usize = 8;
 const GRAPH_PPR_DAMPING: f32 = 0.85;
 
-/// Dựng khối "tri thức đồ thị" chèn vào prompt cho `query`, hoặc chuỗi rỗng nếu không có
-/// thực thể nào khớp. Khối liệt kê **cạnh có quan hệ** giữa các nút được kích hoạt
-/// (ví dụ `Trâm works_at Zeta Labs`) chứ không chỉ tên nút: model nhỏ cần quan hệ để
-/// nối các bước, danh sách tên trơn không nói "Zeta Labs" là nơi Trâm làm việc.
-pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) -> String {
-    let seeds = graph.find_seed_nodes(query, GRAPH_MAX_SEEDS);
+/// Dựng khối "tri thức đồ thị" chỉ từ các cạnh thuộc phạm vi `scope` (K51).
+///
+/// Lọc đồ thị theo `(scope.storage_domain(), scope.recall_category())` TRƯỚC khi
+/// tìm hạt giống, chạy PPR và liệt kê cạnh — nên thực thể thuộc chủ khác hoặc DM
+/// riêng không bao giờ lọt vào nhóm Telegram hay phạm vi khác.
+pub fn graph_context_block_scoped(
+    graph: &crate::db::csr_graph::CsrGraph,
+    query: &str,
+    scope: &ConversationMemoryScope,
+) -> String {
+    let scoped = graph.filter_by_scope(scope.storage_domain(), scope.recall_category());
+    let seeds = scoped.find_seed_nodes(query, GRAPH_MAX_SEEDS);
     if seeds.is_empty() {
         return String::new();
     }
     let seed_refs: Vec<(&str, f32)> = seeds.iter().map(|(id, w)| (id.as_str(), *w)).collect();
-    let ppr_nodes = graph.personalized_pagerank_readonly(
+    let ppr_nodes = scoped.personalized_pagerank_readonly(
         &seed_refs,
         GRAPH_PPR_ITERATIONS,
         GRAPH_PPR_DAMPING,
@@ -509,7 +521,7 @@ pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) 
     }
 
     let node_ids: Vec<String> = ppr_nodes.iter().map(|(id, _)| id.clone()).collect();
-    let edges = graph.edges_among(&node_ids);
+    let edges = scoped.edges_among(&node_ids);
     let mut lines = Vec::new();
     let mut in_edge: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (src, relation, dst) in &edges {
@@ -518,11 +530,11 @@ pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) 
         in_edge.insert(dst.clone());
     }
     for (node_id, score) in &ppr_nodes {
-        let Some(idx) = graph.get_node_index(node_id) else {
+        let Some(idx) = scoped.get_node_index(node_id) else {
             continue;
         };
-        let label = graph.get_node_label(idx).unwrap_or(node_id);
-        let props = graph.get_node_properties(idx).unwrap_or("{}");
+        let label = scoped.get_node_label(idx).unwrap_or(node_id);
+        let props = scoped.get_node_properties(idx).unwrap_or("{}");
         let has_props = props != "{}" && !props.is_empty();
         if has_props {
             lines.push(format!(
@@ -536,6 +548,13 @@ pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) 
         return String::new();
     }
     format!("\n[HippoRAG Knowledge Graph]\n{}", lines.join("\n"))
+}
+
+/// Dựng khối "tri thức đồ thị" cho phạm vi mặc định `memory_owner:local` (fail-closed,
+/// không bao giờ đọc đồ thị toàn cục chéo chủ).
+#[allow(dead_code)]
+pub fn graph_context_block(graph: &crate::db::csr_graph::CsrGraph, query: &str) -> String {
+    graph_context_block_scoped(graph, query, &ConversationMemoryScope::default())
 }
 
 /// Ghép phần RAG và phần đồ thị thành một chuỗi ký ức: RAG TRƯỚC, đồ thị SAU.
@@ -638,10 +657,10 @@ pub async fn recall_context_scoped(
                 .reinforce_memories(recalled_vec_ids, now_ms);
         }
 
-        // 2. HippoRAG Knowledge Graph multi-hop retrieval
+        // 2. HippoRAG Knowledge Graph multi-hop retrieval (K51: lọc chặt theo phạm vi)
         let graph_context = {
             let graph = state.db.get_compiled_csr_graph();
-            graph_context_block(&graph, &query)
+            graph_context_block_scoped(&graph, &query, &scope)
         };
 
         if hits.is_empty() && graph_context.is_empty() {
@@ -865,6 +884,153 @@ mod tests {
     #[test]
     fn khong_khop_thuc_the_thi_khoi_rong() {
         assert!(graph_context_block(&do_thi_ba_canh(), "Thời tiết hôm nay?").is_empty());
+    }
+
+    #[tokio::test]
+    async fn k51_step0_repro_cross_scope_l3_leak_into_graph_context_block() {
+        let pool = crate::db::DatabasePool::new_in_memory().expect("in-memory db");
+        let crypto = crate::crypto::EncryptionEngine::new("k51-step0-scope-key-32-bytes!!!!");
+        let vector = vec![0.05_f32; crate::db::MEMORY_VECTOR_DIM];
+        let scope_a = super::ConversationMemoryScope::new("telegram:42", "telegram_chat:dm_42")
+            .expect("scope A");
+        {
+            let conn = pool.writer.get().expect("writer");
+            crate::db::persist_conversation_event_vector(
+                &conn,
+                &crypto,
+                "turn_dm_leak_1",
+                "User: Trâm làm việc tại Zeta Labs. Zeta Labs nằm ở Đà Lạt.\nAssistant: Đã ghi nhớ.",
+                &vector,
+                scope_a.storage_domain(),
+                scope_a.storage_category(),
+            )
+            .expect("persist scope A");
+        }
+        let batch = crate::memory_consolidation::consume_pending_once(&pool, &crypto, 25)
+            .await
+            .expect("consolidate");
+        assert!(batch.l3_triples_extracted >= 2);
+
+        // Phạm vi B (local / mặc định) không được thấy bộ ba L3 sinh từ telegram:42.
+        let graph = pool.get_compiled_csr_graph();
+        let block_for_local = graph_context_block(&graph, "Trâm làm ở đâu?");
+        assert!(
+            block_for_local.is_empty(),
+            "LỖI AN NINH (Bước 0): Bộ ba L3 từ telegram:42 lọt vào graph_context_block của local:\n{block_for_local}"
+        );
+    }
+
+    #[tokio::test]
+    async fn k51_telegram_dm_khong_ro_sang_nhom_telegram_va_dm_van_nho_nhieu_buoc() {
+        let pool = crate::db::DatabasePool::new_in_memory().expect("in-memory db");
+        let crypto = crate::crypto::EncryptionEngine::new("k51-tg-dm-group-key-32-bytes!!!!");
+        let vector = vec![0.05_f32; crate::db::MEMORY_VECTOR_DIM];
+
+        let dm_scope =
+            super::ConversationMemoryScope::new("telegram:42", "telegram_chat:dm_42").unwrap();
+        let group_scope = super::ConversationMemoryScope::new_audience_scoped(
+            "telegram:42",
+            "telegram_chat:-100999",
+        )
+        .unwrap();
+        let other_group_scope = super::ConversationMemoryScope::new_audience_scoped(
+            "telegram:42",
+            "telegram_chat:-100888",
+        )
+        .unwrap();
+
+        {
+            let conn = pool.writer.get().expect("writer");
+            crate::db::persist_conversation_event_vector(
+                &conn,
+                &crypto,
+                "turn_tg_dm_1",
+                "User: Trâm làm việc tại Zeta Labs. Zeta Labs nằm ở Đà Lạt.\nAssistant: Đã ghi nhớ.",
+                &vector,
+                dm_scope.storage_domain(),
+                dm_scope.storage_category(),
+            )
+            .unwrap();
+            crate::db::persist_conversation_event_vector(
+                &conn,
+                &crypto,
+                "turn_tg_group_1",
+                "User: Lan làm việc tại Nova Tech.\nAssistant: Đã ghi nhớ.",
+                &vector,
+                group_scope.storage_domain(),
+                group_scope.storage_category(),
+            )
+            .unwrap();
+        }
+
+        let batch = crate::memory_consolidation::consume_pending_once(&pool, &crypto, 25)
+            .await
+            .expect("consolidate");
+        assert!(batch.l3_triples_extracted >= 3);
+
+        let graph = pool.get_compiled_csr_graph();
+
+        // 1. DM cùng chủ nhớ đủ chuỗi nhiều bước từ DM.
+        let dm_block = super::graph_context_block_scoped(&graph, "Trâm làm ở đâu?", &dm_scope);
+        assert!(dm_block.contains("Trâm works_at Zeta Labs"), "{dm_block}");
+        assert!(
+            dm_block.contains("Zeta Labs located_in Đà Lạt"),
+            "{dm_block}"
+        );
+
+        // 2. Nhóm Telegram của CÙNG chủ tuyệt đối không nhận bộ ba từ DM.
+        let group_from_dm =
+            super::graph_context_block_scoped(&graph, "Trâm làm ở đâu?", &group_scope);
+        assert!(
+            group_from_dm.is_empty(),
+            "LỖI AN NINH: Bộ ba L3 từ DM lọt vào nhóm Telegram:\n{group_from_dm}"
+        );
+        // Kể cả nhắc thẳng tên thực thể từ DM cũng không được khớp hạt giống.
+        let group_probe_entity =
+            super::graph_context_block_scoped(&graph, "Zeta Labs ở đâu?", &group_scope);
+        assert!(
+            group_probe_entity.is_empty(),
+            "LỖI AN NINH: Nút thực thể từ DM khớp hạt giống ở nhóm Telegram:\n{group_probe_entity}"
+        );
+
+        // 3. Nhóm vẫn thấy bộ ba nói trong chính nhóm đó, nhưng nhóm khác không thấy.
+        let group_own = super::graph_context_block_scoped(&graph, "Lan làm ở đâu?", &group_scope);
+        assert!(group_own.contains("Lan works_at Nova Tech"), "{group_own}");
+        let other_group =
+            super::graph_context_block_scoped(&graph, "Lan làm ở đâu?", &other_group_scope);
+        assert!(
+            other_group.is_empty(),
+            "LỖI AN NINH: Bộ ba nhóm -100999 lọt sang nhóm -100888:\n{other_group}"
+        );
+    }
+
+    #[test]
+    fn k51_canh_legacy_chi_hien_voi_local_va_chan_telegram_hay_nhom() {
+        let mut g = CsrGraph::new();
+        g.add_scoped_edge(
+            "An",
+            "Orion Corp",
+            "works_at",
+            1.0,
+            true,
+            "memory_owner:local",
+            "conversation:legacy",
+        );
+        g.compile_csr();
+
+        let local_scope = super::ConversationMemoryScope::new("local", "conv_new").unwrap();
+        let local_audience =
+            super::ConversationMemoryScope::new_audience_scoped("local", "conv_new").unwrap();
+        let tg_scope =
+            super::ConversationMemoryScope::new("telegram:42", "telegram_chat:dm_42").unwrap();
+
+        let local_block = super::graph_context_block_scoped(&g, "An làm ở đâu?", &local_scope);
+        assert!(
+            local_block.contains("An works_at Orion Corp"),
+            "{local_block}"
+        );
+        assert!(super::graph_context_block_scoped(&g, "An làm ở đâu?", &local_audience).is_empty());
+        assert!(super::graph_context_block_scoped(&g, "An làm ở đâu?", &tg_scope).is_empty());
     }
 
     #[test]

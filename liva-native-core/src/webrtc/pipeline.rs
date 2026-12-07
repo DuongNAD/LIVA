@@ -731,11 +731,46 @@ pub fn record_sent_clause(tracker: &SpokenTracker, text: &str, first_seq: u32, n
     tracker.record_clause(text, last);
 }
 
+/// Trần tổng số mẫu PCM giữ trong `PendingBargeIn` (2 giây @ 16 kHz,
+/// khớp `STOP_CHECK_MAX_SAMPLES` của N35 — SEC-A2-04). Vượt trần thì bỏ phần cũ nhất.
+pub const MAX_PENDING_BARGE_IN_SAMPLES: usize = 32_000;
+
 /// Đoạn nói bắt đầu lúc trợ lý đang nói, chưa đủ dài để huỷ câu trả lời.
 struct PendingBargeIn {
     /// Lúc actor nhận `VadStart` (để đo độ trễ tới `OP_FLUSH`).
     started: Instant,
-    chunks: Vec<Vec<f32>>,
+    /// Bộ đệm vòng giữ tối đa [`MAX_PENDING_BARGE_IN_SAMPLES`] mẫu mới nhất.
+    samples: std::collections::VecDeque<f32>,
+}
+
+impl PendingBargeIn {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            samples: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[f32]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= MAX_PENDING_BARGE_IN_SAMPLES {
+            self.samples.clear();
+            self.samples
+                .extend(&chunk[chunk.len() - MAX_PENDING_BARGE_IN_SAMPLES..]);
+            return;
+        }
+        let total = self.samples.len() + chunk.len();
+        if total > MAX_PENDING_BARGE_IN_SAMPLES {
+            self.samples.drain(..total - MAX_PENDING_BARGE_IN_SAMPLES);
+        }
+        self.samples.extend(chunk.iter().copied());
+    }
+
+    fn into_contiguous(self) -> Vec<f32> {
+        Vec::from(self.samples)
+    }
 }
 
 impl WebRTCActor {
@@ -947,10 +982,7 @@ impl WebRTCActor {
                     hold_ms = self.barge_in_hold.as_millis() as u64,
                     "🎙️ [VAD] Speech START while TTS speaking; waiting for barge-in threshold."
                 );
-                self.pending_barge_in = Some(PendingBargeIn {
-                    started: t_start,
-                    chunks: Vec::new(),
-                });
+                self.pending_barge_in = Some(PendingBargeIn::new(t_start));
             }
             return;
         }
@@ -962,7 +994,8 @@ impl WebRTCActor {
     async fn handle_speech_sustained(&mut self) {
         if let Some(pending) = self.pending_barge_in.take() {
             self.begin_speech(pending.started).await;
-            for buffered in pending.chunks {
+            let buffered = pending.into_contiguous();
+            if !buffered.is_empty() {
                 self.feed_stt_chunk(buffered);
             }
         }
@@ -998,16 +1031,19 @@ impl WebRTCActor {
         }
         if let Some(mut pending) = self.pending_barge_in.take() {
             if self.state == PipelineState::TtsSpeaking {
-                // Chưa đủ khung có tiếng: giữ chunk, chờ `SpeechSustained`.
-                pending.chunks.push(chunk);
+                // Chưa đủ khung có tiếng: giữ chunk có trần bộ nhớ, chờ `SpeechSustained`.
+                pending.push_chunk(&chunk);
                 self.pending_barge_in = Some(pending);
                 return;
             }
-            // TTS đã tự hết trong lúc chờ: đây là lượt nói thật.
+            // TTS đã tự hết trong lúc chờ: đây là lượt nói thật; gộp thành 1 khối duy nhất.
             self.begin_speech(pending.started).await;
-            for buffered in pending.chunks {
+            pending.push_chunk(&chunk);
+            let buffered = pending.into_contiguous();
+            if !buffered.is_empty() {
                 self.feed_stt_chunk(buffered);
             }
+            return;
         }
         if self.state != PipelineState::VadStart {
             return;
@@ -1016,6 +1052,8 @@ impl WebRTCActor {
     }
 
     fn feed_stt_chunk(&self, chunk: Vec<f32>) {
+        #[cfg(test)]
+        live_stt_tests::record_feed_stt_chunk_if_observed(&chunk);
         let session_id = self.session_id;
         let state_shared = Arc::clone(&self.state_shared);
         let active_session_id_stt = Arc::clone(&self.active_session_id);
@@ -1894,6 +1932,161 @@ mod live_stt_tests {
         let stt = tokio::sync::Mutex::new(stt);
         let active = AtomicU64::new(8);
         assert!(!feed_live_stt(&stt, &active, 7, &[0.1; 512]));
+    }
+
+    static FEED_STT_OBSERVER: std::sync::Mutex<Option<Arc<dyn Fn(&[f32]) + Send + Sync>>> =
+        std::sync::Mutex::new(None);
+    static FEED_STT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    pub(super) fn record_feed_stt_chunk_if_observed(chunk: &[f32]) {
+        if let Ok(guard) = FEED_STT_OBSERVER.lock()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb(chunk);
+        }
+    }
+
+    struct ObserverGuard;
+    impl Drop for ObserverGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = FEED_STT_OBSERVER.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    fn test_app_state_for_barge_in() -> Arc<crate::AppState> {
+        let db = crate::db::DatabasePool::new_in_memory().expect("db");
+        let stt_manager = crate::stt::SttManager::new("non-existent-model");
+        let capturer = Arc::new(crate::vision::capture::MockScreenCapturer::new(
+            64,
+            64,
+            crate::vision::capture::PixelFormat::Rgba,
+        ));
+        Arc::new(crate::AppState {
+            db,
+            crypto: crate::crypto::EncryptionEngine::new("00000000000000000000000000000000"),
+            stt: tokio::sync::Mutex::new(stt_manager),
+            tts: tokio::sync::Mutex::new(None),
+            tts_player: crate::tts::audio::TtsAudioPlayer::new(None),
+            llm: crate::AppState::mock_llm(),
+            vad: tokio::sync::Mutex::new(None),
+            denoiser: tokio::sync::Mutex::new(None),
+            turn_shadow: tokio::sync::Mutex::new(None),
+            aec: tokio::sync::Mutex::new(None),
+            mcp_server: Arc::new(crate::mcp::server::NativeMcpServer::new("test_vault")),
+            embedder: crate::AppState::empty_embedder(),
+            vision: tokio::sync::Mutex::new(crate::vision::VisionManager::new(
+                capturer,
+                crate::vision::VisionConfig::default(),
+            )),
+            active_recall: Arc::new(crate::active_recall::ActiveRecallManager::new()),
+            cua: crate::AppState::mock_cua(),
+        })
+    }
+
+    #[tokio::test]
+    async fn sec_a2_04_pending_barge_in_muoi_nghin_chunk_giu_tran_va_mot_lan_stt() {
+        let _serial = FEED_STT_TEST_LOCK.lock().await;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<(usize, f32, f32)>();
+        *FEED_STT_OBSERVER.lock().unwrap() = Some(Arc::new(move |chunk: &[f32]| {
+            let first = chunk.first().copied().unwrap_or(-1.0);
+            let last = chunk.last().copied().unwrap_or(-1.0);
+            let _ = obs_tx.send((chunk.len(), first, last));
+        }));
+        let _guard = ObserverGuard;
+
+        let (sp_tx, _sp_rx) = mpsc::channel(16);
+        let (ct_tx, mut ct_rx) = mpsc::channel(16);
+        let (handle, actor) = WebRTCActor::new(
+            test_app_state_for_barge_in(),
+            VoiceOutbound::new(sp_tx, ct_tx),
+            "sec_a2_04_actor".to_string(),
+            Arc::new(std::sync::Mutex::new(None)),
+        );
+        let actor = actor
+            .with_barge_in_hold(std::time::Duration::from_millis(300))
+            .with_state_for_test(PipelineState::TtsSpeaking);
+        let actor_task = tokio::spawn(actor.run());
+
+        handle.on_vad_start().unwrap();
+        for i in 0..10_000usize {
+            let tag = i as f32;
+            handle
+                .event_tx
+                .send(PipelineEvent::AudioChunk(vec![tag; 1600]))
+                .await
+                .unwrap();
+        }
+        handle.on_speech_sustained().unwrap();
+
+        let flush = tokio::time::timeout(std::time::Duration::from_secs(2), ct_rx.recv())
+            .await
+            .expect("phải nhận OP_FLUSH sau SpeechSustained")
+            .expect("control channel đóng");
+        assert_eq!(flush.op_code, crate::webrtc::frame::OP_FLUSH);
+
+        let first_call = tokio::time::timeout(std::time::Duration::from_secs(2), obs_rx.recv())
+            .await
+            .expect("phải nhận đúng 1 lượt gọi feed_stt_chunk")
+            .expect("observer channel đóng");
+        // Đợi thêm 50 ms để bảo đảm không có lượt gọi thứ 2 nào phát sinh.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), obs_rx.recv())
+                .await
+                .is_err(),
+            "10 000 chunk tích luỹ chỉ được gọi feed_stt_chunk ĐÚNG 1 LẦN (1 spawn_blocking)"
+        );
+        actor_task.abort();
+
+        assert_eq!(
+            first_call.0, MAX_PENDING_BARGE_IN_SAMPLES,
+            "số mẫu giữ lại phải bị kẹp đúng MAX_PENDING_BARGE_IN_SAMPLES"
+        );
+        // 32 000 / 1 600 = 20 chunk mới nhất: tag 9980.0 .. 9999.0 (phần cũ nhất đã bị bỏ)
+        assert_eq!(first_call.1, 9980.0, "phần cũ nhất phải bị loại bỏ");
+        assert_eq!(first_call.2, 9999.0, "phần mới nhất phải được giữ nguyên");
+    }
+
+    #[tokio::test]
+    async fn sec_a2_04_tts_ket_thuc_giua_chung_cung_gop_mot_lan_stt_va_giu_tran() {
+        let _serial = FEED_STT_TEST_LOCK.lock().await;
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(usize, f32, f32)>::new()));
+        let recorded_c = Arc::clone(&recorded);
+        *FEED_STT_OBSERVER.lock().unwrap() = Some(Arc::new(move |chunk: &[f32]| {
+            let first = chunk.first().copied().unwrap_or(-1.0);
+            let last = chunk.last().copied().unwrap_or(-1.0);
+            recorded_c.lock().unwrap().push((chunk.len(), first, last));
+        }));
+        let _guard = ObserverGuard;
+
+        let (sp_tx, _sp_rx) = mpsc::channel(16);
+        let (ct_tx, _ct_rx) = mpsc::channel(16);
+        let (_handle, mut actor) = WebRTCActor::new(
+            test_app_state_for_barge_in(),
+            VoiceOutbound::new(sp_tx, ct_tx),
+            "sec_a2_04_tts_end".to_string(),
+            Arc::new(std::sync::Mutex::new(None)),
+        );
+        actor = actor
+            .with_barge_in_hold(std::time::Duration::from_millis(300))
+            .with_state_for_test(PipelineState::TtsSpeaking);
+        actor.handle_vad_start().await;
+        for i in 0..50usize {
+            actor.handle_audio_chunk(vec![i as f32; 1600]).await;
+        }
+        // TTS tự kết thúc trước SpeechSustained -> chunk tiếp theo xả pending + chunk mới thành 1 lần gọi
+        actor.transition_to(PipelineState::Idle);
+        actor.handle_audio_chunk(vec![999.0f32; 1600]).await;
+
+        let calls = recorded.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "xả pending khi TTS kết thúc phải gộp 1 lần STT"
+        );
+        assert_eq!(calls[0].0, MAX_PENDING_BARGE_IN_SAMPLES);
+        assert_eq!(calls[0].2, 999.0);
     }
 }
 

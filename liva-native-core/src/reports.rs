@@ -9,19 +9,23 @@
 //!
 //! | Biến | Mặc định | Ý nghĩa |
 //! |---|---|---|
-//! | `LIVA_REPORT_PUSH` | bật | `0` tắt hẳn việc đẩy |
+//! | `LIVA_REPORT_PUSH` | bật | `0`/`false`/`off`/`no` tắt hẳn; `1`/`true`/`on`/`yes` bật; giá trị không hiểu thì tắt an toàn (fail-closed) kèm cảnh báo |
 //! | `LIVA_REPORT_QUIET_HOURS` | `22-7` | giờ yên lặng `bắt_đầu-kết_thúc` (giờ địa phương, 0–23); trong khoảng này chỉ `urgent` được đẩy |
-//! | `LIVA_REPORT_PUSH_PER_HOUR` | `6` | số tin đẩy tối đa trong 60 phút |
+//! | `LIVA_REPORT_PUSH_PER_HOUR` | `6` | số lượt thử đẩy tối đa trong 60 phút (tính cả lượt gửi thất bại) |
 //!
 //! Cần thêm `TELEGRAM_BOT_TOKEN` và `TELEGRAM_ALLOWED_IDS` (cùng hai biến bot
 //! đang dùng); thiếu một trong hai thì không đẩy, không lỗi.
 
 use crate::AppState;
 use crate::db::reports as store;
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 // Nguồn báo cáo N28 (Sirius/Vega). Khai báo ở đây vì `lib.rs` nằm ngoài phạm vi
 // việc N28; đường dẫn tương đối theo thư mục của file này (`src/`). Khi được
@@ -31,6 +35,8 @@ pub mod learning_hub;
 
 /// Độ dài tối đa của tiêu đề, tính theo KÝ TỰ (không phải byte).
 pub const MAX_TITLE_CHARS: usize = 80;
+/// Số lượng `chat_id` tối đa được giữ từ `TELEGRAM_ALLOWED_IDS` khi đẩy báo cáo (SEC-A2-03).
+pub const MAX_PUSH_CHAT_IDS: usize = 16;
 /// Timeout mạng cố định cho mỗi lần gọi Telegram Bot API để không treo giữ suất `pushed_at`.
 pub const TELEGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Biến môi trường bật/tắt xuất tóm tắt ngày sang Obsidian Vault (mặc định TẮT theo `QD-N22-PLAN`).
@@ -40,6 +46,7 @@ pub const OBSIDIAN_REPORTS_SUBDIR: &str = "Lyra_Reports";
 const DEFAULT_QUIET: (u8, u8) = (22, 7);
 const DEFAULT_PER_HOUR: u32 = 6;
 const HOUR_MS: i64 = 60 * 60 * 1000;
+const MAX_TRACKED_PUSH_ATTEMPTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportLevel {
@@ -96,10 +103,22 @@ pub fn parse_quiet_hours(s: &str) -> Option<(u8, u8)> {
 
 impl PushConfig {
     /// Dựng từ giá trị thô của ba biến môi trường (thuần, để test được).
+    ///
+    /// Giữ mặc định `enabled = true` khi không đặt `LIVA_REPORT_PUSH` (`QD-LEAD-CHOT-0612`),
+    /// nhưng phân tích chặt và fail-closed khi có đặt biến (`SEC-A2-01`).
     pub fn from_values(push: Option<&str>, quiet: Option<&str>, per_hour: Option<&str>) -> Self {
         let mut cfg = Self::default();
-        if push.is_some_and(|v| v.trim() == "0") {
-            cfg.enabled = false;
+        if let Some(raw) = push {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => cfg.enabled = false,
+                "1" | "true" | "on" | "yes" => cfg.enabled = true,
+                _ => {
+                    cfg.enabled = false;
+                    tracing::warn!(
+                        "LIVA_REPORT_PUSH='{raw}' không hợp lệ (chỉ nhận 1/true/on/yes hoặc 0/false/off/no); tắt đẩy báo cáo an toàn (fail-closed)"
+                    );
+                }
+            }
         }
         if let Some(raw) = quiet {
             match parse_quiet_hours(raw) {
@@ -170,25 +189,268 @@ pub fn truncate_title(title: &str) -> String {
     cleaned.trim().chars().take(MAX_TITLE_CHARS).collect()
 }
 
-/// Đích đẩy Telegram: token + danh sách chat id (tin riêng: chat id = user id).
-#[derive(Debug, Clone, Default)]
+/// Che mẫu bí mật nghi ngờ trong tiêu đề trước khi đẩy ra Telegram (SEC-A2-06).
+///
+/// Hợp đồng: người gọi tuyệt đối không đặt bí mật hay dữ liệu cá nhân trong `title`
+/// (chỉ đặt trong `body`, luôn mã hoá cục bộ). Lớp này là phòng thủ sâu bổ sung.
+pub fn scrub_push_title(title: &str) -> String {
+    let s = crate::telegram::redact_bot_token(title, None);
+    let s = scrub_scheme_tokens(&s, "liva-pair://");
+    let s = scrub_bearer_tokens(&s);
+    let s = scrub_prefixed_keys(&s, "sk-", 16);
+    let s = scrub_raw_telegram_tokens(&s);
+    scrub_long_hex(&s, 40)
+}
+
+fn is_ascii_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
+}
+
+fn is_ascii_word_boundary_after(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()
+}
+
+fn scrub_scheme_tokens(input: &str, scheme_lower: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(scheme_lower) {
+        let start = pos + rel;
+        out.push_str(&input[pos..start]);
+        let mut end = start + scheme_lower.len();
+        let bytes = input.as_bytes();
+        while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        out.push_str("[REDACTED]");
+        pos = end;
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn scrub_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let needle = "bearer ";
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let start = pos + rel;
+        let tok_start = start + needle.len();
+        let mut tok_end = tok_start;
+        while tok_end < bytes.len() && !bytes[tok_end].is_ascii_whitespace() {
+            tok_end += 1;
+        }
+        let tok_len = tok_end - tok_start;
+        if is_ascii_word_boundary_before(bytes, start) && tok_len >= 8 {
+            out.push_str(&input[pos..tok_start]);
+            out.push_str("[REDACTED]");
+            pos = tok_end;
+        } else {
+            out.push_str(&input[pos..tok_start]);
+            pos = tok_start;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn scrub_prefixed_keys(input: &str, prefix: &str, min_tail_len: usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = input[pos..].find(prefix) {
+        let start = pos + rel;
+        let tail_start = start + prefix.len();
+        let mut end = tail_start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+        {
+            end += 1;
+        }
+        if is_ascii_word_boundary_before(bytes, start) && (end - tail_start) >= min_tail_len {
+            out.push_str(&input[pos..start]);
+            out.push_str("[REDACTED]");
+            pos = end;
+        } else {
+            out.push_str(&input[pos..tail_start]);
+            pos = tail_start;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn scrub_raw_telegram_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = input[pos..].find(':') {
+        let colon = pos + rel;
+        let mut dig_start = colon;
+        while dig_start > pos && bytes[dig_start - 1].is_ascii_digit() {
+            dig_start -= 1;
+        }
+        let digits_len = colon - dig_start;
+        let mut sec_end = colon + 1;
+        while sec_end < bytes.len()
+            && (bytes[sec_end].is_ascii_alphanumeric()
+                || bytes[sec_end] == b'_'
+                || bytes[sec_end] == b'-')
+        {
+            sec_end += 1;
+        }
+        let secret_len = sec_end - (colon + 1);
+        if (8..=12).contains(&digits_len)
+            && secret_len >= 20
+            && is_ascii_word_boundary_before(bytes, dig_start)
+            && is_ascii_word_boundary_after(bytes, sec_end)
+        {
+            out.push_str(&input[pos..dig_start]);
+            out.push_str("[REDACTED]");
+            pos = sec_end;
+        } else {
+            out.push_str(&input[pos..=colon]);
+            pos = colon + 1;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn scrub_long_hex(input: &str, min_hex_len: usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() && is_ascii_word_boundary_before(bytes, i) {
+            let mut end = i;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if (end - i) >= min_hex_len && is_ascii_word_boundary_after(bytes, end) {
+                out.push_str(&input[pos..i]);
+                out.push_str("[REDACTED]");
+                pos = end;
+                i = end;
+                continue;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+/// Che token bot khỏi chuỗi lỗi Telegram trước khi trả về hoặc ghi log (SEC-A2-02).
+pub fn redact_telegram_error(raw: &str, token: Option<&str>) -> String {
+    crate::telegram::redact_bot_token(raw, token)
+}
+
+/// Bộ giới hạn tần suất số lần THỬ đẩy Telegram trong cửa sổ trượt 60 phút.
+///
+/// Đếm cả các lượt thử thất bại để lỗi mạng/API (`clear_pushed`) không thể mở khoá
+/// hạn mức `LIVA_REPORT_PUSH_PER_HOUR` và gây bão request/log (SEC-A2-03).
+#[derive(Debug, Default)]
+pub struct PushAttemptLimiter {
+    attempts: Mutex<VecDeque<i64>>,
+}
+
+impl PushAttemptLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune(deque: &mut VecDeque<i64>, now_ms: i64) {
+        let cutoff = now_ms.saturating_sub(HOUR_MS);
+        while let Some(&front) = deque.front() {
+            if front < cutoff {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Số lượt thử đẩy đã ghi nhận trong 60 phút gần nhất.
+    pub fn recent_count(&self, now_ms: i64) -> u32 {
+        let mut guard = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune(&mut guard, now_ms);
+        guard.len().min(u32::MAX as usize) as u32
+    }
+
+    /// Giữ 1 suất thử đẩy nếu số lượt thử trong 60 phút chưa chạm `per_hour`.
+    pub fn try_acquire(&self, now_ms: i64, per_hour: u32) -> bool {
+        if per_hour == 0 {
+            return false;
+        }
+        let cap = (per_hour as usize).min(MAX_TRACKED_PUSH_ATTEMPTS);
+        let mut guard = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune(&mut guard, now_ms);
+        if guard.len() >= cap {
+            return false;
+        }
+        guard.push_back(now_ms);
+        true
+    }
+}
+
+fn global_push_limiter() -> &'static Arc<PushAttemptLimiter> {
+    static LIMITER: OnceLock<Arc<PushAttemptLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Arc::new(PushAttemptLimiter::new()))
+}
+
+/// Đích đẩy Telegram: token (ẩn khỏi `Debug` và xoá sạch khi drop) + danh sách chat id
+/// đã loại trùng và kẹp trần [`MAX_PUSH_CHAT_IDS`].
+#[derive(Clone, Default)]
 pub struct PushTarget {
-    pub token: Option<String>,
+    pub token: Option<Zeroizing<String>>,
     pub chat_ids: Vec<i64>,
+}
+
+impl std::fmt::Debug for PushTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushTarget")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("chat_ids", &self.chat_ids)
+            .finish()
+    }
 }
 
 impl PushTarget {
     pub fn from_values(token: Option<&str>, allowed_ids: Option<&str>) -> Self {
+        let mut seen = HashSet::new();
+        let mut chat_ids = Vec::new();
+        let mut truncated = false;
+        for id in allowed_ids
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+        {
+            if !seen.insert(id) {
+                continue;
+            }
+            if chat_ids.len() >= MAX_PUSH_CHAT_IDS {
+                truncated = true;
+                break;
+            }
+            chat_ids.push(id);
+        }
+        if truncated {
+            tracing::warn!(
+                "TELEGRAM_ALLOWED_IDS vượt trần {MAX_PUSH_CHAT_IDS} chat_id cho sổ báo cáo; chỉ giữ {MAX_PUSH_CHAT_IDS} ID hợp lệ đầu tiên"
+            );
+        }
         Self {
             token: token
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .map(str::to_string),
-            chat_ids: allowed_ids
-                .unwrap_or_default()
-                .split(',')
-                .filter_map(|s| s.trim().parse::<i64>().ok())
-                .collect(),
+                .map(|t| Zeroizing::new(t.to_string())),
+            chat_ids,
         }
     }
 
@@ -197,6 +459,10 @@ impl PushTarget {
             std::env::var("TELEGRAM_BOT_TOKEN").ok().as_deref(),
             std::env::var("TELEGRAM_ALLOWED_IDS").ok().as_deref(),
         )
+    }
+
+    pub fn token_str(&self) -> Option<&str> {
+        self.token.as_deref().map(String::as_str)
     }
 
     fn usable(&self) -> bool {
@@ -212,6 +478,11 @@ fn now_ms() -> i64 {
 }
 
 /// Ghi một báo cáo rồi xét đẩy (cấu hình đọc từ môi trường). Trả `id`.
+///
+/// **Cảnh báo riêng tư (`SEC-A2-06`):** `title` có thể rời máy qua thông báo đẩy Telegram
+/// (với mức `important`/`urgent`) hoặc bản tóm tắt ngày Obsidian (chỉ metadata). Người gọi
+/// tuyệt đối không đặt bí mật, token hay dữ liệu nhạy cảm trong `title`; mọi chi tiết nhạy cảm
+/// phải đặt vào `body` (luôn mã hoá AES-256-GCM và giữ cục bộ trong SQLite).
 pub async fn record(
     state: &Arc<AppState>,
     kind: &str,
@@ -235,6 +506,9 @@ pub async fn record(
 
 /// Như [`record`] nhưng cấu hình và đích đẩy do người gọi đưa vào (test không
 /// cần đụng biến môi trường).
+///
+/// **Cảnh báo riêng tư (`SEC-A2-06`):** `title` có thể rời máy qua Telegram/Obsidian; không đặt
+/// bí mật vào `title`, chỉ đặt trong `body`.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_with(
     state: &Arc<AppState>,
@@ -246,6 +520,43 @@ pub async fn record_with(
     cfg: PushConfig,
     target: PushTarget,
 ) -> Result<i64, String> {
+    let (id, _join) = record_with_transport(
+        state,
+        kind,
+        level,
+        title,
+        body,
+        source,
+        cfg,
+        target,
+        global_push_limiter().clone(),
+        |target, text| Box::pin(async move { send_telegram(&target, &text).await }),
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Future boxed cho kênh đẩy báo cáo (cho phép tiêm kênh gửi giả trong kiểm thử offline).
+pub type BoxedPushFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// Bản nội bộ/kiểm thử của [`record_with`] cho phép tiêm [`PushAttemptLimiter`] cô lập
+/// và hàm gửi tuỳ chọn, trả thêm `JoinHandle` của tác vụ đẩy (nếu có spawn) để test chờ tất định.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_with_transport<F>(
+    state: &Arc<AppState>,
+    kind: &str,
+    level: ReportLevel,
+    title: &str,
+    body: &str,
+    source: &str,
+    cfg: PushConfig,
+    target: PushTarget,
+    limiter: Arc<PushAttemptLimiter>,
+    sender: F,
+) -> Result<(i64, Option<tokio::task::JoinHandle<()>>), String>
+where
+    F: FnOnce(PushTarget, String) -> BoxedPushFuture + Send + 'static,
+{
     let title = truncate_title(title);
     let body_cipher = if body.is_empty() {
         None
@@ -261,8 +572,9 @@ pub async fn record_with(
     let title_db = title.clone();
     let now = now_ms();
     let want_push = cfg.enabled && target.usable() && level != ReportLevel::Info;
+    let limiter_for_db = limiter.clone();
 
-    // Ghi + xét chính sách trong cùng một lần qua writer actor.
+    // Ghi + xét chính sách + giữ suất bộ đếm lượt thử trong cùng một lần qua writer actor.
     let (id, push) = state
         .db
         .writer_actor
@@ -281,12 +593,17 @@ pub async fn record_with(
                 return Ok((id, false));
             }
             let hour = store::local_hour(conn).map_err(|e| e.to_string())?;
-            let pushed =
-                store::count_pushed_since(conn, now - HOUR_MS).map_err(|e| e.to_string())?;
-            let push = should_push(level, hour, pushed.max(0) as u32, &cfg);
+            let db_pushed = store::count_pushed_since(conn, now - HOUR_MS)
+                .map_err(|e| e.to_string())?
+                .max(0) as u32;
+            let effective_pushed = db_pushed.max(limiter_for_db.recent_count(now));
+            let push = should_push(level, hour, effective_pushed, &cfg)
+                && limiter_for_db.try_acquire(now, cfg.per_hour);
             if push {
                 // Giữ chỗ ngay trong lần ghi này (writer actor tuần tự hoá) để các
-                // lần `record` liền sau đếm được tin đang đẩy; gỡ nếu gửi lỗi.
+                // lần `record` liền sau đếm được tin đang đẩy; nếu gửi lỗi thì gỡ `pushed_at`
+                // trong DB (để dashboard báo đúng là chưa đẩy) nhưng KHÔNG hoàn suất trong
+                // `PushAttemptLimiter` (SEC-A2-03).
                 store::mark_pushed(conn, id, now).map_err(|e| e.to_string())?;
             }
             Ok((id, push))
@@ -295,13 +612,22 @@ pub async fn record_with(
 
     if push {
         let db = state.db.clone();
-        let text = format!("[Lyra] {title}");
+        let push_title = scrub_push_title(&title);
+        if push_title != title {
+            tracing::warn!(
+                "Đã che mẫu bí mật nghi ngờ trong tiêu đề báo cáo {id} trước khi đẩy ra Telegram"
+            );
+        }
+        let text = format!("[Lyra] {push_title}");
         // Cần runtime tokio; ngoài runtime thì gỡ chỗ giữ (không làm hỏng ghi).
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let result = send_telegram(&target, &text).await;
+            let join = handle.spawn(async move {
+                let token_for_redact = target.token.clone();
+                let result = sender(target, text).await;
                 if let Err(e) = &result {
-                    tracing::warn!("Đẩy báo cáo {id} qua Telegram thất bại: {e}");
+                    let safe_err =
+                        redact_telegram_error(e, token_for_redact.as_deref().map(String::as_str));
+                    tracing::warn!("Đẩy báo cáo {id} qua Telegram thất bại: {safe_err}");
                 }
                 let res = db
                     .writer_actor
@@ -317,6 +643,7 @@ pub async fn record_with(
                     tracing::warn!("Không cập nhật pushed_at cho báo cáo {id}: {e}");
                 }
             });
+            return Ok((id, Some(join)));
         } else {
             let _ = state
                 .db
@@ -325,14 +652,14 @@ pub async fn record_with(
                 .await;
         }
     }
-    Ok(id)
+    Ok((id, None))
 }
 
 /// Gửi tới mọi chat id; thành công nếu ít nhất một nơi nhận được.
 /// Mỗi lượt gửi bị chặn cứng bởi [`TELEGRAM_SEND_TIMEOUT`] để tránh treo tác vụ nền.
 async fn send_telegram(target: &PushTarget, text: &str) -> Result<(), String> {
     use teloxide::prelude::*;
-    let Some(token) = target.token.as_deref() else {
+    let Some(token) = target.token_str() else {
         return Err("thiếu token".into());
     };
     let bot = Bot::new(token);
@@ -346,7 +673,7 @@ async fn send_telegram(target: &PushTarget, text: &str) -> Result<(), String> {
         .await
         {
             Ok(Ok(_)) => ok = true,
-            Ok(Err(e)) => last_err = Some(e.to_string()),
+            Ok(Err(e)) => last_err = Some(redact_telegram_error(&e.to_string(), Some(token))),
             Err(_) => {
                 last_err = Some(format!(
                     "quá thời gian {}s khi gọi Telegram API",
@@ -431,6 +758,7 @@ fn sanitize_md_cell(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '|' => '/',
+            '`' => '\'',
             '\r' | '\n' | '\t' => ' ',
             other if other.is_control() => ' ',
             other => other,
@@ -531,14 +859,50 @@ fn ensure_not_symlink(path: &Path, label: &str) -> Result<Option<std::fs::Metada
     }
 }
 
+#[cfg(windows)]
+fn replace_file_atomically(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let src_wide: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn write_file_atomic_replace(dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
     let nonce: u64 = rand::random();
     let pid = std::process::id();
     let tmp = dir.join(format!(".lyra-summary-{pid}-{nonce:016x}.tmp"));
     {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("Không tạo được tệp tạm xuất tóm tắt: {e}"))?;
         if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
@@ -557,29 +921,11 @@ fn write_file_atomic_replace(dir: &Path, dest: &Path, content: &[u8]) -> Result<
 
     #[cfg(windows)]
     {
-        match std::fs::rename(&tmp, dest) {
-            Ok(()) => {}
-            Err(_) if dest.exists() => {
-                // Trên Windows `std::fs::rename` thất bại khi tệp đích đã tồn tại:
-                // hoán đổi qua bản sao dự phòng `.bak` để không mất tệp cũ nếu ghi đè lỗi.
-                let bak = dir.join(format!(".lyra-summary-{pid}-{nonce:016x}.bak"));
-                if let Err(e) = std::fs::rename(dest, &bak) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("Không di chuyển bản tóm tắt cũ trên Windows: {e}"));
-                }
-                if let Err(e) = std::fs::rename(&tmp, dest) {
-                    let _ = std::fs::rename(&bak, dest);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!(
-                        "Không ghi đè nguyên tử tệp tóm tắt trên Windows: {e}"
-                    ));
-                }
-                let _ = std::fs::remove_file(&bak);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("Không đổi tên tệp tóm tắt: {e}"));
-            }
+        if let Err(e) = replace_file_atomically(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "Không ghi đè nguyên tử tệp tóm tắt trên Windows (MoveFileExW): {e}"
+            ));
         }
     }
 
@@ -635,8 +981,22 @@ pub fn export_daily_summary_to_vault(
         }
         Some(_) => {}
         None => {
-            std::fs::create_dir(&reports_dir)
-                .map_err(|e| format!("Không tạo được thư mục {OBSIDIAN_REPORTS_SUBDIR}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&reports_dir)
+                    .map_err(|e| {
+                        format!("Không tạo được thư mục {OBSIDIAN_REPORTS_SUBDIR}: {e}")
+                    })?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(&reports_dir).map_err(|e| {
+                    format!("Không tạo được thư mục {OBSIDIAN_REPORTS_SUBDIR}: {e}")
+                })?;
+            }
         }
     }
 
@@ -858,5 +1218,165 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("symlink"), "phải từ chối symlink: {err}");
         assert!(!outside.path().join("2026-12-05.md").exists());
+    }
+
+    #[test]
+    fn sec_a2_01_report_push_phan_tich_chat_va_giu_mac_dinh() {
+        // Không đặt biến -> giữ mặc định true theo QD-LEAD-CHOT-0612 & QD-SEC-A2-FIX
+        assert!(PushConfig::from_values(None, None, None).enabled);
+        // Giá trị bật hợp lệ (không phân biệt hoa thường, cắt khoảng trắng)
+        for on in ["1", "true", "TRUE", " True ", "on", " ON ", "yes", "Yes"] {
+            assert!(
+                PushConfig::from_values(Some(on), None, None).enabled,
+                "phải bật với {on:?}"
+            );
+        }
+        // Giá trị tắt hợp lệ
+        for off in ["0", " 0 ", "false", "FALSE", " off ", "Off", "no", "NO"] {
+            assert!(
+                !PushConfig::from_values(Some(off), None, None).enabled,
+                "phải tắt với {off:?}"
+            );
+        }
+        // Giá trị không hiểu hoặc chuỗi rỗng -> fail-closed thành false
+        for invalid in ["", "   ", "invalid", "2", "maybe", "tru"] {
+            assert!(
+                !PushConfig::from_values(Some(invalid), None, None).enabled,
+                "giá trị lạ phải fail-closed thành tắt: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sec_a2_02_push_target_debug_va_loi_telegram_che_token() {
+        let secret = "123456789:AAH-FAKE-SECRET-TOKEN";
+        let t = PushTarget::from_values(Some(secret), Some("42"));
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains(secret), "Debug không được lộ token: {dbg}");
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "Debug phải hiện [REDACTED]: {dbg}"
+        );
+        assert!(dbg.contains("42"));
+
+        let empty_dbg = format!("{:?}", PushTarget::default());
+        assert!(empty_dbg.contains("None"));
+
+        let raw_err = format!(
+            "HTTP error POST https://api.telegram.org/bot{secret}/sendMessage token={secret}"
+        );
+        let safe = redact_telegram_error(&raw_err, t.token_str());
+        assert!(!safe.contains(secret), "chuỗi lỗi còn lộ token: {safe}");
+        assert!(!safe.contains("/bot123456789:"), "còn lộ /bot<id>: {safe}");
+        assert!(safe.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sec_a2_03_chat_ids_bo_trung_kep_tran_va_bo_dem_luot_thu() {
+        let t = PushTarget::from_values(Some("t"), Some("12, 34, 12, 34, 56"));
+        assert_eq!(t.chat_ids, vec![12, 34, 56]);
+
+        let many = (1..=25)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let capped = PushTarget::from_values(Some("t"), Some(&many));
+        assert_eq!(capped.chat_ids.len(), MAX_PUSH_CHAT_IDS);
+        assert_eq!(capped.chat_ids.first(), Some(&1));
+        assert_eq!(capped.chat_ids.last(), Some(&(MAX_PUSH_CHAT_IDS as i64)));
+
+        // PushAttemptLimiter: đếm chặt trong cửa sổ 60 phút, mở lại sau khi hết cửa sổ
+        let limiter = PushAttemptLimiter::new();
+        let t0 = 10_000_000_i64;
+        assert!(!limiter.try_acquire(t0, 0));
+        for _ in 0..6 {
+            assert!(limiter.try_acquire(t0, 6));
+        }
+        assert!(!limiter.try_acquire(t0 + 1_000, 6));
+        assert_eq!(limiter.recent_count(t0 + 1_000), 6);
+        assert!(limiter.try_acquire(t0 + HOUR_MS + 1, 6));
+        assert_eq!(limiter.recent_count(t0 + HOUR_MS + 1), 1);
+    }
+
+    #[test]
+    fn sec_a2_06_tieu_de_day_che_mau_bi_mat_giu_nguyen_chu_thuong() {
+        // Tiêu đề bình thường tiếng Việt/Anh giữ nguyên văn
+        let normal = "Lyra chưa nạp được model AI — kiểm tra lỗi khởi động";
+        assert_eq!(scrub_push_title(normal), normal);
+
+        // Các mẫu bí mật phải bị che trước khi rời máy
+        let bearer = scrub_push_title("Lỗi API Bearer eyJhbGciOiJIUzI1NiJ9.payload");
+        assert!(!bearer.contains("eyJhbGciOi"), "{bearer}");
+        assert!(bearer.contains("Bearer [REDACTED]"), "{bearer}");
+
+        let pair = scrub_push_title("URI liva-pair://192.168.1.9:9443?pin=123456 lộ");
+        assert!(!pair.contains("pin=123456"), "{pair}");
+        assert!(pair.contains("[REDACTED]"), "{pair}");
+
+        let sk = scrub_push_title("Key sk-proj1234567890abcdef bị kẹt");
+        assert!(!sk.contains("sk-proj1234567890abcdef"), "{sk}");
+        assert!(sk.contains("[REDACTED]"), "{sk}");
+
+        let tg = scrub_push_title("Token 123456789:AAH_FakeBotSecretToken_987654321");
+        assert!(!tg.contains("AAH_FakeBotSecretToken"), "{tg}");
+        assert!(tg.contains("[REDACTED]"), "{tg}");
+
+        let hex = scrub_push_title("Secret 0123456789abcdef0123456789abcdef01234567");
+        assert!(!hex.contains("0123456789abcdef0123456789abcdef"), "{hex}");
+        assert!(hex.contains("[REDACTED]"), "{hex}");
+    }
+
+    #[test]
+    fn sec_a2_07_obsidian_thoat_backtick_quyen_file_va_khong_de_rac_bak() {
+        let row = store::ReportRow {
+            id: 1,
+            created_at: 1_764_900_000_000,
+            kind: "bad`inject`".to_string(),
+            level: "important".to_string(),
+            title: "t`x|y".to_string(),
+            body: None,
+            source: "src`y".to_string(),
+            read_at: None,
+            pushed_at: None,
+        };
+        let md = render_daily_summary_markdown("2026-12-06", &[row]);
+        assert!(
+            !md.contains("bad`inject`"),
+            "backtick chưa được thoát: {md}"
+        );
+        assert!(
+            md.contains("`bad'inject'`"),
+            "phải thay backtick thành nháy đơn: {md}"
+        );
+        assert!(md.contains("`src'y`"), "nguồn phải thoát backtick: {md}");
+        assert!(
+            md.contains("t'x/y"),
+            "tiêu đề phải thoát cả backtick lẫn pipe: {md}"
+        );
+
+        // Ghi lần 1 rồi ghi đè lần 2: không sót tệp .bak hay .tmp
+        let vault = tempfile::tempdir().unwrap();
+        let first =
+            export_daily_summary_to_vault(vault.path(), "2026-12-06", &[], true, false).unwrap();
+        let second =
+            export_daily_summary_to_vault(vault.path(), "2026-12-06", &[], true, false).unwrap();
+        let dest = second.path.unwrap();
+        assert_eq!(first.path.unwrap(), dest);
+        let dir = vault.path().join(OBSIDIAN_REPORTS_SUBDIR);
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["2026-12-06.md".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "thư mục Lyra_Reports phải có quyền 0700");
+            assert_eq!(file_mode, 0o600, "tệp tóm tắt ngày phải có quyền 0600");
+        }
     }
 }

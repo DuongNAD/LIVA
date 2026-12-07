@@ -1413,3 +1413,790 @@ mod config_validation_tests {
         assert!(res.unwrap_err().contains("non-contiguous"));
     }
 }
+
+#[cfg(test)]
+mod pure_and_store_tests {
+    use super::*;
+    use ndarray::array;
+    use ndarray_npy::NpzWriter;
+    use serde_json::json;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct TempModelDir {
+        path: PathBuf,
+    }
+
+    impl TempModelDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "liva_m52_vieneu_{tag}_{}_{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(&full, bytes).expect("write fixture");
+            full
+        }
+    }
+
+    impl Drop for TempModelDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn valid_cfg_json() -> serde_json::Value {
+        json!({
+            "n_vq": 2,
+            "hidden_size": 4,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "local_num_attention_heads": 2,
+            "audio_pad_token_id": 99,
+            "text_prompt_start_token_id": 1,
+            "text_prompt_end_token_id": 2,
+            "speech_generation_start_token_id": 3,
+            "speech_generation_end_token_id": 4,
+            "audio_ref_slot_token_id": 5,
+            "default_style_token_id": 16,
+            "style_labels": {
+                "tu_nhien": 20,
+                "vui": 21
+            }
+        })
+    }
+
+    fn valid_voices_json() -> serde_json::Value {
+        json!({
+            "default_voice": "An",
+            "presets": {
+                "An": {
+                    "description": "Nữ miền Bắc",
+                    "gender": "female",
+                    "region": "Bắc",
+                    "style": "tu_nhien",
+                    "speaker_emb": [1.0, 2.0],
+                    "codes": [[0, 1], [1, 0]]
+                },
+                "Bình": {
+                    "description": "Nam miền Nam",
+                    "gender": "male",
+                    "region": "Nam",
+                    "style": "vui",
+                    "speaker_emb": [3.0, 1.0],
+                    "codes": [[1, 1]]
+                }
+            }
+        })
+    }
+
+    fn valid_custom_voices_json() -> serde_json::Value {
+        json!({
+            "version": 1,
+            "voices": {
+                "Giọng Riêng": {
+                    "name": "Giọng Riêng",
+                    "description": "Bản clone kiểm thử",
+                    "gender": "female",
+                    "region": "Trung",
+                    "style": "vui",
+                    "created_at_utc": "2026-12-06T00:00:00Z",
+                    "consent_confirmed": true,
+                    "denoised": false,
+                    "speaker_emb": [2.0, 4.0],
+                    "codes": [[0, 0]]
+                }
+            }
+        })
+    }
+
+    /// Encode a minimal valid ONNX Identity model (`ir_version=7`, `opset=13`, `float[1] -> float[1]`)
+    /// so `ort::session::Session` loads cleanly in-memory without any external ONNX weight files.
+    fn minimal_identity_onnx_bytes() -> Vec<u8> {
+        fn push_ld(dst: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+            dst.push(tag);
+            let mut n = payload.len();
+            loop {
+                let mut byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 0x80;
+                }
+                dst.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+            dst.extend_from_slice(payload);
+        }
+
+        fn value_info(name: &str) -> Vec<u8> {
+            // Dimension { dim_value = 1 }
+            let dim = vec![0x08, 0x01];
+            // TensorShapeProto { dim: [dim] }
+            let mut shape = Vec::new();
+            push_ld(&mut shape, 0x0a, &dim);
+            // TypeProto::Tensor { elem_type = 1 (FLOAT), shape }
+            let mut tensor_t = vec![0x08, 0x01];
+            push_ld(&mut tensor_t, 0x12, &shape);
+            // TypeProto { tensor_type }
+            let mut type_proto = Vec::new();
+            push_ld(&mut type_proto, 0x0a, &tensor_t);
+            // ValueInfoProto { name, type }
+            let mut vi = Vec::new();
+            push_ld(&mut vi, 0x0a, name.as_bytes());
+            push_ld(&mut vi, 0x12, &type_proto);
+            vi
+        }
+
+        // NodeProto { input: ["x"], output: ["y"], op_type: "Identity" }
+        let mut node = Vec::new();
+        push_ld(&mut node, 0x0a, b"x");
+        push_ld(&mut node, 0x12, b"y");
+        push_ld(&mut node, 0x22, b"Identity");
+
+        let inp = value_info("x");
+        let out = value_info("y");
+
+        // GraphProto { node: [node], name: "id", input: [inp], output: [out] }
+        let mut graph = Vec::new();
+        push_ld(&mut graph, 0x0a, &node);
+        push_ld(&mut graph, 0x12, b"id");
+        push_ld(&mut graph, 0x5a, &inp);
+        push_ld(&mut graph, 0x62, &out);
+
+        // OperatorSetIdProto { version: 13 }
+        let opset = vec![0x10, 0x0d];
+
+        // ModelProto { ir_version: 7, graph, opset_import: [opset] }
+        let mut model = vec![0x08, 0x07];
+        push_ld(&mut model, 0x3a, &graph);
+        push_ld(&mut model, 0x42, &opset);
+        model
+    }
+
+    fn minimal_seap_dict_bytes() -> Vec<u8> {
+        let mut buf = vec![0u8; 32];
+        buf[0..4].copy_from_slice(b"SEAP");
+        // string_offsets_pos=32, merged_pos=32, common_pos=32, all counts=0
+        buf[20..24].copy_from_slice(&32u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&32u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&32u32.to_le_bytes());
+        buf
+    }
+
+    fn minimal_tokenizer_json() -> String {
+        json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": { "<unk>": 0, "a": 1 },
+                "unk_token": "<unk>"
+            }
+        })
+        .to_string()
+    }
+
+    fn write_synthetic_heads_npz(path: &Path, omit_key: Option<&str>) {
+        let file = std::fs::File::create(path).expect("create synthetic heads npz");
+        let mut npz = NpzWriter::new(file);
+        let text_emb = Array2::from_shape_vec((6, 4), (0..24).map(|i| i as f32 * 0.25).collect())
+            .expect("text_emb");
+        let audio_emb =
+            Array3::from_shape_vec((2, 3, 4), (0..24).map(|i| (i as f32 + 1.0) * 0.1).collect())
+                .expect("audio_emb");
+        let xvec_w =
+            Array2::from_shape_vec((4, 2), vec![1.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0, -1.0, 2.0])
+                .expect("xvec_w");
+        let xvec_b = Array1::from_vec(vec![0.1_f32, 0.2, 0.3, 0.4]);
+        let xvec_ln_w = Array1::from_vec(vec![1.0_f32, 1.0, 1.0, 1.0]);
+        let xvec_ln_b = Array1::from_vec(vec![0.0_f32, 0.0, 0.0, 0.0]);
+        let xvec_ln_eps = Array0::from_elem((), 1e-5f32);
+
+        if omit_key != Some("text_emb") {
+            npz.add_array("text_emb.npy", &text_emb)
+                .expect("add text_emb");
+        }
+        if omit_key != Some("audio_emb") {
+            npz.add_array("audio_emb.npy", &audio_emb)
+                .expect("add audio_emb");
+        }
+        if omit_key != Some("xvec_w") {
+            npz.add_array("xvec_w.npy", &xvec_w).expect("add xvec_w");
+        }
+        if omit_key != Some("xvec_b") {
+            npz.add_array("xvec_b.npy", &xvec_b).expect("add xvec_b");
+        }
+        if omit_key != Some("xvec_ln_w") {
+            npz.add_array("xvec_ln_w.npy", &xvec_ln_w)
+                .expect("add xvec_ln_w");
+        }
+        if omit_key != Some("xvec_ln_b") {
+            npz.add_array("xvec_ln_b.npy", &xvec_ln_b)
+                .expect("add xvec_ln_b");
+        }
+        if omit_key != Some("xvec_ln_eps") {
+            npz.add_array("xvec_ln_eps.npy", &xvec_ln_eps)
+                .expect("add xvec_ln_eps");
+        }
+        npz.finish().expect("finish synthetic heads npz");
+    }
+
+    fn populate_synthetic_model_dir(dir: &TempModelDir) {
+        dir.write(
+            "config.json",
+            serde_json::to_string(&valid_cfg_json()).unwrap().as_bytes(),
+        );
+        dir.write(
+            "voices_v3_turbo.json",
+            serde_json::to_string(&valid_voices_json())
+                .unwrap()
+                .as_bytes(),
+        );
+        write_synthetic_heads_npz(&dir.path().join("vieneu_v3_heads.npz"), None);
+        dir.write("tokenizer.json", minimal_tokenizer_json().as_bytes());
+        dir.write("sea_g2p.bin", &minimal_seap_dict_bytes());
+        let onnx = minimal_identity_onnx_bytes();
+        for name in [
+            "vieneu_prefill.onnx",
+            "vieneu_decode_step.onnx",
+            "vieneu_acoustic_cached.onnx",
+            "moss_audio_tokenizer_decode_full.onnx",
+        ] {
+            dir.write(name, &onnx);
+        }
+    }
+
+    #[test]
+    fn cfg_from_json_hop_le_va_tu_choi_thieu_hoac_sai_kieu_tung_truong() {
+        let base = valid_cfg_json();
+        let cfg = Cfg::from_json(&base).expect("valid config must parse");
+        assert_eq!(cfg.n_vq, 2);
+        assert_eq!(cfg.hidden, 4);
+        assert_eq!(cfg.n_layers, 1);
+        assert_eq!(cfg.kv_heads, 1);
+        assert_eq!(cfg.head_dim, 4);
+        assert_eq!(cfg.loc_heads, 2);
+        assert_eq!(cfg.loc_head_dim, 2);
+        assert_eq!(cfg.audio_pad, 99);
+        assert_eq!(cfg.tps, 1);
+        assert_eq!(cfg.tpe, 2);
+        assert_eq!(cfg.sgs, 3);
+        assert_eq!(cfg.eos_speech, 4);
+        assert_eq!(cfg.ref_slot, 5);
+
+        // Missing or wrong-type field must error cleanly with field name.
+        for field in [
+            "n_vq",
+            "hidden_size",
+            "num_hidden_layers",
+            "num_key_value_heads",
+            "head_dim",
+            "local_num_attention_heads",
+            "audio_pad_token_id",
+            "text_prompt_start_token_id",
+            "text_prompt_end_token_id",
+            "speech_generation_start_token_id",
+            "speech_generation_end_token_id",
+            "audio_ref_slot_token_id",
+        ] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let Err(err) = Cfg::from_json(&missing) else {
+                panic!("missing field '{field}' must error");
+            };
+            assert!(err.contains(field), "error must mention '{field}': {err}");
+
+            let mut wrong_type = base.clone();
+            wrong_type[field] = json!("not_an_integer");
+            let Err(err_t) = Cfg::from_json(&wrong_type) else {
+                panic!("string field '{field}' must error");
+            };
+            assert!(
+                err_t.contains(field),
+                "type error must mention '{field}': {err_t}"
+            );
+        }
+
+        // Zero positive-dimension fields must error.
+        for pos_field in [
+            "n_vq",
+            "hidden_size",
+            "num_hidden_layers",
+            "num_key_value_heads",
+            "head_dim",
+            "local_num_attention_heads",
+        ] {
+            let mut zeroed = base.clone();
+            zeroed[pos_field] = json!(0);
+            let Err(err) = Cfg::from_json(&zeroed) else {
+                panic!("zero dim '{pos_field}' must error");
+            };
+            assert!(err.contains("positive"), "got: {err}");
+        }
+
+        // hidden_size not divisible by local_num_attention_heads must error.
+        let mut indivisible = base.clone();
+        indivisible["hidden_size"] = json!(5);
+        indivisible["local_num_attention_heads"] = json!(2);
+        let Err(err_div) = Cfg::from_json(&indivisible) else {
+            panic!("indivisible hidden_size must error");
+        };
+        assert!(err_div.contains("divisible"), "got: {err_div}");
+
+        // Negative token id must error.
+        let mut neg_tok = base;
+        neg_tok["audio_pad_token_id"] = json!(-1);
+        let Err(err_neg) = Cfg::from_json(&neg_tok) else {
+            panic!("negative token id must error");
+        };
+        assert!(err_neg.contains("negative"), "got: {err_neg}");
+    }
+
+    #[test]
+    fn checked_embedding_index_va_tensor_window_day_du_bien() {
+        assert_eq!(checked_embedding_index(0, 1, "code").unwrap(), 0);
+        assert_eq!(checked_embedding_index(9, 10, "code").unwrap(), 9);
+        assert!(checked_embedding_index(i64::MIN, 10, "code").is_err());
+        assert!(checked_embedding_index(-1, 10, "code").is_err());
+        assert!(checked_embedding_index(10, 10, "code").is_err());
+        assert!(checked_embedding_index(i64::MAX, 10, "code").is_err());
+
+        let buf = [10.0f32, 20.0, 30.0, 40.0];
+        assert_eq!(
+            checked_tensor_window(&buf, 0, 0, "w").unwrap(),
+            &[] as &[f32]
+        );
+        assert_eq!(
+            checked_tensor_window(&buf, 4, 0, "w").unwrap(),
+            &[] as &[f32]
+        );
+        assert_eq!(checked_tensor_window(&buf, 0, 4, "w").unwrap(), &buf);
+        assert!(checked_tensor_window(&buf, 4, 1, "w").is_err());
+        assert!(checked_tensor_window(&buf, usize::MAX - 1, 5, "w").is_err());
+    }
+
+    #[test]
+    fn argmax_va_softmax_xu_ly_nan_so_lon_va_bien_rong() {
+        // argmax
+        assert_eq!(argmax(&[]), 0);
+        assert_eq!(argmax(&[-5.0]), 0);
+        assert_eq!(argmax(&[-10.0, -2.0, -2.0, -5.0]), 1); // first tie wins
+        assert_eq!(argmax(&[f32::NAN, 1.5, f32::NAN, 1.0]), 1);
+        assert_eq!(argmax(&[f32::NAN, f32::NAN]), 0);
+        assert_eq!(argmax(&[1.0, f32::INFINITY, 2.0]), 1);
+
+        // softmax empty & uniform
+        assert!(softmax(&[]).is_empty());
+        let uni = softmax(&[3.0, 3.0, 3.0, 3.0]);
+        assert_eq!(uni.len(), 4);
+        for p in &uni {
+            assert!((*p - 0.25).abs() < 1e-6, "expected 0.25, got {p}");
+        }
+
+        // softmax numerical stability for large positive/negative logits
+        let shifted = softmax(&[1000.0, 1001.0, 999.0]);
+        let sum: f32 = shifted.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+        assert!(shifted.iter().all(|x| x.is_finite() && *x > 0.0));
+        assert!(shifted[1] > shifted[0] && shifted[0] > shifted[2]);
+
+        // softmax with all -inf: sum == 0.0 -> does not produce NaN
+        let neg_inf = softmax(&[f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        assert_eq!(neg_inf.len(), 2);
+
+        // softmax with NaN input: f32::max ignores NaN when non-NaN present
+        let with_nan = softmax(&[0.0, f32::NAN, 1.0]);
+        assert_eq!(with_nan.len(), 3);
+        assert!(with_nan[1].is_nan());
+    }
+
+    #[test]
+    fn sample_tat_dinh_theo_seed_ap_repetition_penalty_top_k_top_p_va_nan() {
+        // 1. Deterministic given same seed (including top-k > 25 & top-p truncation).
+        let base_logits: Vec<f32> = (0..40).map(|i| (i as f32) * 0.15 - 2.0).collect();
+        let prev = HashSet::from([39i64, 38i64, 0i64, 999i64]);
+
+        let mut l1 = base_logits.clone();
+        let mut rng1 = StdRng::seed_from_u64(42);
+        let s1 = sample(&mut l1, &prev, &mut rng1);
+
+        let mut l2 = base_logits.clone();
+        let mut rng2 = StdRng::seed_from_u64(42);
+        let s2 = sample(&mut l2, &prev, &mut rng2);
+
+        assert_eq!(s1, s2, "same seed and logits must sample identically");
+        assert!((0..40).contains(&s1), "sampled index out of bounds: {s1}");
+
+        // Verify repetition penalty direction: positive logit shrinks (/ REP_PEN), negative grows more negative (* REP_PEN).
+        let mut rep_logits = vec![2.4f32, -2.0f32];
+        let rep_prev = HashSet::from([0i64, 1i64]);
+        let mut rng_rep = StdRng::seed_from_u64(7);
+        let _ = sample(&mut rep_logits, &rep_prev, &mut rng_rep);
+        // After rep_pen (1.2) and / temperature (0.8):
+        // 2.4 / 1.2 / 0.8 = 2.5; -2.0 * 1.2 / 0.8 = -3.0 (or -inf if pruned by top-p).
+        assert!((rep_logits[0] - 2.5).abs() < 1e-4, "got {}", rep_logits[0]);
+        assert!(
+            (rep_logits[1] - (-3.0)).abs() < 1e-4 || rep_logits[1] == f32::NEG_INFINITY,
+            "got {}",
+            rep_logits[1]
+        );
+
+        // 2. Dominant peak always wins regardless of seed.
+        for seed in 0..10u64 {
+            let mut peaked = vec![-100.0f32; 32];
+            peaked[17] = 50.0;
+            let mut rng = StdRng::seed_from_u64(seed);
+            assert_eq!(sample(&mut peaked, &HashSet::new(), &mut rng), 17);
+        }
+
+        // 3. NaN logits never panic and return a valid in-range index.
+        let mut nan_logits = vec![f32::NAN, 1.0, f32::NAN, 2.0];
+        let mut rng_nan = StdRng::seed_from_u64(123);
+        let out_nan = sample(&mut nan_logits, &HashSet::new(), &mut rng_nan);
+        assert!((0..4).contains(&out_nan), "out_nan={out_nan}");
+
+        // 4. All-NaN logits hit fallback `(probs.len() - 1) as i64` without panicking.
+        let mut all_nan = vec![f32::NAN; 3];
+        let mut rng_all_nan = StdRng::seed_from_u64(99);
+        assert_eq!(sample(&mut all_nan, &HashSet::new(), &mut rng_all_nan), 2);
+    }
+
+    #[test]
+    fn speaker_anchor_tinh_toan_chinh_xac_va_tu_choi_dau_vao_sai() {
+        // Exact analytical check: x=[1, 3], W=[[1,0],[0,1]], b=[0,0] -> v=[1,3], mean=2, var=1,
+        // std=sqrt(1+1e-5), norm=[-1/std, +1/std], scaled by ln_w=[2, 2] + ln_b=[0.5, -0.5].
+        let x = [1.0f32, 3.0];
+        let w = array![[1.0f32, 0.0], [0.0, 1.0]];
+        let b = array![0.0f32, 0.0];
+        let ln_w = array![2.0f32, 2.0];
+        let ln_b = array![0.5f32, -0.5];
+        let eps = 1e-5f32;
+        let out = speaker_anchor(&x, &w, &b, &ln_w, &ln_b, eps).expect("valid anchor");
+        let inv_std = 1.0 / (1.0f32 + eps).sqrt();
+        assert!((out[0] - (-inv_std * 2.0 + 0.5)).abs() < 1e-5);
+        assert!((out[1] - (inv_std * 2.0 - 0.5)).abs() < 1e-5);
+
+        // Reject empty, non-finite, all-zero speaker_emb.
+        assert!(speaker_anchor(&[], &w, &b, &ln_w, &ln_b, eps).is_err());
+        assert!(speaker_anchor(&[1.0, f32::NAN], &w, &b, &ln_w, &ln_b, eps).is_err());
+        assert!(speaker_anchor(&[0.0, 0.0], &w, &b, &ln_w, &ln_b, eps).is_err());
+
+        // Reject mismatched xvec_w cols, zero output dim, non-finite weights, zero/NaN eps.
+        assert!(speaker_anchor(&[1.0, 2.0, 3.0], &w, &b, &ln_w, &ln_b, eps).is_err());
+        let empty_w = Array2::<f32>::zeros((0, 2));
+        let empty_v = Array1::<f32>::zeros(0);
+        assert!(speaker_anchor(&x, &empty_w, &empty_v, &empty_v, &empty_v, eps).is_err());
+        let nan_w = array![[f32::INFINITY, 0.0], [0.0, 1.0]];
+        assert!(speaker_anchor(&x, &nan_w, &b, &ln_w, &ln_b, eps).is_err());
+        assert!(speaker_anchor(&x, &w, &b, &ln_w, &ln_b, 0.0).is_err());
+        assert!(speaker_anchor(&x, &w, &b, &ln_w, &ln_b, f32::NAN).is_err());
+    }
+
+    #[test]
+    fn resolve_style_id_va_select_voice_bao_phu_nhanh_mac_dinh_va_loi() {
+        let cfg = valid_cfg_json();
+        assert_eq!(resolve_style_id(&cfg, "tu_nhien"), 20);
+        assert_eq!(resolve_style_id(&cfg, "vui"), 21);
+        assert_eq!(resolve_style_id(&cfg, "khong_co"), 16);
+        assert_eq!(resolve_style_id(&json!({}), "khong_co"), 16);
+
+        let voices = valid_voices_json();
+        // Explicit wanted preset.
+        let (name, emb, codes, sid) = select_voice(&voices, &cfg, Some("Bình")).unwrap();
+        assert_eq!(name, "Bình");
+        assert_eq!(emb, vec![3.0, 1.0]);
+        assert_eq!(codes, vec![vec![1, 1]]);
+        assert_eq!(sid, 21);
+
+        // None picks default_voice.
+        let (def_name, _, _, def_sid) = select_voice(&voices, &cfg, None).unwrap();
+        assert_eq!(def_name, "An");
+        assert_eq!(def_sid, 20);
+
+        // Unknown wanted preset fails cleanly.
+        assert!(select_voice(&voices, &cfg, Some("KhongTonTai")).is_err());
+
+        // Missing default_voice falls back to first preset key.
+        let no_default = json!({
+            "presets": {
+                "Duy Nhất": { "speaker_emb": [1.0, 2.0] }
+            }
+        });
+        let (fb_name, _, fb_codes, fb_sid) = select_voice(&no_default, &cfg, None).unwrap();
+        assert_eq!(fb_name, "Duy Nhất");
+        assert!(fb_codes.is_empty());
+        assert_eq!(fb_sid, 16);
+
+        // Missing presets object, empty presets, missing speaker_emb all return Err.
+        assert!(select_voice(&json!({}), &cfg, None).is_err());
+        assert!(select_voice(&json!({"presets": {}}), &cfg, None).is_err());
+        assert!(
+            select_voice(
+                &json!({"presets": {"Thiếu": {"style": "vui"}}}),
+                &cfg,
+                Some("Thiếu")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn list_voices_with_custom_va_delete_custom_voice_gop_chinh_xac() {
+        let dir = TempModelDir::new("list_custom");
+        let custom_path = dir.path().join("custom_voices.json");
+
+        // 1. Empty model dir + missing custom file -> empty list without error.
+        let empty = list_voices_with_custom(dir.path(), &custom_path)
+            .expect("empty dir + missing custom file must return empty vec");
+        assert!(empty.is_empty());
+
+        // 2. Presets + custom voices merged cleanly, preserving source and is_default.
+        dir.write(
+            "voices_v3_turbo.json",
+            serde_json::to_string(&valid_voices_json())
+                .unwrap()
+                .as_bytes(),
+        );
+        dir.write(
+            "custom_voices.json",
+            serde_json::to_string(&valid_custom_voices_json())
+                .unwrap()
+                .as_bytes(),
+        );
+
+        let merged = list_voices_with_custom(dir.path(), &custom_path)
+            .expect("merge presets + custom voices");
+        assert_eq!(merged.len(), 3);
+        let an = merged.iter().find(|v| v.name == "An").expect("preset An");
+        assert_eq!(an.source, "preset");
+        assert!(an.is_default);
+        let binh = merged
+            .iter()
+            .find(|v| v.name == "Bình")
+            .expect("preset Bình");
+        assert_eq!(binh.source, "preset");
+        assert!(!binh.is_default);
+        let custom = merged
+            .iter()
+            .find(|v| v.name == "Giọng Riêng")
+            .expect("custom voice");
+        assert_eq!(custom.source, "custom");
+        assert!(!custom.is_default);
+        assert_eq!(custom.region, "Trung");
+
+        // 3. Delete custom voice succeeds; deleting nonexistent voice fails cleanly.
+        delete_custom_voice(&custom_path, "Giọng Riêng").expect("delete existing custom voice");
+        assert!(delete_custom_voice(&custom_path, "Giọng Riêng").is_err());
+        let after_del = list_voices_with_custom(dir.path(), &custom_path).unwrap();
+        assert_eq!(after_del.len(), 2);
+        assert!(after_del.iter().all(|v| v.source == "preset"));
+
+        // 4. Corrupt custom JSON surfaces clean Err.
+        dir.write("custom_voices.json", b"{corrupt custom json");
+        assert!(list_voices_with_custom(dir.path(), &custom_path).is_err());
+    }
+
+    #[test]
+    fn vieneu_voice_load_switch_embed_rows_va_check_idle_unload_khong_can_trong_so_that() {
+        let dir = TempModelDir::new("lifecycle");
+        populate_synthetic_model_dir(&dir);
+        let custom_path = dir.write(
+            "custom_voices.json",
+            serde_json::to_string(&valid_custom_voices_json())
+                .unwrap()
+                .as_bytes(),
+        );
+
+        // 1. Load default preset voice with synthetic tiny fixtures.
+        let mut engine = VieNeuVoice::load(dir.path(), None).expect("synthetic load must succeed");
+        assert_eq!(engine.voice_name(), "An");
+        assert_eq!(engine.sample_rate(), 48_000);
+        assert!(engine.is_loaded());
+
+        // 2. check_idle_unload: not expired -> false (stays loaded); expired -> true + unloaded;
+        //    calling again when already unloaded -> false.
+        assert!(!engine.check_idle_unload(Duration::from_secs(3600)));
+        assert!(engine.is_loaded());
+        engine.last_active = Instant::now() - Duration::from_secs(60);
+        assert!(engine.check_idle_unload(Duration::from_secs(10)));
+        assert!(!engine.is_loaded());
+        assert!(!engine.check_idle_unload(Duration::from_secs(0)));
+        // Idempotent unload_sessions when already unloaded.
+        engine.unload_sessions();
+        assert!(!engine.is_loaded());
+
+        // 3. ensure_sessions lazily reloads all 4 ONNX sessions.
+        engine.ensure_sessions().expect("lazy reload must succeed");
+        assert!(engine.is_loaded());
+        // Already loaded -> ensure_sessions is a fast Ok no-op.
+        engine
+            .ensure_sessions()
+            .expect("ensure_sessions when loaded");
+
+        // 4. set_voice (preset) + error atomicity (unknown voice preserves current voice).
+        engine.set_voice("Bình").expect("switch to preset Bình");
+        assert_eq!(engine.voice_name(), "Bình");
+        assert_eq!(engine.style_id, 21);
+        assert!(engine.set_voice("GiọngKhôngCó").is_err());
+        assert_eq!(engine.voice_name(), "Bình");
+
+        // 5. set_voice_from_custom_store (preset hit, custom hit, unknown miss).
+        engine
+            .set_voice_from_custom_store("An", &custom_path)
+            .expect("preset hit via custom store");
+        assert_eq!(engine.voice_name(), "An");
+        engine
+            .set_voice_from_custom_store("Giọng Riêng", &custom_path)
+            .expect("custom voice hit");
+        assert_eq!(engine.voice_name(), "Giọng Riêng");
+        assert_eq!(engine.style_id, 21);
+        assert!(
+            engine
+                .set_voice_from_custom_store("BiếnMất", &custom_path)
+                .is_err()
+        );
+        assert_eq!(engine.voice_name(), "Giọng Riêng");
+
+        // 6. reset_to_default_preset_voice restores "An".
+        let restored = engine
+            .reset_to_default_preset_voice()
+            .expect("reset to default preset");
+        assert_eq!(restored, "An");
+        assert_eq!(engine.voice_name(), "An");
+
+        // 7. load_with_custom directly selecting a custom voice.
+        let custom_engine =
+            VieNeuVoice::load_with_custom(dir.path(), &custom_path, Some("Giọng Riêng"))
+                .expect("load_with_custom must pick custom voice");
+        assert_eq!(custom_engine.voice_name(), "Giọng Riêng");
+
+        // 8. embed_rows numerical check (text_emb + non-pad audio_emb + anchor) & error guards.
+        let rows = vec![vec![1, 99, 2], vec![2, 0, 1]];
+        let emb = engine.embed_rows(&rows).expect("valid embed_rows");
+        assert_eq!(emb.len(), 2 * engine.cfg.hidden);
+        for j in 0..engine.cfg.hidden {
+            // Row 0: text_emb[1, j] + audio_emb[1, 2, j] + anchor[j] (ch=0 is audio_pad=99 -> skipped)
+            let expected0 =
+                engine.text_emb[[1, j]] + engine.audio_emb[[1, 2, j]] + engine.anchor[j];
+            assert!((emb[j] - expected0).abs() < 1e-5);
+            // Row 1: text_emb[2, j] + audio_emb[0, 0, j] + audio_emb[1, 1, j] + anchor[j]
+            let expected1 = engine.text_emb[[2, j]]
+                + engine.audio_emb[[0, 0, j]]
+                + engine.audio_emb[[1, 1, j]]
+                + engine.anchor[j];
+            assert!((emb[engine.cfg.hidden + j] - expected1).abs() < 1e-5);
+        }
+        // Wrong column count, out-of-bounds text id, out-of-bounds audio code.
+        assert!(engine.embed_rows(&[vec![1, 0]]).is_err());
+        assert!(engine.embed_rows(&[vec![99, 99, 99]]).is_err());
+        assert!(engine.embed_rows(&[vec![0, 50, 99]]).is_err());
+        // Mismatched anchor / text_emb / audio_emb shapes.
+        let saved_anchor = engine.anchor.clone();
+        engine.anchor = Array1::zeros(1);
+        assert!(engine.embed_rows(&rows).is_err());
+        engine.anchor = saved_anchor;
+
+        // 8b. sample_codebook (pure ndarray + sample) and empty-phoneme / unloaded decode guards.
+        let mut seen = HashSet::new();
+        let sampled_code = engine.sample_codebook(0, &[1.0_f32, 0.5, 0.25, 0.1], &mut seen);
+        assert!((0..3).contains(&sampled_code));
+        assert!(seen.contains(&sampled_code));
+
+        let empty_syn = engine
+            .synthesize("   ")
+            .expect_err("whitespace-only text yields no phonemes");
+        assert!(empty_syn.contains("no phonemes"), "got: {empty_syn}");
+
+        // 9. Missing ONNX weight during ensure_sessions & unloaded decode_codes fail cleanly.
+        engine.unload_sessions();
+        let decode_unloaded = engine
+            .decode_codes(&[vec![0, 1]])
+            .expect_err("unloaded codec must fail");
+        assert!(
+            decode_unloaded.contains("codec session not initialized"),
+            "got: {decode_unloaded}"
+        );
+        std::fs::remove_file(dir.path().join("vieneu_prefill.onnx")).unwrap();
+        let reload_err = engine
+            .ensure_sessions()
+            .expect_err("missing onnx must fail");
+        assert!(
+            reload_err.contains("vieneu_prefill.onnx"),
+            "got: {reload_err}"
+        );
+    }
+
+    #[test]
+    fn vieneu_load_bao_loi_sach_khi_thieu_hoac_hong_tep_cau_hinh_va_npz() {
+        let empty = TempModelDir::new("load_empty");
+        assert!(VieNeuVoice::load(empty.path(), None).is_err());
+
+        let bad_cfg = TempModelDir::new("load_bad_cfg");
+        bad_cfg.write("config.json", b"{not json");
+        assert!(VieNeuVoice::load(bad_cfg.path(), None).is_err());
+
+        // Missing array inside heads npz.
+        let bad_npz = TempModelDir::new("load_bad_npz");
+        bad_npz.write(
+            "config.json",
+            serde_json::to_string(&valid_cfg_json()).unwrap().as_bytes(),
+        );
+        write_synthetic_heads_npz(&bad_npz.path().join("vieneu_v3_heads.npz"), Some("xvec_w"));
+        let Err(err) = VieNeuVoice::load(bad_npz.path(), None) else {
+            panic!("missing xvec_w must fail");
+        };
+        assert!(err.contains("xvec_w"), "got: {err}");
+
+        // Unknown voice in both preset and custom store.
+        let dir = TempModelDir::new("load_unknown_voice");
+        populate_synthetic_model_dir(&dir);
+        let custom_path = dir.write(
+            "custom_voices.json",
+            serde_json::to_string(&valid_custom_voices_json())
+                .unwrap()
+                .as_bytes(),
+        );
+        assert!(VieNeuVoice::load(dir.path(), Some("KhongCo")).is_err());
+        assert!(VieNeuVoice::load_with_custom(dir.path(), &custom_path, Some("KhongCo")).is_err());
+
+        // enroll_voice_from_wav rejects missing consent cleanly without ONNX models.
+        let Err(enroll_err) = enroll_voice_from_wav(
+            dir.path(),
+            &custom_path,
+            "Test",
+            "desc",
+            b"RIFF",
+            false,
+            false,
+        ) else {
+            panic!("missing consent must error");
+        };
+        assert!(!enroll_err.is_empty());
+    }
+}

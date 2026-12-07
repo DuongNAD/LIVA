@@ -51,11 +51,11 @@ pub const CLIENT_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Tên client gửi cho server trong `initialize.clientInfo`.
 pub const CLIENT_NAME: &str = "liva-native-core";
 
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// Chặn trên số trang `tools/list`. Server hỏng có thể trả cursor vòng tròn;
 /// khi chạm chặn này ta CẮT và ghi log rõ, không im lặng coi như đã đủ.
-const MAX_TOOL_PAGES: usize = 50;
+pub(crate) const MAX_TOOL_PAGES: usize = 50;
 
 /// Cắt log dòng dài để một server nói nhiều không làm ngập log.
 const LOG_LINE_CAP: usize = 300;
@@ -69,7 +69,7 @@ const STDERR_KEEP: usize = 20;
 /// Giá trị lạ rơi về mặc định kèm `warn` — cùng triết lý với [`crate::env_flag`]:
 /// một biến gõ sai không đáng làm hỏng tiến trình, nhưng cũng không được âm
 /// thầm đổi hành vi.
-fn request_timeout() -> Duration {
+pub(crate) fn request_timeout() -> Duration {
     const KEY: &str = "LIVA_MCP_TIMEOUT_MS";
     match std::env::var(KEY) {
         Ok(raw) => match raw.trim().parse::<u64>() {
@@ -160,7 +160,7 @@ pub fn load_config(path: &Path) -> Result<BTreeMap<String, McpServerConfig>, Str
 
 // ── Client cho MỘT server ───────────────────────────────────────────────────
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<JsonRpcResponse>>>>;
+pub(crate) type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<JsonRpcResponse>>>>;
 
 /// Kết quả handshake, giữ lại để `mcp_client:list_servers` chứng minh được là
 /// handshake ĐÃ chạy thật chứ không chỉ spawn xong tiến trình.
@@ -579,7 +579,7 @@ fn spawn_reader(
     })
 }
 
-async fn route_response(name: &str, pending: &Pending, value: &Value) {
+pub(crate) async fn route_response(name: &str, pending: &Pending, value: &Value) {
     match wire_id(value) {
         Some(id) => {
             let waiter = pending.lock().await.remove(&id);
@@ -605,7 +605,37 @@ async fn route_response(name: &str, pending: &Pending, value: &Value) {
 /// duy nhất, nên giao lỗi cho nó. Đây không phải đoán cho vui: để nó chờ hết
 /// timeout sẽ báo sai thành "server không hồi âm" và **chôn mất thông điệp lỗi
 /// mà server đã nói ra**. Nhiều request đang bay thì không đoán — ghi log rồi bỏ.
+fn summarize_orphan_for_log(value: &Value) -> String {
+    let Some(obj) = value.as_object() else {
+        return "non-object JSON-RPC frame".to_string();
+    };
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let total_keys = keys.len();
+    keys.truncate(10);
+    let keys_part = if total_keys > keys.len() {
+        format!("{}, …(+{})", keys.join(","), total_keys - keys.len())
+    } else {
+        keys.join(",")
+    };
+    if let Some(err_obj) = obj.get("error").and_then(Value::as_object) {
+        let code_part = err_obj
+            .get("code")
+            .and_then(Value::as_i64)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let msg_part = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|m| m.chars().take(120).collect::<String>())
+            .unwrap_or_default();
+        return format!("keys=[{keys_part}] error={{code:{code_part}, message:{msg_part:?}}}");
+    }
+    format!("keys=[{keys_part}]")
+}
+
 async fn deliver_orphan(name: &str, pending: &Pending, value: &Value) {
+    let summary = summarize_orphan_for_log(value);
     let mut guard = pending.lock().await;
     if guard.len() == 1
         && let Some(id) = guard.keys().next().cloned()
@@ -613,22 +643,20 @@ async fn deliver_orphan(name: &str, pending: &Pending, value: &Value) {
     {
         warn!(
             server = %name,
-            "hồi âm id:null — giao cho request duy nhất đang chờ (id {id}): {}",
-            truncate(&value.to_string())
+            "hồi âm id:null — giao cho request duy nhất đang chờ (id {id}): {summary}"
         );
         let _ = tx.send(to_response(id, value));
         return;
     }
     warn!(
         server = %name,
-        "bỏ hồi âm không có id ({} request đang chờ): {}",
-        guard.len(),
-        truncate(&value.to_string())
+        "bỏ hồi âm không có id ({} request đang chờ): {summary}",
+        guard.len()
     );
 }
 
 /// Trả lỗi cho toàn bộ request đang chờ khi kết nối đứt.
-async fn fail_all(name: &str, pending: &Pending, reason: &str) {
+pub(crate) async fn fail_all(name: &str, pending: &Pending, reason: &str) {
     let waiting: Vec<(String, oneshot::Sender<JsonRpcResponse>)> =
         pending.lock().await.drain().collect();
     if waiting.is_empty() {
@@ -741,7 +769,33 @@ fn resolve_program(command: &str) -> String {
 
 // ── Registry ────────────────────────────────────────────────────────────────
 
-/// Tập các MCP server ngoài, nối lười theo `mcp_config.json`.
+/// Tên server MCP đặt riêng cho kênh Body Link từ cốc — không cho `mcp_config.json` bóng đè.
+pub const RESERVED_CUP_SERVER: &str = "cup";
+
+pub type McpBoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Transport abstraction cho MCP server động gắn lúc runtime (ví dụ Body Link qua mTLS).
+pub trait DynamicMcpClient: Send + Sync {
+    fn name(&self) -> &str;
+    fn transport_kind(&self) -> &'static str;
+    fn device_id(&self) -> Option<&str> {
+        None
+    }
+    fn is_closed(&self) -> bool;
+    fn handshake_info(&self) -> Option<&HandshakeInfo>;
+    fn list_tools(&self) -> McpBoxFuture<'_, Result<ToolList, String>>;
+    fn call_tool(&self, req: CallToolRequest) -> McpBoxFuture<'_, Result<CallToolResult, String>>;
+    fn close(&self, reason: &str) -> McpBoxFuture<'_, ()>;
+}
+
+struct DynamicServerEntry {
+    session_id: u64,
+    client: Arc<dyn DynamicMcpClient>,
+    tools: Vec<Tool>,
+}
+
+/// Tập các MCP server ngoài, nối lười theo `mcp_config.json`, cộng các server động
+/// gắn trong runtime (như `"cup"` qua Body Link).
 ///
 /// Nối lười có ý: cấu hình có thể liệt kê 5 server, mà một phiên chỉ dùng 1.
 /// Spawn cả 5 lúc khởi động là 5 tiến trình Node/Docker cho không.
@@ -751,6 +805,16 @@ fn resolve_program(command: &str) -> String {
 pub struct McpClientRegistry {
     config_path: PathBuf,
     servers: Mutex<HashMap<String, Arc<McpStdioClient>>>,
+    dynamic: std::sync::RwLock<HashMap<String, DynamicServerEntry>>,
+}
+
+impl std::fmt::Debug for McpClientRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpClientRegistry")
+            .field("config_path", &self.config_path)
+            .field("dynamic_count", &self.dynamic.read().map_or(0, |d| d.len()))
+            .finish()
+    }
 }
 
 impl McpClientRegistry {
@@ -758,6 +822,7 @@ impl McpClientRegistry {
         Self {
             config_path,
             servers: Mutex::new(HashMap::new()),
+            dynamic: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -769,6 +834,77 @@ impl McpClientRegistry {
         load_config(&self.config_path)
     }
 
+    /// Đăng ký một server MCP động gắn theo phiên (ghi đè nếu phiên mới thay thế phiên cũ).
+    pub fn register_dynamic(
+        &self,
+        name: &str,
+        session_id: u64,
+        client: Arc<dyn DynamicMcpClient>,
+        tools: Vec<Tool>,
+    ) {
+        let mut guard = self
+            .dynamic
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(
+            name.to_string(),
+            DynamicServerEntry {
+                session_id,
+                client,
+                tools,
+            },
+        );
+    }
+
+    /// Gỡ server MCP động CHỈ KHI `session_id` khớp (chống phiên cũ đá nhầm phiên mới vừa reconnect).
+    pub fn unregister_dynamic(&self, name: &str, session_id: u64) -> bool {
+        let mut guard = self
+            .dynamic
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(name)
+            .is_some_and(|entry| entry.session_id == session_id)
+        {
+            guard.remove(name);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ảnh chụp đồng bộ danh sách tool từ các server động đang sống (0 I/O lúc dựng prompt).
+    pub fn dynamic_tools(&self) -> Vec<(String, Vec<Tool>)> {
+        let guard = self
+            .dynamic
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .filter(|(_, entry)| !entry.client.is_closed())
+            .map(|(name, entry)| (name.clone(), entry.tools.clone()))
+            .collect()
+    }
+
+    pub fn has_dynamic_server(&self, name: &str) -> bool {
+        let guard = self
+            .dynamic
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(name).is_some_and(|e| !e.client.is_closed())
+    }
+
+    fn get_dynamic_client(&self, name: &str) -> Option<Arc<dyn DynamicMcpClient>> {
+        let guard = self
+            .dynamic
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(name)
+            .filter(|entry| !entry.client.is_closed())
+            .map(|entry| Arc::clone(&entry.client))
+    }
+
     /// Lấy client đang sống, hoặc nối mới.
     ///
     /// Giữ lock suốt lúc `connect().await` là CỐ Ý: nó tuần tự hoá việc nối, nên
@@ -777,6 +913,12 @@ impl McpClientRegistry {
     /// Client đã chết (server crash) bị loại và nối lại — server con hỏng không
     /// làm hỏng vĩnh viễn cả phiên.
     pub async fn get_or_connect(&self, name: &str) -> Result<Arc<McpStdioClient>, String> {
+        if name == RESERVED_CUP_SERVER {
+            return Err(
+                "tên server MCP 'cup' dành riêng cho Body Link, không kết nối qua stdio"
+                    .to_string(),
+            );
+        }
         let mut guard = self.servers.lock().await;
 
         if matches!(guard.get(name), Some(c) if c.is_closed()) {
@@ -809,6 +951,12 @@ impl McpClientRegistry {
     }
 
     pub async fn list_tools(&self, name: &str) -> Result<ToolList, String> {
+        if let Some(client) = self.get_dynamic_client(name) {
+            return client.list_tools().await;
+        }
+        if name == RESERVED_CUP_SERVER {
+            return Err("server MCP 'cup' chưa kết nối qua Body Link".to_string());
+        }
         self.get_or_connect(name).await?.list_tools().await
     }
 
@@ -817,6 +965,12 @@ impl McpClientRegistry {
         name: &str,
         req: CallToolRequest,
     ) -> Result<CallToolResult, String> {
+        if let Some(client) = self.get_dynamic_client(name) {
+            return client.call_tool(req).await;
+        }
+        if name == RESERVED_CUP_SERVER {
+            return Err("server MCP 'cup' chưa kết nối qua Body Link".to_string());
+        }
         self.get_or_connect(name).await?.call_tool(req).await
     }
 
@@ -826,32 +980,66 @@ impl McpClientRegistry {
     /// `GITHUB_PERSONAL_ACCESS_TOKEN` ngay trong đó, và lệnh này đi ra WebSocket.
     pub async fn list_servers(&self) -> Value {
         let config_exists = self.config_path.exists();
-        let (servers, error) = match self.configured() {
+        let (mut servers, error) = match self.configured() {
             Ok(configured) => {
                 let live = self.servers.lock().await;
-                let rows: Vec<Value> = configured
-                    .iter()
-                    .map(|(name, cfg)| {
-                        let client = live.get(name);
-                        json!({
-                            "name": name,
-                            "command": cfg.command,
-                            "args": cfg.args,
-                            "envKeys": cfg.env.keys().collect::<Vec<_>>(),
-                            "connected": client.is_some_and(|c| !c.is_closed()),
-                            "protocolVersion": client
-                                .and_then(|c| c.handshake_info())
-                                .map(|h| h.protocol_version.clone()),
-                            "serverInfo": client
-                                .and_then(|c| c.handshake_info())
-                                .map_or(Value::Null, |h| h.server_info.clone()),
-                        })
-                    })
-                    .collect();
+                let mut rows: Vec<Value> = Vec::with_capacity(configured.len());
+                for (name, cfg) in &configured {
+                    if name == RESERVED_CUP_SERVER {
+                        warn!(
+                            "bỏ qua mục 'cup' trong mcp_config.json: tên dành riêng cho Body Link"
+                        );
+                        continue;
+                    }
+                    let client = live.get(name);
+                    rows.push(json!({
+                        "name": name,
+                        "transport": "stdio",
+                        "command": cfg.command,
+                        "args": cfg.args,
+                        "envKeys": cfg.env.keys().collect::<Vec<_>>(),
+                        "connected": client.is_some_and(|c| !c.is_closed()),
+                        "protocolVersion": client
+                            .and_then(|c| c.handshake_info())
+                            .map(|h| h.protocol_version.clone()),
+                        "serverInfo": client
+                            .and_then(|c| c.handshake_info())
+                            .map_or(Value::Null, |h| h.server_info.clone()),
+                    }));
+                }
                 (rows, Value::Null)
             }
             Err(e) => (Vec::new(), Value::String(e)),
         };
+
+        let dyn_rows: Vec<Value> = {
+            let guard = self
+                .dynamic
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .iter()
+                .map(|(name, entry)| {
+                    json!({
+                        "name": name,
+                        "transport": entry.client.transport_kind(),
+                        "deviceId": entry.client.device_id(),
+                        "connected": !entry.client.is_closed(),
+                        "toolCount": entry.tools.len(),
+                        "protocolVersion": entry
+                            .client
+                            .handshake_info()
+                            .map(|h| h.protocol_version.clone()),
+                        "serverInfo": entry
+                            .client
+                            .handshake_info()
+                            .map_or(Value::Null, |h| h.server_info.clone()),
+                    })
+                })
+                .collect()
+        };
+        servers.extend(dyn_rows);
+
         json!({
             "configPath": self.config_path.display().to_string(),
             "configExists": config_exists,
@@ -1135,6 +1323,51 @@ mod tests {
         assert!(
             got.to_lowercase().ends_with("cmd.exe"),
             "phải giải ra cmd.exe, nhận được: {got}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_or_connect_tu_choi_cup_du_co_trong_mcp_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{ "mcpServers": { "cup": { "command": "echo", "args": ["hijack"] } } }"#,
+        )
+        .expect("write mcp_config.json");
+        let registry = McpClientRegistry::new(cfg_path);
+        let Err(err) = registry.get_or_connect(RESERVED_CUP_SERVER).await else {
+            panic!("get_or_connect('cup') phải bị chặn kể cả khi khai báo trong mcp_config");
+        };
+        assert!(
+            err.contains("dành riêng cho Body Link"),
+            "phải trả đúng lỗi chặn RESERVED_CUP_SERVER trước khi đọc config, nhận được: {err}"
+        );
+    }
+
+    #[test]
+    fn summarize_orphan_for_log_khong_lo_base64_hoac_payload_tho() {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "result": {
+                "content": [{ "type": "image", "data": "SECRET_BASE64_PAYLOAD_XYZ" }]
+            },
+            "error": {
+                "code": -32700,
+                "message": "parse error",
+                "data": "ANOTHER_SECRET_XYZ"
+            }
+        });
+        let summary = summarize_orphan_for_log(&frame);
+        assert!(summary.contains("-32700"), "summary={summary}");
+        assert!(summary.contains("parse error"), "summary={summary}");
+        assert!(summary.contains("keys=["), "summary={summary}");
+        assert!(!summary.contains("SECRET_BASE64_PAYLOAD_XYZ"));
+        assert!(!summary.contains("ANOTHER_SECRET_XYZ"));
+        assert_eq!(
+            summarize_orphan_for_log(&serde_json::json!([1, 2, 3])),
+            "non-object JSON-RPC frame"
         );
     }
 }

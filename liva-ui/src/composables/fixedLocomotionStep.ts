@@ -19,6 +19,25 @@ export const MAX_SUB_STEPS = 6;
 
 const STEP_EPSILON = 1e-9;
 
+let activeAlphaSink: ((alpha: number) => void) | null = null;
+
+/**
+ * U33d: Bắt phần dư nội suy `alpha` từ `FixedLocomotionStepper.advance()` chạy đồng bộ
+ * trong callback khung hình (dùng cho đường dự phòng mà không cần sửa `VRMEngine.vue`).
+ */
+export function captureFixedStepAlpha(
+  fn: () => void,
+  onAlpha: (alpha: number) => void,
+): void {
+  const previous = activeAlphaSink;
+  activeAlphaSink = onAlpha;
+  try {
+    fn();
+  } finally {
+    activeAlphaSink = previous;
+  }
+}
+
 export interface FixedStepPosition {
   x: number;
   y: number;
@@ -58,6 +77,7 @@ export function createFixedLocomotionStepper<TSnap extends FixedStepPosition>(
     accumulator = 0;
     previousPos = { x: snapshot.x, y: snapshot.y };
     latest = snapshot;
+    activeAlphaSink?.(1);
   }
 
   function advance(frameDelta: number): FixedStepResult<TSnap> {
@@ -89,6 +109,7 @@ export function createFixedLocomotionStepper<TSnap extends FixedStepPosition>(
     // theo phần dư `alpha = accumulator / FIXED_STEP_SECONDS` để bảo đảm đơn điệu C0
     // trên mọi tần số màn hình (30 / 60 / 75 / 120 / 144 Hz), không bao giờ nhảy lùi.
     const alpha = Math.min(1, Math.max(0, accumulator / FIXED_STEP_SECONDS));
+    activeAlphaSink?.(alpha);
     const interpolated = {
       x: previousPos.x + (latest.x - previousPos.x) * alpha,
       y: previousPos.y + (latest.y - previousPos.y) * alpha,

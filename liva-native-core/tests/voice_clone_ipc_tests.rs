@@ -5,9 +5,7 @@ use liva_native_core::crypto::EncryptionEngine;
 use liva_native_core::tts::vieneu::enroll::MAX_WAV_BYTES;
 use liva_native_core::{AppState, CommandPrincipal, db, handle_command_as, stt, tts};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::Arc;
 
 struct EnvVarGuard {
     saved: Vec<(&'static str, Option<String>)>,
@@ -18,7 +16,7 @@ impl EnvVarGuard {
         let mut saved = Vec::with_capacity(pairs.len());
         for &(k, v) in pairs {
             saved.push((k, std::env::var(k).ok()));
-            // SAFETY: serialized via `ENV_LOCK` across all voice_clone_ipc tests.
+            // SAFETY: serialized via `crate::common::TEST_ENV_LOCK` across harness tests.
             unsafe { std::env::set_var(k, v) };
         }
         Self { saved }
@@ -28,7 +26,7 @@ impl EnvVarGuard {
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
         for (k, prev) in self.saved.drain(..) {
-            // SAFETY: serialized via `ENV_LOCK`.
+            // SAFETY: serialized via `crate::common::TEST_ENV_LOCK`.
             unsafe {
                 match prev {
                     Some(v) => std::env::set_var(k, v),
@@ -268,7 +266,9 @@ async fn voice_clone_ipc_validates_wav_inputs_and_size_caps() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn voice_clone_ipc_lists_preset_and_custom_without_leaking_weights() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::common::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = temp_test_dir("list");
     let model_dir = dir.join("models");
     std::fs::create_dir_all(&model_dir).unwrap();
@@ -402,7 +402,9 @@ async fn voice_clone_ipc_lists_preset_and_custom_without_leaking_weights() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn voice_clone_ipc_delete_removes_custom_and_protects_presets() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::common::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = temp_test_dir("delete");
     let model_dir = dir.join("models");
     std::fs::create_dir_all(&model_dir).unwrap();

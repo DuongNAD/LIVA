@@ -152,6 +152,9 @@ const applyWidgetConfig = (config: GatewayPayload, source: string) => {
 //  Chat State
 // ═══════════════════════════════════════════════════════
 const isThinking = ref(false);
+const isStreaming = ref(false);
+const isGenerating = computed(() => isThinking.value || isStreaming.value);
+const cuaHalted = ref(false);
 const inputText = ref('');
 const isCollapsed = ref(true);
 
@@ -560,16 +563,19 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
         engineRef.value?.onBargeIn?.();
       }
       isThinking.value = true;
+      isStreaming.value = false;
       speaker.stop();
       scrollToBottom();
       voice.setProcessing();
     } else if (data.event === 'ai_thinking_end') {
       isThinking.value = false;
+      isStreaming.value = false;
       streamBatcher.finishThinking();
     } else if (data.event === 'ai_stream_reset') {
       if (speaker.isPlaying()) {
         engineRef.value?.onBargeIn?.();
       }
+      isStreaming.value = false;
       avatarControlStream.reset();
       streamBatcher.reset();
       if (
@@ -584,6 +590,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       streamBatcher.reset();
       speaker.unblock();
       isThinking.value = false;
+      isStreaming.value = true;
 
       // 1. Find and filter out any existing assistant message containing thinking/skills content
       let thinkingText = '';
@@ -646,6 +653,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       streamBatcher.finishThinking();
       speaker.unblock();
       isThinking.value = false;
+      isStreaming.value = false;
       // Only transition back to PASSIVE immediately if no audio is currently playing/queued.
       // Otherwise, let the source.onended handler switch it to PASSIVE once playback finishes
       // to prevent the microphone from feeding LIVA's own voice back to the wake worker.
@@ -744,6 +752,11 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       data.event === 'message:pending_error'
     ) {
       draftBusy.value = false;
+    } else if (data.event === 'cua:emergency_stop_response') {
+      cuaHalted.value = true;
+      pushAssistantLine(`🛑 ${t('wg_cua_stopped')}`);
+    } else if (data.event === 'cua:emergency_stop_error') {
+      pushAssistantLine(`⚠️ ${data.payload?.error || t('wg_cua_stop_failed')}`);
     } else if (data.event === 'ai_expert_suggestion') {
       const expertPayload = data.payload as { goi_y_expert?: boolean } | undefined;
       if (expertPayload?.goi_y_expert) {
@@ -805,6 +818,8 @@ const {
   generateMsgId,
   sendMsg,
   interrupt: transportInterrupt,
+  cancelLlm,
+  emergencyStopCua,
   refreshPendingDraft,
   confirmDraft,
   cancelDraft,
@@ -838,6 +853,8 @@ const {
     });
   },
   onDisconnected: () => {
+    isThinking.value = false;
+    isStreaming.value = false;
     const cleanup = voice.stopPipeline().catch((error) => {
       logger.warn(
         '[Widget]',
@@ -1149,11 +1166,20 @@ const toggleVoice = () => {
   }
 };
 
-// Interrupt: if user clicks mic while LIVA is speaking
+// Interrupt: if user clicks stop while LIVA is thinking, streaming, or speaking
 const interruptLIVA = () => {
+  const shouldCancelLlm = isGenerating.value;
   speaker.stop();
   voice.interrupt();
   transportInterrupt(0);
+  if (shouldCancelLlm) {
+    cancelLlm();
+  }
+};
+
+// K31 (BL-11): one-way emergency halt for CUA desktop automation (reset remains Dashboard-only)
+const triggerCuaEmergencyStop = () => {
+  emergencyStopCua();
 };
 
 // ═══════════════════════════════════════════════════════
@@ -1412,41 +1438,32 @@ onDeactivated(() => {
             <path stroke-linecap="round" stroke-linejoin="round" d="M21 3v5h-5" />
           </svg>
         </button>
+        <!-- K31 (BL-12): nút "Memory Knot" và "Shadow Digest" chưa nối tính năng thật nên tạm ẩn; sẽ hiện lại khi có backend. -->
+        <!-- K31 (BL-11): nút dừng khẩn một chiều cho điều khiển máy tính (cua:emergency_stop), đặt sẵn trong vùng click miniIconsRef. -->
         <button
+          data-testid="cua-emergency-stop-btn"
           class="floating-mini-icon w-8 h-8 flex items-center justify-center transition-all hover:scale-105"
-          title="Memory Knot"
+          :class="
+            cuaHalted
+              ? 'text-red-300 bg-red-600/35 border border-red-400/70'
+              : 'text-red-400 hover:bg-red-500/20 hover:text-red-300'
+          "
+          :title="cuaHalted ? t('wg_cua_halted_title') : t('wg_cua_emergency_stop')"
+          :aria-label="t('wg_cua_emergency_stop')"
+          @click="triggerCuaEmergencyStop"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
             fill="none"
             viewBox="0 0 24 24"
-            stroke-width="1.5"
+            stroke-width="1.8"
             stroke="currentColor"
             class="w-4 h-4"
           >
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
-              d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244"
-            />
-          </svg>
-        </button>
-        <button
-          class="floating-mini-icon w-8 h-8 flex items-center justify-center transition-all hover:scale-105 relative"
-          title="Shadow Digest"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            fill="none"
-            viewBox="0 0 24 24"
-            stroke-width="1.5"
-            stroke="currentColor"
-            class="w-4 h-4"
-          >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M12 6.042A8.967 8.967 0 0 0 6 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 0 1 6 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 0 1 6-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0 0 18 18a8.967 8.967 0 0 0-6 2.292m0-14.25v14.25"
+              d="M12 9v3.75m0 3.75h.008v.008H12v-.008ZM7.864 2.75h8.272L21.25 7.864v8.272l-5.114 5.114H7.864L2.75 16.136V7.864L7.864 2.75Z"
             />
           </svg>
         </button>
@@ -1907,13 +1924,13 @@ onDeactivated(() => {
           <!-- Voice button (mic toggle) - Focal Point -->
           <button
             data-testid="desktop-mic-btn"
-            :disabled="isCupRouteActive && !isThinking"
-            @click="isThinking ? interruptLIVA() : toggleVoice()"
+            :disabled="isCupRouteActive && !isGenerating"
+            @click="isGenerating ? interruptLIVA() : toggleVoice()"
             :class="[
               'w-9 h-9 rounded-full flex justify-center items-center transition-all relative',
               snapPosition === 'left' ? 'mr-1' : 'ml-1',
-              isThinking ? 'animate-pulse' : '',
-              isCupRouteActive && !isThinking ? 'opacity-40 cursor-not-allowed' : '',
+              isGenerating ? 'animate-pulse' : '',
+              isCupRouteActive && !isGenerating ? 'opacity-40 cursor-not-allowed' : '',
               isListening
                 ? isLightMode
                   ? 'bg-indigo-400/60 text-white shadow-[0_0_15px_rgba(129,140,248,0.5)]'
@@ -1921,7 +1938,7 @@ onDeactivated(() => {
                 : 'mic-btn',
             ]"
             :title="
-              isThinking
+              isGenerating
                 ? t('wg_interrupt')
                 : isCupRouteActive
                   ? t('wg_listening_via_cup')
@@ -1954,7 +1971,7 @@ onDeactivated(() => {
             </svg>
             <!-- Icon -->
             <svg
-              v-if="isThinking"
+              v-if="isGenerating"
               xmlns="http://www.w3.org/2000/svg"
               fill="none"
               viewBox="0 0 24 24"

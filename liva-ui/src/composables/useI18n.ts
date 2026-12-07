@@ -1,4 +1,4 @@
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useGateway } from './useGateway';
 
 const enUS = {
@@ -187,6 +187,10 @@ const enUS = {
   wg_cam_on: 'Camera is active',
   wg_settings: 'Settings',
   wg_interrupt: 'Interrupt Lyra',
+  wg_cua_emergency_stop: 'Emergency stop computer control',
+  wg_cua_halted_title: 'Computer control halted — reset in Dashboard',
+  wg_cua_stopped: 'Emergency stop triggered: computer control is halted.',
+  wg_cua_stop_failed: 'Could not trigger computer control emergency stop.',
   wg_stop_mic: 'Stop Recording',
   wg_start_mic: 'Talk to Lyra',
   wg_listening_via_cup: 'Listening via Cup',
@@ -208,6 +212,8 @@ const enUS = {
   ob_year_err: 'Please enter Birth Year.',
   ob_nat_err: 'Please enter Nationality.',
   ob_submit: 'Start using Lyra',
+  ob_skip: 'Skip for now',
+  ob_save_err: 'Could not save profile: {error}',
   ob_lang_hint: 'Switch language — the entire interface updates instantly.',
   
   // Skills View
@@ -305,6 +311,7 @@ const enUS = {
   ai_save: 'Save Config',
   ai_saving: 'Saving...',
   ai_saved: '✓ Config saved to liva-config.json!',
+  ai_save_err: 'Could not save AI config: {error}',
   ai_vrm_full: 'VRM — Full',
   ai_fbx_lim: 'FBX — Limited',
   ai_lipsync: 'Lip-sync',
@@ -340,6 +347,7 @@ const enUS = {
   pr_hobbies: 'Hobbies & Personality',
   pr_hobbies_ph: 'e.g. Tech enthusiast, loves coding, humorous...',
   pr_saved: '✓ Profile updated and AI Context synced!',
+  pr_save_err: 'Could not save profile: {error}',
   
   // Settings View
   set_title: 'System Settings',
@@ -376,7 +384,9 @@ const enUS = {
   set_cancel: 'Cancel',
   set_confirm_wipe: 'Permanently delete',
   set_close: 'Close',
-  set_saving: 'Saving...'
+  set_saving: 'Saving...',
+  set_saved: '✓ System settings saved!',
+  set_save_err: 'Could not save settings: {error}'
 };
 
 const viVN = {
@@ -565,6 +575,10 @@ const viVN = {
   wg_cam_on: 'Camera đang bật',
   wg_settings: 'Cài đặt',
   wg_interrupt: 'Ngắt lời Lyra',
+  wg_cua_emergency_stop: 'Dừng khẩn điều khiển máy tính',
+  wg_cua_halted_title: 'Điều khiển máy tính đang tạm dừng khẩn — mở lại trong Dashboard',
+  wg_cua_stopped: 'Đã dừng khẩn điều khiển máy tính.',
+  wg_cua_stop_failed: 'Không gửi được lệnh dừng khẩn điều khiển máy tính.',
   wg_stop_mic: 'Dừng ghi âm',
   wg_start_mic: 'Nói với Lyra',
   wg_listening_via_cup: 'Đang nghe qua cốc',
@@ -586,6 +600,8 @@ const viVN = {
   ob_year_err: 'Vui lòng nhập Năm sinh.',
   ob_nat_err: 'Vui lòng nhập Quốc tịch.',
   ob_submit: 'Bắt đầu sử dụng Lyra',
+  ob_skip: 'Bỏ qua bước này',
+  ob_save_err: 'Không thể lưu hồ sơ: {error}',
   ob_lang_hint: 'Chuyển ngôn ngữ — toàn bộ giao diện sẽ cập nhật ngay.',
   sk_title: 'Quản lý Kỹ năng',
   sk_desc: 'Xác nhận và quản lý {total} kỹ năng của Lyra',
@@ -681,6 +697,7 @@ const viVN = {
   ai_save: 'Lưu cấu hình',
   ai_saving: 'Đang lưu...',
   ai_saved: '✓ Đã lưu thành công xuống liva-config.json!',
+  ai_save_err: 'Không thể lưu cấu hình AI: {error}',
   ai_vrm_full: 'VRM — Đầy đủ',
   ai_fbx_lim: 'FBX — Hạn chế',
   ai_lipsync: 'Lip-sync',
@@ -716,6 +733,7 @@ const viVN = {
   pr_hobbies: 'Sở thích & Tính cách cá nhân',
   pr_hobbies_ph: 'Ví dụ: Đam mê công nghệ, thích code, nói chuyện hài hước...',
   pr_saved: '✓ Đã cập nhật hồ sơ cá nhân và đồng bộ AI Context!',
+  pr_save_err: 'Không thể lưu hồ sơ: {error}',
   
   // Settings View
   set_title: 'System Settings',
@@ -752,7 +770,9 @@ const viVN = {
   set_cancel: 'Hủy',
   set_confirm_wipe: 'Xóa vĩnh viễn',
   set_close: 'Đóng',
-  set_saving: 'Đang lưu...'
+  set_saving: 'Đang lưu...',
+  set_saved: '✓ Đã lưu cài đặt hệ thống!',
+  set_save_err: 'Không thể lưu cài đặt: {error}'
 };
 
 const dictionaries: Record<string, Record<string, string>> = {
@@ -760,10 +780,19 @@ const dictionaries: Record<string, Record<string, string>> = {
   'vi-VN': viVN
 };
 
+const previewLang = ref<string | null>(null);
+
 export function useI18n() {
   const gateway = useGateway();
+
+  const setPreviewLanguage = (lang: string | null) => {
+    previewLang.value = lang;
+  };
   
   const currentLang = computed<string>(() => {
+    if (previewLang.value) {
+      return previewLang.value;
+    }
     const lang = gateway.userProfile.value?.language;
     return typeof lang === 'string' ? lang : 'vi-VN';
   });
@@ -780,5 +809,5 @@ export function useI18n() {
     return text;
   };
 
-  return { t, currentLang };
+  return { t, currentLang, setPreviewLanguage };
 }

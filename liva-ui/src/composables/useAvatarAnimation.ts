@@ -131,6 +131,24 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 /**
+ * U33d: Nội suy pha bước chân chuẩn hoá trong `[0, 1)` theo `alpha ∈ [0, 1]`,
+ * có xử lý quay vòng (pha đi từ `0.98 → 0.02` tiến qua `1.0 → 0.0`, không đi lùi).
+ */
+export function interpolateGaitPhase(
+  prevPhase: number,
+  currPhase: number,
+  alpha: number,
+): number {
+  const safePrev = Number.isFinite(prevPhase) ? ((prevPhase % 1) + 1) % 1 : 0;
+  const safeCurr = Number.isFinite(currPhase) ? ((currPhase % 1) + 1) % 1 : 0;
+  const safeAlpha = Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1;
+  let delta = safeCurr - safePrev;
+  if (delta < -0.5) delta += 1;
+  else if (delta > 0.5) delta -= 1;
+  return (((safePrev + delta * safeAlpha) % 1) + 1) % 1;
+}
+
+/**
  * Tính trọng số blendspace 1D và độ dài bước hiệu dụng theo vận tốc thực `speed`.
  */
 export function computeBlendspaceWeights(speed: number, strideScale = 1): BlendspaceWeights {
@@ -199,12 +217,16 @@ export interface AvatarAnimationApi {
     airborne: boolean,
     fixedDelta: number,
   ) => void;
+  /** U33d: Truyền phần dư nội suy `alpha ∈ [0, 1]` từ bộ bước cố định 120 Hz để đồng bộ pha vẽ. */
+  setLocomotionAlpha?: (alpha: number) => void;
   /** H1 (D56): Cập nhật hệ số độ dài bước theo `avatarScale` và bề rộng khung nhìn world. */
   setStrideScale?: (avatarScale: number, viewWidthWorld?: number) => void;
   getStrideScale?: () => number;
   getMotionWeight: () => number;
   getStridePhase: () => number;
   getGaitPhase?: () => number;
+  /** U33d: Pha bước chân đã nội suy theo `alpha` đang dùng khi lấy mẫu clip/tư thế vẽ. */
+  getRenderGaitPhase?: () => number;
   getBlendspaceWeights?: () => BlendspaceWeights;
   getClipPhaseOffset?: (state: "walk" | "run") => number;
   getThinkingWeight?: () => number;
@@ -417,6 +439,8 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
   let crossfade = 1;
   let clock = 0;
   let gaitPhase = 0;
+  let prevGaitPhase = 0;
+  let locomotionAlpha = 1;
   let stridePhase = 0;
   let stateTime = 0;
   let previousStateTime = 0;
@@ -424,6 +448,7 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
 
   let drivenByFixedStep = false;
   let strideScale = 1;
+  let prevBlendWeights: BlendspaceWeights = computeBlendspaceWeights(0);
   let lastBlendWeights: BlendspaceWeights = computeBlendspaceWeights(0);
   let walkPhaseOffset = 0;
   let runPhaseOffset = 0;
@@ -466,8 +491,24 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     return hipsRestPosition;
   }
 
+  function getRenderGaitPhase(): number {
+    return drivenByFixedStep
+      ? interpolateGaitPhase(prevGaitPhase, gaitPhase, locomotionAlpha)
+      : gaitPhase;
+  }
+
+  function setLocomotionAlpha(alpha: number) {
+    locomotionAlpha = Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1;
+    if (drivenByFixedStep) {
+      stridePhase = getRenderGaitPhase() * Math.PI * 2;
+    }
+  }
+
   function setState(next: LocomotionState) {
     drivenByFixedStep = false;
+    prevGaitPhase = gaitPhase;
+    prevBlendWeights = lastBlendWeights;
+    locomotionAlpha = 1;
     if (next === state) return;
     previousState = state;
     previousStateTime = stateTime;
@@ -494,7 +535,9 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     const safeStep = Number.isFinite(stepDistance) && stepDistance > 0 ? stepDistance : 0;
     const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 0;
     const weights = computeBlendspaceWeights(safeSpeed, strideScale);
+    prevBlendWeights = lastBlendWeights;
     lastBlendWeights = weights;
+    prevGaitPhase = gaitPhase;
 
     if (state === "dangle") return;
 
@@ -532,6 +575,8 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
 
     if (!airborne && safeStep > 0 && weights.effectiveStride > 0) {
       gaitPhase = (gaitPhase + safeStep / weights.effectiveStride) % 1;
+      stridePhase = getRenderGaitPhase() * Math.PI * 2;
+    } else {
       stridePhase = gaitPhase * Math.PI * 2;
     }
   }
@@ -653,15 +698,18 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     };
   }
 
-  function sampleClipAtPhase(clipState: "walk" | "run"): SampledPose {
+  function sampleClipAtPhase(
+    clipState: "walk" | "run",
+    renderPhase = getRenderGaitPhase(),
+  ): SampledPose {
     const intensity = clipState === "run" ? 1 : 0.72;
-    const procedural = poseStride(stridePhase, intensity);
+    const procedural = poseStride(renderPhase * Math.PI * 2, intensity);
     const clip = clips.get(clipState);
     if (!clip || clip.duration <= 0) {
       return { pose: procedural, hipsOffset: ZERO_VEC };
     }
     const offset = clipState === "walk" ? walkPhaseOffset : runPhaseOffset;
-    const syncedTime = ((gaitPhase + offset) % 1) * clip.duration;
+    const syncedTime = ((renderPhase + offset) % 1) * clip.duration;
     return {
       pose: { ...procedural, ...sampleRetargetedClip(clip, syncedTime, true) },
       hipsOffset: sampleClipHipsAtTime(clip, syncedTime, true),
@@ -734,6 +782,8 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
         gaitPhase = (gaitPhase + deltaDistance / (activeStrideLength * strideScale)) % 1;
         stridePhase = gaitPhase * Math.PI * 2;
       }
+    } else {
+      stridePhase = getRenderGaitPhase() * Math.PI * 2;
     }
 
     if (crossfade < 1) {
@@ -765,7 +815,16 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
         ? target
         : blendSampledPose(legacySampleForState(previousState, previousStateTime), target, crossfade);
     } else if (drivenByFixedStep && isGroundState(state)) {
-      const groundSample = evaluateGroundBlendspace(lastBlendWeights, clock);
+      const renderWeights: BlendspaceWeights = {
+        walkWeight: lerp(prevBlendWeights.walkWeight, lastBlendWeights.walkWeight, locomotionAlpha),
+        runWeight: lerp(prevBlendWeights.runWeight, lastBlendWeights.runWeight, locomotionAlpha),
+        effectiveStride: lerp(
+          prevBlendWeights.effectiveStride,
+          lastBlendWeights.effectiveStride,
+          locomotionAlpha,
+        ),
+      };
+      const groundSample = evaluateGroundBlendspace(renderWeights, clock);
       if (crossfade < 1 && !isGroundState(previousState)) {
         sampled = blendSampledPose(
           legacySampleForState(previousState, previousStateTime),
@@ -890,12 +949,15 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     crossfade = 1;
     clock = 0;
     gaitPhase = 0;
+    prevGaitPhase = 0;
+    locomotionAlpha = 1;
     stridePhase = 0;
     stateTime = 0;
     previousStateTime = 0;
     motionWeight = 1;
     drivenByFixedStep = false;
     strideScale = 1;
+    prevBlendWeights = computeBlendspaceWeights(0);
     lastBlendWeights = computeBlendspaceWeights(0);
     gesture = null;
     gestureTime = 0;
@@ -914,11 +976,13 @@ export function useAvatarAnimation(options: AvatarAnimationOptions = {}): Avatar
     setState,
     setMotionWeight,
     updateLocomotionStep,
+    setLocomotionAlpha,
     setStrideScale,
     getStrideScale: () => strideScale,
     getMotionWeight: () => motionWeight,
     getStridePhase: () => stridePhase,
     getGaitPhase: () => gaitPhase,
+    getRenderGaitPhase,
     getBlendspaceWeights: () => ({ ...lastBlendWeights }),
     getClipPhaseOffset: (s) => (s === "walk" ? walkPhaseOffset : runPhaseOffset),
     getThinkingWeight: () => thinkingWeight,

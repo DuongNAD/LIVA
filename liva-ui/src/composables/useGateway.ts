@@ -604,6 +604,26 @@ const handleTauriStream = async (
   }
 };
 
+const sendMsgAsync = async (event: IpcClientCommand | string, payload: unknown = {}): Promise<unknown> => {
+  logger.debug('[useGateway] Sending async event:', event);
+  if (!isTauri) {
+    const msg = 'Chưa kết nối tới lõi LIVA — không thể lưu thay đổi.';
+    logger.warn('[useGateway]', `Cannot send '${event}' — Tauri IPC unavailable outside desktop shell (N4)`);
+    throw new Error(msg);
+  }
+  const { invoke } = await loadTauriCore();
+  const res = await invoke('native_ipc_call', { command: event, payload });
+  if (res && typeof res === 'object' && !Array.isArray(res)) {
+    const rec = res as Record<string, unknown>;
+    if (rec.success === false || rec.ok === false) {
+      throw new Error(typeof rec.error === 'string' && rec.error.trim() ? rec.error : 'Lõi từ chối yêu cầu lưu.');
+    }
+  }
+  logger.info(`[useGateway] Tauri IPC success: ${event}`, res);
+  mapTauriResponse(event, res, payload);
+  return res;
+};
+
 // Gửi message qua Tauri IPC (không còn đường WebSocket sau N4 / QD-N4)
 const sendMsg = (event: IpcClientCommand | string, payload: unknown = {}): boolean => {
   logger.debug('[useGateway] Sending event:', event);
@@ -707,17 +727,13 @@ export function useGateway() {
     _expertSuggestionCallbacks.clear();
   };
 
-  const updateConfig = (newConfig: Partial<LivaConfig>) => {
-    sendMsg('update_config', newConfig);
+  const updateConfig = async (newConfig: Partial<LivaConfig>): Promise<void> => {
+    await sendMsgAsync('update_config', newConfig);
   };
 
-  const saveUserProfile = (profile: Record<string, unknown>) => {
+  const saveUserProfile = async (profile: Record<string, unknown>): Promise<void> => {
+    await sendMsgAsync('update_user_profile', profile);
     userProfile.value = { ...(profile ?? {}) };
-
-    const sent = sendMsg('update_user_profile', profile);
-    if (!sent) {
-      logger.warn('[useGateway]', 'update_user_profile could not be sent');
-    }
   };
 
   /** Giữ chữ ký tương thích ngược; luôn trả `null` sau khi gỡ đường WebSocket (N4). */
@@ -846,6 +862,9 @@ export function useGateway() {
     }
   };
 
+  const cancelLlm = (): boolean => sendMsg('llm:cancel', {});
+  const emergencyStopCua = (): boolean => sendMsg('cua:emergency_stop', {});
+
   return {
     init,
     destroy,
@@ -883,6 +902,8 @@ export function useGateway() {
     updateConfig,
     saveUserProfile,
     sendMsg,
+    cancelLlm,
+    emergencyStopCua,
     getRawWs,
     onTaskPlanReply,
     offTaskPlanReply,

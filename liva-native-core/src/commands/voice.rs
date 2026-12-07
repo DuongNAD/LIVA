@@ -537,4 +537,239 @@ mod tests {
             .expect("tts_stop must succeed");
         assert_eq!(result["success"], json!(true));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_verb_tra_loi_sach() {
+        let state = test_state();
+        for verb in [
+            "unknown_verb",
+            "",
+            "STT_START",
+            "tts_play",
+            "voice:tts_stop",
+        ] {
+            let err = handle(Arc::clone(&state), verb, json!({}))
+                .await
+                .expect_err("unknown verb must return Err");
+            assert_eq!(
+                err,
+                format!("Unknown command: voice:{verb}"),
+                "unexpected error for verb={verb:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stt_start_va_stt_flush_reset_stream_thanh_cong() {
+        let state = test_state();
+        for verb in ["stt_start", "stt_flush"] {
+            let res = handle(Arc::clone(&state), verb, json!({}))
+                .await
+                .expect("stt_start/stt_flush must succeed without loaded model");
+            assert_eq!(res["success"], json!(true));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stt_chunk_thieu_hoac_sai_kieu_chunk_va_nham_khoa_audio() {
+        let state = test_state();
+        for bad_payload in [
+            json!({}),
+            json!({ "audio": "AAAAAA==" }),
+            json!({ "chunk": null }),
+            json!({ "chunk": 12345 }),
+            json!({ "chunk": true }),
+            json!({ "chunk": ["AAAA"] }),
+            json!({ "chunk": { "data": "AAAA" } }),
+        ] {
+            let err = handle(Arc::clone(&state), "stt_chunk", bad_payload.clone())
+                .await
+                .expect_err("missing/non-string chunk must fail");
+            assert_eq!(
+                err, "Missing 'chunk'",
+                "unexpected error for payload={bad_payload}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stt_chunk_base64_hong_tra_loi_giai_ma() {
+        let state = test_state();
+        for bad_b64 in ["!!!not-base64!!!", "abc", "AA=A", "====="] {
+            let err = handle(Arc::clone(&state), "stt_chunk", json!({ "chunk": bad_b64 }))
+                .await
+                .expect_err("corrupt base64 must fail");
+            assert!(
+                err.starts_with("Base64 decode failed:"),
+                "expected base64 decode error for {bad_b64:?}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stt_chunk_va_stt_stop_khi_chua_nap_stt_tra_loi_sach_khong_panic() {
+        use base64::Engine;
+
+        let state = test_state();
+
+        // Valid f32 LE PCM (3 samples = 12 bytes)
+        let mut pcm_bytes = Vec::with_capacity(12);
+        for s in [0.0f32, 0.25f32, -0.5f32] {
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let valid_pcm_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+
+        // Non-4-byte-aligned trailing bytes (1, 3, 5 bytes) + empty payload must be
+        // truncated safely without panicking before hitting the unloaded STT error.
+        let cases = [
+            (valid_pcm_b64, false),
+            (
+                base64::engine::general_purpose::STANDARD.encode([1u8]),
+                false,
+            ),
+            (
+                base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]),
+                true,
+            ),
+            (
+                base64::engine::general_purpose::STANDARD.encode([0u8, 0, 0, 0, 99]),
+                true,
+            ),
+            (String::new(), true),
+        ];
+
+        for (chunk_b64, is_last) in cases {
+            let err = handle(
+                Arc::clone(&state),
+                "stt_chunk",
+                json!({ "chunk": chunk_b64, "isLast": is_last }),
+            )
+            .await
+            .expect_err("unloaded STT must return clean Err on stt_chunk");
+            assert!(
+                !err.is_empty() && !err.contains("Base64 decode failed"),
+                "expected unloaded STT error (past decode), got: {err}"
+            );
+        }
+
+        let stop_err = handle(Arc::clone(&state), "stt_stop", json!({}))
+            .await
+            .expect_err("unloaded STT must return clean Err on stt_stop");
+        assert!(
+            !stop_err.is_empty(),
+            "expected non-empty error on stt_stop without STT model"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_language_thieu_sai_kieu_khong_hop_le_va_hop_le_khi_tts_none() {
+        let state = test_state();
+
+        for bad_payload in [
+            json!({}),
+            json!({ "language": null }),
+            json!({ "language": 42 }),
+            json!({ "language": true }),
+            json!({ "language": ["vi"] }),
+            json!({ "lang": "vi" }),
+        ] {
+            let err = handle(Arc::clone(&state), "set_language", bad_payload.clone())
+                .await
+                .expect_err("missing/non-string language must fail");
+            assert_eq!(
+                err, "Missing 'language'",
+                "unexpected error for payload={bad_payload}"
+            );
+        }
+
+        // Valid languages update STT cleanly even when TTS is None.
+        for valid in ["en", "vi", "vi-VN"] {
+            let res = handle(
+                Arc::clone(&state),
+                "set_language",
+                json!({ "language": valid }),
+            )
+            .await
+            .expect("valid language must succeed");
+            assert_eq!(res["success"], json!(true));
+            assert_eq!(res["language"], json!(valid));
+            assert_eq!(state.stt.lock().await.language(), valid);
+        }
+
+        // Invalid language fails cleanly and preserves the previous STT language.
+        let prev = state.stt.lock().await.language().to_string();
+        for invalid in ["", "xx-INVALID", "klingon", "   "] {
+            let err = handle(
+                Arc::clone(&state),
+                "set_language",
+                json!({ "language": invalid }),
+            )
+            .await
+            .expect_err("unsupported language must fail");
+            assert!(
+                err.contains("Unsupported STT language"),
+                "expected unsupported language error for {invalid:?}, got: {err}"
+            );
+            assert_eq!(
+                state.stt.lock().await.language(),
+                prev,
+                "failed set_language must not mutate active STT language"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_vieneu_voice_thieu_hoac_sai_kieu_tham_so_tra_loi_ngay() {
+        let state = test_state();
+        for bad_payload in [
+            json!({}),
+            json!({ "voice": null }),
+            json!({ "voice": 123 }),
+            json!({ "voice": ["Trúc Ly"] }),
+            json!({ "enabled": "true" }),
+            json!({ "enabled": 1 }),
+            json!({ "voice": 42, "enabled": "false" }),
+        ] {
+            let err = handle(Arc::clone(&state), "set_vieneu_voice", bad_payload.clone())
+                .await
+                .expect_err("payload without valid voice or enabled must fail");
+            assert_eq!(
+                err, "Cần ít nhất 'voice' hoặc 'enabled'",
+                "unexpected error for payload={bad_payload}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tts_speak_thieu_sai_kieu_text_va_chua_nap_tts_tra_loi_sach() {
+        let state = test_state();
+
+        for bad_payload in [
+            json!({}),
+            json!({ "text": null }),
+            json!({ "text": 999 }),
+            json!({ "text": false }),
+            json!({ "text": ["hello"] }),
+            json!({ "message": "hello" }),
+        ] {
+            let err = handle(Arc::clone(&state), "tts_speak", bad_payload.clone())
+                .await
+                .expect_err("missing/non-string text must fail");
+            assert_eq!(
+                err, "Missing 'text'",
+                "unexpected error for payload={bad_payload}"
+            );
+        }
+
+        for flush in [false, true] {
+            let err = handle(
+                Arc::clone(&state),
+                "tts_speak",
+                json!({ "text": "Xin chào.", "flush": flush }),
+            )
+            .await
+            .expect_err("tts_speak with tts=None must return clean error");
+            assert_eq!(err, "TTS engine not initialized");
+        }
+    }
 }

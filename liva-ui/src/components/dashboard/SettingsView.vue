@@ -33,6 +33,7 @@ const digestFocusDeliverEmail = ref(false);
 const digestFocusTopics = ref("");
 
 const isSaving = ref(false);
+let lastConfirmedGeo = false;
 
 // [P5] Memory Reset State
 const showResetConfirm = ref(false);
@@ -43,6 +44,7 @@ const resetResult = ref<MemoryResetResult | null>(null);
 const syncConfig = () => {
     const sys = gateway.configData.value?.system;
     isGeoEnabled.value = sys?.geolocationEnabled ?? false;
+    lastConfirmedGeo = isGeoEnabled.value;
     digestInterestsEnabled.value = sys?.digestInterestsEnabled ?? false;
     digestInterestsHour.value = sys?.digestInterestsHour ?? 7;
     digestInterestsMinute.value = sys?.digestInterestsMinute ?? 0;
@@ -82,7 +84,10 @@ onDeactivated(() => {
 // Lắng nghe thay đổi lỡ config bị update ngầm qua WebSocket
 watch(() => gateway.configData.value?.system, (newVal) => {
     if (newVal) {
-        if (newVal.geolocationEnabled !== undefined) isGeoEnabled.value = newVal.geolocationEnabled;
+        if (newVal.geolocationEnabled !== undefined) {
+            isGeoEnabled.value = newVal.geolocationEnabled;
+            lastConfirmedGeo = newVal.geolocationEnabled;
+        }
         if (newVal.digestInterestsEnabled !== undefined) digestInterestsEnabled.value = newVal.digestInterestsEnabled;
         if (newVal.digestInterestsHour !== undefined) digestInterestsHour.value = newVal.digestInterestsHour;
         if (newVal.digestInterestsMinute !== undefined) digestInterestsMinute.value = newVal.digestInterestsMinute;
@@ -128,14 +133,16 @@ const saveSettings = async () => {
         };
 
         logger.info('[SettingsView]', 'Saving settings', payload);
-        gateway.updateConfig(payload);
-        // Simulate network delay for UX
-        await new Promise(r => setTimeout(r, 600));
-        logger.info('[SettingsView]', 'Settings save request sent');
+        await gateway.updateConfig(payload);
+        lastConfirmedGeo = isGeoEnabled.value;
+        toast.success(t('set_saved'));
+        logger.info('[SettingsView]', 'Settings saved by core');
     } catch (error) {
-        logger.error('[SettingsView]', 'Cập nhật config thất bại', error instanceof Error ? error.message : String(error));
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Cập nhật config thất bại', detail);
         // Rollback state trên UI nếu lỗi
-        isGeoEnabled.value = !isGeoEnabled.value;
+        isGeoEnabled.value = lastConfirmedGeo;
+        toast.error(t('set_save_err', { error: detail }));
     } finally {
         isSaving.value = false;
     }

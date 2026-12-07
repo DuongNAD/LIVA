@@ -295,6 +295,16 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
     sendMsg('interrupt', { epoch_id: epochId });
   };
 
+  /** K31 (BL-10): yêu cầu lõi dừng sinh token LLM cho lượt chat gõ chữ đang chạy. */
+  const cancelLlm = () => {
+    sendMsg('llm:cancel', {});
+  };
+
+  /** K31 (BL-11): dừng khẩn một chiều hệ thống điều khiển máy tính (CUA). */
+  const emergencyStopCua = () => {
+    sendMsg('cua:emergency_stop', {});
+  };
+
   const refreshPendingDraft = () => sendMsg('message:pending');
 
   const confirmDraft = () => {
@@ -558,6 +568,8 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
     generateMsgId,
     sendMsg,
     interrupt,
+    cancelLlm,
+    emergencyStopCua,
     refreshPendingDraft,
     confirmDraft,
     cancelDraft,

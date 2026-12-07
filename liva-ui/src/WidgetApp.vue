@@ -916,6 +916,7 @@ const widgetConsentSync = createConsentStateSync();
 const observationRecordingActive = ref(false);
 const observationRevoking = ref(false);
 let consentChangedUnlisten: (() => void) | null = null;
+let globalSensoryCaptureUnlisten: (() => void) | null = null;
 let widgetUnmounted = false;
 
 const syncObservationRecordingFlag = (nextActive: boolean) => {
@@ -1123,19 +1124,26 @@ const scrollToBottom = async () => {
 };
 
 // ═══════════════════════════════════════════════════════
-//  Sensory Capture (Ctrl+Shift+S)
+//  Sensory Capture (Ctrl+Shift+S — local keydown + K49 global shortcut)
 // ═══════════════════════════════════════════════════════
+const triggerSensoryCapture = () => {
+  isSensing.value = true;
+  try {
+    sendMsg('vision:capture');
+  } catch {
+    // ignore
+  }
+  if (sensingTimeout) {
+    clearTimeout(sensingTimeout);
+  }
+  sensingTimeout = setTimeout(() => {
+    isSensing.value = false;
+  }, 30000);
+};
+
 const handleKeydown = async (e: KeyboardEvent) => {
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
-    isSensing.value = true;
-    try {
-      sendMsg('vision:capture');
-    } catch {
-      // ignore
-    }
-    sensingTimeout = setTimeout(() => {
-      isSensing.value = false;
-    }, 30000);
+    triggerSensoryCapture();
   }
 };
 
@@ -1253,11 +1261,31 @@ onMounted(() => {
   // chuyển đổi active: false -> true của collector trong lúc widget vừa mount.
   if (platform?.platformName === 'tauri') {
     import('@tauri-apps/api/event')
-      .then(({ listen }) =>
-        listen('consent:changed', (ev: { payload: unknown }) => {
+      .then(({ listen }) => {
+        // K49 (BL-26 phần 1): nghe phím tắt toàn cục Ctrl+Shift+S từ vỏ Rust,
+        // gọi đúng cùng hàm triggerSensoryCapture() như phím cục bộ handleKeydown.
+        listen('liva:global-sensory-capture', () => {
+          triggerSensoryCapture();
+        })
+          .then((unlisten) => {
+            if (widgetUnmounted) {
+              Promise.resolve()
+                .then(() => unlisten())
+                .catch((err) => {
+                  logger.warn('[Widget] Failed to unlisten liva:global-sensory-capture:', err);
+                });
+              return;
+            }
+            globalSensoryCaptureUnlisten = unlisten;
+          })
+          .catch((err) => {
+            logger.warn('[Widget] Failed to listen liva:global-sensory-capture:', err);
+          });
+
+        return listen('consent:changed', (ev: { payload: unknown }) => {
           applyWidgetConsentEvent(ev.payload);
-        }),
-      )
+        });
+      })
       .then((unlisten) => {
         if (widgetUnmounted) {
           Promise.resolve()
@@ -1281,6 +1309,15 @@ onMounted(() => {
 
 onUnmounted(() => {
   widgetUnmounted = true;
+  if (globalSensoryCaptureUnlisten) {
+    const unlisten = globalSensoryCaptureUnlisten;
+    globalSensoryCaptureUnlisten = null;
+    Promise.resolve()
+      .then(() => unlisten())
+      .catch((err) => {
+        logger.warn('[Widget] Failed to unlisten liva:global-sensory-capture:', err);
+      });
+  }
   if (consentChangedUnlisten) {
     const unlisten = consentChangedUnlisten;
     consentChangedUnlisten = null;

@@ -9,6 +9,109 @@ use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+/// K49 (BL-26 phần 1): Khởi động cùng hệ thống mặc định TẮT; vỏ desktop tuyệt đối
+/// không tự gọi `autolaunch().enable()` lúc khởi động.
+pub const AUTOSTART_DEFAULT_ENABLED: bool = false;
+
+/// K49 (BL-26 phần 1): Phím tắt toàn cục duy nhất được đăng ký bởi vỏ desktop
+/// (chụp giác quan — gọi cùng luồng `vision:capture` của Widget).
+pub const GLOBAL_SENSORY_SHORTCUT: &str = "Ctrl+Shift+S";
+
+/// Sự kiện phát duy nhất tới cửa sổ `widget` khi nhấn `Ctrl+Shift+S` toàn cục.
+pub const GLOBAL_SENSORY_CAPTURE_EVENT: &str = "liva:global-sensory-capture";
+
+/// Sự kiện phát tới cửa sổ `dashboard` khi trạng thái đăng ký phím tắt toàn cục sẵn sàng.
+pub const GLOBAL_SHORTCUT_STATUS_EVENT: &str = "liva:global-shortcut-status";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutStatus {
+    pub shortcut: String,
+    pub registered: bool,
+    pub error: Option<String>,
+}
+
+impl Default for GlobalShortcutStatus {
+    fn default() -> Self {
+        Self {
+            shortcut: GLOBAL_SENSORY_SHORTCUT.to_string(),
+            registered: false,
+            error: None,
+        }
+    }
+}
+
+pub struct GlobalShortcutStatusState(Mutex<GlobalShortcutStatus>);
+
+impl Default for GlobalShortcutStatusState {
+    fn default() -> Self {
+        Self(Mutex::new(GlobalShortcutStatus::default()))
+    }
+}
+
+impl GlobalShortcutStatusState {
+    pub fn snapshot(&self) -> GlobalShortcutStatus {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn update(&self, status: GlobalShortcutStatus) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = status;
+    }
+}
+
+/// Xây dựng phím tắt toàn cục duy nhất `Ctrl+Shift+S` (không đăng ký phím khác).
+pub fn sensory_capture_shortcut() -> Shortcut {
+    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS)
+}
+
+/// Chỉ phát sự kiện chụp giác quan đúng khi phím `Ctrl+Shift+S` được nhấn (`Pressed`),
+/// bỏ qua sự kiện nhả phím (`Released`) và mọi tổ hợp khác.
+pub fn should_dispatch_global_shortcut(state: ShortcutState, shortcut: &Shortcut) -> bool {
+    state == ShortcutState::Pressed && *shortcut == sensory_capture_shortcut()
+}
+
+/// Quy đổi kết quả đăng ký phím tắt thành trạng thái hiển thị ở Cài đặt.
+/// Xung đột phím (bị app khác giữ) chỉ trả về `registered = false` kèm thông điệp lỗi,
+/// tuyệt đối không làm sập ứng dụng.
+pub fn record_global_shortcut_registration_result(
+    result: Result<(), String>,
+) -> GlobalShortcutStatus {
+    match result {
+        Ok(()) => GlobalShortcutStatus {
+            shortcut: GLOBAL_SENSORY_SHORTCUT.to_string(),
+            registered: true,
+            error: None,
+        },
+        Err(err) => GlobalShortcutStatus {
+            shortcut: GLOBAL_SENSORY_SHORTCUT.to_string(),
+            registered: false,
+            error: Some(err),
+        },
+    }
+}
+
+/// Chỉ cửa sổ `dashboard` được đọc trạng thái phím tắt toàn cục trong Cài đặt.
+pub fn authorize_dashboard_only_command(window_label: &str, command: &str) -> Result<(), String> {
+    if window_label == "dashboard" {
+        Ok(())
+    } else {
+        Err(format!(
+            "Cửa sổ '{window_label}' không được phép gọi lệnh '{command}'"
+        ))
+    }
+}
+
+#[tauri::command]
+fn get_global_shortcut_status(
+    window: tauri::Window,
+    state: tauri::State<'_, GlobalShortcutStatusState>,
+) -> Result<GlobalShortcutStatus, String> {
+    authorize_dashboard_only_command(window.label(), "get_global_shortcut_status")?;
+    Ok(state.snapshot())
+}
 
 pub const TRAY_ID: &str = "lyra-tray";
 pub const TRAY_MENU_OPEN_ID: &str = "tray_open";
@@ -1406,6 +1509,7 @@ pub fn run() {
         .manage(EcoModeState::default())
         .manage(StrongholdKey(Mutex::new(None)))
         .manage(StrongholdVaultLock::default())
+        .manage(GlobalShortcutStatusState::default())
         .manage(VoiceCoordinatorState(Arc::new(tokio::sync::Mutex::new(
             None,
         ))))
@@ -1418,6 +1522,12 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        // K49 (BL-26 phần 1): plugin khởi động cùng hệ thống — mặc định TẮT
+        // (chỉ bật/tắt theo lựa chọn tường minh của người dùng trong Cài đặt).
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         // `move`: closure setup là `'static`, nên `llm_n_gpu_layers` (lấy từ
         // `Boot`) phải được CHUYỂN vào chứ không mượn. Đây cũng là lý do bản cũ
         // tự đọc lại env trong task thay vì dùng giá trị đã parse lúc boot —
@@ -1500,6 +1610,72 @@ pub fn run() {
 
             if let Err(e) = setup_system_tray(&handle) {
                 tracing::error!("{e}");
+            }
+
+            // K49 (BL-26 phần 1): đăng ký đúng một phím tắt toàn cục Ctrl+Shift+S
+            // phía Rust (WebView không có quyền global-shortcut:*). Khởi tạo plugin
+            // an toàn trong `.setup()` để nếu hệ thống không hỗ trợ hoặc phím đã bị
+            // ứng dụng khác giữ thì chỉ ghi cảnh báo và báo lên Cài đặt, tuyệt đối
+            // không làm chết app. Đăng ký phím chạy trên task nền sau khi event loop
+            // khởi chạy để tránh deadlock `run_on_main_thread` trong `.setup()`.
+            let gs_plugin = tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app_handle, shortcut, event| {
+                    if should_dispatch_global_shortcut(event.state(), shortcut) {
+                        if let Err(err) = app_handle.emit_to(
+                            "widget",
+                            GLOBAL_SENSORY_CAPTURE_EVENT,
+                            serde_json::json!({ "shortcut": GLOBAL_SENSORY_SHORTCUT }),
+                        ) {
+                            tracing::warn!(
+                                "Không phát được sự kiện {GLOBAL_SENSORY_CAPTURE_EVENT} tới widget: {err}"
+                            );
+                        }
+                    }
+                })
+                .build();
+            match handle.plugin(gs_plugin) {
+                Ok(()) => {
+                    let gs_handle = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let res = gs_handle
+                            .global_shortcut()
+                            .register(sensory_capture_shortcut())
+                            .map_err(|e| e.to_string());
+                        let status = record_global_shortcut_registration_result(res);
+                        if status.registered {
+                            tracing::info!(
+                                "Đã đăng ký phím tắt toàn cục {}",
+                                status.shortcut
+                            );
+                        } else {
+                            tracing::warn!(
+                                "Không đăng ký được phím tắt toàn cục {} (có thể bị ứng dụng khác giữ): {}",
+                                status.shortcut,
+                                status.error.as_deref().unwrap_or("unknown error")
+                            );
+                        }
+                        gs_handle
+                            .state::<GlobalShortcutStatusState>()
+                            .update(status.clone());
+                        let _ = gs_handle.emit_to(
+                            "dashboard",
+                            GLOBAL_SHORTCUT_STATUS_EVENT,
+                            &status,
+                        );
+                    });
+                }
+                Err(err) => {
+                    let status =
+                        record_global_shortcut_registration_result(Err(err.to_string()));
+                    tracing::warn!(
+                        "Không khởi tạo được plugin phím tắt toàn cục {}: {}",
+                        status.shortcut,
+                        status.error.as_deref().unwrap_or("unknown error")
+                    );
+                    handle
+                        .state::<GlobalShortcutStatusState>()
+                        .update(status);
+                }
             }
 
             // Start global cursor hit-test thread for widget window
@@ -1637,7 +1813,8 @@ pub fn run() {
             voice_wake_probe,
             voice_interrupt,
             native_ipc_call,
-            native_ipc_call_stream
+            native_ipc_call_stream,
+            get_global_shortcut_status
         ])
         .build(tauri::generate_context!())
         .expect("[LIVA Tauri] Fatal: Failed to build application")
@@ -2436,6 +2613,109 @@ mod k33_tray_quit_tests {
             prod.contains("tauri::WindowEvent::CloseRequested")
                 && prod.contains("tauri::RunEvent::ExitRequested"),
             "window close hide policy and tray-resident exit guard must be wired"
+        );
+    }
+}
+
+#[cfg(test)]
+mod k49_autostart_hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn k49_sensory_shortcut_chi_dung_mot_phim_ctrl_shift_s() {
+        let sc = sensory_capture_shortcut();
+        assert_eq!(
+            sc,
+            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS)
+        );
+        assert!(should_dispatch_global_shortcut(ShortcutState::Pressed, &sc));
+        assert!(
+            !should_dispatch_global_shortcut(ShortcutState::Released, &sc),
+            "nhả phím không được kích hoạt chụp giác quan lần 2"
+        );
+
+        let other_a = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyA);
+        let ctrl_s = Shortcut::new(Some(Modifiers::CONTROL), Code::KeyS);
+        assert!(!should_dispatch_global_shortcut(
+            ShortcutState::Pressed,
+            &other_a
+        ));
+        assert!(!should_dispatch_global_shortcut(
+            ShortcutState::Pressed,
+            &ctrl_s
+        ));
+    }
+
+    #[test]
+    fn k49_global_shortcut_conflict_khong_lam_chet_app() {
+        let ok = record_global_shortcut_registration_result(Ok(()));
+        assert_eq!(ok.shortcut, GLOBAL_SENSORY_SHORTCUT);
+        assert!(ok.registered);
+        assert!(ok.error.is_none());
+
+        let conflict = record_global_shortcut_registration_result(Err(
+            "HotKey already registered by another application".to_string(),
+        ));
+        assert_eq!(conflict.shortcut, GLOBAL_SENSORY_SHORTCUT);
+        assert!(!conflict.registered);
+        assert!(conflict
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("already registered"));
+
+        let state = GlobalShortcutStatusState::default();
+        assert!(!state.snapshot().registered);
+        state.update(conflict.clone());
+        assert_eq!(state.snapshot(), conflict);
+    }
+
+    #[test]
+    fn k49_get_global_shortcut_status_chi_cho_dashboard() {
+        assert!(
+            authorize_dashboard_only_command("dashboard", "get_global_shortcut_status").is_ok()
+        );
+        for denied in ["widget", "setup", "unknown", ""] {
+            assert!(
+                authorize_dashboard_only_command(denied, "get_global_shortcut_status").is_err(),
+                "cửa sổ '{denied}' phải bị từ chối với get_global_shortcut_status"
+            );
+        }
+    }
+
+    #[test]
+    fn k49_autostart_mac_dinh_tat_va_khong_tu_bat_luc_khoi_dong() {
+        const {
+            assert!(
+                !AUTOSTART_DEFAULT_ENABLED,
+                "autostart phải mặc định tắt theo yêu cầu K49"
+            );
+        }
+        let src = include_str!("lib.rs");
+        let prod = src
+            .split("mod k33_tray_quit_tests")
+            .next()
+            .expect("source before test modules");
+        let prod_code: String = prod
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            prod_code.contains("tauri_plugin_autostart::init("),
+            "run() phải khởi tạo plugin tauri_plugin_autostart"
+        );
+        assert!(
+            !prod_code.contains("autolaunch().enable("),
+            "lúc khởi động tuyệt đối không được tự bật autostart"
+        );
+        assert!(
+            prod_code.contains("tauri_plugin_global_shortcut::Builder::new()"),
+            "run() phải đăng ký plugin tauri_plugin_global_shortcut an toàn trong setup"
+        );
+        assert!(
+            !prod_code.contains(".with_shortcut("),
+            "không được đăng ký phím bằng .with_shortcut() vì xung đột sẽ làm chết app khi build"
         );
     }
 }

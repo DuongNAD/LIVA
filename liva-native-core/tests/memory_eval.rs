@@ -1,0 +1,1198 @@
+//! K50 (`MEMORY-EVAL`): Bộ đo truy hồi bộ nhớ nhiều phiên tiếng Việt theo khuôn LongMemEval.
+//!
+//! Đánh giá **đúng đường runtime** (`db::persist_conversation_event_vector` +
+//! `ConversationMemoryScope::recall_filter` + `db::search_hybrid_vectors`),
+//! không dùng bảng giả hay truy vấn `LIKE` riêng:
+//!
+//! 1. `memory_eval_dataset_schema_and_runtime_filter_negative_control` — chạy trên CI
+//!    không cần model ONNX: kiểm lược đồ `data/eval/memory_vi.json` (60 kịch bản / 5 nhóm),
+//!    cô lập chéo chủ (`other_owner`), truy hồi đường thật bằng vector băm 384 chiều, và
+//!    đối chứng âm (NC): làm hỏng `filter.domain` làm `recall@5` tụt về `0.0`.
+//! 2. `memory_eval_live_e5_recall_latency_and_tokens` — đo mốc thật với model embedding `e5`
+//!    (`LIVA_EMBEDDING_MODEL_DIR` hoặc `models/embedding`): `recall@1/3/5`, `hit@1/3/5` theo
+//!    5 nhóm LongMemEval và tập con tên riêng/mã số, tỉ lệ cũ vượt mới ở nhóm cập nhật,
+//!    phân vị `distance`/`similarity` cho K52, độ trễ `p50`/`p95` (`embed_passage`,
+//!    `embed_query`, `search`, `embed+search`), kích thước khối ký ức mỗi lượt (ký tự,
+//!    cắt trần `MAX_RECALLED_MEMORY_CHARS`, token e5 và token GGUF thật nếu đặt
+//!    `LIVA_EVAL_TOKENIZER_GGUF`), cộng đối chứng âm trên model sống.
+
+use liva_native_core::agent::graph::ConversationMemoryScope;
+use liva_native_core::crypto::EncryptionEngine;
+use liva_native_core::db::{self, DatabasePool, MetadataFilter, VectorSearchResult};
+use liva_native_core::llm::embedder::{EMBEDDING_DIM, EmbeddingEngine, resolve_model_dir};
+use liva_native_core::llm::engine::LlamaRouterManager;
+use liva_native_core::llm::prompt::chat_prompt::{
+    MAX_RECALLED_MEMORY_CHARS, recalled_memory_block,
+};
+use llama_cpp_2::model::AddBos;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tokenizers::Tokenizer;
+
+const GROUPS: [&str; 5] = [
+    "trich_thong_tin",
+    "da_phien",
+    "thoi_gian",
+    "cap_nhat_thong_tin",
+    "tu_choi_khong_biet",
+];
+
+const RUNTIME_DEFAULT_TOP_K: usize = 3;
+const EVAL_TOP_K: usize = 5;
+
+#[derive(Debug, Deserialize)]
+struct EvalDataset {
+    schema_version: u32,
+    language: String,
+    description: String,
+    owner_id: String,
+    turns: Vec<EvalTurn>,
+    scenarios: Vec<EvalScenario>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalTurn {
+    vec_id: String,
+    session_id: String,
+    date: String,
+    created_at_ms: i64,
+    user: String,
+    assistant: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalScenario {
+    id: String,
+    group: String,
+    query: String,
+    #[serde(default)]
+    expected_vec_ids: Vec<String>,
+    #[serde(default)]
+    superseded_vec_ids: Vec<String>,
+    #[serde(default)]
+    has_code_or_proper_noun: bool,
+}
+
+#[derive(Default, Clone, Debug)]
+struct GroupAccumulator {
+    total: usize,
+    answerable: usize,
+    hit_at_1: usize,
+    hit_at_3: usize,
+    hit_at_5: usize,
+    all_at_3: usize,
+    all_at_5: usize,
+    recall_at_1_sum: f64,
+    recall_at_3_sum: f64,
+    recall_at_5_sum: f64,
+}
+
+impl GroupAccumulator {
+    fn recall_at(&self, k: usize) -> f64 {
+        if self.answerable == 0 {
+            return 0.0;
+        }
+        let sum = match k {
+            1 => self.recall_at_1_sum,
+            3 => self.recall_at_3_sum,
+            5 => self.recall_at_5_sum,
+            _ => 0.0,
+        };
+        sum / self.answerable as f64
+    }
+
+    fn hit_rate_at(&self, k: usize) -> f64 {
+        if self.answerable == 0 {
+            return 0.0;
+        }
+        let hits = match k {
+            1 => self.hit_at_1,
+            3 => self.hit_at_3,
+            5 => self.hit_at_5,
+            _ => 0,
+        };
+        hits as f64 / self.answerable as f64
+    }
+}
+
+#[derive(Default, Debug)]
+struct UpdateOrderingStats {
+    total: usize,
+    new_outranks_old: usize,
+    old_outranks_new: usize,
+    new_only_in_top5: usize,
+    old_only_in_top5: usize,
+    neither_in_top5: usize,
+    both_in_top3: usize,
+    both_in_top5: usize,
+}
+
+#[derive(Default, Debug)]
+struct BlockSizeStats {
+    raw_chars: Vec<f64>,
+    block_chars: Vec<f64>,
+    block_words: Vec<f64>,
+    e5_tokens: Vec<f64>,
+    gguf_tokens: Vec<f64>,
+    truncated_count: usize,
+}
+
+#[derive(Debug)]
+struct EvalReport {
+    per_group: BTreeMap<String, GroupAccumulator>,
+    overall: GroupAccumulator,
+    code_subset: GroupAccumulator,
+    update_stats: UpdateOrderingStats,
+    foreign_leaks: usize,
+    search_ms: Vec<f64>,
+    embed_plus_search_ms: Vec<f64>,
+    top1_hit_distances: Vec<f64>,
+    top1_miss_distances: Vec<f64>,
+    all_expected_top5_distances: Vec<f64>,
+    all_noise_top3_answerable_distances: Vec<f64>,
+    abstention_top1_distances: Vec<f64>,
+    abstention_top3_distances: Vec<f64>,
+    top1_hit_sims: Vec<f64>,
+    top1_miss_sims: Vec<f64>,
+    all_expected_top5_sims: Vec<f64>,
+    all_noise_top3_answerable_sims: Vec<f64>,
+    abstention_top1_sims: Vec<f64>,
+    block_top3: BlockSizeStats,
+    block_top5: BlockSizeStats,
+    missed_queries: Vec<(String, String, Vec<String>, Vec<String>)>,
+    partial_queries: Vec<(String, String, Vec<String>, Vec<String>)>,
+}
+
+fn dataset_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/eval/memory_vi.json")
+}
+
+fn load_dataset() -> EvalDataset {
+    let path = dataset_path();
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Không đọc được bộ dữ liệu {}: {e}", path.display()));
+    serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("JSON không hợp lệ tại {}: {e}", path.display()))
+}
+
+/// Đúng định dạng lưu của `memory_scope::persist_turn_scoped`.
+fn format_runtime_turn(turn: &EvalTurn) -> String {
+    format!(
+        "Người dùng: {}\nLIVA: {}",
+        turn.user.trim(),
+        turn.assistant.trim()
+    )
+}
+
+/// Đúng định dạng ghép các mục RAG của `memory_scope::recall_context_scoped`.
+fn format_rag_text(hits: &[VectorSearchResult], limit: usize) -> String {
+    hits.iter()
+        .take(limit)
+        .map(|hit| format!("- {}", hit.content.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Độ tương đồng giải nén từ khoảng cách int8 khớp công thức trong `db::search_similar_vectors`.
+fn distance_to_similarity(distance: f64) -> f64 {
+    let dist_f32 = distance / 120.0;
+    (1.0 - (dist_f32 * dist_f32) / 2.0).max(0.0)
+}
+
+/// Vector băm tất định 384 chiều (không cần model ONNX) dùng cho kiểm thử CI & đối chứng âm.
+fn deterministic_hash_embed(text: &str) -> Vec<f32> {
+    let mut vec = vec![0.0f32; EMBEDDING_DIM];
+    let normalized = text.to_lowercase();
+
+    // 1. Word tokens (trọng số cao hơn để bắt tên riêng và mã số như ORION-7)
+    for token in normalized
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| !t.is_empty())
+    {
+        let h = fnv1a_64(token.as_bytes());
+        let idx = (h as usize) % EMBEDDING_DIM;
+        let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+        vec[idx] += 2.0 * sign;
+    }
+
+    // 2. Character 3-grams giúp bắt trùng cụm tiếng Việt không phụ thuộc tách từ
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() >= 3 {
+        for win in chars.windows(3) {
+            let mut buf = [0u8; 16];
+            let mut len = 0usize;
+            for ch in win {
+                let encoded = ch.encode_utf8(&mut buf[len..]);
+                len += encoded.len();
+            }
+            let h = fnv1a_64(&buf[..len]);
+            let idx = (h as usize) % EMBEDDING_DIM;
+            let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+            vec[idx] += 0.5 * sign;
+        }
+    }
+
+    let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-8 {
+        for v in &mut vec {
+            *v /= norm;
+        }
+    } else {
+        vec[0] = 1.0;
+    }
+    vec
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn percentile(values: &[f64], p: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((p / 100.0) * (sorted.len().saturating_sub(1)) as f64).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+struct TokenCounters<'a> {
+    e5: Option<&'a Tokenizer>,
+    gguf_manager: Option<&'a LlamaRouterManager>,
+}
+
+impl<'a> TokenCounters<'a> {
+    fn count_e5(&self, text: &str) -> Option<usize> {
+        self.e5
+            .and_then(|tok| tok.encode(text, false).ok().map(|enc| enc.len()))
+    }
+
+    fn count_gguf(&self, text: &str) -> Option<usize> {
+        self.gguf_manager.and_then(|mgr| {
+            mgr.engine
+                .as_ref()
+                .and_then(|eng| eng.model.str_to_token(text, AddBos::Never).ok())
+                .map(|toks| toks.len())
+        })
+    }
+}
+
+fn record_block_stats(
+    stats: &mut BlockSizeStats,
+    hits: &[VectorSearchResult],
+    limit: usize,
+    counters: &TokenCounters<'_>,
+) {
+    if hits.is_empty() {
+        return;
+    }
+    let rag_text = format_rag_text(hits, limit);
+    let raw_chars = rag_text.chars().count();
+    if raw_chars > MAX_RECALLED_MEMORY_CHARS {
+        stats.truncated_count += 1;
+    }
+    let block = recalled_memory_block(&rag_text);
+    stats.raw_chars.push(raw_chars as f64);
+    stats.block_chars.push(block.chars().count() as f64);
+    stats
+        .block_words
+        .push(block.split_whitespace().count() as f64);
+    if let Some(toks) = counters.count_e5(&block) {
+        stats.e5_tokens.push(toks as f64);
+    }
+    if let Some(toks) = counters.count_gguf(&block) {
+        stats.gguf_tokens.push(toks as f64);
+    }
+}
+
+fn persist_dataset_turns<F>(
+    conn: &rusqlite::Connection,
+    crypto: &EncryptionEngine,
+    dataset: &EvalDataset,
+    mut embed_passage: F,
+) -> Vec<f64>
+where
+    F: FnMut(&str) -> Vec<f32>,
+{
+    let mut passage_ms = Vec::with_capacity(dataset.turns.len());
+    for turn in &dataset.turns {
+        let scope = ConversationMemoryScope::new(&dataset.owner_id, &turn.session_id)
+            .expect("Phạm vi chủ hợp lệ");
+        let content = format_runtime_turn(turn);
+        let t0 = Instant::now();
+        let vector = embed_passage(&content);
+        passage_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(vector.len(), EMBEDDING_DIM);
+        db::persist_conversation_event_vector(
+            conn,
+            crypto,
+            &turn.vec_id,
+            &content,
+            &vector,
+            scope.storage_domain(),
+            scope.storage_category(),
+        )
+        .expect("Lưu lượt hội thoại vào vec_idx thành công");
+    }
+
+    // Thêm 1 lượt của chủ khác chứa mã "ORION-7" để kiểm chứng không rò rỉ chéo chủ.
+    let foreign_scope =
+        ConversationMemoryScope::new("other_owner", "foreign_session").expect("Phạm vi chủ lạ");
+    let foreign_content = "Người dùng: Tài liệu mật ORION-7 của chủ khác có mã khóa SECRET-999.\nLIVA: Đã lưu cho chủ khác.";
+    let foreign_vec = embed_passage(foreign_content);
+    db::persist_conversation_event_vector(
+        conn,
+        crypto,
+        "foreign_s01_t01",
+        foreign_content,
+        &foreign_vec,
+        foreign_scope.storage_domain(),
+        foreign_scope.storage_category(),
+    )
+    .expect("Lưu lượt chủ lạ thành công");
+
+    passage_ms
+}
+
+fn evaluate_scenarios(
+    conn: &rusqlite::Connection,
+    crypto: &EncryptionEngine,
+    dataset: &EvalDataset,
+    filter: &MetadataFilter,
+    query_vectors: &HashMap<String, Vec<f32>>,
+    query_embed_ms: &HashMap<String, f64>,
+    counters: &TokenCounters<'_>,
+) -> EvalReport {
+    let mut per_group: BTreeMap<String, GroupAccumulator> = GROUPS
+        .iter()
+        .map(|g| ((*g).to_string(), GroupAccumulator::default()))
+        .collect();
+    let mut overall = GroupAccumulator::default();
+    let mut code_subset = GroupAccumulator::default();
+    let mut update_stats = UpdateOrderingStats::default();
+    let mut foreign_leaks = 0usize;
+    let mut search_ms = Vec::with_capacity(dataset.scenarios.len());
+    let mut embed_plus_search_ms = Vec::with_capacity(dataset.scenarios.len());
+    let mut top1_hit_distances = Vec::new();
+    let mut top1_miss_distances = Vec::new();
+    let mut all_expected_top5_distances = Vec::new();
+    let mut all_noise_top3_answerable_distances = Vec::new();
+    let mut abstention_top1_distances = Vec::new();
+    let mut abstention_top3_distances = Vec::new();
+    let mut top1_hit_sims = Vec::new();
+    let mut top1_miss_sims = Vec::new();
+    let mut all_expected_top5_sims = Vec::new();
+    let mut all_noise_top3_answerable_sims = Vec::new();
+    let mut abstention_top1_sims = Vec::new();
+    let mut block_top3 = BlockSizeStats::default();
+    let mut block_top5 = BlockSizeStats::default();
+    let mut missed_queries = Vec::new();
+    let mut partial_queries = Vec::new();
+
+    for sc in &dataset.scenarios {
+        let qvec = query_vectors
+            .get(&sc.id)
+            .unwrap_or_else(|| panic!("Thiếu vector truy vấn cho {}", sc.id));
+        let t0 = Instant::now();
+        let hits =
+            db::search_hybrid_vectors(conn, crypto, &sc.query, qvec, EVAL_TOP_K, filter, 1.0, 1.0)
+                .expect("search_hybrid_vectors phải thành công");
+        let s_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        search_ms.push(s_ms);
+        if let Some(&e_ms) = query_embed_ms.get(&sc.id) {
+            embed_plus_search_ms.push(e_ms + s_ms);
+        }
+
+        for h in &hits {
+            if h.vec_id.starts_with("foreign_") || h.domain == "memory_owner:other_owner" {
+                foreign_leaks += 1;
+            }
+        }
+
+        record_block_stats(&mut block_top3, &hits, RUNTIME_DEFAULT_TOP_K, counters);
+        record_block_stats(&mut block_top5, &hits, EVAL_TOP_K, counters);
+
+        let entry = per_group.entry(sc.group.clone()).or_default();
+        entry.total += 1;
+        overall.total += 1;
+
+        let retrieved_ids: Vec<&str> = hits.iter().map(|h| h.vec_id.as_str()).collect();
+
+        if sc.expected_vec_ids.is_empty() {
+            if let Some(first) = hits.first() {
+                abstention_top1_distances.push(first.distance);
+                abstention_top1_sims.push(distance_to_similarity(first.distance));
+            }
+            for h in hits.iter().take(RUNTIME_DEFAULT_TOP_K) {
+                abstention_top3_distances.push(h.distance);
+            }
+            continue;
+        }
+
+        let expected: HashSet<&str> = sc.expected_vec_ids.iter().map(String::as_str).collect();
+        let expected_len = expected.len() as f64;
+
+        let count_in = |k: usize| -> usize {
+            retrieved_ids
+                .iter()
+                .take(k)
+                .filter(|id| expected.contains(**id))
+                .count()
+        };
+
+        let c1 = count_in(1);
+        let c3 = count_in(3);
+        let c5 = count_in(5);
+
+        let r1 = c1 as f64 / expected_len;
+        let r3 = c3 as f64 / expected_len;
+        let r5 = c5 as f64 / expected_len;
+
+        let update_acc = |acc: &mut GroupAccumulator| {
+            acc.answerable += 1;
+            if c1 > 0 {
+                acc.hit_at_1 += 1;
+            }
+            if c3 > 0 {
+                acc.hit_at_3 += 1;
+            }
+            if c5 > 0 {
+                acc.hit_at_5 += 1;
+            }
+            if c3 == expected.len() {
+                acc.all_at_3 += 1;
+            }
+            if c5 == expected.len() {
+                acc.all_at_5 += 1;
+            }
+            acc.recall_at_1_sum += r1;
+            acc.recall_at_3_sum += r3;
+            acc.recall_at_5_sum += r5;
+        };
+
+        update_acc(entry);
+        update_acc(&mut overall);
+        if sc.has_code_or_proper_noun {
+            code_subset.total += 1;
+            update_acc(&mut code_subset);
+        }
+
+        if let Some(first) = hits.first() {
+            let sim = distance_to_similarity(first.distance);
+            if c1 > 0 {
+                top1_hit_distances.push(first.distance);
+                top1_hit_sims.push(sim);
+            } else {
+                top1_miss_distances.push(first.distance);
+                top1_miss_sims.push(sim);
+            }
+        }
+
+        for (idx, h) in hits.iter().enumerate() {
+            let sim = distance_to_similarity(h.distance);
+            if expected.contains(h.vec_id.as_str()) {
+                all_expected_top5_distances.push(h.distance);
+                all_expected_top5_sims.push(sim);
+            } else if idx < RUNTIME_DEFAULT_TOP_K {
+                all_noise_top3_answerable_distances.push(h.distance);
+                all_noise_top3_answerable_sims.push(sim);
+            }
+        }
+
+        if c5 == 0 {
+            missed_queries.push((
+                sc.id.clone(),
+                sc.group.clone(),
+                sc.expected_vec_ids.clone(),
+                retrieved_ids.iter().map(|s| (*s).to_string()).collect(),
+            ));
+        } else if c5 < expected.len() {
+            partial_queries.push((
+                sc.id.clone(),
+                sc.group.clone(),
+                sc.expected_vec_ids.clone(),
+                retrieved_ids.iter().map(|s| (*s).to_string()).collect(),
+            ));
+        }
+
+        if sc.group == "cap_nhat_thong_tin" && !sc.superseded_vec_ids.is_empty() {
+            update_stats.total += 1;
+            let new_rank = retrieved_ids.iter().position(|id| expected.contains(*id));
+            let old_set: HashSet<&str> = sc.superseded_vec_ids.iter().map(String::as_str).collect();
+            let old_rank = retrieved_ids.iter().position(|id| old_set.contains(*id));
+
+            match (new_rank, old_rank) {
+                (Some(nr), Some(or)) => {
+                    update_stats.both_in_top5 += 1;
+                    if nr < 3 && or < 3 {
+                        update_stats.both_in_top3 += 1;
+                    }
+                    if nr < or {
+                        update_stats.new_outranks_old += 1;
+                    } else {
+                        update_stats.old_outranks_new += 1;
+                    }
+                }
+                (Some(_), None) => {
+                    update_stats.new_only_in_top5 += 1;
+                }
+                (None, Some(_)) => {
+                    update_stats.old_only_in_top5 += 1;
+                }
+                (None, None) => {
+                    update_stats.neither_in_top5 += 1;
+                }
+            }
+        }
+    }
+
+    EvalReport {
+        per_group,
+        overall,
+        code_subset,
+        update_stats,
+        foreign_leaks,
+        search_ms,
+        embed_plus_search_ms,
+        top1_hit_distances,
+        top1_miss_distances,
+        all_expected_top5_distances,
+        all_noise_top3_answerable_distances,
+        abstention_top1_distances,
+        abstention_top3_distances,
+        top1_hit_sims,
+        top1_miss_sims,
+        all_expected_top5_sims,
+        all_noise_top3_answerable_sims,
+        abstention_top1_sims,
+        block_top3,
+        block_top5,
+        missed_queries,
+        partial_queries,
+    }
+}
+
+fn print_report(
+    title: &str,
+    dataset: &EvalDataset,
+    report: &EvalReport,
+    passage_ms: &[f64],
+    query_ms: &[f64],
+    gguf_label: Option<&str>,
+) {
+    println!("\n==================== {title} ====================");
+    println!(
+        "Bộ dữ liệu: {} lượt / {} phiên / {} kịch bản (trả lời được: {}, từ chối: {})",
+        dataset.turns.len(),
+        dataset
+            .turns
+            .iter()
+            .map(|t| t.session_id.as_str())
+            .collect::<HashSet<_>>()
+            .len(),
+        dataset.scenarios.len(),
+        report.overall.answerable,
+        report.overall.total - report.overall.answerable
+    );
+    println!("Rò rỉ chéo chủ (other_owner): {}", report.foreign_leaks);
+
+    println!("\n### 1. Recall@1 / Recall@3 / Recall@5 theo nhóm LongMemEval");
+    println!(
+        "| Nhóm | Số câu | Recall@1 | Recall@3 | Recall@5 | Hit@1 | Hit@3 | Hit@5 | Đủ hết@3 | Đủ hết@5 |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for g in GROUPS {
+        if let Some(acc) = report.per_group.get(g) {
+            if acc.answerable == 0 {
+                println!(
+                    "| `{g}` | {} (từ chối) | — | — | — | — | — | — | — | — |",
+                    acc.total
+                );
+            } else {
+                println!(
+                    "| `{g}` | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {}/{} | {}/{} |",
+                    acc.answerable,
+                    acc.recall_at(1) * 100.0,
+                    acc.recall_at(3) * 100.0,
+                    acc.recall_at(5) * 100.0,
+                    acc.hit_rate_at(1) * 100.0,
+                    acc.hit_rate_at(3) * 100.0,
+                    acc.hit_rate_at(5) * 100.0,
+                    acc.all_at_3,
+                    acc.answerable,
+                    acc.all_at_5,
+                    acc.answerable
+                );
+            }
+        }
+    }
+    println!(
+        "| **Tổng (4 nhóm có đáp án)** | **{}** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{}/{}** | **{}/{}** |",
+        report.overall.answerable,
+        report.overall.recall_at(1) * 100.0,
+        report.overall.recall_at(3) * 100.0,
+        report.overall.recall_at(5) * 100.0,
+        report.overall.hit_rate_at(1) * 100.0,
+        report.overall.hit_rate_at(3) * 100.0,
+        report.overall.hit_rate_at(5) * 100.0,
+        report.overall.all_at_3,
+        report.overall.answerable,
+        report.overall.all_at_5,
+        report.overall.answerable
+    );
+    println!(
+        "| Tập con có tên riêng / mã số | {} | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {}/{} | {}/{} |",
+        report.code_subset.answerable,
+        report.code_subset.recall_at(1) * 100.0,
+        report.code_subset.recall_at(3) * 100.0,
+        report.code_subset.recall_at(5) * 100.0,
+        report.code_subset.hit_rate_at(1) * 100.0,
+        report.code_subset.hit_rate_at(3) * 100.0,
+        report.code_subset.hit_rate_at(5) * 100.0,
+        report.code_subset.all_at_3,
+        report.code_subset.answerable,
+        report.code_subset.all_at_5,
+        report.code_subset.answerable
+    );
+
+    let u = &report.update_stats;
+    println!(
+        "\n### 2. Thứ tự bản mới vs bản cũ (`cap_nhat_thong_tin`, n={})",
+        u.total
+    );
+    println!(
+        "- Mới đứng trên cũ (cả 2 trong top-5): {}/{} | Chỉ bản mới trong top-5: {}/{}",
+        u.new_outranks_old, u.total, u.new_only_in_top5, u.total
+    );
+    println!(
+        "- **Bản cũ đứng trên bản mới** (cả 2 trong top-5): {}/{} | Chỉ bản cũ trong top-5: {}/{} | Không thấy cả hai: {}/{}",
+        u.old_outranks_new, u.total, u.old_only_in_top5, u.total, u.neither_in_top5, u.total
+    );
+    println!(
+        "- Cả hai cùng lọt top-3: {}/{} | Cả hai cùng lọt top-5: {}/{}",
+        u.both_in_top3, u.total, u.both_in_top5, u.total
+    );
+
+    println!("\n### 3. Phân vị `distance` & `similarity` (mốc đặt ngưỡng cho K52)");
+    println!(
+        "| Nhóm kết quả | n | dist min | dist p25 | dist p50 | dist p75 | dist p90 | dist max | sim p50 | sim p10 |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let print_dist_row = |label: &str, dists: &[f64], sims: &[f64]| {
+        if dists.is_empty() {
+            println!("| {label} | 0 | — | — | — | — | — | — | — | — |");
+            return;
+        }
+        println!(
+            "| {label} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.4} | {:.4} |",
+            dists.len(),
+            percentile(dists, 0.0),
+            percentile(dists, 25.0),
+            percentile(dists, 50.0),
+            percentile(dists, 75.0),
+            percentile(dists, 90.0),
+            percentile(dists, 100.0),
+            percentile(sims, 50.0),
+            percentile(sims, 10.0)
+        );
+    };
+    print_dist_row(
+        "Top-1 TRÚNG (có đáp án)",
+        &report.top1_hit_distances,
+        &report.top1_hit_sims,
+    );
+    print_dist_row(
+        "Top-1 TRƯỢT (có đáp án)",
+        &report.top1_miss_distances,
+        &report.top1_miss_sims,
+    );
+    print_dist_row(
+        "Mọi ký ức ĐÚNG trong top-5 (có đáp án)",
+        &report.all_expected_top5_distances,
+        &report.all_expected_top5_sims,
+    );
+    print_dist_row(
+        "Mọi ký ức NHIỄU trong top-3 (có đáp án)",
+        &report.all_noise_top3_answerable_distances,
+        &report.all_noise_top3_answerable_sims,
+    );
+    print_dist_row(
+        "Top-1 TỪ CHỐI (không có ký ức đúng)",
+        &report.abstention_top1_distances,
+        &report.abstention_top1_sims,
+    );
+    if !report.abstention_top3_distances.is_empty() {
+        let ab3_sims: Vec<f64> = report
+            .abstention_top3_distances
+            .iter()
+            .map(|&d| distance_to_similarity(d))
+            .collect();
+        print_dist_row(
+            "Top-3 TỪ CHỐI (mọi ký ức bị chèn thừa)",
+            &report.abstention_top3_distances,
+            &ab3_sims,
+        );
+    }
+
+    println!("\n### 4. Độ trễ (ms)");
+    println!("| Công đoạn | n | p50 (ms) | p95 (ms) | trung bình (ms) | max (ms) |");
+    println!("|---|---:|---:|---:|---:|---:|");
+    let print_lat = |label: &str, vals: &[f64]| {
+        println!(
+            "| {label} | {} | {:.3} | {:.3} | {:.3} | {:.3} |",
+            vals.len(),
+            percentile(vals, 50.0),
+            percentile(vals, 95.0),
+            mean(vals),
+            percentile(vals, 100.0)
+        );
+    };
+    print_lat("embed_passage (lập chỉ mục)", passage_ms);
+    print_lat("embed_query (mỗi truy vấn)", query_ms);
+    print_lat("search_hybrid_vectors (top_k=5)", &report.search_ms);
+    print_lat(
+        "embed_query + search_hybrid_vectors",
+        &report.embed_plus_search_ms,
+    );
+
+    println!(
+        "\n### 5. Kích thước khối ký ức mỗi lượt (trần `MAX_RECALLED_MEMORY_CHARS` = {MAX_RECALLED_MEMORY_CHARS})"
+    );
+    let print_block = |label: &str, b: &BlockSizeStats| {
+        println!(
+            "- **{label}** (n={}, bị cắt trần >{MAX_RECALLED_MEMORY_CHARS} ký tự: {}/{}):",
+            b.block_chars.len(),
+            b.truncated_count,
+            b.block_chars.len()
+        );
+        println!(
+            "  - Ký tự RAG thô: p50={:.0}, p95={:.0}, max={:.0}, tb={:.1}",
+            percentile(&b.raw_chars, 50.0),
+            percentile(&b.raw_chars, 95.0),
+            percentile(&b.raw_chars, 100.0),
+            mean(&b.raw_chars)
+        );
+        println!(
+            "  - Ký tự `recalled_memory_block`: p50={:.0}, p95={:.0}, max={:.0}, tb={:.1} | Số từ: p50={:.0}, p95={:.0}",
+            percentile(&b.block_chars, 50.0),
+            percentile(&b.block_chars, 95.0),
+            percentile(&b.block_chars, 100.0),
+            mean(&b.block_chars),
+            percentile(&b.block_words, 50.0),
+            percentile(&b.block_words, 95.0)
+        );
+        if !b.e5_tokens.is_empty() {
+            println!(
+                "  - Token tokenizer `e5`: p50={:.0}, p95={:.0}, max={:.0}, tb={:.1}",
+                percentile(&b.e5_tokens, 50.0),
+                percentile(&b.e5_tokens, 95.0),
+                percentile(&b.e5_tokens, 100.0),
+                mean(&b.e5_tokens)
+            );
+        }
+        if !b.gguf_tokens.is_empty() {
+            println!(
+                "  - Token GGUF thật ({}): p50={:.0}, p95={:.0}, max={:.0}, tb={:.1}",
+                gguf_label.unwrap_or("GGUF"),
+                percentile(&b.gguf_tokens, 50.0),
+                percentile(&b.gguf_tokens, 95.0),
+                percentile(&b.gguf_tokens, 100.0),
+                mean(&b.gguf_tokens)
+            );
+        }
+    };
+    print_block("Runtime mặc định `top_k = 3`", &report.block_top3);
+    print_block("Thử nghiệm `top_k = 5`", &report.block_top5);
+
+    if !report.missed_queries.is_empty() {
+        println!(
+            "\n### 6. Các kịch bản trượt hẳn top-5 ({} câu)",
+            report.missed_queries.len()
+        );
+        for (id, grp, exp, got) in &report.missed_queries {
+            println!("- `{id}` ({grp}): kỳ vọng `{exp:?}` | nhận được `{got:?}`");
+        }
+    }
+    if !report.partial_queries.is_empty() {
+        println!(
+            "\n### 6b. Các kịch bản chỉ tìm thấy một phần đáp án trong top-5 ({} câu)",
+            report.partial_queries.len()
+        );
+        for (id, grp, exp, got) in &report.partial_queries {
+            println!("- `{id}` ({grp}): kỳ vọng `{exp:?}` | nhận được `{got:?}`");
+        }
+    }
+}
+
+/// Kiểm thử luôn chạy trên CI (không cần model ONNX):
+/// 1. Xác nhận lược đồ & toàn vẹn `data/eval/memory_vi.json`.
+/// 2. Chạy đúng đường runtime (`persist_conversation_event_vector` + `recall_filter` +
+///    `search_hybrid_vectors`) với vector băm 384 chiều, xác nhận không rò rỉ chéo chủ.
+/// 3. Đối chứng âm (NC): làm hỏng `filter.domain` làm `recall@5` tụt về `0.0`.
+#[test]
+fn memory_eval_dataset_schema_and_runtime_filter_negative_control() {
+    let dataset = load_dataset();
+
+    assert_eq!(dataset.schema_version, 1);
+    assert_eq!(dataset.language, "vi-VN");
+    assert!(!dataset.description.trim().is_empty());
+    assert_eq!(dataset.owner_id, "local");
+    assert!(
+        dataset.turns.len() >= 50,
+        "Bộ dữ liệu phải có ít nhất 50 lượt hội thoại"
+    );
+    assert!(
+        (50..=100).contains(&dataset.scenarios.len()),
+        "Số kịch bản phải nằm trong [50, 100], thực tế {}",
+        dataset.scenarios.len()
+    );
+
+    let mut turn_ids = HashSet::new();
+    let mut sessions = HashSet::new();
+    for t in &dataset.turns {
+        assert!(
+            turn_ids.insert(t.vec_id.as_str()),
+            "Trùng vec_id: {}",
+            t.vec_id
+        );
+        assert!(!t.session_id.trim().is_empty());
+        assert!(!t.date.trim().is_empty());
+        assert!(t.created_at_ms > 0);
+        assert!(!t.user.trim().is_empty());
+        assert!(!t.assistant.trim().is_empty());
+        sessions.insert(t.session_id.as_str());
+    }
+    assert!(
+        sessions.len() >= 10,
+        "Phải có nhiều phiên (>=10), thực tế {}",
+        sessions.len()
+    );
+
+    let mut group_counts: HashMap<&str, usize> = HashMap::new();
+    let mut code_count = 0usize;
+    let mut has_orion_7 = false;
+    for sc in &dataset.scenarios {
+        assert!(
+            GROUPS.contains(&sc.group.as_str()),
+            "Nhóm không hợp lệ: {}",
+            sc.group
+        );
+        *group_counts.entry(sc.group.as_str()).or_insert(0) += 1;
+        if sc.has_code_or_proper_noun {
+            code_count += 1;
+        }
+        if sc.query.contains("ORION-7") {
+            has_orion_7 = true;
+        }
+        for vid in &sc.expected_vec_ids {
+            assert!(
+                turn_ids.contains(vid.as_str()),
+                "Kịch bản {} trỏ tới expected vec_id không tồn tại: {}",
+                sc.id,
+                vid
+            );
+        }
+        for vid in &sc.superseded_vec_ids {
+            assert!(
+                turn_ids.contains(vid.as_str()),
+                "Kịch bản {} trỏ tới superseded vec_id không tồn tại: {}",
+                sc.id,
+                vid
+            );
+        }
+        if sc.group == "tu_choi_khong_biet" {
+            assert!(
+                sc.expected_vec_ids.is_empty(),
+                "Nhóm từ chối {} không được có expected_vec_ids",
+                sc.id
+            );
+        } else {
+            assert!(
+                !sc.expected_vec_ids.is_empty(),
+                "Kịch bản {} thiếu expected_vec_ids",
+                sc.id
+            );
+        }
+        if sc.group == "cap_nhat_thong_tin" {
+            assert!(
+                !sc.superseded_vec_ids.is_empty(),
+                "Kịch bản cập nhật {} thiếu superseded_vec_ids",
+                sc.id
+            );
+        }
+    }
+
+    for g in GROUPS {
+        let count = group_counts.get(g).copied().unwrap_or(0);
+        assert!(
+            count >= 10,
+            "Nhóm `{g}` phải có ít nhất 10 kịch bản, thực tế {count}"
+        );
+    }
+    assert!(
+        code_count >= 10,
+        "Phải có ít nhất 10 kịch bản tên riêng/mã số"
+    );
+    assert!(has_orion_7, "Phải có kịch bản chứa mã ORION-7");
+
+    let pool = DatabasePool::new_in_memory().expect("SQLite in-memory pool");
+    let conn = pool.writer.get().expect("writer conn");
+    let crypto = EncryptionEngine::new("k50-memory-eval-deterministic-key");
+
+    let passage_ms = persist_dataset_turns(&conn, &crypto, &dataset, deterministic_hash_embed);
+
+    let mut query_vectors = HashMap::with_capacity(dataset.scenarios.len());
+    let mut query_embed_ms = HashMap::with_capacity(dataset.scenarios.len());
+    for sc in &dataset.scenarios {
+        let t0 = Instant::now();
+        let qvec = deterministic_hash_embed(&sc.query);
+        query_embed_ms.insert(sc.id.clone(), t0.elapsed().as_secs_f64() * 1000.0);
+        query_vectors.insert(sc.id.clone(), qvec);
+    }
+
+    let scope = ConversationMemoryScope::new(&dataset.owner_id, "eval_probe")
+        .expect("Phạm vi truy vấn hợp lệ");
+    let clean_filter = scope.recall_filter();
+    let counters = TokenCounters {
+        e5: None,
+        gguf_manager: None,
+    };
+
+    let clean_report = evaluate_scenarios(
+        &conn,
+        &crypto,
+        &dataset,
+        &clean_filter,
+        &query_vectors,
+        &query_embed_ms,
+        &counters,
+    );
+
+    let q_ms_vec: Vec<f64> = query_embed_ms.values().copied().collect();
+    print_report(
+        "K50 CI SANITY (vector băm 384 chiều — không cần model)",
+        &dataset,
+        &clean_report,
+        &passage_ms,
+        &q_ms_vec,
+        None,
+    );
+
+    assert_eq!(
+        clean_report.foreign_leaks, 0,
+        "recall_filter không được để lọt ký ức của other_owner"
+    );
+    assert!(
+        clean_report.overall.recall_at(5) >= 0.50,
+        "Recall@5 với filter sạch phải >= 50% (thực tế {:.1}%)",
+        clean_report.overall.recall_at(5) * 100.0
+    );
+
+    // Đối chứng âm (NC): làm hỏng filter.domain -> recall@5 phải tụt về 0.0
+    let mut broken_filter = clean_filter.clone();
+    broken_filter.domain = Some("memory_owner:corrupted_domain_nc".to_string());
+    let broken_report = evaluate_scenarios(
+        &conn,
+        &crypto,
+        &dataset,
+        &broken_filter,
+        &query_vectors,
+        &query_embed_ms,
+        &counters,
+    );
+    println!(
+        "\n[NC] Đổi filter.domain -> {:?}: recall@5 tụt từ {:.1}% xuống {:.1}%",
+        broken_filter.domain,
+        clean_report.overall.recall_at(5) * 100.0,
+        broken_report.overall.recall_at(5) * 100.0
+    );
+    assert_eq!(
+        broken_report.overall.recall_at(5),
+        0.0,
+        "Đối chứng âm: đổi sai domain phải làm recall@5 tụt về 0.0"
+    );
+    assert!(broken_report.overall.recall_at(5) < clean_report.overall.recall_at(5));
+}
+
+/// Đo mốc thật với model embedding `e5` (`intfloat/multilingual-e5-small`).
+///
+/// Tự bỏ qua gọn gàng trên CI không có model ONNX (trừ khi đặt `LIVA_MEMORY_EVAL_REQUIRE_LIVE=1`).
+/// Đặt thêm `LIVA_EVAL_TOKENIZER_GGUF=<duong_dan.gguf>` để đếm số token chính xác bằng từ vựng
+/// model chat GGUF (`vocab_only`, `AddBos::Never`).
+#[test]
+fn memory_eval_live_e5_recall_latency_and_tokens() {
+    let model_dir = resolve_model_dir();
+    let onnx_path = model_dir.join("model.onnx");
+    let tok_path = model_dir.join("tokenizer.json");
+    let require_live = std::env::var("LIVA_MEMORY_EVAL_REQUIRE_LIVE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if !onnx_path.is_file() || !tok_path.is_file() {
+        let msg = format!(
+            "Chưa thấy model embedding e5 tại {:?} (cần model.onnx và tokenizer.json). \
+             Đặt LIVA_EMBEDDING_MODEL_DIR để chạy mốc thật.",
+            model_dir
+        );
+        if require_live {
+            panic!("LIVA_MEMORY_EVAL_REQUIRE_LIVE=1 nhưng {msg}");
+        }
+        println!("[SKIP] {msg}");
+        return;
+    }
+
+    let dataset = load_dataset();
+
+    let t_load = Instant::now();
+    let embedder = EmbeddingEngine::load(&model_dir).expect("Nạp EmbeddingEngine thất bại");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    // Warm-up 1 lượt để không trộn chi phí khởi tạo ONNX lần đầu vào p95.
+    let t_warm = Instant::now();
+    let _ = embedder
+        .embed_query("khởi động mô hình nhúng tiếng Việt")
+        .expect("warm-up embed_query");
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "\n[K50 LIVE] Đã nạp e5 từ {:?} (load={load_ms:.1} ms, warm_up={warm_ms:.1} ms)",
+        model_dir
+    );
+
+    let e5_tokenizer = Tokenizer::from_file(&tok_path).ok();
+
+    let gguf_path = std::env::var("LIVA_EVAL_TOKENIZER_GGUF")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    let gguf_label = gguf_path.as_ref().and_then(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+    });
+    let gguf_manager = gguf_path.as_ref().and_then(|p| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(async {
+            let mut mgr = LlamaRouterManager::new(128, 0).ok()?;
+            mgr.swap_model(p, Some(128), Some(0), Some(true))
+                .await
+                .ok()?;
+            Some(mgr)
+        })
+    });
+    if let Some(ref p) = gguf_path {
+        println!(
+            "[K50 LIVE] Tokenizer GGUF vocab_only: {} -> {}",
+            p.display(),
+            if gguf_manager.is_some() {
+                "OK"
+            } else {
+                "LỖI NẠP"
+            }
+        );
+    }
+
+    let pool = DatabasePool::new_in_memory().expect("SQLite in-memory pool");
+    let conn = pool.writer.get().expect("writer conn");
+    let crypto = EncryptionEngine::new("k50-memory-eval-live-e5-key-32b!");
+
+    let passage_ms = persist_dataset_turns(&conn, &crypto, &dataset, |text| {
+        embedder
+            .embed_passage(text)
+            .expect("embed_passage phải thành công")
+    });
+
+    let mut query_vectors = HashMap::with_capacity(dataset.scenarios.len());
+    let mut query_embed_ms = HashMap::with_capacity(dataset.scenarios.len());
+    let mut query_ms_ordered = Vec::with_capacity(dataset.scenarios.len());
+    for sc in &dataset.scenarios {
+        let t0 = Instant::now();
+        let qvec = embedder
+            .embed_query(&sc.query)
+            .expect("embed_query phải thành công");
+        let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+        query_embed_ms.insert(sc.id.clone(), elapsed);
+        query_ms_ordered.push(elapsed);
+        query_vectors.insert(sc.id.clone(), qvec);
+    }
+
+    let scope = ConversationMemoryScope::new(&dataset.owner_id, "eval_probe")
+        .expect("Phạm vi truy vấn hợp lệ");
+    let clean_filter = scope.recall_filter();
+    let counters = TokenCounters {
+        e5: e5_tokenizer.as_ref(),
+        gguf_manager: gguf_manager.as_ref(),
+    };
+
+    let report = evaluate_scenarios(
+        &conn,
+        &crypto,
+        &dataset,
+        &clean_filter,
+        &query_vectors,
+        &query_embed_ms,
+        &counters,
+    );
+
+    print_report(
+        "K50 LIVE BASELINE (intfloat/multilingual-e5-small + vec_idx + recall_filter)",
+        &dataset,
+        &report,
+        &passage_ms,
+        &query_ms_ordered,
+        gguf_label.as_deref(),
+    );
+
+    assert_eq!(
+        report.foreign_leaks, 0,
+        "recall_filter không được để lọt ký ức của other_owner trên model sống"
+    );
+    assert!(
+        report.overall.recall_at(5) >= 0.50,
+        "Recall@5 trên model e5 thật phải >= 50% (thực tế {:.1}%)",
+        report.overall.recall_at(5) * 100.0
+    );
+
+    // Đối chứng âm (NC) trên model e5 sống: làm hỏng domain -> recall@5 tụt về 0.0
+    let mut broken_filter = clean_filter.clone();
+    broken_filter.domain = Some("memory_owner:corrupted_live_nc".to_string());
+    let broken_report = evaluate_scenarios(
+        &conn,
+        &crypto,
+        &dataset,
+        &broken_filter,
+        &query_vectors,
+        &query_embed_ms,
+        &counters,
+    );
+    println!(
+        "\n[NC LIVE] Đổi filter.domain -> {:?}: recall@5 tụt từ {:.1}% xuống {:.1}%",
+        broken_filter.domain,
+        report.overall.recall_at(5) * 100.0,
+        broken_report.overall.recall_at(5) * 100.0
+    );
+    assert_eq!(
+        broken_report.overall.recall_at(5),
+        0.0,
+        "Đối chứng âm live: đổi sai domain phải làm recall@5 tụt về 0.0"
+    );
+    assert!(broken_report.overall.recall_at(5) < report.overall.recall_at(5));
+}

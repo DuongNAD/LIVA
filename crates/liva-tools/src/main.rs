@@ -223,7 +223,7 @@ pub enum EvalTarget {
         suite: String,
     },
 
-    /// Evaluate hybrid retrieval precision and NDCG
+    /// [ĐỒ CHƠI / SMOKE] Kiểm nhanh SQLite LIKE trên 5 câu tiếng Anh (không đo vec_idx; dùng harness `memory_eval` cho mốc K50 thật)
     Retrieval {
         #[arg(short, long, default_value_t = 10)]
         queries: usize,
@@ -1831,8 +1831,20 @@ async fn execute_eval_target(target: EvalTarget) -> anyhow::Result<()> {
         }
 
         EvalTarget::Retrieval { queries } => {
-            println!("== [EVAL: Hybrid Retrieval Precision & Index Sanity] ==");
-            println!("Evaluating {} test retrieval queries...", queries);
+            println!("== [EVAL: TOY / SMOKE SQLite LIKE Sanity (KHÔNG ĐO vec_idx THẬT)] ==");
+            println!(
+                "  [CẢNH BÁO] Lệnh này chỉ tạo bảng tạm `knowledge_items` với 5 câu tiếng Anh và chạy `LIKE`."
+            );
+            println!(
+                "  [CẢNH BÁO] Đây KHÔNG phải số đo hybrid retrieval hay NDCG của `vec_idx` runtime."
+            );
+            println!(
+                "  Để đo mốc truy hồi bộ nhớ tiếng Việt thật (K50 / 60 kịch bản / recall@1,3,5 / p50,p95):"
+            );
+            println!(
+                "    cargo test -p liva-native-core --test harness memory_eval -- --nocapture"
+            );
+            println!("Running {} toy SQLite LIKE sanity queries...", queries);
 
             let pool = liva_native_core::db::DatabasePool::new_in_memory()
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1877,12 +1889,16 @@ async fn execute_eval_target(target: EvalTarget) -> anyhow::Result<()> {
                 }
             }
 
-            let precision = (hits as f64 / queries as f64) * 100.0;
+            let match_rate = if queries == 0 {
+                0.0
+            } else {
+                (hits as f64 / queries as f64) * 100.0
+            };
             println!(
-                "  Queries evaluated: {}, Retrieved relevant: {} ({:.1}% precision)",
-                queries, hits, precision
+                "  Toy SQLite LIKE matches: {}/{} ({:.1}% — chỉ là kiểm khói, không phải chất lượng truy hồi)",
+                hits, queries, match_rate
             );
-            println!("  [OK] Hybrid retrieval evaluation completed: PASS");
+            println!("  [OK] Toy SQLite LIKE sanity check completed: PASS");
         }
 
         EvalTarget::Stress { rounds } => {

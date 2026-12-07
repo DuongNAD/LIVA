@@ -18,7 +18,7 @@ export default defineConfig({
       reportsDirectory: './coverage',
       reporter: ['text-summary', 'lcov', 'text'],
       reportOnFailure: true,
-      include: ['src/**/*.ts', 'src/**/*.vue'],
+      include: ['src/**/*.ts', 'src/**/*.vue', 'public/setup.js'],
       exclude: [
         'src/**/*.d.ts',
         'src/vite-env.d.ts',

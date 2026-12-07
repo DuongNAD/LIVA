@@ -239,8 +239,13 @@ export function kiemTra(root = ROOT) {
     const m = doc(G('data/models-manifest.json'))
     if (!m.files?.length) loi.push('data/models-manifest.json không có file nào')
     const laHex = (s) => typeof s === 'string' && /^[0-9a-fA-F]{64}$/.test(s)
-    if (!laHex(m.runtimeArtifacts?.vec0?.sha256)) {
-      loi.push('manifest: runtimeArtifacts.vec0.sha256 phải là SHA-256 64 hex')
+    // K42 (R6-10): sqlite-vec đã liên kết tĩnh vào binary, không còn bắt buộc
+    // `runtimeArtifacts.vec0` trong manifest; tuy nhiên bất kỳ mục `runtimeArtifacts`
+    // nào còn khai báo đều phải giữ SHA-256 64 hex hợp lệ (fail-closed).
+    for (const [ten, entry] of Object.entries(m.runtimeArtifacts ?? {})) {
+      if (!laHex(entry?.sha256)) {
+        loi.push(`manifest: runtimeArtifacts.${ten}.sha256 phải là SHA-256 64 hex`)
+      }
     }
     for (const f of m.files ?? []) {
       if (!m.groups?.[f.group]) loi.push(`manifest: ${f.dest} thuộc nhóm "${f.group}" chưa khai báo`)

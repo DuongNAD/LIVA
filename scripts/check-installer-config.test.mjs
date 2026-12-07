@@ -37,12 +37,6 @@ function repoGia(sua = () => {}) {
   for (const ic of ['32x32.png', '128x128.png', '128x128@2x.png', 'icon.icns', 'icon.ico']) {
     chep(`liva-desktop/src-tauri/icons/${ic}`)
   }
-  // Nguồn resource: chỉ cần TỒN TẠI, nội dung không quan trọng với bộ kiểm.
-  for (const rel of ['node_modules/sqlite-vec-windows-x64/vec0.dll']) {
-    const p = path.join(goc, rel)
-    fs.mkdirSync(path.dirname(p), { recursive: true })
-    fs.writeFileSync(p, '')
-  }
 
   const conf = JSON.parse(fs.readFileSync(path.join(goc, CONF), 'utf8'))
   sua(conf)
@@ -173,14 +167,24 @@ test('bắt được mọi public HTML khác chứa inline script hoặc style',
   assert.ok(cham(loi, 'diagnostic.html'), loi.join('\n'))
 })
 
-test('bắt được vec0 thiếu hash trong runtime trust manifest', () => {
+test('không còn đòi bắt buộc runtimeArtifacts.vec0 khi manifest đã bỏ vết vec0 (K42)', () => {
   const goc = repoGia()
   const p = path.join(goc, 'data/models-manifest.json')
   const m = JSON.parse(fs.readFileSync(p, 'utf8'))
-  delete m.runtimeArtifacts.vec0.sha256
+  delete m.runtimeArtifacts
   fs.writeFileSync(p, JSON.stringify(m))
   const { loi } = kiemTra(goc)
-  assert.ok(cham(loi, 'runtimeArtifacts.vec0.sha256'), loi.join('\n'))
+  assert.deepEqual(loi, [], loi.join('\n'))
+})
+
+test('bắt được mọi mục runtimeArtifacts khai báo thiếu hash hợp lệ trong manifest (K42)', () => {
+  const goc = repoGia()
+  const p = path.join(goc, 'data/models-manifest.json')
+  const m = JSON.parse(fs.readFileSync(p, 'utf8'))
+  m.runtimeArtifacts = { custom_bin: { dest: 'custom.dll' } }
+  fs.writeFileSync(p, JSON.stringify(m))
+  const { loi } = kiemTra(goc)
+  assert.ok(cham(loi, 'runtimeArtifacts.custom_bin.sha256'), loi.join('\n'))
 })
 
 test('bắt được beforeBuildCommand nối chuỗi bằng ||', () => {

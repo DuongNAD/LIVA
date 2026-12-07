@@ -1,6 +1,7 @@
 # Hướng Dẫn Bật Pi 5 Sớm Với Màn HDMI Thường (`EARLY-BRINGUP.md`)
 
-> **Tài liệu tự đứng được** cho ngày nhận bộ Raspberry Pi 5 đầu tiên (**10/12/2026**) — làm tay từng bước mà không cần agent hỗ trợ.
+> **Tài liệu tự đứng được** cho ngày nhận bộ Raspberry Pi 5 đầu tiên (**08/12/2026**, sớm hơn kế hoạch 10/12) — làm tay từng bước mà không cần agent hỗ trợ.
+> - **Hiện trạng kiểm chứng:** Toàn bộ kịch bản cài đặt, quy tắc WirePlumber 0.5/0.4, cầu nối `liva-cup-bridge`, `selftest.sh` và `soak.sh` đã kiểm trong container `debian:trixie` và `debian:bookworm` (`linux/arm64`), **chưa chạy trên Raspberry Pi 5 thật** (phần màn hình HDMI, `chrome://gpu`, FPS VRM, Wi-Fi và nhiệt độ đo lần đầu khi phần cứng về).
 > - **Đã có trong tay:** Raspberry Pi 5 (8 GB), **Active Cooler**, nguồn chính hãng **27 W USB-C PD (`5 V / 5 A`)**, cáp **micro-HDMI 1,5 m**, thẻ nhớ **SanDisk Ultra 64 GB A1**, **1 màn hình HDMI thường** (ví dụ `1920×1080 @ 60 Hz`), và **máy Windows chạy LIVA** (cùng máy Mac/Linux có Docker để build gói `arm64` từ `main` mới nhất).
 > - **Chưa có (về sau):** màn cốc DFR1262 AMOLED (`1080×2400 @ 50 Hz`), mic + mạch loa **ReSpeaker XVF3800 USB**, loa `4 Ω 3 W`, nút tắt mic **PBS-11B (GPIO17)**, mạch **ESP32 WLED + vòng LED**, vỏ cốc in 3D.
 > - **Tài liệu nghiệm thu đầy đủ khi hàng về đủ:** [BRINGUP-CHECKLIST.md](./BRINGUP-CHECKLIST.md) · Sổ tay sự cố: [RUNBOOK.md](./RUNBOOK.md).
@@ -19,7 +20,7 @@
 1. Cắm thẻ **SanDisk Ultra 64 GB A1** vào máy tính qua đầu đọc thẻ.
 2. Mở **Raspberry Pi Imager** và chọn:
    - *Raspberry Pi Device:* **Raspberry Pi 5**
-   - *Operating System:* **Raspberry Pi OS (64-bit)** *(bản Desktop, Debian **Bookworm**, dùng Wayland `labwc` — không chọn 32-bit, không chọn bản Lite)*
+   - *Operating System:* **Raspberry Pi OS (64-bit)** *(bản Desktop, Debian **Trixie** — bản mặc định của Pi Imager, đã chốt ở `QD-PI-0812`, dùng Wayland `labwc`; cũng tương thích nếu bạn đang dùng sẵn **Bookworm** — không chọn 32-bit, không chọn bản Lite)*
    - *Storage:* thẻ nhớ **64 GB** vừa cắm
 3. Bấm **Next** → chọn **Edit Settings** (*OS Customisation*):
    - **Set hostname:** `lyra-cup`
@@ -34,7 +35,7 @@
 - Đã nhớ chắc tên tài khoản `<USER>` và mật khẩu vừa đặt.
 
 ### Ô ghi số
-- `[ ]` Đã ghi xong thẻ SanDisk 64 GB · Bản OS chọn: `Raspberry Pi OS 64-bit Bookworm` · Wi-Fi 5 GHz SSID: `__________________`
+- `[ ]` Đã ghi xong thẻ SanDisk 64 GB · Bản OS chọn: `Raspberry Pi OS 64-bit Trixie` *(hoặc Bookworm)* · Wi-Fi 5 GHz SSID: `__________________`
 
 ---
 
@@ -72,7 +73,7 @@
 
 ### Kết quả đúng
 - `uname -m` → **`aarch64`** *(nếu ra `armv7l` là flash nhầm bản 32-bit, phải flash lại Bước 1)*.
-- `grep '^VERSION_CODENAME=' /etc/os-release` → **`VERSION_CODENAME=bookworm`**.
+- `grep '^VERSION_CODENAME=' /etc/os-release` → **`VERSION_CODENAME=trixie`** *(bản chọn chính thức theo `QD-PI-0812`; cũng chấp nhận `VERSION_CODENAME=bookworm`)*.
 - `wlan0` có địa chỉ `inet <IP_PI>/...`; `nmcli` hiện `yes:<SSID>:<SIGNAL>` (nên `≥ 55`).
 - `ping -c 3 <IP_WINDOWS_LIVA>` → **`0% packet loss`**. *(Nếu 100% loss: kiểm lại có lấy nhầm IP `vEthernet` trên Windows hoặc router bật AP Isolation không.)*
 - `vcgencmd get_throttled` → chính xác **`throttled=0x0`**. *(Lưu ý: `0x2` là xung ARM đang bị giới hạn, KHÔNG phải đạt — kiểm lại nguồn 27 W PD và quạt Active Cooler.)*
@@ -426,7 +427,7 @@ Mỗi dòng dưới đây ánh xạ trực tiếp về số bước trong **[BRI
 | # | Hạng mục kiểm chứng | Làm được ngay ngày 10/12? | Chờ phần cứng nào về sau? | Bước tương ứng trong `BRINGUP-CHECKLIST.md` | Xong |
 |:-:|---|---|---|---|:-:|
 | 1 | Lắp Active Cooler, cấp nguồn 27 W PD (`5 V / 5 A`), xác nhận `throttled=0x0` | **Làm xong ngay** | — *(đấu cáp micro-USB `22–24 AWG` & loa JST khi hàng về)* | **Bước 0** (Nguồn & đấu dây) | `[ ]` |
-| 2 | Flash Pi OS 64-bit Bookworm, hostname `lyra-cup`, Wi-Fi 5 GHz, SSH, B4 Autologin, `ping` Windows | **Làm xong ngay** | — | **Bước 1** (Flash OS & mạng) | `[ ]` |
+| 2 | Flash Pi OS 64-bit Trixie *(hoặc Bookworm)*, hostname `lyra-cup`, Wi-Fi 5 GHz, SSH, B4 Autologin, `ping` Windows | **Làm xong ngay** | — | **Bước 1** (Flash OS & mạng) | `[ ]` |
 | 3 | Xoay màn hình dọc trên Wayland `labwc` (`wlr-randr`) | **Làm sơ bộ** (`1080×1920 @ 60 Hz`, `Transform: 90/270`) | **Màn cốc DFR1262** (`1080×2400 @ 50 Hz`, đổi `kanshi` về `Transform: 180`) | **Bước 1** (phần màn hình) & `RUNBOOK.md` §2 | `[ ]` |
 | 4 | Build `arm64` từ `main` mới nhất, cài `install.sh`, xác minh `liva-cup-bridge.service`, `127.0.0.1:9444`, quyền `700/600` | **Làm xong ngay** | — *(chạy lại `liva-cup-check-audio` khi XVF3800 về)* | **Bước 2** (Cài đặt `install.sh`) | `[ ]` |
 | 5 | `liva-cup-selftest` cho màn hình dọc, nhiệt/nguồn (`0x0`) và `--health` | **Làm xong ngay** (với `--display-transform 90 --skip-audio --skip-button --skip-led`) | **Màn DFR1262** (`180°`), **Mic XVF3800 + Loa `4 Ω 3 W`**, **Nút GPIO17**, **ESP32 WLED** (chạy lại không cờ `--skip-*`) | **Bước 3** (Tự kiểm phần cứng 7 bước) | `[ ]` |

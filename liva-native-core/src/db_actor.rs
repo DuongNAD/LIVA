@@ -27,6 +27,7 @@ pub struct BatchTurnItem {
 
 pub enum DbWriteCommand {
     PersistTurn {
+        event_id: Option<String>,
         scope: ConversationMemoryScope,
         content: String,
         vector: Vec<f32>,
@@ -271,13 +272,14 @@ fn execute_write_operation(
 ) {
     match cmd {
         DbWriteCommand::PersistTurn {
+            event_id,
             scope,
             content,
             vector,
             crypto,
             result_tx,
         } => {
-            let vec_id = format!("turn_{}", uuid::Uuid::new_v4());
+            let vec_id = event_id.unwrap_or_else(|| format!("turn_{}", uuid::Uuid::new_v4()));
             let res = crate::db::persist_conversation_event_vector(
                 conn,
                 &crypto,
@@ -1001,8 +1003,35 @@ impl DbActorHandle {
         vector: Vec<f32>,
         crypto: Arc<EncryptionEngine>,
     ) -> Result<(), String> {
+        self.persist_turn_inner(None, scope, content, vector, crypto)
+            .await
+    }
+
+    /// Asynchronously persist a conversation turn using a caller-generated `event_id`
+    /// so `events.eventId` matches `facts.sourceTurnId` for synchronized conversation deletion.
+    pub async fn persist_turn_with_id(
+        &self,
+        event_id: String,
+        scope: ConversationMemoryScope,
+        content: String,
+        vector: Vec<f32>,
+        crypto: Arc<EncryptionEngine>,
+    ) -> Result<(), String> {
+        self.persist_turn_inner(Some(event_id), scope, content, vector, crypto)
+            .await
+    }
+
+    async fn persist_turn_inner(
+        &self,
+        event_id: Option<String>,
+        scope: ConversationMemoryScope,
+        content: String,
+        vector: Vec<f32>,
+        crypto: Arc<EncryptionEngine>,
+    ) -> Result<(), String> {
         let (result_tx, result_rx) = oneshot::channel();
         self.send(DbWriteCommand::PersistTurn {
+            event_id,
             scope,
             content,
             vector,

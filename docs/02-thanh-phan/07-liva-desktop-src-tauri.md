@@ -2,7 +2,7 @@
 title: "Crate liva-desktop (src-tauri): vỏ ứng dụng Tauri v2"
 updated: 2026-12-05
 commit: 992917d2
-stale-ok: 62bbda2b
+stale-ok: 300d60c8
 status: living
 covers:
   - liva-desktop/src-tauri/Cargo.toml
@@ -44,7 +44,7 @@ Ba capability gắn đúng một cửa sổ mỗi cái (`liva-desktop/src-tauri/
 | Capability | Lệnh/permission được phép |
 |---|---|
 | `widget` | `native_ipc_call(_stream)`, bốn lệnh `voice_*`, `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_dashboard`, nghe sự kiện (`liva-desktop/src-tauri/capabilities/widget.json:6-19`) |
-| `dashboard` | `native_ipc_call(_stream)`, `open_setup`, ba lệnh vault, nghe sự kiện, thu nhỏ/phóng to/ẩn cửa sổ, `dialog:allow-open`, `process:allow-exit`/`allow-restart` (`liva-desktop/src-tauri/capabilities/dashboard.json:6-23`) |
+| `dashboard` | `native_ipc_call(_stream)`, `open_setup`, ba lệnh vault, `get_global_shortcut_status`, `autostart:allow-is-enabled`/`allow-enable`/`allow-disable`, nghe sự kiện, thu nhỏ/phóng to/ẩn cửa sổ, `dialog:allow-open`, `process:allow-exit`/`allow-restart` (`liva-desktop/src-tauri/capabilities/dashboard.json:6-27`) |
 | `setup` | `native_ipc_call(_stream)`, `open_dashboard`, nghe sự kiện, đóng cửa sổ (`liva-desktop/src-tauri/capabilities/setup.json:6-13`) |
 
 Lớp thứ hai nằm ở lõi: `native_ipc_call` đổi label cửa sổ thành `CommandPrincipal` (`TauriWidget`, `TauriDashboard`, `TauriSetup`) rồi đối chiếu danh sách lệnh cho phép (`liva-desktop/src-tauri/src/lib.rs#authorize_tauri_principal`, `liva-native-core/src/authorization/mod.rs#authorize_command`). Cửa sổ `setup` chỉ gọi được `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`). Các lệnh `voice_*` còn tự từ chối mọi cửa sổ khác `widget` (`liva-desktop/src-tauri/src/lib.rs#voice_subscribe`), và ba lệnh `vault_secret_*` tự từ chối mọi cửa sổ khác `dashboard` phía Rust.
@@ -62,7 +62,7 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 
 ## 5. Lệnh Tauri
 
-14 lệnh đăng ký trong `invoke_handler` (`liva-desktop/src-tauri/src/lib.rs#run`):
+15 lệnh đăng ký trong `invoke_handler` (`liva-desktop/src-tauri/src/lib.rs#run`):
 
 | Nhóm | Lệnh | Hành vi | Trạng thái |
 |---|---|---|---|
@@ -71,6 +71,7 @@ Widget phủ toàn màn hình nên phải để click đi xuyên xuống ứng d
 | | `set_eco_mode` | Chỉ lưu một cờ làm chậm luồng hit-test (`liva-desktop/src-tauri/src/lib.rs#set_eco_mode`) | **[THIẾU]** — 0 call-site trong `liva-ui/src` |
 | | `open_dashboard` | Hiện hoặc dựng lại dashboard | **[OK]** |
 | | `open_setup` | Mở cửa sổ setup (`liva-desktop/src-tauri/src/lib.rs#open_setup`) | **[THIẾU]** — 0 call-site trong `liva-ui/src`; setup chỉ mở tự động lúc khởi động |
+| | `get_global_shortcut_status` | Chỉ cửa sổ `dashboard` (`liva-desktop/src-tauri/src/lib.rs#authorize_dashboard_only_command`): trả trạng thái đăng ký phím tắt toàn cục duy nhất `Ctrl+Shift+S` (`liva-desktop/src-tauri/src/lib.rs#GLOBAL_SENSORY_SHORTCUT`, đăng ký phía Rust với `tauri-plugin-global-shortcut` và phát `liva:global-sensory-capture` tới `widget`; xung đột phím chỉ ghi cảnh báo và báo lên Cài đặt, không làm chết app). Song song, `tauri-plugin-autostart` khởi tạo với mặc định tắt (`liva-desktop/src-tauri/src/lib.rs#AUTOSTART_DEFAULT_ENABLED`) | **[OK]** |
 | Vault | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | Kiểm/lưu/xoá bí mật trong `liva_vault.app` (`liva-desktop/src-tauri/src/lib.rs#store_vault_secret`) | **[OK]** |
 | IPC lõi | `native_ipc_call` | Chặn `voice:ack_playing` (chỉ cửa sổ `widget`, payload `{"turn_epoch": u32, "seq_id": u32}` kiểm bằng `liva-desktop/src-tauri/src/lib.rs#parse_voice_ack_playing_request`) chuyển thẳng tới `VoiceCoordinator::ack_playing` qua `liva-desktop/src-tauri/src/lib.rs#dispatch_voice_ack_playing`; với `consent:grant` (`liva-desktop/src-tauri/src/lib.rs#requires_native_grant_confirmation`) buộc đi qua hộp thoại xác nhận gốc của hệ điều hành (`tauri_plugin_dialog`) trước khi gọi lõi; các lệnh khác gọi `handle_command_as` (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call`). Mọi chuyển đổi `{ stateSeq, granted, active, pausedReason, diskWarning }` đi qua kênh FIFO duy nhất (`liva-desktop/src-tauri/src/lib.rs#spawn_consent_state_forwarder_with`, chuẩn hoá bằng `liva-desktop/src-tauri/src/lib.rs#capture_state_event_to_json`); sau IPC, vỏ chỉ phát bổ sung thống kê xoá/cảnh báo đĩa kèm `stateSeq` cho `consent:revoke` và `consent:purge` (`liva-desktop/src-tauri/src/lib.rs#post_ipc_consent_broadcast_payload`, `liva-desktop/src-tauri/src/lib.rs#should_broadcast_consent_changed`) qua `liva-desktop/src-tauri/src/lib.rs#CONSENT_CHANGED_EVENT` (`"consent:changed"`) tới mọi cửa sổ. Trạng thái Cốc Body Link (`CupStatus`, gồm `micMuted: bool \| null`, `micMuteSeq`, `statusSeq`, chỉ đọc) được chuyển tiếp FIFO qua `liva-desktop/src-tauri/src/lib.rs#spawn_cup_status_forwarder_with` thành sự kiện `liva-desktop/src-tauri/src/lib.rs#CUP_STATUS_EVENT` (`"cup:status"`) | **[OK]** |
 | | `native_ipc_call_stream` | Chặn mọi lệnh `consent:*` bằng `liva-desktop/src-tauri/src/lib.rs#validate_stream_command` trước khi định tuyến; các lệnh stream khác chuyển từng thông điệp thành sự kiện `ipc-stream:{req_id}` trên cửa sổ gọi (`liva-desktop/src-tauri/src/lib.rs#native_ipc_call_stream`) | **[OK]** |

@@ -78,6 +78,8 @@ fn main() {
                 "native_ipc_call",
                 "native_ipc_call_stream",
                 "get_global_shortcut_status",
+                "get_timer_notification_enabled",
+                "set_timer_notification_enabled",
             ])),
     )
     .expect("failed to build Tauri application manifest")

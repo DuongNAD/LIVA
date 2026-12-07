@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-12-05
+updated: 2026-12-07
 commit: cbd1020
-stale-ok: 0833f173
+stale-ok: f26aeb51
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -30,9 +30,9 @@ Tài liệu này mô tả cách giao diện và các tiến trình khác gửi l
 
 Chế độ "ghost" của widget không dùng hook chuột hệ thống: một luồng nền hỏi `cursor_position()` định kỳ, so với các vùng tương tác do UI gửi lên (`liva-desktop/src-tauri/src/lib.rs#check_cursor_in_zones`) rồi bật/tắt `set_ignore_cursor_events` cho cửa sổ `widget`.
 
-## 2. Mười bốn lệnh Tauri
+## 2. Mười bảy lệnh Tauri
 
-`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 15 lệnh (thêm `get_global_shortcut_status` chỉ-dashboard ở K49), cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
+`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 17 lệnh (thêm `get_global_shortcut_status` chỉ-dashboard ở K49 và cặp `get_timer_notification_enabled` / `set_timer_notification_enabled` chỉ-dashboard ở K64), cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
 
 | Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
 |---|---|---|---|
@@ -46,6 +46,8 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 | `open_dashboard` | widget, setup | Không | Hiện hoặc tạo lại cửa sổ `dashboard` |
 | `open_setup` | dashboard | Không | Mở cửa sổ `setup` |
 | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | dashboard | Không | Đọc/ghi/xoá bí mật trong kho Stronghold (kiểm `window.label() == "dashboard"` cả phía Rust) |
+| `get_global_shortcut_status` | dashboard | Có, qua `authorize_dashboard_only_command` | Trả trạng thái đăng ký phím tắt toàn cục `Ctrl+Shift+S` |
+| `get_timer_notification_enabled`, `set_timer_notification_enabled` | dashboard | Có, qua `authorize_dashboard_only_command` | Đọc và bật/tắt (lưu bền trong `timer_notification.json`, mặc định bật) thông báo hệ thống khi hẹn giờ/báo thức đổ chuông lúc cửa sổ Lyra không ở trước mặt (`liva-desktop/src-tauri/src/lib.rs#spawn_timer_notification_forwarder_with`) |
 
 ## 3. Phân quyền theo principal
 

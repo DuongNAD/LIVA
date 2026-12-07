@@ -1,5 +1,7 @@
 <script setup lang="ts">
-defineProps<{
+import { useI18n } from "../../../composables/useI18n";
+
+const props = defineProps<{
   currentLang: string;
   totalMemories: number;
   isConsolidating: boolean;
@@ -15,6 +17,8 @@ defineEmits<{
   refresh: [];
   restart: [];
 }>();
+
+const { t } = useI18n(() => props.currentLang);
 </script>
 
 <template>
@@ -22,21 +26,19 @@ defineEmits<{
     <div class="page-header">
       <div class="header-row">
         <div>
-          <h1 class="section-title">🧠 {{ currentLang === "vi-VN" ? "Không gian Trí nhớ" : "Memory Space" }}</h1>
+          <h1 class="section-title">🧠 {{ t("mem_hdr_title") }}</h1>
           <p class="page-desc">
-            {{ currentLang === "vi-VN"
-              ? `Hệ thống ký ức hợp nhất — ${totalMemories} mục nhớ trên 5 tầng (L0 RAM, L0.5 Phiên, L1 Vector, L2 Sự kiện, L3 Sự thật).`
-              : `Unified Hierarchical Memory — ${totalMemories} memories across 5 layers (L0 RAM, L0.5 Session, L1 Vectors, L2 Events, L3 Facts).` }}
+            {{ t("mem_hdr_desc", { count: totalMemories }) }}
           </p>
         </div>
         <div class="header-actions">
           <button class="btn btn-secondary btn-sm" :disabled="isConsolidating" @click="$emit('consolidate')">
             <span v-if="isConsolidating" class="spinner"></span>
-            <span v-else>⚡ {{ currentLang === "vi-VN" ? "Kiểm tra projection" : "Validate projections" }}</span>
+            <span v-else>⚡ {{ t("mem_hdr_validate_projections") }}</span>
           </button>
           <button class="btn btn-secondary btn-sm" :disabled="isRefreshing" @click="$emit('refresh')">
             <span v-if="isRefreshing" class="spinner"></span>
-            <span v-else>🔄 {{ currentLang === "vi-VN" ? "Làm mới" : "Refresh" }}</span>
+            <span v-else>🔄 {{ t("mem_hdr_refresh") }}</span>
           </button>
           <button
             class="btn btn-secondary restart-btn"
@@ -44,9 +46,9 @@ defineEmits<{
             :disabled="isRestarting"
             @click="$emit('restart')"
           >
-            <span v-if="isRestarting">⏳ {{ currentLang === "vi-VN" ? "Đang khởi động lại…" : "Restarting…" }}</span>
-            <span v-else-if="isRestartArmed">⚠️ {{ currentLang === "vi-VN" ? "Bấm lần nữa để khởi động lại" : "Click again to restart" }}</span>
-            <span v-else>♻️ {{ currentLang === "vi-VN" ? "Khởi động lại Lyra" : "Restart Lyra" }}</span>
+            <span v-if="isRestarting">⏳ {{ t("mem_hdr_restarting") }}</span>
+            <span v-else-if="isRestartArmed">⚠️ {{ t("mem_hdr_restart_confirm") }}</span>
+            <span v-else>♻️ {{ t("mem_hdr_restart_btn") }}</span>
           </button>
         </div>
       </div>
@@ -54,11 +56,9 @@ defineEmits<{
 
     <div v-if="recentMemories > 0" class="vua-nho-banner">
       🧠
-      <strong>{{ currentLang === "vi-VN" ? `Lyra vừa nhớ thêm ${recentMemories} điều` : `Lyra just remembered ${recentMemories} more` }}</strong>
+      <strong>{{ t("mem_hdr_recent_banner", { count: recentMemories }) }}</strong>
       <span class="vua-nho-hint">
-        {{ currentLang === "vi-VN"
-          ? 'Bấm "Khởi động lại Lyra" rồi hỏi lại — ký ức nằm trong SQLite, không phải RAM.'
-          : 'Hit “Restart Lyra” then ask again — memory lives in SQLite, not RAM.' }}
+        {{ t("mem_hdr_recent_hint") }}
       </span>
     </div>
     <div v-if="restartError" class="vua-nho-banner loi">⚠️ {{ restartError }}</div>

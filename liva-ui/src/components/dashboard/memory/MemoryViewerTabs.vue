@@ -1,17 +1,20 @@
 <script setup lang="ts">
+import { useI18n } from "../../../composables/useI18n";
 import type { MemoryTab } from "./memoryTypes";
 
-defineProps<{ activeTab: MemoryTab; currentLang: string }>();
+const props = defineProps<{ activeTab: MemoryTab; currentLang: string }>();
 defineEmits<{ "update:activeTab": [value: MemoryTab] }>();
+
+const { t } = useI18n(() => props.currentLang);
 </script>
 
 <template>
   <div class="tab-nav">
-    <button class="tab-btn" :class="{ active: activeTab === 'l0' }" @click="$emit('update:activeTab', 'l0')">🧠 L0 RAM Cache</button>
-    <button class="tab-btn" :class="{ active: activeTab === 'l0_5' }" @click="$emit('update:activeTab', 'l0_5')">📑 {{ currentLang === "vi-VN" ? "L0.5 Phiên" : "L0.5 Session" }}</button>
-    <button class="tab-btn" :class="{ active: activeTab === 'vectors' }" @click="$emit('update:activeTab', 'vectors')">🌐 {{ currentLang === "vi-VN" ? "L1 Vector" : "L1 Vectors" }}</button>
-    <button class="tab-btn" :class="{ active: activeTab === 'events' }" @click="$emit('update:activeTab', 'events')">🕰️ {{ currentLang === "vi-VN" ? "L2 Sự kiện" : "L2 Events" }}</button>
-    <button class="tab-btn" :class="{ active: activeTab === 'facts' }" @click="$emit('update:activeTab', 'facts')">💾 {{ currentLang === "vi-VN" ? "L3 Sự thật" : "L3 Facts" }}</button>
+    <button class="tab-btn" :class="{ active: activeTab === 'l0' }" @click="$emit('update:activeTab', 'l0')">🧠 {{ t("mem_tab_l0") }}</button>
+    <button class="tab-btn" :class="{ active: activeTab === 'l0_5' }" @click="$emit('update:activeTab', 'l0_5')">📑 {{ t("mem_tab_l05") }}</button>
+    <button class="tab-btn" :class="{ active: activeTab === 'vectors' }" @click="$emit('update:activeTab', 'vectors')">🌐 {{ t("mem_tab_l1") }}</button>
+    <button class="tab-btn" :class="{ active: activeTab === 'events' }" @click="$emit('update:activeTab', 'events')">🕰️ {{ t("mem_tab_l2") }}</button>
+    <button class="tab-btn" :class="{ active: activeTab === 'facts' }" @click="$emit('update:activeTab', 'facts')">💾 {{ t("mem_tab_l3") }}</button>
   </div>
 </template>
 

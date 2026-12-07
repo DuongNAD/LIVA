@@ -16,12 +16,37 @@
       chỉ có phần hiển thị.
     -->
     <link rel="stylesheet" href="./setup.css" />
+    <style>
+      .profiles { display: flex; flex-direction: column; gap: 8px; margin: 0 0 16px; }
+      .profile-opt {
+        display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+        border-radius: 8px; background: #1b1e23; border: 1px solid #2b3038; cursor: pointer;
+      }
+      .profile-opt:has(input:checked) { border-color: #4a9eff; background: #1a2433; }
+      .profile-opt input { margin-top: 3px; }
+      .profile-meta { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+      .profile-title { font-weight: 600; color: #e6e8ea; }
+      .profile-size { color: #9aa0a6; font-size: 12.5px; }
+      .canhbao-dia {
+        margin: 10px 0 0; padding: 9px 12px; border-radius: 7px;
+        background: rgba(224, 86, 63, 0.14); border: 1px solid rgba(224, 86, 63, 0.45);
+        color: #ff9f90; font-size: 13px;
+      }
+      button.huy { background: #6b2626; color: #ffdede; }
+    </style>
   </head>
   <body>
     <h1>Chuẩn bị LIVA</h1>
     <p class="sub" id="mota">Đang kiểm tra…</p>
 
+    <fieldset class="profiles" id="profile-fieldset" style="border: 0; padding: 0;">
+      <legend class="trangthai" style="margin-bottom: 6px;">Chọn gói mô hình (dung lượng lấy từ manifest):</legend>
+      <div id="profile-list"></div>
+    </fieldset>
+
     <div id="danhsach"></div>
+
+    <div id="canhbao-dia" class="canhbao-dia" role="alert" hidden></div>
 
     <div id="khoitai" hidden>
       <progress id="thanh" max="100" value="0"></progress>
@@ -30,6 +55,7 @@
 
     <div class="hang">
       <button id="tai" disabled>Tải model</button>
+      <button id="huy" class="huy" hidden>Huỷ tải</button>
       <button id="bo" class="phu">Bỏ qua, dùng luôn</button>
       <span class="trangthai" id="ghichu"></span>
     </div>

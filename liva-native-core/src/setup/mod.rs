@@ -507,6 +507,43 @@ async fn doc_vao_hash(p: &Path, h: &mut sha2::Sha256) -> Result<(), String> {
     Ok(())
 }
 
+/// Đối chiếu một mục từ manifest trên đĩa với neo tin cậy bất biến trong binary
+/// (`crate::artifact_trust::EMBEDDED_MANIFEST`, K41 / BL-38 / R6-8).
+///
+/// Chọn lối **từ chối cả URL lẫn SHA-256 lệch** (fail-closed) thay vì âm thầm lấy URL nhúng:
+/// nếu manifest trên đĩa đã bị sửa sang host lạ, phải chặn ngay trước khi mở kết nối mạng
+/// để không rò request ra ngoài và báo rõ bất thường cho người dùng.
+fn doi_chieu_manifest_nhung(
+    f: &ModelFile,
+) -> Result<crate::artifact_trust::EmbeddedDownloadSpec, String> {
+    doi_chieu_voi_neo(f, crate::artifact_trust::embedded_download_spec)
+}
+
+fn doi_chieu_voi_neo(
+    f: &ModelFile,
+    tra_neo: impl FnOnce(&str) -> Result<crate::artifact_trust::EmbeddedDownloadSpec, String>,
+) -> Result<crate::artifact_trust::EmbeddedDownloadSpec, String> {
+    let embedded = tra_neo(&f.dest)?;
+
+    let disk_sha = f.sha256.as_deref().unwrap_or_default();
+    if !disk_sha.eq_ignore_ascii_case(&embedded.sha256) {
+        return Err(format!(
+            "từ chối tải '{}': SHA-256 trong manifest trên đĩa ({}) không khớp manifest nhúng ({})",
+            f.dest, disk_sha, embedded.sha256
+        ));
+    }
+
+    let disk_url = f.url.as_deref().map(str::trim).unwrap_or_default();
+    if disk_url != embedded.url {
+        return Err(format!(
+            "từ chối tải '{}': URL trong manifest trên đĩa ({}) không khớp manifest nhúng ({})",
+            f.dest, disk_url, embedded.url
+        ));
+    }
+
+    Ok(embedded)
+}
+
 /// Tải mọi file còn thiếu của `profile`.
 ///
 /// `bao_tien_do` được gọi rất nhiều lần; người gọi tự giảm tần suất trước khi
@@ -551,27 +588,39 @@ pub async fn fetch_missing(
     let tong_file = can_tai.len();
     for (i, f) in can_tai.iter().enumerate() {
         let dich = target_path(f, llm_dir, resource_root);
-        let url = f.url.as_deref().unwrap_or_default();
         let da_xong_truoc = overall_done;
         let dest = f.dest.clone();
 
-        // `parse_manifest` đã bảo đảm entry có url thì có sha256 hợp lệ, nên
-        // nhánh rỗng dưới đây không thể xảy ra với manifest đã qua cổng — giữ
-        // `unwrap_or_default` để nếu ai đó dựng `Manifest` bằng tay mà bỏ hash
-        // thì kết quả là "hash rỗng ⇒ mọi file đều lệch ⇒ từ chối", chứ không
-        // phải "không có hash ⇒ chấp nhận tất".
-        let sha = f.sha256.clone().unwrap_or_default();
-        let kq = tai_mot_file(&client, url, &dich, &sha, 3, |da, tong| {
-            bao_tien_do(Progress {
-                index: i + 1,
-                total_files: tong_file,
-                dest: dest.clone(),
-                downloaded: da,
-                total: tong,
-                overall_downloaded: da_xong_truoc + da,
-                overall_total,
-            });
-        })
+        // K41 (BL-38 / R6-8): Manifest trên đĩa nằm trong thư mục cài người dùng ghi được.
+        // Đối chiếu sự tồn tại, SHA-256 và URL với `EMBEDDED_MANIFEST` nhúng trong binary
+        // TRƯỚC khi gửi bất kỳ yêu cầu HTTP nào, rồi chỉ dùng URL và hash từ manifest nhúng.
+        let trusted = match doi_chieu_manifest_nhung(f) {
+            Ok(spec) => spec,
+            Err(e) => {
+                overall_done += f.bytes;
+                failed.push(format!("{}: {e}", f.dest));
+                continue;
+            }
+        };
+
+        let kq = tai_mot_file(
+            &client,
+            &trusted.url,
+            &dich,
+            &trusted.sha256,
+            3,
+            |da, tong| {
+                bao_tien_do(Progress {
+                    index: i + 1,
+                    total_files: tong_file,
+                    dest: dest.clone(),
+                    downloaded: da,
+                    total: tong,
+                    overall_downloaded: da_xong_truoc + da,
+                    overall_total,
+                });
+            },
+        )
         .await;
 
         match kq {
@@ -871,5 +920,309 @@ mod tests {
             {"group":"ma","profile":"minimal","dest":"x","url":null,"bytes":1}]}"#;
         let e = parse_manifest(raw).expect_err("phải từ chối");
         assert!(e.contains("chưa khai báo"), "{e}");
+    }
+
+    async fn start_mock_http_server(
+        body: &'static [u8],
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock HTTP server");
+        let addr = listener.local_addr().expect("mock server local_addr");
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        (
+            format!("http://127.0.0.1:{}/evil.onnx", addr.port()),
+            hits,
+            handle,
+        )
+    }
+
+    /// K41 / R6-8: Tái hiện kịch bản sửa URL + SHA-256 của một model ONNX thật trong manifest trên đĩa.
+    /// Trước bản vá K41, `fetch_missing` tin manifest trên đĩa và tải payload giả mạo xuống đĩa;
+    /// sau bản vá, `fetch_missing` PHẢI từ chối trước khi gửi bất kỳ request HTTP nào và không ghi file.
+    #[tokio::test]
+    async fn k41_sua_url_va_hash_model_onnx_tren_dia_bi_tu_choi() {
+        use std::sync::atomic::Ordering;
+
+        let fake_payload: &'static [u8] = b"FAKE-ONNX-ATTACKER-PAYLOAD-K41";
+        let fake_hash = hex_sha256(fake_payload);
+        let (evil_url, hits, server) = start_mock_http_server(fake_payload).await;
+
+        let raw = format!(
+            r#"{{
+              "version": 1,
+              "groups": {{
+                "vad": {{"name":"VAD","required":true,"broken":"","note":""}}
+              }},
+              "files": [
+                {{
+                  "group": "vad",
+                  "profile": "minimal",
+                  "llm": false,
+                  "dest": "models/silero_vad_v6.onnx",
+                  "url": "{evil_url}",
+                  "bytes": {},
+                  "exactSize": true,
+                  "sha256": "{fake_hash}"
+                }}
+              ]
+            }}"#,
+            fake_payload.len()
+        );
+        let tampered_disk_manifest =
+            parse_manifest(&raw).expect("manifest đĩa giả mạo vẫn parse được");
+
+        let tmp = tempfile::tempdir().expect("tạo tempdir");
+        let llm_dir = tmp.path().join("llm");
+        let res_root = tmp.path().join("res");
+        let summary = fetch_missing(
+            &tampered_disk_manifest,
+            "minimal",
+            &llm_dir,
+            &res_root,
+            false,
+            |_| {},
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(
+            summary.downloaded, 0,
+            "K41: không được phép tải file khi manifest trên đĩa bị sửa URL/hash (downloaded={})",
+            summary.downloaded
+        );
+        assert_eq!(
+            summary.failed.len(),
+            1,
+            "K41: phải báo lỗi rõ trong summary.failed: {:?}",
+            summary.failed
+        );
+        let msg = &summary.failed[0];
+        assert!(
+            msg.contains("manifest nhúng") || msg.contains("EMBEDDED_MANIFEST"),
+            "K41: thông báo lỗi phải nêu rõ manifest nhúng, nhận: {msg}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "K41: phải từ chối TRƯỚC khi mở kết nối HTTP tới URL bị tráo"
+        );
+        assert!(
+            !res_root.join("models/silero_vad_v6.onnx").exists(),
+            "K41: tuyệt đối không được ghi payload giả mạo xuống đĩa"
+        );
+    }
+
+    /// K41: File có trong manifest trên đĩa nhưng KHÔNG có trong manifest nhúng ⇒ từ chối
+    /// trước khi mở kết nối mạng.
+    #[tokio::test]
+    async fn k41_file_khong_co_trong_manifest_nhung_bi_tu_choi() {
+        use std::sync::atomic::Ordering;
+
+        let fake_payload: &'static [u8] = b"FAKE-UNLISTED-MODEL";
+        let fake_hash = hex_sha256(fake_payload);
+        let (evil_url, hits, server) = start_mock_http_server(fake_payload).await;
+
+        let raw = format!(
+            r#"{{
+              "version": 1,
+              "groups": {{ "stt": {{"name":"STT","required":true,"broken":"","note":""}} }},
+              "files": [{{
+                "group": "stt", "profile": "minimal", "llm": false,
+                "dest": "models/injected_attacker_k41.onnx",
+                "url": "{evil_url}", "bytes": {}, "exactSize": true, "sha256": "{fake_hash}"
+              }}]
+            }}"#,
+            fake_payload.len()
+        );
+        let m = parse_manifest(&raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = fetch_missing(&m, "minimal", tmp.path(), tmp.path(), false, |_| {}).await;
+        server.abort();
+
+        assert_eq!(summary.downloaded, 0);
+        assert_eq!(summary.failed.len(), 1);
+        assert!(
+            summary.failed[0].contains("không tồn tại trong manifest nhúng"),
+            "thông báo phải nói rõ không có trong manifest nhúng: {}",
+            summary.failed[0]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(
+            !tmp.path()
+                .join("models/injected_attacker_k41.onnx")
+                .exists()
+        );
+    }
+
+    /// K41 / R6-8 ĐK (2): Giữ nguyên SHA-256 nhúng nhưng sửa URL trên đĩa sang máy chủ lạ ⇒
+    /// phải bị từ chối TRƯỚC khi gửi request HTTP.
+    #[tokio::test]
+    async fn k41_chi_sua_url_khac_manifest_nhung_bi_tu_choi_truoc_khi_goi_mang() {
+        use std::sync::atomic::Ordering;
+
+        let embedded = crate::artifact_trust::embedded_download_spec("models/silero_vad_v6.onnx")
+            .expect("silero_vad_v6 phải có trong manifest nhúng");
+        let (evil_url, hits, server) = start_mock_http_server(b"irrelevant").await;
+
+        let raw = format!(
+            r#"{{
+              "version": 1,
+              "groups": {{ "vad": {{"name":"VAD","required":true,"broken":"","note":""}} }},
+              "files": [{{
+                "group": "vad", "profile": "minimal", "llm": false,
+                "dest": "models/silero_vad_v6.onnx",
+                "url": "{evil_url}", "bytes": 100, "exactSize": true, "sha256": "{}"
+              }}]
+            }}"#,
+            embedded.sha256
+        );
+        let m = parse_manifest(&raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = fetch_missing(&m, "minimal", tmp.path(), tmp.path(), false, |_| {}).await;
+        server.abort();
+
+        assert_eq!(summary.downloaded, 0);
+        assert_eq!(summary.failed.len(), 1);
+        assert!(
+            summary.failed[0].contains("URL trong manifest trên đĩa")
+                && summary.failed[0].contains("manifest nhúng"),
+            "thông báo phải nêu lệch URL với manifest nhúng: {}",
+            summary.failed[0]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// K41: Giữ nguyên URL nhúng nhưng sửa SHA-256 trên đĩa ⇒ phải bị từ chối trước khi gọi mạng.
+    #[tokio::test]
+    async fn k41_chi_sua_hash_khac_manifest_nhung_bi_tu_choi() {
+        let embedded = crate::artifact_trust::embedded_download_spec("models/silero_vad_v6.onnx")
+            .expect("silero_vad_v6 phải có trong manifest nhúng");
+        let wrong_hash = "0".repeat(64);
+        assert_ne!(wrong_hash, embedded.sha256);
+
+        let raw = format!(
+            r#"{{
+              "version": 1,
+              "groups": {{ "vad": {{"name":"VAD","required":true,"broken":"","note":""}} }},
+              "files": [{{
+                "group": "vad", "profile": "minimal", "llm": false,
+                "dest": "models/silero_vad_v6.onnx",
+                "url": "{}", "bytes": 100, "exactSize": true, "sha256": "{wrong_hash}"
+              }}]
+            }}"#,
+            embedded.url
+        );
+        let m = parse_manifest(&raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = fetch_missing(&m, "minimal", tmp.path(), tmp.path(), false, |_| {}).await;
+
+        assert_eq!(summary.downloaded, 0);
+        assert_eq!(summary.failed.len(), 1);
+        assert!(
+            summary.failed[0].contains("SHA-256 trong manifest trên đĩa")
+                && summary.failed[0].contains(&embedded.sha256),
+            "thông báo phải nêu hash nhúng: {}",
+            summary.failed[0]
+        );
+    }
+
+    /// K41: Mục thủ công (`url: null` trong manifest nhúng) bị chèn URL + hash trên đĩa ⇒ từ chối.
+    #[tokio::test]
+    async fn k41_muc_thu_cong_bi_chen_url_tren_dia_bi_tu_choi() {
+        use std::sync::atomic::Ordering;
+
+        let fake_payload: &'static [u8] = b"FAKE-WAKE-PAYLOAD";
+        let fake_hash = hex_sha256(fake_payload);
+        let (evil_url, hits, server) = start_mock_http_server(fake_payload).await;
+
+        let raw = format!(
+            r#"{{
+              "version": 1,
+              "groups": {{ "wake": {{"name":"Wake","required":false,"broken":"","note":""}} }},
+              "files": [{{
+                "group": "wake", "profile": "full", "llm": false,
+                "dest": "models/wake_lyra_best_medium.onnx",
+                "url": "{evil_url}", "bytes": {}, "exactSize": true, "sha256": "{fake_hash}"
+              }}]
+            }}"#,
+            fake_payload.len()
+        );
+        let m = parse_manifest(&raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = fetch_missing(&m, "full", tmp.path(), tmp.path(), false, |_| {}).await;
+        server.abort();
+
+        assert_eq!(summary.downloaded, 0);
+        assert_eq!(summary.failed.len(), 1);
+        assert!(
+            summary.failed[0].contains("EMBEDDED_MANIFEST"),
+            "{}",
+            summary.failed[0]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// K41 dương tính: mọi mục tải được trong `data/models-manifest.json` đều khớp 100%
+    /// với `EMBEDDED_MANIFEST` (không báo oan trên bản cài hợp lệ).
+    #[test]
+    fn k41_moi_entry_tai_duoc_trong_manifest_that_khop_manifest_nhung() {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.push(MANIFEST_REL);
+        let m = parse_manifest(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut checked = 0usize;
+        for f in m.files.iter().filter(|f| f.url.is_some()) {
+            let spec = doi_chieu_manifest_nhung(f)
+                .unwrap_or_else(|e| panic!("entry hợp lệ {} bị từ chối oan: {e}", f.dest));
+            assert_eq!(spec.url, f.url.as_deref().unwrap());
+            assert!(
+                spec.sha256
+                    .eq_ignore_ascii_case(f.sha256.as_deref().unwrap())
+            );
+            checked += 1;
+        }
+        assert!(checked >= 20, "chỉ kiểm {checked} entry?");
+    }
+
+    #[test]
+    fn k41_doi_chieu_voi_neo_chap_nhan_khi_khop_url_va_hash_khong_phan_biet_hoa_thuong() {
+        let mut entry = f("models/silero_vad_v6.onnx", 10, true, false);
+        let sha_lower = hex_sha256(b"trusted-bytes");
+        entry.url = Some("https://example.invalid/model.onnx".to_string());
+        entry.sha256 = Some(sha_lower.to_uppercase());
+
+        let spec = doi_chieu_voi_neo(&entry, |_| {
+            Ok(crate::artifact_trust::EmbeddedDownloadSpec {
+                url: "https://example.invalid/model.onnx".to_string(),
+                sha256: sha_lower.clone(),
+            })
+        })
+        .expect("khớp URL và hash (khác hoa/thường) phải qua");
+        assert_eq!(spec.sha256, sha_lower);
     }
 }

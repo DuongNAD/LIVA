@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-tools: CLI chẩn đoán, benchmark và đánh giá"
 updated: 2026-12-07
-commit: 82db7cab
-stale-ok: a1847b4a
+commit: fd48b5e2
+stale-ok: 46a0b53f
 status: living
 covers:
   - crates/liva-tools/Cargo.toml
@@ -97,11 +97,10 @@ Không kiểm CUDA/VRAM. Cờ `--check-models` được khai báo nhưng không 
 
 ## 4. Quan hệ với `liva-native-core/src/bin/`
 
-Thư mục `liva-native-core/src/bin/` vẫn còn 29 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_benchmark.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo sáu `[[bin]]` — `liva-native-core`, `ttft_bench`, `kv_snapshot_probe` (thêm ở N27a, `5a02bc40`: công cụ đo chụp KV so với warm-up lại persona), `wer_bench`, `token_count` (thêm ở N32, `4d8324cc`: công cụ đo token/từ trên từ vựng GGUF) và `smart_turn_eval` (thêm ở N34, `99b1d44e`: công cụ đo Smart Turn v3 trên tập kiểm tiếng Việt) (`liva-native-core/Cargo.toml:126-148`) — 24 file còn lại **không được build** (29 file trong thư mục, trừ năm file có khai báo). **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
+Thư mục `liva-native-core/src/bin/` có 30 file (`verify_round2.rs`, `voice_stress.rs`, `wakeword_probe.rs`, `onnx_probe.rs`…). Vì `liva-native-core` đặt `autobins = false` (`liva-native-core/Cargo.toml:8`) và chỉ khai báo chín `[[bin]]` — `liva-native-core` (`src/main.rs`), `ttft_bench`, `kv_snapshot_probe` (thêm ở N27a, `5a02bc40`: công cụ đo chụp KV so với warm-up lại persona), `wer_bench`, `token_count` (thêm ở N32, `4d8324cc`: công cụ đo token/từ trên từ vựng GGUF), `smart_turn_eval` (thêm ở N34, `99b1d44e`: công cụ đo Smart Turn v3 trên tập kiểm tiếng Việt), `vieneu_probe`, `voice_turn_replay` và `wakeword_benchmark` (công cụ đo recall và FPPH của classifier wake word, gọi qua `npm run wake:benchmark`) (`liva-native-core/Cargo.toml:149-183`) — 22 file còn lại **không được build** (30 file trong thư mục, trừ tám file có khai báo). **[THIẾU]**: các lệnh dạng `.\target\debug\verify_round2.exe` không còn tạo ra được; phần lớn chức năng thăm dò tương ứng nay nằm trong `liva-tools`.
 
 ## 5. Hạn chế đã biết
 
-- `npm run wake:benchmark` gọi `cargo run -p liva-native-core --bin wakeword_benchmark` (`package.json:48`) nhưng bin này không được khai báo, nên lệnh không chạy được.
 - `probe wakeword` mặc định tìm `models/hey_liva_v3.onnx`, file không có trong `data/models-manifest.json` (manifest dùng `models/wake_liva_en_v3.onnx`), nên mặc định lệnh rơi vào "simulation mode".
 - `probe tts` và `probe vision` chỉ kiểm khởi tạo/đường mã, không kiểm đầu ra thật.
 - `bench ttft` mặc định là dry-run; kết quả không phản ánh tốc độ model nếu thiếu `--live`.

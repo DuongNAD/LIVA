@@ -178,6 +178,10 @@ path = "src/bin/vieneu_probe.rs"
 name = "voice_turn_replay"
 path = "src/bin/voice_turn_replay.rs"
 
+[[bin]]
+name = "wakeword_benchmark"
+path = "src/bin/wakeword_benchmark.rs"
+
 [[test]]
 name = "harness"
 path = "tests/harness.rs"

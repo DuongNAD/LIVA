@@ -610,7 +610,7 @@ describe("Dashboard Views", () => {
       wrapper.findAll("button").find((btn) => btn.text().includes(label));
 
     // Save voice config
-    const saveBtn = byLabel("Lưu voice");
+    const saveBtn = byLabel("Lưu voice") ?? byLabel("vm_save_voice");
     if (saveBtn?.exists()) {
       await saveBtn.trigger("click");
       expect(gatewayMock.sendMsg).toHaveBeenCalledWith("update_config", expect.any(Object));

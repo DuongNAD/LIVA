@@ -1,5 +1,6 @@
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { useGateway } from './useGateway';
+import { a11yEnUS, a11yViVN, previewLang } from './a11yLabels';
 
 const enUS = {
   // Sidebar
@@ -627,7 +628,8 @@ const enUS = {
   priv_del_vault_title: 'Delete saved secrets in Stronghold Vault',
   priv_del_vault_desc: 'Remove individual saved keys in API Management, or quit Lyra and delete liva_vault.app.',
   priv_del_manual_title: 'Full local removal',
-  priv_del_manual_desc: 'Quit Lyra completely, then delete the %LOCALAPPDATA%\\com.liva.cognitive-os\\ directory (or your custom LIVA_HOME) and any custom LIVA_VAULT_PATH folder.'
+  priv_del_manual_desc: 'Quit Lyra completely, then delete the %LOCALAPPDATA%\\com.liva.cognitive-os\\ directory (or your custom LIVA_HOME) and any custom LIVA_VAULT_PATH folder.',
+  ...a11yEnUS
 };
 
 const viVN = {
@@ -1254,15 +1256,14 @@ const viVN = {
   priv_del_vault_title: 'Xoá khoá bí mật trong Stronghold Vault',
   priv_del_vault_desc: 'Xoá từng khoá đã lưu trong màn Quản lý API, hoặc thoát ứng dụng rồi xoá tệp liva_vault.app.',
   priv_del_manual_title: 'Xoá toàn bộ dữ liệu trên máy (thủ công)',
-  priv_del_manual_desc: 'Thoát hoàn toàn Lyra, sau đó xoá thư mục %LOCALAPPDATA%\\com.liva.cognitive-os\\ (hoặc thư mục LIVA_HOME của bạn) và thư mục LIVA_VAULT_PATH nếu đặt riêng.'
+  priv_del_manual_desc: 'Thoát hoàn toàn Lyra, sau đó xoá thư mục %LOCALAPPDATA%\\com.liva.cognitive-os\\ (hoặc thư mục LIVA_HOME của bạn) và thư mục LIVA_VAULT_PATH nếu đặt riêng.',
+  ...a11yViVN
 };
 
 const dictionaries: Record<string, Record<string, string>> = {
   'en-US': enUS,
   'vi-VN': viVN
 };
-
-const previewLang = ref<string | null>(null);
 
 export function useI18n() {
   const gateway = useGateway();

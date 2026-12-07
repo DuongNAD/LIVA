@@ -59,6 +59,7 @@ import CoTAccordion from './components/CoTAccordion.vue';
 import { StreamBatcher } from './utils/streamBatcher';
 import { calculateClockOffset } from './composables/useAvatarWorkerBridge';
 import { deriveAvatarRimState, setAvatarRimState } from './composables/useAvatarRimState';
+import { attachFontSizeStorageSync, initFontSize } from './composables/useFontSize';
 
 const platform = inject<IPlatformAdapter>('platform');
 
@@ -1251,7 +1252,11 @@ const openModelSetup = async () => {
 // ═══════════════════════════════════════════════════════
 //  Lifecycle
 // ═══════════════════════════════════════════════════════
+let detachFontSizeSync: (() => void) | null = null;
+
 onMounted(() => {
+  initFontSize();
+  detachFontSizeSync = attachFontSizeStorageSync();
   globalThis.addEventListener('keydown', handleKeydown);
 
   // Initialize theme properly on mount so the first click doesn't bug out
@@ -1365,6 +1370,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   widgetUnmounted = true;
+  detachFontSizeSync?.();
+  detachFontSizeSync = null;
   if (globalSensoryCaptureUnlisten) {
     const unlisten = globalSensoryCaptureUnlisten;
     globalSensoryCaptureUnlisten = null;
@@ -1428,6 +1435,8 @@ onDeactivated(() => {
         <span>⚠️ Shield: Component Error</span>
         <button
           @click="widgetError = null"
+          :title="t('a11y_dismiss_error')"
+          :aria-label="t('a11y_dismiss_error')"
           style="background: transparent; border: none; color: #aaa; cursor: pointer; font-size: 14px; padding: 0 4px;"
         >×</button>
       </div>
@@ -1520,6 +1529,7 @@ onDeactivated(() => {
         <button
           class="floating-mini-icon w-8 h-8 flex items-center justify-center transition-all hover:scale-105"
           :title="t('wg_new_chat')"
+          :aria-label="t('wg_new_chat')"
           @click="startNewChat"
         >
           <svg
@@ -1914,7 +1924,8 @@ onDeactivated(() => {
           v-if="inputText.trim()"
           @click="sendMessage"
           class="send-btn"
-          :title="t('wg_send') || 'Send'"
+          :title="t('wg_send')"
+          :aria-label="t('wg_send')"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -1936,7 +1947,12 @@ onDeactivated(() => {
           :class="snapPosition === 'left' ? 'flex-row-reverse pl-1' : 'pr-1'"
         >
           <!-- Toggle Collapse Button -->
-          <button @click="toggleCollapse" class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center" :title="t('wg_collapse')">
+          <button
+            @click="toggleCollapse"
+            class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center"
+            :title="t('wg_collapse')"
+            :aria-label="t('wg_collapse')"
+          >
             <svg
               v-if="snapPosition === 'left'"
               xmlns="http://www.w3.org/2000/svg"
@@ -1970,6 +1986,7 @@ onDeactivated(() => {
             @click="toggleTheme"
             class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center"
             :title="t('wg_theme')"
+            :aria-label="t('wg_theme')"
           >
             <svg
               v-if="isLightMode"
@@ -2013,6 +2030,7 @@ onDeactivated(() => {
                 : 'text-slate-400 hover:text-slate-200'
             "
             title="Diagnostics"
+            :aria-label="t('a11y_toggle_diagnostics')"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -2043,6 +2061,7 @@ onDeactivated(() => {
             @click="openDashboard"
             class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center"
             :title="t('wg_settings')"
+            :aria-label="t('wg_settings')"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -2082,6 +2101,15 @@ onDeactivated(() => {
                 : 'mic-btn',
             ]"
             :title="
+              isGenerating
+                ? t('wg_interrupt')
+                : isCupRouteActive
+                  ? t('wg_listening_via_cup')
+                  : isListening
+                    ? t('wg_stop_mic')
+                    : t('wg_start_mic')
+            "
+            :aria-label="
               isGenerating
                 ? t('wg_interrupt')
                 : isCupRouteActive
@@ -2172,7 +2200,13 @@ onDeactivated(() => {
         <div class="absolute inset-0 rounded-full border-[2px] border-white/10 hover:border-purple-400/40 cursor-move transition-colors duration-300 z-10" @mousedown.stop="onDragStart" :title="t('wg_drag')"></div>
 
         <!-- Expand Button — LIVA Sparkle Icon -->
-        <button @mousedown.stop @click="toggleCollapse" class="bg-transparent border-none outline-none w-9 h-9 rounded-full flex justify-center items-center z-20 transition-all duration-200 hover:scale-110" :title="t('wg_collapse')">
+        <button
+          @mousedown.stop
+          @click="toggleCollapse"
+          class="bg-transparent border-none outline-none w-9 h-9 rounded-full flex justify-center items-center z-20 transition-all duration-200 hover:scale-110"
+          :title="t('wg_collapse')"
+          :aria-label="t('a11y_expand_widget')"
+        >
           <svg
             xmlns="http://www.w3.org/2000/svg"
             fill="none"

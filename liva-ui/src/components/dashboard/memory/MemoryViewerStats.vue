@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { useI18n } from "../../../composables/useI18n";
 import type { MemoryTab } from "./memoryTypes";
 
-defineProps<{
+const props = defineProps<{
   activeTab: MemoryTab;
   currentLang: string;
   l0Count: number;
@@ -13,24 +14,26 @@ defineProps<{
 }>();
 
 defineEmits<{ "update:activeTab": [value: MemoryTab] }>();
+
+const { t } = useI18n(() => props.currentLang);
 </script>
 
 <template>
   <div class="stats-grid five-cols">
     <div class="stat-card l0-stat" :class="{ active: activeTab === 'l0' }" @click="$emit('update:activeTab', 'l0')">
-      <div class="stat-icon">🧠</div><div class="stat-info"><h3>{{ l0Count }}</h3><p>{{ currentLang === "vi-VN" ? "Trí nhớ RAM L0" : "L0 RAM Cache" }}</p></div>
+      <div class="stat-icon">🧠</div><div class="stat-info"><h3>{{ l0Count }}</h3><p>{{ t("mem_stat_l0") }}</p></div>
     </div>
     <div class="stat-card l0-5-stat" :class="{ active: activeTab === 'l0_5', 'chua-noi-day': l05NotWired }" @click="$emit('update:activeTab', 'l0_5')">
-      <div class="stat-icon">📑</div><div class="stat-info"><h3>{{ l05Size }}</h3><p>{{ currentLang === "vi-VN" ? "Phiên L0.5" : "L0.5 Session" }} <span v-if="l05NotWired" class="chua-co-badge">{{ currentLang === "vi-VN" ? "chưa có" : "not wired" }}</span></p></div>
+      <div class="stat-icon">📑</div><div class="stat-info"><h3>{{ l05Size }}</h3><p>{{ t("mem_stat_l05") }} <span v-if="l05NotWired" class="chua-co-badge">{{ t("mem_stat_not_wired") }}</span></p></div>
     </div>
     <div class="stat-card facts-stat" :class="{ active: activeTab === 'facts' }" @click="$emit('update:activeTab', 'facts')">
-      <div class="stat-icon">💾</div><div class="stat-info"><h3>{{ factsCount }}</h3><p>{{ currentLang === "vi-VN" ? "Sự thật L3" : "L3 Facts" }}</p></div>
+      <div class="stat-icon">💾</div><div class="stat-info"><h3>{{ factsCount }}</h3><p>{{ t("mem_stat_l3") }}</p></div>
     </div>
     <div class="stat-card events-stat" :class="{ active: activeTab === 'events' }" @click="$emit('update:activeTab', 'events')">
-      <div class="stat-icon">⚡</div><div class="stat-info"><h3>{{ eventsCount }}</h3><p>{{ currentLang === "vi-VN" ? "Sự kiện L2" : "L2 Events" }}</p></div>
+      <div class="stat-icon">⚡</div><div class="stat-info"><h3>{{ eventsCount }}</h3><p>{{ t("mem_stat_l2") }}</p></div>
     </div>
     <div class="stat-card vectors-stat" :class="{ active: activeTab === 'vectors' }" @click="$emit('update:activeTab', 'vectors')">
-      <div class="stat-icon">🌐</div><div class="stat-info"><h3>{{ vectorsCount }}</h3><p>{{ currentLang === "vi-VN" ? "Vector L1" : "L1 Vectors" }}</p></div>
+      <div class="stat-icon">🌐</div><div class="stat-info"><h3>{{ vectorsCount }}</h3><p>{{ t("mem_stat_l1") }}</p></div>
     </div>
   </div>
 </template>

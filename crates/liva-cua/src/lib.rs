@@ -18,6 +18,7 @@ pub mod router;
 pub mod security;
 pub mod traits;
 pub mod types;
+pub mod uia_finder;
 pub mod vision;
 pub mod window;
 
@@ -40,6 +41,7 @@ pub use router::*;
 pub use security::*;
 pub use traits::CuaDriverTrait;
 pub use types::*;
+pub use uia_finder::*;
 pub use vision::*;
 pub use window::*;
 

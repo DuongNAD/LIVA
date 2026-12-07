@@ -104,6 +104,7 @@ pub struct DatabasePool {
     pub readers: Pool<CustomSqliteManager>,
     pub writer_actor: crate::db_actor::DbActorHandle,
     pub csr_graph: Arc<ArcSwap<csr_graph::CsrGraph>>,
+    pub(crate) csr_graph_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DatabasePool {
@@ -133,6 +134,7 @@ impl DatabasePool {
         let conn = writer.get()?;
         init_schemas(&conn)?;
 
+        let gen_before_load = csr_graph::l3_graph_generation();
         let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
         graph.compile_csr();
         let csr_graph = Arc::new(ArcSwap::from_pointee(graph.clone()));
@@ -144,6 +146,7 @@ impl DatabasePool {
             readers,
             writer_actor,
             csr_graph,
+            csr_graph_generation: Arc::new(std::sync::atomic::AtomicU64::new(gen_before_load)),
         })
     }
 
@@ -179,6 +182,7 @@ impl DatabasePool {
         let conn = writer.get()?;
         init_schemas(&conn)?;
 
+        let gen_before_load = csr_graph::l3_graph_generation();
         let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
         graph.compile_csr();
         let csr_graph = Arc::new(ArcSwap::from_pointee(graph.clone()));
@@ -190,6 +194,7 @@ impl DatabasePool {
             readers,
             writer_actor,
             csr_graph,
+            csr_graph_generation: Arc::new(std::sync::atomic::AtomicU64::new(gen_before_load)),
         })
     }
 
@@ -291,13 +296,36 @@ impl DatabasePool {
             .await
     }
 
+    /// Dựng lại toàn bộ ảnh chụp `CsrGraph` trong RAM từ bảng `l3_nodes`/`l3_edges` trên SQLite (K51).
+    pub fn rebuild_csr_graph(&self) -> Result<(), rusqlite::Error> {
+        let gen_before = csr_graph::l3_graph_generation();
+        let conn = self.read_conn()?;
+        let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
+        graph.compile_csr();
+        self.csr_graph.store(Arc::new(graph));
+        self.csr_graph_generation
+            .store(gen_before, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     /// Returns an atomic wait-free reference guard to the pre-compiled CsrGraph snapshot.
     ///
     /// Invariants guaranteed:
-    /// - Zero lock contention (ArcSwap load).
-    /// - Snapshot is always pre-compiled and clean (is_dirty() == false) because compilation
-    ///   happens in DbActor immediately after SQLite WAL commit.
+    /// - Zero lock contention on steady-state reads (1 AtomicU64 Acquire + ArcSwap load).
+    /// - Snapshot is always pre-compiled and clean (is_dirty() == false).
+    /// - Nếu `delete_conversation` / `delete_subject` / retention vừa xoá cạnh L3 trên SQLite,
+    ///   lần đọc tiếp theo tự dựng lại `CsrGraph` trước khi trả ảnh chụp (K51).
     pub fn get_compiled_csr_graph(&self) -> arc_swap::Guard<Arc<csr_graph::CsrGraph>> {
+        let global_gen = csr_graph::l3_graph_generation();
+        if self
+            .csr_graph_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != global_gen
+        {
+            if let Err(err) = self.rebuild_csr_graph() {
+                tracing::warn!(%err, "rebuild_csr_graph failed after L3 mutation");
+            }
+        }
         self.csr_graph.load()
     }
 
@@ -641,7 +669,7 @@ fn ensure_foreign_key_integrity(conn: &Connection) -> Result<(), rusqlite::Error
 /// Phiên bản schema hiện tại. Baseline (mọi bảng `CREATE ... IF NOT EXISTS` ở
 /// trên) là **1**. Mỗi lần đổi schema về sau: tăng số này lên và thêm một mục
 /// vào [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// Các bước migration tuyến tính. Mỗi mục là `(phiên_bản_đích, sql)` và được
 /// áp khi DB đang ở phiên bản < đích, theo thứ tự tăng dần, mỗi bước một
@@ -1149,7 +1177,65 @@ const MIGRATIONS: &[(i64, &str)] = &[
              reason TEXT
          );",
     ),
+    // K51 (`L3-SCOPE-DELETE`, an ninh / BL-53 / N77): bổ sung phạm vi chủ sở hữu,
+    // hội thoại, nguồn lượt (`source_vec_id`), thời gian tạo (`created_at`) và `valid_to`
+    // (sẵn cho K55) lên `l3_edges`. Phần ALTER TABLE được chạy idempotent qua
+    // `migrate_v18_l3_edges_scope` trong `run_migrations` để an toàn khi nâng cấp
+    // hoặc chạy lại migration.
+    (18, ""),
 ];
+
+fn migrate_v18_l3_edges_scope(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(l3_edges)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<_, _>>()?
+    };
+
+    let added_owner = !existing_cols.contains("owner_domain");
+    if added_owner {
+        tx.execute_batch(
+            "ALTER TABLE l3_edges ADD COLUMN owner_domain TEXT NOT NULL DEFAULT 'memory_owner:local';",
+        )?;
+    }
+    if !existing_cols.contains("category") {
+        tx.execute_batch(
+            "ALTER TABLE l3_edges ADD COLUMN category TEXT NOT NULL DEFAULT 'conversation:default';",
+        )?;
+    }
+    if !existing_cols.contains("source_vec_id") {
+        tx.execute_batch(
+            "ALTER TABLE l3_edges ADD COLUMN source_vec_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !existing_cols.contains("created_at") {
+        tx.execute_batch("ALTER TABLE l3_edges ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !existing_cols.contains("valid_to") {
+        tx.execute_batch("ALTER TABLE l3_edges ADD COLUMN valid_to INTEGER;")?;
+    }
+
+    // Dữ liệu L3 cũ trước K51 (chưa có nhãn nguồn/phạm vi): gán rõ `memory_owner:local`
+    // + `conversation:legacy` + mốc thời gian nâng cấp để chủ máy desktop không mất dữ
+    // liệu đột ngột nhưng cô lập tuyệt đối khỏi Telegram DM/nhóm và bị xoá sạch khi
+    // `delete_subject("local")`.
+    if added_owner {
+        tx.execute_batch(
+            "UPDATE l3_edges
+             SET owner_domain = 'memory_owner:local',
+                 category = 'conversation:legacy',
+                 source_vec_id = '',
+                 created_at = strftime('%s', 'now') * 1000
+             WHERE source_vec_id = '' AND created_at = 0;",
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_l3_edges_scope ON l3_edges(owner_domain, category, obsolete);
+         CREATE INDEX IF NOT EXISTS idx_l3_edges_source_vec ON l3_edges(source_vec_id);",
+    )?;
+    Ok(())
+}
 
 /// Đưa schema từ phiên bản hiện tại của DB lên [`SCHEMA_VERSION`].
 ///
@@ -1186,7 +1272,11 @@ fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
     for &(target, sql) in MIGRATIONS {
         if version < target {
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(sql)?;
+            if target == 18 {
+                migrate_v18_l3_edges_scope(&tx)?;
+            } else if !sql.is_empty() {
+                tx.execute_batch(sql)?;
+            }
             tx.execute_batch(&format!("PRAGMA user_version = {target};"))?;
             tx.commit()?;
             version = target;

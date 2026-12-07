@@ -11,6 +11,10 @@ pub struct ConversationDeletionCounts {
     pub dlq: i64,
     pub facts: i64,
     pub fact_backups: i64,
+    #[serde(default)]
+    pub l3_edges: i64,
+    #[serde(default)]
+    pub l3_nodes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -174,6 +178,46 @@ pub fn delete_conversation(
     } else {
         0
     };
+    let l3_edges = count(
+        "SELECT COUNT(*) FROM l3_edges
+         WHERE owner_domain = ?1
+           AND (
+               category = ?2
+               OR (
+                   source_vec_id != ''
+                   AND source_vec_id IN (
+                       SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                   )
+               )
+           )",
+    )?;
+    let l3_nodes = count(
+        "WITH doomed_edges AS (
+             SELECT rowid, source, target FROM l3_edges
+             WHERE owner_domain = ?1
+               AND (
+                   category = ?2
+                   OR (
+                       source_vec_id != ''
+                       AND source_vec_id IN (
+                           SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                       )
+                   )
+               )
+         ),
+         candidate_nodes AS (
+             SELECT source AS id FROM doomed_edges
+             UNION
+             SELECT target AS id FROM doomed_edges
+         ),
+         surviving_nodes AS (
+             SELECT source AS id FROM l3_edges WHERE rowid NOT IN (SELECT rowid FROM doomed_edges)
+             UNION
+             SELECT target AS id FROM l3_edges WHERE rowid NOT IN (SELECT rowid FROM doomed_edges)
+         )
+         SELECT COUNT(*) FROM candidate_nodes
+         WHERE id NOT IN (SELECT id FROM surviving_nodes)",
+    )?;
     let counts = ConversationDeletionCounts {
         events,
         vectors_meta,
@@ -183,6 +227,8 @@ pub fn delete_conversation(
         dlq,
         facts,
         fact_backups,
+        l3_edges,
+        l3_nodes,
     };
     let counts_json = serde_json::to_string(&counts)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -257,6 +303,70 @@ pub fn delete_conversation(
         if deleted as i64 != vectors_meta {
             return Err(mismatch("vectors_meta", vectors_meta, deleted));
         }
+        // K51: Xoá cạnh L3 và nút mồ côi gắn nguồn hội thoại này TRƯỚC khi xoá `events`
+        // (cần `events` cho điều kiện `source_vec_id IN (...)` và xoá cạnh trước nút do FK).
+        let candidate_l3_node_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT id FROM (
+                     SELECT source AS id FROM l3_edges
+                     WHERE owner_domain = ?1
+                       AND (
+                           category = ?2
+                           OR (
+                               source_vec_id != ''
+                               AND source_vec_id IN (
+                                   SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                               )
+                           )
+                       )
+                     UNION
+                     SELECT target AS id FROM l3_edges
+                     WHERE owner_domain = ?1
+                       AND (
+                           category = ?2
+                           OR (
+                               source_vec_id != ''
+                               AND source_vec_id IN (
+                                   SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                               )
+                           )
+                       )
+                 )",
+            )?;
+            let rows = stmt.query_map(scope, |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let deleted = tx.execute(
+            "DELETE FROM l3_edges
+             WHERE owner_domain = ?1
+               AND (
+                   category = ?2
+                   OR (
+                       source_vec_id != ''
+                       AND source_vec_id IN (
+                           SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                       )
+                   )
+               )",
+            scope,
+        )?;
+        if deleted as i64 != l3_edges {
+            return Err(mismatch("l3_edges", l3_edges, deleted));
+        }
+        let mut deleted_l3_nodes = 0usize;
+        for node_id in &candidate_l3_node_ids {
+            deleted_l3_nodes += tx.execute(
+                "DELETE FROM l3_nodes
+                 WHERE id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM l3_edges WHERE source = ?1 OR target = ?1
+                   )",
+                [node_id],
+            )?;
+        }
+        if deleted_l3_nodes as i64 != l3_nodes {
+            return Err(mismatch("l3_nodes", l3_nodes, deleted_l3_nodes));
+        }
         let deleted = tx.execute(
             "DELETE FROM events WHERE domain = ?1 AND category = ?2",
             scope,
@@ -277,6 +387,9 @@ pub fn delete_conversation(
     tx.commit()?;
     if !dry_run && facts > 0 {
         crate::active_recall::mark_facts_mutated();
+    }
+    if !dry_run && (l3_edges > 0 || l3_nodes > 0) {
+        crate::db::csr_graph::mark_l3_graph_mutated();
     }
 
     let wal_truncated = if dry_run {
@@ -420,6 +533,56 @@ pub fn delete_subject(
         })
     };
 
+    let (l3_edges, l3_nodes) = if let Some(ref leg) = legacy_domain {
+        let domains = [&owner_domain, leg];
+        let edges: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM l3_edges WHERE owner_domain IN (?1, ?2)",
+            domains,
+            |row| row.get(0),
+        )?;
+        // Với `local`: xoá mọi nút không còn bị cạnh của chủ khác tham chiếu
+        // (gồm nút từ cạnh `local`/`legacy_unowned` và nút mồ côi cũ, nhưng giữ nguyên nút
+        // mà chủ khác như `telegram:*` vẫn đang dùng).
+        let nodes: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM l3_nodes
+             WHERE id NOT IN (
+                 SELECT source FROM l3_edges WHERE owner_domain NOT IN (?1, ?2)
+                 UNION
+                 SELECT target FROM l3_edges WHERE owner_domain NOT IN (?1, ?2)
+             )",
+            domains,
+            |row| row.get(0),
+        )?;
+        (edges, nodes)
+    } else {
+        let domains = [&owner_domain];
+        let edges: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM l3_edges WHERE owner_domain = ?1",
+            domains,
+            |row| row.get(0),
+        )?;
+        let nodes: i64 = tx.query_row(
+            "WITH doomed_edges AS (
+                 SELECT rowid, source, target FROM l3_edges WHERE owner_domain = ?1
+             ),
+             candidate_nodes AS (
+                 SELECT source AS id FROM doomed_edges
+                 UNION
+                 SELECT target AS id FROM doomed_edges
+             ),
+             surviving_nodes AS (
+                 SELECT source AS id FROM l3_edges WHERE owner_domain != ?1
+                 UNION
+                 SELECT target AS id FROM l3_edges WHERE owner_domain != ?1
+             )
+             SELECT COUNT(*) FROM candidate_nodes
+             WHERE id NOT IN (SELECT id FROM surviving_nodes)",
+            domains,
+            |row| row.get(0),
+        )?;
+        (edges, nodes)
+    };
+
     let counts = SubjectDeletionCounts {
         events,
         vectors_meta,
@@ -448,16 +611,8 @@ pub fn delete_subject(
         } else {
             0
         },
-        l3_edges: if is_local {
-            scalar_count("l3_edges")?
-        } else {
-            0
-        },
-        l3_nodes: if is_local {
-            scalar_count("l3_nodes")?
-        } else {
-            0
-        },
+        l3_edges,
+        l3_nodes,
     };
 
     let counts_json = serde_json::to_string(&counts)
@@ -597,13 +752,70 @@ pub fn delete_subject(
                 counts.turns,
                 "turn_layer_nodes",
             )?;
-            exact_delete("DELETE FROM l3_edges", counts.l3_edges, "l3_edges")?;
-            exact_delete("DELETE FROM l3_nodes", counts.l3_nodes, "l3_nodes")?;
+        }
+
+        if let Some(ref leg) = legacy_domain {
+            let domains = [&owner_domain, leg];
+            let deleted = tx.execute(
+                "DELETE FROM l3_edges WHERE owner_domain IN (?1, ?2)",
+                domains,
+            )?;
+            if deleted as i64 != counts.l3_edges {
+                return Err(mismatch("l3_edges", counts.l3_edges, deleted));
+            }
+            let deleted = tx.execute(
+                "DELETE FROM l3_nodes
+                 WHERE id NOT IN (
+                     SELECT source FROM l3_edges
+                     UNION
+                     SELECT target FROM l3_edges
+                 )",
+                [],
+            )?;
+            if deleted as i64 != counts.l3_nodes {
+                return Err(mismatch("l3_nodes", counts.l3_nodes, deleted));
+            }
+        } else {
+            let candidate_l3_node_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT id FROM (
+                         SELECT source AS id FROM l3_edges WHERE owner_domain = ?1
+                         UNION
+                         SELECT target AS id FROM l3_edges WHERE owner_domain = ?1
+                     )",
+                )?;
+                let rows = stmt.query_map([&owner_domain], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let deleted = tx.execute(
+                "DELETE FROM l3_edges WHERE owner_domain = ?1",
+                [&owner_domain],
+            )?;
+            if deleted as i64 != counts.l3_edges {
+                return Err(mismatch("l3_edges", counts.l3_edges, deleted));
+            }
+            let mut deleted_l3_nodes = 0usize;
+            for node_id in &candidate_l3_node_ids {
+                deleted_l3_nodes += tx.execute(
+                    "DELETE FROM l3_nodes
+                     WHERE id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM l3_edges WHERE source = ?1 OR target = ?1
+                       )",
+                    [node_id],
+                )?;
+            }
+            if deleted_l3_nodes as i64 != counts.l3_nodes {
+                return Err(mismatch("l3_nodes", counts.l3_nodes, deleted_l3_nodes));
+            }
         }
     }
     tx.commit()?;
     if !dry_run && counts.facts > 0 {
         crate::active_recall::mark_facts_mutated();
+    }
+    if !dry_run && (counts.l3_edges > 0 || counts.l3_nodes > 0) {
+        crate::db::csr_graph::mark_l3_graph_mutated();
     }
 
     let wal_truncated = if dry_run {
@@ -654,6 +866,14 @@ pub fn sweep_conversation_retention(
             WHERE domain = ?1
               AND category LIKE 'conversation:%'
               AND length(category) > length('conversation:')
+            GROUP BY category
+            UNION ALL
+            SELECT category, MAX(created_at) AS last_activity
+            FROM l3_edges
+            WHERE owner_domain = ?1
+              AND category LIKE 'conversation:%'
+              AND length(category) > length('conversation:')
+              AND created_at > 0
             GROUP BY category
         ),
         eligible AS (

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Trình cài đặt idempotent cho LIVA Cup Bridge trên Raspberry Pi OS Bookworm (arm64).
+# Trình cài đặt idempotent cho LIVA Cup Bridge trên Raspberry Pi OS Trixie (đường chính) và Bookworm (arm64).
 # Chạy với quyền root (sudo ./install.sh --bin ... [--web-dir ...]).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,7 +19,8 @@ KIOSK_DEST="/usr/local/bin/liva-cup-kiosk"
 AUDIO_CHECK_DEST="/usr/local/bin/liva-cup-check-audio"
 SELFTEST_DEST="/usr/local/bin/liva-cup-selftest"
 LOG_COLLECT_DEST="/usr/local/bin/liva-cup-collect-logs"
-WIREPLUMBER_RULE_DEST="/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua"
+WIREPLUMBER_LUA_DEST="/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua"
+WIREPLUMBER_CONF_DEST="/etc/wireplumber/wireplumber.conf.d/51-liva-xvf3800-default.conf"
 STATE_DIR="/var/lib/liva-cup-bridge"
 WEB_DEST="/opt/liva-cup/web"
 
@@ -113,11 +114,57 @@ HTML
   chmod 0644 "$WEB_DEST/cup.html"
 fi
 
+detect_wireplumber_format() {
+  # Ưu tiên đọc phiên bản thật từ `wireplumber --version`:
+  #   - 0.5+ (Trixie, wireplumber 0.5.8): SPA-JSON (.conf) tại /etc/wireplumber/wireplumber.conf.d/
+  #   - 0.4.x (Bookworm, wireplumber 0.4.13): Lua (.lua) tại /etc/wireplumber/main.lua.d/
+  if command -v wireplumber >/dev/null 2>&1; then
+    local wp_ver="" major="" minor=""
+    wp_ver="$(wireplumber --version 2>&1 | sed -nE 's/.*libwireplumber[[:space:]]+([0-9]+)\.([0-9]+).*/\1.\2/p' | head -n 1)"
+    if [[ -z "$wp_ver" ]]; then
+      wp_ver="$(wireplumber --version 2>&1 | sed -nE 's/.*([0-9]+)\.([0-9]+)\.[0-9]+.*/\1.\2/p' | head -n 1)"
+    fi
+    if [[ "$wp_ver" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+      major="${BASH_REMATCH[1]}"
+      minor="${BASH_REMATCH[2]}"
+      if (( major > 0 || (major == 0 && minor >= 5) )); then
+        printf 'conf\n'
+        return 0
+      fi
+      printf 'lua\n'
+      return 0
+    fi
+  fi
+
+  # Dự phòng khi chưa cài gói wireplumber (ví dụ container tối giản): đọc /etc/os-release.
+  local codename=""
+  if [[ -r /etc/os-release ]]; then
+    codename="$(sed -nE 's/^VERSION_CODENAME="?([^"]+)"?$/\1/p' /etc/os-release | head -n 1)"
+  fi
+  case "$codename" in
+    bookworm|bullseye)
+      printf 'lua\n'
+      ;;
+    *)
+      printf 'conf\n'
+      ;;
+  esac
+}
+
 install -D -m 0755 "$SCRIPT_DIR/kiosk-autostart.sh" "$KIOSK_DEST"
 install -D -m 0755 "$SCRIPT_DIR/check-pi-audio.sh" "$AUDIO_CHECK_DEST"
 install -D -m 0755 "$SCRIPT_DIR/selftest.sh" "$SELFTEST_DEST"
 install -D -m 0755 "$SCRIPT_DIR/collect-logs.sh" "$LOG_COLLECT_DEST"
-install -D -m 0644 "$SCRIPT_DIR/51-liva-xvf3800-default.lua" "$WIREPLUMBER_RULE_DEST"
+WP_FORMAT="$(detect_wireplumber_format)"
+if [[ "$WP_FORMAT" == "conf" ]]; then
+  install -D -m 0644 "$SCRIPT_DIR/51-liva-xvf3800-default.conf" "$WIREPLUMBER_CONF_DEST"
+  rm -f "$WIREPLUMBER_LUA_DEST"
+  echo "[info] Đã cài quy tắc WirePlumber 0.5+ (SPA-JSON): $WIREPLUMBER_CONF_DEST"
+else
+  install -D -m 0644 "$SCRIPT_DIR/51-liva-xvf3800-default.lua" "$WIREPLUMBER_LUA_DEST"
+  rm -f "$WIREPLUMBER_CONF_DEST"
+  echo "[info] Đã cài quy tắc WirePlumber 0.4 (Lua): $WIREPLUMBER_LUA_DEST"
+fi
 install -D -m 0644 "$SCRIPT_DIR/liva-cup-bridge.service" "$SERVICE_DEST"
 install -D -m 0644 "$SCRIPT_DIR/liva-cup-kiosk.desktop" "$AUTOSTART_DEST"
 

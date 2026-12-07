@@ -1196,3 +1196,725 @@ fn memory_eval_live_e5_recall_latency_and_tokens() {
     );
     assert!(broken_report.overall.recall_at(5) < report.overall.recall_at(5));
 }
+
+#[derive(Debug, Default)]
+struct K52GateMetrics {
+    recall_at_1: f64,
+    recall_at_3: f64,
+    recall_at_5: f64,
+    hit_at_3: f64,
+    precision_all_at_3: f64,
+    precision_ans_at_3: f64,
+    returned_total_at_3: usize,
+    relevant_total_at_3: usize,
+    abstention_clean: usize,
+    abstention_total: usize,
+    abstention_leaked_hits: usize,
+    avg_hits_per_turn: f64,
+    gguf_tokens_all_turns: Vec<f64>,
+    gguf_tokens_nonempty_turns: Vec<f64>,
+    block_chars_all_turns: Vec<f64>,
+    e5_tokens_all_turns: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_k52_setting(
+    conn: &rusqlite::Connection,
+    crypto: &EncryptionEngine,
+    dataset: &EvalDataset,
+    scope: &ConversationMemoryScope,
+    query_vectors: &HashMap<String, Vec<f32>>,
+    counters: &TokenCounters<'_>,
+    min_similarity: f64,
+    exclude_recent_turns: usize,
+    with_date_prefix: bool,
+) -> K52GateMetrics {
+    let mut m = K52GateMetrics::default();
+    let mut answerable = 0usize;
+    let mut r1_sum = 0.0;
+    let mut r3_sum = 0.0;
+    let mut r5_sum = 0.0;
+    let mut hit3_cnt = 0usize;
+    let mut ans_returned_3 = 0usize;
+    let mut ans_relevant_3 = 0usize;
+
+    for sc in &dataset.scenarios {
+        let qvec = query_vectors
+            .get(&sc.id)
+            .unwrap_or_else(|| panic!("Thiếu vector truy vấn cho {}", sc.id));
+        let hits5 = scope
+            .search_recalled_hits(
+                conn,
+                crypto,
+                &sc.query,
+                qvec,
+                EVAL_TOP_K,
+                min_similarity,
+                exclude_recent_turns,
+            )
+            .expect("search_recalled_hits phải thành công");
+        let hits3: Vec<VectorSearchResult> =
+            hits5.iter().take(RUNTIME_DEFAULT_TOP_K).cloned().collect();
+
+        // Đo kích thước khối ký ức ở runtime mặc định top_k = 3 (0 token nếu rỗng -> không chèn block)
+        if hits3.is_empty() {
+            m.block_chars_all_turns.push(0.0);
+            if counters.e5.is_some() {
+                m.e5_tokens_all_turns.push(0.0);
+            }
+            if counters.gguf_manager.is_some() {
+                m.gguf_tokens_all_turns.push(0.0);
+            }
+        } else {
+            let rag_text = if with_date_prefix {
+                ConversationMemoryScope::format_recalled_hits(&hits3)
+            } else {
+                format_rag_text(&hits3, RUNTIME_DEFAULT_TOP_K)
+            };
+            let block = recalled_memory_block(&rag_text);
+            m.block_chars_all_turns.push(block.chars().count() as f64);
+            if let Some(toks) = counters.count_e5(&block) {
+                m.e5_tokens_all_turns.push(toks as f64);
+            }
+            if let Some(toks) = counters.count_gguf(&block) {
+                let f = toks as f64;
+                m.gguf_tokens_all_turns.push(f);
+                m.gguf_tokens_nonempty_turns.push(f);
+            }
+        }
+
+        m.returned_total_at_3 += hits3.len();
+
+        if sc.expected_vec_ids.is_empty() {
+            m.abstention_total += 1;
+            if hits3.is_empty() {
+                m.abstention_clean += 1;
+            } else {
+                m.abstention_leaked_hits += hits3.len();
+            }
+            continue;
+        }
+
+        answerable += 1;
+        let expected: HashSet<&str> = sc.expected_vec_ids.iter().map(String::as_str).collect();
+        let exp_len = expected.len() as f64;
+        let ids5: Vec<&str> = hits5.iter().map(|h| h.vec_id.as_str()).collect();
+        let c1 = ids5
+            .iter()
+            .take(1)
+            .filter(|id| expected.contains(**id))
+            .count();
+        let c3 = ids5
+            .iter()
+            .take(3)
+            .filter(|id| expected.contains(**id))
+            .count();
+        let c5 = ids5
+            .iter()
+            .take(5)
+            .filter(|id| expected.contains(**id))
+            .count();
+
+        r1_sum += c1 as f64 / exp_len;
+        r3_sum += c3 as f64 / exp_len;
+        r5_sum += c5 as f64 / exp_len;
+        if c3 > 0 {
+            hit3_cnt += 1;
+        }
+        ans_returned_3 += hits3.len();
+        ans_relevant_3 += c3;
+        m.relevant_total_at_3 += c3;
+    }
+
+    if answerable > 0 {
+        m.recall_at_1 = r1_sum / answerable as f64;
+        m.recall_at_3 = r3_sum / answerable as f64;
+        m.recall_at_5 = r5_sum / answerable as f64;
+        m.hit_at_3 = hit3_cnt as f64 / answerable as f64;
+    }
+    m.precision_all_at_3 = if m.returned_total_at_3 > 0 {
+        m.relevant_total_at_3 as f64 / m.returned_total_at_3 as f64
+    } else {
+        0.0
+    };
+    m.precision_ans_at_3 = if ans_returned_3 > 0 {
+        ans_relevant_3 as f64 / ans_returned_3 as f64
+    } else {
+        0.0
+    };
+    m.avg_hits_per_turn = m.returned_total_at_3 as f64 / dataset.scenarios.len().max(1) as f64;
+    m
+}
+
+/// Kiểm thử K52 luôn chạy trên CI (không cần model ONNX):
+/// 1. Xác nhận `db::vector_distance_to_similarity` khớp công thức chuẩn.
+/// 2. Đo xác nhận hiện tượng lặp lượt gần nhất cùng hội thoại khi chưa loại (`exclude=0`),
+///    và kiểm chứng `exclude_recent_turns=5` loại sạch lượt đang nằm trong cửa sổ ngắn hạn.
+/// 3. Xác nhận `format_recalled_hits` in đúng tiền tố `[YYYY-MM-DD]` khớp `turn.date`.
+/// 4. Đối chứng âm (NC): khi đặt `min_similarity = 0.0` (gỡ cổng), truy vấn lạc đề vẫn kéo
+///    nhiễu vào prompt; khi bật `DEFAULT_RAG_MIN_SIMILARITY`, nhiễu bị chặn sạch.
+#[test]
+fn k52_relevance_gate_offline_dedup_date_and_nc() {
+    let dataset = load_dataset();
+    assert!(
+        (db::vector_distance_to_similarity(68.05) - distance_to_similarity(68.05)).abs() < 1e-12
+    );
+    assert_eq!(db::vector_distance_to_similarity(999.0), 0.0);
+    assert_eq!(db::vector_distance_to_similarity(f64::NAN), 0.0);
+
+    let pool = DatabasePool::new_in_memory().expect("SQLite in-memory pool");
+    let conn = pool.writer.get().expect("writer conn");
+    let crypto = EncryptionEngine::new("k52-offline-eval-key-32-bytes!!!");
+
+    let _ = persist_dataset_turns(&conn, &crypto, &dataset, deterministic_hash_embed);
+
+    // Gán mốc thời gian lịch sử thật từ memory_vi.json để kiểm định in ngày [YYYY-MM-DD]
+    let mut turn_date_by_id: HashMap<&str, &str> = HashMap::new();
+    let mut turn_session_by_id: HashMap<&str, &str> = HashMap::new();
+    for t in &dataset.turns {
+        turn_date_by_id.insert(t.vec_id.as_str(), t.date.as_str());
+        turn_session_by_id.insert(t.vec_id.as_str(), t.session_id.as_str());
+        conn.execute(
+            "UPDATE vectors_meta SET created_at = ?1 WHERE vec_id = ?2",
+            rusqlite::params![t.created_at_ms, &t.vec_id],
+        )
+        .expect("cập nhật created_at lịch sử");
+    }
+
+    // Kiểm chứng hiện tượng lặp trong cùng hội thoại trên toàn bộ 48 kịch bản có đáp án
+    let mut self_dup_before = 0usize;
+    let mut self_dup_after = 0usize;
+    let mut checked_same_session = 0usize;
+    let mut verified_dated_hits = 0usize;
+
+    for sc in &dataset.scenarios {
+        let Some(first_exp) = sc.expected_vec_ids.first() else {
+            continue;
+        };
+        let session_id = turn_session_by_id[first_exp.as_str()];
+        let same_session_scope =
+            ConversationMemoryScope::new(&dataset.owner_id, session_id).expect("scope hợp lệ");
+        let recent_in_session: HashSet<String> = db::list_recent_conversation_vec_ids(
+            &conn,
+            same_session_scope.storage_domain(),
+            same_session_scope.storage_category(),
+            ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+        )
+        .expect("list_recent_conversation_vec_ids")
+        .into_iter()
+        .collect();
+
+        let qvec = deterministic_hash_embed(&sc.query);
+        checked_same_session += 1;
+
+        let before_hits = same_session_scope
+            .search_recalled_hits(
+                &conn,
+                &crypto,
+                &sc.query,
+                &qvec,
+                RUNTIME_DEFAULT_TOP_K,
+                0.0,
+                0,
+            )
+            .expect("before search");
+        if before_hits
+            .iter()
+            .any(|h| recent_in_session.contains(&h.vec_id))
+        {
+            self_dup_before += 1;
+        }
+
+        // Kiểm chứng ngày tuyệt đối [YYYY-MM-DD] trên mọi kết quả trả về
+        let formatted = ConversationMemoryScope::format_recalled_hits(&before_hits);
+        for h in &before_hits {
+            if let Some(&expected_date) = turn_date_by_id.get(h.vec_id.as_str()) {
+                let tag = format!("- [{expected_date}] ");
+                assert!(
+                    formatted.contains(&tag),
+                    "Thiếu tiền tố ngày {tag} cho {} trong:\n{formatted}",
+                    h.vec_id
+                );
+                verified_dated_hits += 1;
+            }
+        }
+
+        let after_hits = same_session_scope
+            .search_recalled_hits(
+                &conn,
+                &crypto,
+                &sc.query,
+                &qvec,
+                RUNTIME_DEFAULT_TOP_K,
+                0.0,
+                ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+            )
+            .expect("after search");
+        if after_hits
+            .iter()
+            .any(|h| recent_in_session.contains(&h.vec_id))
+        {
+            self_dup_after += 1;
+        }
+    }
+
+    println!(
+        "[K52 CI] Lặp lượt đang nằm trong cửa sổ cùng hội thoại: TRƯỚC={self_dup_before}/{checked_same_session} -> SAU={self_dup_after}/{checked_same_session}; verified_dated_hits={verified_dated_hits}"
+    );
+    assert!(
+        self_dup_before > 0,
+        "Phải tái hiện được hiện tượng lặp lượt cùng hội thoại trước khi bật K52"
+    );
+    assert_eq!(
+        self_dup_after, 0,
+        "Sau khi bật exclude_recent_turns=5 không được lặp lượt gần nhất cùng hội thoại"
+    );
+    assert!(verified_dated_hits >= 100);
+}
+
+/// Đo K52 trên model embedding `e5` và tokenizer `Gemma-4` thật:
+/// 1. Xác nhận thực nghiệm hiện tượng lặp lượt trong cùng hội thoại trước/sau sửa.
+/// 2. Quét đường cong Precision/Recall/Abstention/Token theo ngưỡng `min_similarity`.
+/// 3. Bảng so sánh TRƯỚC (K50 mặc định) vs SAU (K52 mặc định) trên cả mốc đồng thời
+///    và mốc thời gian lịch sử 90 ngày (2026-09-01 → 2026-11-30).
+#[test]
+fn k52_relevance_gate_live_e5_curve_and_before_after() {
+    let model_dir = resolve_model_dir();
+    let onnx_path = model_dir.join("model.onnx");
+    let tok_path = model_dir.join("tokenizer.json");
+    let require_live = std::env::var("LIVA_MEMORY_EVAL_REQUIRE_LIVE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if !onnx_path.is_file() || !tok_path.is_file() {
+        let msg = format!(
+            "Chưa thấy model embedding e5 tại {:?}. Đặt LIVA_EMBEDDING_MODEL_DIR để chạy đo K52 thật.",
+            model_dir
+        );
+        if require_live {
+            panic!("LIVA_MEMORY_EVAL_REQUIRE_LIVE=1 nhưng {msg}");
+        }
+        println!("[SKIP] {msg}");
+        return;
+    }
+
+    let dataset = load_dataset();
+    let embedder = EmbeddingEngine::load(&model_dir).expect("Nạp EmbeddingEngine thất bại");
+    let _ = embedder
+        .embed_query("khởi động e5 cho K52")
+        .expect("warm-up");
+    let e5_tokenizer = Tokenizer::from_file(&tok_path).ok();
+
+    let gguf_path = std::env::var("LIVA_EVAL_TOKENIZER_GGUF")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    let gguf_manager = gguf_path.as_ref().and_then(|p| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(async {
+            let mut mgr = LlamaRouterManager::new(128, 0).ok()?;
+            mgr.swap_model(p, Some(128), Some(0), Some(true))
+                .await
+                .ok()?;
+            Some(mgr)
+        })
+    });
+
+    let pool = DatabasePool::new_in_memory().expect("SQLite in-memory pool");
+    let conn = pool.writer.get().expect("writer conn");
+    let crypto = EncryptionEngine::new("k52-live-e5-eval-key-32-bytes!!!");
+
+    let _ = persist_dataset_turns(&conn, &crypto, &dataset, |text| {
+        embedder
+            .embed_passage(text)
+            .expect("embed_passage phải thành công")
+    });
+
+    let mut query_vectors = HashMap::with_capacity(dataset.scenarios.len());
+    for sc in &dataset.scenarios {
+        let qvec = embedder
+            .embed_query(&sc.query)
+            .expect("embed_query phải thành công");
+        query_vectors.insert(sc.id.clone(), qvec);
+    }
+
+    let counters = TokenCounters {
+        e5: e5_tokenizer.as_ref(),
+        gguf_manager: gguf_manager.as_ref(),
+    };
+    let probe_scope = ConversationMemoryScope::new(&dataset.owner_id, "eval_probe")
+        .expect("Phạm vi truy vấn hợp lệ");
+
+    // 1. Đo xác nhận hiện tượng lặp lượt gần nhất trong cùng hội thoại trên model e5 thật
+    let mut turn_session_by_id: HashMap<&str, &str> = HashMap::new();
+    let mut turn_date_by_id: HashMap<&str, &str> = HashMap::new();
+    for t in &dataset.turns {
+        turn_session_by_id.insert(t.vec_id.as_str(), t.session_id.as_str());
+        turn_date_by_id.insert(t.vec_id.as_str(), t.date.as_str());
+    }
+    let mut same_conv_total = 0usize;
+    let mut same_conv_dup_before = 0usize;
+    let mut same_conv_rank1_dup_before = 0usize;
+    let mut same_conv_dup_after = 0usize;
+    let mut multi_session_other_kept = 0usize;
+    let mut multi_session_total = 0usize;
+
+    for sc in &dataset.scenarios {
+        let Some(latest_exp) = sc.expected_vec_ids.last() else {
+            continue;
+        };
+        let active_session = turn_session_by_id[latest_exp.as_str()];
+        let active_scope =
+            ConversationMemoryScope::new(&dataset.owner_id, active_session).expect("scope hợp lệ");
+        let recent_ids: HashSet<String> = db::list_recent_conversation_vec_ids(
+            &conn,
+            active_scope.storage_domain(),
+            active_scope.storage_category(),
+            ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+        )
+        .expect("list_recent_conversation_vec_ids")
+        .into_iter()
+        .collect();
+
+        let qvec = &query_vectors[&sc.id];
+        same_conv_total += 1;
+
+        let before = active_scope
+            .search_recalled_hits(
+                &conn,
+                &crypto,
+                &sc.query,
+                qvec,
+                RUNTIME_DEFAULT_TOP_K,
+                0.0,
+                0,
+            )
+            .unwrap();
+        if before.iter().any(|h| recent_ids.contains(&h.vec_id)) {
+            same_conv_dup_before += 1;
+        }
+        if before
+            .first()
+            .is_some_and(|h| recent_ids.contains(&h.vec_id))
+        {
+            same_conv_rank1_dup_before += 1;
+        }
+
+        let after = active_scope
+            .search_recalled_hits(
+                &conn,
+                &crypto,
+                &sc.query,
+                qvec,
+                RUNTIME_DEFAULT_TOP_K,
+                ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+                ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+            )
+            .unwrap();
+        if after.iter().any(|h| recent_ids.contains(&h.vec_id)) {
+            same_conv_dup_after += 1;
+        }
+
+        // Với kịch bản đa phiên có >= 2 đáp án ở 2 phiên khác nhau: lượt thuộc phiên KHÁC vẫn phải nhớ!
+        let other_expected: Vec<&str> = sc
+            .expected_vec_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| turn_session_by_id[id] != active_session)
+            .collect();
+        if !other_expected.is_empty() {
+            multi_session_total += 1;
+            if after
+                .iter()
+                .any(|h| other_expected.contains(&h.vec_id.as_str()))
+            {
+                multi_session_other_kept += 1;
+            }
+        }
+    }
+
+    println!("\n==================== K52 LIVE MEASUREMENT (e5 + Gemma-4) ====================");
+    println!(
+        "### 1. Xác nhận hiện tượng chèn trùng lượt trong cùng hội thoại (trên model e5 thật)"
+    );
+    println!(
+        "- TRƯỚC K52 (`exclude=0`, `min_sim=0.0`): **{same_conv_dup_before}/{same_conv_total}** ({:.1}%) lượt hỏi trong cùng phiên kéo lại chính lượt vừa nói trong cửa sổ ngắn hạn (trong đó **{same_conv_rank1_dup_before}/{same_conv_total}** đứng ngay hạng 1!).",
+        same_conv_dup_before as f64 * 100.0 / same_conv_total.max(1) as f64
+    );
+    println!(
+        "- SAU K52 (`exclude={}`, `min_sim={:.3}`): **{same_conv_dup_after}/{same_conv_total}** (0.0%) lặp lại lượt gần nhất; vẫn giữ ký ức từ phiên khác ở **{multi_session_other_kept}/{multi_session_total}** kịch bản đa phiên.",
+        ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+        ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY
+    );
+
+    assert!(
+        same_conv_dup_before >= 40,
+        "Đo thực nghiệm e5 phải xác nhận lặp lượt cùng hội thoại (thực tế {same_conv_dup_before}/{same_conv_total})"
+    );
+    assert_eq!(same_conv_dup_after, 0);
+
+    // 2. Đường cong Precision / Recall / Abstention / Token theo ngưỡng similarity
+    let thresholds = [
+        0.000, 0.780, 0.800, 0.810, 0.820, 0.825, 0.830, 0.832, 0.835, 0.840, 0.850, 0.860,
+    ];
+    println!(
+        "\n### 2. Đường cong Precision / Recall / Abstention / Token Gemma-4 theo ngưỡng `min_similarity` (top_k=3, kèm ngày `[YYYY-MM-DD]`)"
+    );
+    println!(
+        "| `min_sim` | Precision@3 (60 câu) | Precision@3 (48 có ĐA) | Recall@1 | Recall@3 | Recall@5 | Từ chối sạch | TB mục/lượt | Token Gemma-4 TB (60 câu) | Token p50 / p95 / max |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    for &th in &thresholds {
+        let m = evaluate_k52_setting(
+            &conn,
+            &crypto,
+            &dataset,
+            &probe_scope,
+            &query_vectors,
+            &counters,
+            th,
+            ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+            true,
+        );
+        let tok_mean = mean(&m.gguf_tokens_all_turns);
+        let tok_p50 = percentile(&m.gguf_tokens_all_turns, 50.0);
+        let tok_p95 = percentile(&m.gguf_tokens_all_turns, 95.0);
+        let tok_max = percentile(&m.gguf_tokens_all_turns, 100.0);
+        println!(
+            "| `{th:.3}` | {:.1}% ({}/{}) | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {}/{} | {:.2} | {:.1} | {:.0} / {:.0} / {:.0} |",
+            m.precision_all_at_3 * 100.0,
+            m.relevant_total_at_3,
+            m.returned_total_at_3,
+            m.precision_ans_at_3 * 100.0,
+            m.recall_at_1 * 100.0,
+            m.recall_at_3 * 100.0,
+            m.recall_at_5 * 100.0,
+            m.abstention_clean,
+            m.abstention_total,
+            m.avg_hits_per_turn,
+            tok_mean,
+            tok_p50,
+            tok_p95,
+            tok_max
+        );
+    }
+
+    // 3. Bảng TRƯỚC (K50 mặc định: min_sim=0, exclude=0, không ngày) vs SAU (K52 mặc định)
+    let before_k50 = evaluate_k52_setting(
+        &conn,
+        &crypto,
+        &dataset,
+        &probe_scope,
+        &query_vectors,
+        &counters,
+        0.0,
+        0,
+        false,
+    );
+    let after_k52 = evaluate_k52_setting(
+        &conn,
+        &crypto,
+        &dataset,
+        &probe_scope,
+        &query_vectors,
+        &counters,
+        ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+        ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+        true,
+    );
+
+    println!(
+        "\n### 3. So sánh TRƯỚC (K50) vs SAU (K52 mặc định) — Mốc đồng thời (`created_at = now`)"
+    );
+    println!(
+        "| Chỉ số | TRƯỚC K50 (`min_sim=0`, không ngày) | SAU K52 (`min_sim={:.3}`, `exclude={}`, `[YYYY-MM-DD]`) | Chênh lệch |",
+        ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+        ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS
+    );
+    println!("|---|---:|---:|---:|");
+    println!(
+        "| Precision@3 (toàn bộ 60 kịch bản) | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {:+.1} đpt |",
+        before_k50.precision_all_at_3 * 100.0,
+        before_k50.relevant_total_at_3,
+        before_k50.returned_total_at_3,
+        after_k52.precision_all_at_3 * 100.0,
+        after_k52.relevant_total_at_3,
+        after_k52.returned_total_at_3,
+        (after_k52.precision_all_at_3 - before_k50.precision_all_at_3) * 100.0
+    );
+    println!(
+        "| Precision@3 (48 câu có đáp án) | {:.1}% | {:.1}% | {:+.1} đpt |",
+        before_k50.precision_ans_at_3 * 100.0,
+        after_k52.precision_ans_at_3 * 100.0,
+        (after_k52.precision_ans_at_3 - before_k50.precision_ans_at_3) * 100.0
+    );
+    println!(
+        "| Recall@1 (48 câu có đáp án) | {:.1}% | {:.1}% | {:+.1} đpt |",
+        before_k50.recall_at_1 * 100.0,
+        after_k52.recall_at_1 * 100.0,
+        (after_k52.recall_at_1 - before_k50.recall_at_1) * 100.0
+    );
+    println!(
+        "| Recall@3 (48 câu có đáp án) | {:.1}% | {:.1}% | {:+.1} đpt |",
+        before_k50.recall_at_3 * 100.0,
+        after_k52.recall_at_3 * 100.0,
+        (after_k52.recall_at_3 - before_k50.recall_at_3) * 100.0
+    );
+    println!(
+        "| Recall@5 (48 câu có đáp án) | {:.1}% | {:.1}% | {:+.1} đpt |",
+        before_k50.recall_at_5 * 100.0,
+        after_k52.recall_at_5 * 100.0,
+        (after_k52.recall_at_5 - before_k50.recall_at_5) * 100.0
+    );
+    println!(
+        "| Từ chối sạch (0 ký ức thừa / 12 câu) | {}/{} ({} mục thừa) | {}/{} ({} mục thừa) | +{} câu |",
+        before_k50.abstention_clean,
+        before_k50.abstention_total,
+        before_k50.abstention_leaked_hits,
+        after_k52.abstention_clean,
+        after_k52.abstention_total,
+        after_k52.abstention_leaked_hits,
+        after_k52.abstention_clean as isize - before_k50.abstention_clean as isize
+    );
+    println!(
+        "| Số ký ức TB chèn mỗi lượt (60 câu) | {:.2} | {:.2} | {:+.2} |",
+        before_k50.avg_hits_per_turn,
+        after_k52.avg_hits_per_turn,
+        after_k52.avg_hits_per_turn - before_k50.avg_hits_per_turn
+    );
+    if !before_k50.gguf_tokens_all_turns.is_empty() {
+        let b_tb = mean(&before_k50.gguf_tokens_all_turns);
+        let a_tb = mean(&after_k52.gguf_tokens_all_turns);
+        println!(
+            "| Token Gemma-4 TB mỗi lượt (60 câu) | {:.1} | {:.1} | {:+.1} ({:+.1}%) |",
+            b_tb,
+            a_tb,
+            a_tb - b_tb,
+            (a_tb - b_tb) * 100.0 / b_tb.max(1.0)
+        );
+        println!(
+            "| Token Gemma-4 p50 / p95 / max (60 câu) | {:.0} / {:.0} / {:.0} | {:.0} / {:.0} / {:.0} | — |",
+            percentile(&before_k50.gguf_tokens_all_turns, 50.0),
+            percentile(&before_k50.gguf_tokens_all_turns, 95.0),
+            percentile(&before_k50.gguf_tokens_all_turns, 100.0),
+            percentile(&after_k52.gguf_tokens_all_turns, 50.0),
+            percentile(&after_k52.gguf_tokens_all_turns, 95.0),
+            percentile(&after_k52.gguf_tokens_all_turns, 100.0)
+        );
+    }
+
+    // 4. Kiểm chứng với mốc thời gian lịch sử 90 ngày (2026-09-01 → 2026-11-30) + Ebbinghaus decay
+    for t in &dataset.turns {
+        conn.execute(
+            "UPDATE vectors_meta SET created_at = ?1 WHERE vec_id = ?2",
+            rusqlite::params![t.created_at_ms, &t.vec_id],
+        )
+        .expect("cập nhật created_at lịch sử");
+    }
+    let before_hist = evaluate_k52_setting(
+        &conn,
+        &crypto,
+        &dataset,
+        &probe_scope,
+        &query_vectors,
+        &counters,
+        0.0,
+        0,
+        false,
+    );
+    let after_hist = evaluate_k52_setting(
+        &conn,
+        &crypto,
+        &dataset,
+        &probe_scope,
+        &query_vectors,
+        &counters,
+        ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+        ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+        true,
+    );
+    println!(
+        "\n### 4. So sánh TRƯỚC vs SAU với mốc thời gian lịch sử 90 ngày (Ebbinghaus decay thật)"
+    );
+    println!(
+        "- TRƯỚC K50 (90 ngày): Precision@3(60)={:.1}%, Recall@1={:.1}%, Recall@3={:.1}%, Recall@5={:.1}%, Từ chối sạch={}/{}, Token TB={:.1}",
+        before_hist.precision_all_at_3 * 100.0,
+        before_hist.recall_at_1 * 100.0,
+        before_hist.recall_at_3 * 100.0,
+        before_hist.recall_at_5 * 100.0,
+        before_hist.abstention_clean,
+        before_hist.abstention_total,
+        mean(&before_hist.gguf_tokens_all_turns)
+    );
+    println!(
+        "- SAU K52 (90 ngày):   Precision@3(60)={:.1}%, Recall@1={:.1}%, Recall@3={:.1}%, Recall@5={:.1}%, Từ chối sạch={}/{}, Token TB={:.1}",
+        after_hist.precision_all_at_3 * 100.0,
+        after_hist.recall_at_1 * 100.0,
+        after_hist.recall_at_3 * 100.0,
+        after_hist.recall_at_5 * 100.0,
+        after_hist.abstention_clean,
+        after_hist.abstention_total,
+        mean(&after_hist.gguf_tokens_all_turns)
+    );
+
+    // Kiểm định tiền tố ngày [YYYY-MM-DD] trên một mẫu truy vấn thật
+    let sample_sc = &dataset.scenarios[0];
+    let sample_hits = probe_scope
+        .search_recalled_hits(
+            &conn,
+            &crypto,
+            &sample_sc.query,
+            &query_vectors[&sample_sc.id],
+            RUNTIME_DEFAULT_TOP_K,
+            ConversationMemoryScope::DEFAULT_RAG_MIN_SIMILARITY,
+            ConversationMemoryScope::DEFAULT_RAG_EXCLUDE_RECENT_TURNS,
+        )
+        .unwrap();
+    let sample_formatted = ConversationMemoryScope::format_recalled_hits(&sample_hits);
+    assert!(!sample_hits.is_empty());
+    let expected_date = turn_date_by_id[sample_hits[0].vec_id.as_str()];
+    assert!(
+        sample_formatted.starts_with(&format!("- [{expected_date}] ")),
+        "Ký ức đầu phải bắt đầu bằng ngày [{expected_date}]: {sample_formatted}"
+    );
+    println!(
+        "- Mẫu định dạng kèm ngày ({} / {}): {}",
+        sample_sc.id,
+        sample_hits[0].vec_id,
+        sample_formatted.lines().next().unwrap_or("")
+    );
+
+    // Cổng DONE WHEN của K52: Recall@k không tụt quá 2 điểm phần trăm, Precision tăng rõ, 12/12 từ chối sạch
+    assert!(
+        after_k52.recall_at_3 >= before_k50.recall_at_3 - 0.02,
+        "Recall@3 tụt quá 2 điểm: {:.1}% -> {:.1}%",
+        before_k50.recall_at_3 * 100.0,
+        after_k52.recall_at_3 * 100.0
+    );
+    assert!(
+        after_k52.recall_at_5 >= before_k50.recall_at_5 - 0.02,
+        "Recall@5 tụt quá 2 điểm: {:.1}% -> {:.1}%",
+        before_k50.recall_at_5 * 100.0,
+        after_k52.recall_at_5 * 100.0
+    );
+    assert!(
+        after_k52.precision_all_at_3 > before_k50.precision_all_at_3,
+        "Precision@3 phải tăng sau cổng K52: {:.1}% -> {:.1}%",
+        before_k50.precision_all_at_3 * 100.0,
+        after_k52.precision_all_at_3 * 100.0
+    );
+    assert_eq!(
+        after_k52.abstention_clean, after_k52.abstention_total,
+        "Tất cả 12/12 câu từ chối phải bị chặn sạch"
+    );
+    if !before_k50.gguf_tokens_all_turns.is_empty() {
+        assert!(
+            mean(&after_k52.gguf_tokens_all_turns) < mean(&before_k50.gguf_tokens_all_turns),
+            "Số token Gemma-4 trung bình mỗi lượt phải giảm sau cổng K52"
+        );
+    }
+}

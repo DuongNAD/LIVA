@@ -395,9 +395,35 @@ pub fn configured_router_model_path() -> Option<std::path::PathBuf> {
     Some(dir.join(model))
 }
 
-/// Vision projector GGUF từ config; `None` khi chưa cấu hình hoặc không local.
-pub fn configured_mmproj_path() -> Option<std::path::PathBuf> {
-    let config = read_config_file();
+/// Đường dẫn tương đối của projector thị giác mặc định (nhóm `vision`, `llm: true`)
+/// đọc từ `data/models-manifest.json` nhúng trong binary để dùng chung một nguồn sự thật.
+fn manifest_default_vision_mmproj() -> Option<&'static str> {
+    static DEST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DEST.get_or_init(|| {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../data/models-manifest.json")).ok()?;
+        manifest
+            .get("files")?
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                entry.get("group").and_then(|v| v.as_str()) == Some("vision")
+                    && entry.get("llm").and_then(|v| v.as_bool()).unwrap_or(false)
+            })
+            .and_then(|entry| entry.get("dest"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+    .as_deref()
+}
+
+fn is_default_router_model(router_model: &str) -> bool {
+    router_model == DEFAULT_ROUTER_MODEL || router_model.replace('\\', "/") == DEFAULT_ROUTER_MODEL
+}
+
+fn configured_mmproj_path_from_config(config: &serde_json::Value) -> Option<std::path::PathBuf> {
     let ai = config.get("ai").cloned().unwrap_or(serde_json::Value::Null);
     if ai
         .get("provider")
@@ -410,14 +436,39 @@ pub fn configured_mmproj_path() -> Option<std::path::PathBuf> {
     let dir = ai
         .get("localModelsDir")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(models_dir_fallback);
-    let mmproj = ai
+    if let Some(mmproj) = ai
         .get("mmprojModel")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
-    Some(dir.join(mmproj))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(dir.join(mmproj));
+    }
+    // Khi không chỉ định `mmprojModel`, chỉ tự chọn mmproj mặc định của manifest
+    // nếu router đang là model mặc định và file thật sự tồn tại trên đĩa
+    // (projector phải khớp kiến trúc với router).
+    let router_model = ai
+        .get("routerModel")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_ROUTER_MODEL);
+    if !is_default_router_model(router_model) {
+        return None;
+    }
+    let default_mmproj = manifest_default_vision_mmproj()?;
+    let candidate = dir.join(default_mmproj);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Vision projector GGUF từ config; khi chưa đặt `mmprojModel` sẽ tự chọn file
+/// thuộc nhóm `vision` trong manifest nếu router đang là model mặc định và file
+/// tồn tại trên đĩa; trả `None` nếu không local, khác router mặc định hoặc thiếu file.
+pub fn configured_mmproj_path() -> Option<std::path::PathBuf> {
+    let config = read_config_file();
+    configured_mmproj_path_from_config(&config)
 }
 
 fn expert_model_path_from_config(config: &serde_json::Value) -> Option<std::path::PathBuf> {
@@ -596,5 +647,154 @@ mod expert_model_path_tests {
             let expected = expert_model_path_from_config(&cfg);
             assert_eq!(path, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod mmproj_path_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn create_default_mmproj_file(root: &std::path::Path) -> std::path::PathBuf {
+        let rel = manifest_default_vision_mmproj().expect("manifest phải có mục vision mmproj");
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("mmproj phải có thư mục cha"))
+            .expect("tạo thư mục tạm cho mmproj");
+        std::fs::write(&full, b"dummy-mmproj").expect("ghi file mmproj tạm");
+        full
+    }
+
+    #[test]
+    fn manifest_vision_mmproj_khop_dest_gemma4() {
+        assert_eq!(
+            manifest_default_vision_mmproj(),
+            Some("gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf")
+        );
+    }
+
+    #[test]
+    fn thieu_mmproj_nhung_co_file_va_router_mac_dinh_tra_duong_dan() {
+        let tmp = tempfile::tempdir().expect("tạo tempdir");
+        let expected = create_default_mmproj_file(tmp.path());
+        let dir_str = tmp.path().to_string_lossy().to_string();
+
+        // 1. Không ghi cả mmprojModel lẫn routerModel (router ngầm là DEFAULT_ROUTER_MODEL)
+        let cfg_implicit = json!({
+            "ai": {
+                "provider": "local",
+                "localModelsDir": dir_str
+            }
+        });
+        assert_eq!(
+            configured_mmproj_path_from_config(&cfg_implicit),
+            Some(expected.clone())
+        );
+
+        // 2. Ghi tường minh router mặc định và mmprojModel trống / khoảng trắng / null
+        for mmproj_val in [json!(""), json!("   "), serde_json::Value::Null] {
+            let cfg_explicit = json!({
+                "ai": {
+                    "provider": "local",
+                    "localModelsDir": dir_str,
+                    "routerModel": DEFAULT_ROUTER_MODEL,
+                    "mmprojModel": mmproj_val
+                }
+            });
+            assert_eq!(
+                configured_mmproj_path_from_config(&cfg_explicit),
+                Some(expected.clone())
+            );
+        }
+
+        // 3. Router mặc định dùng dấu gạch chéo ngược kiểu Windows
+        let win_router = DEFAULT_ROUTER_MODEL.replace('/', "\\");
+        let cfg_win_sep = json!({
+            "ai": {
+                "provider": "local",
+                "localModelsDir": dir_str,
+                "routerModel": win_router
+            }
+        });
+        assert_eq!(
+            configured_mmproj_path_from_config(&cfg_win_sep),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn thieu_file_mmproj_tren_dia_tra_none() {
+        let tmp = tempfile::tempdir().expect("tạo tempdir");
+        let cfg = json!({
+            "ai": {
+                "provider": "local",
+                "localModelsDir": tmp.path().to_string_lossy().to_string(),
+                "routerModel": DEFAULT_ROUTER_MODEL
+            }
+        });
+        assert_eq!(configured_mmproj_path_from_config(&cfg), None);
+
+        // Đường dẫn tồn tại nhưng là thư mục chứ không phải file -> vẫn trả None
+        let rel = manifest_default_vision_mmproj().expect("manifest vision");
+        std::fs::create_dir_all(tmp.path().join(rel)).expect("tạo thư mục giả");
+        assert_eq!(configured_mmproj_path_from_config(&cfg), None);
+    }
+
+    #[test]
+    fn router_khac_mac_dinh_tra_none_du_co_file_mmproj_mac_dinh() {
+        let tmp = tempfile::tempdir().expect("tạo tempdir");
+        let _file = create_default_mmproj_file(tmp.path());
+        let dir_str = tmp.path().to_string_lossy().to_string();
+
+        for other_router in [
+            "Qwen3-VL-2B-Instruct-GGUF/Qwen3-VL-2B-Instruct-Q4_K_M.gguf",
+            "custom-llama-8b.gguf",
+            "",
+        ] {
+            let cfg = json!({
+                "ai": {
+                    "provider": "local",
+                    "localModelsDir": dir_str,
+                    "routerModel": other_router
+                }
+            });
+            assert_eq!(
+                configured_mmproj_path_from_config(&cfg),
+                None,
+                "router={other_router} không được tự ghép mmproj mặc định của gemma-4"
+            );
+        }
+    }
+
+    #[test]
+    fn config_co_mmproj_model_giu_nguyen_gia_tri_ke_ca_router_khac_mac_dinh() {
+        let tmp = tempfile::tempdir().expect("tạo tempdir");
+        let dir_str = tmp.path().to_string_lossy().to_string();
+        let cfg = json!({
+            "ai": {
+                "provider": "local",
+                "localModelsDir": dir_str,
+                "routerModel": "Qwen3-VL-2B-Instruct-GGUF/Qwen3-VL-2B-Instruct-Q4_K_M.gguf",
+                "mmprojModel": "Qwen3-VL-2B-Instruct-GGUF/mmproj-F16.gguf"
+            }
+        });
+        assert_eq!(
+            configured_mmproj_path_from_config(&cfg),
+            Some(tmp.path().join("Qwen3-VL-2B-Instruct-GGUF/mmproj-F16.gguf"))
+        );
+    }
+
+    #[test]
+    fn provider_khac_local_tra_none_du_co_mmproj_va_file() {
+        let tmp = tempfile::tempdir().expect("tạo tempdir");
+        let _file = create_default_mmproj_file(tmp.path());
+        let cfg = json!({
+            "ai": {
+                "provider": "cloud",
+                "localModelsDir": tmp.path().to_string_lossy().to_string(),
+                "routerModel": DEFAULT_ROUTER_MODEL,
+                "mmprojModel": "gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf"
+            }
+        });
+        assert_eq!(configured_mmproj_path_from_config(&cfg), None);
     }
 }

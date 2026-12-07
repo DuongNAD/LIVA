@@ -68,13 +68,16 @@ describe("VisionView", () => {
   it.each([
     ["timeout", "Hết thời gian chờ"],
     ["not_connected", "Chưa kết nối"],
-    ["vision requires a release build", "Vision cần bản build release"],
-    ["cannot load mmproj", "Chưa cấu hình mô hình thị giác"],
+    ["vision requires a release build", "bản cài mới"],
+    ["cannot load mmproj", "Chưa cài đặt mô hình thị giác"],
     ["lỗi lạ", "lỗi lạ"],
   ])("dịch lỗi %s thành hướng khắc phục", async (code, expected) => {
     visionError.value = code;
     const wrapper = mount(VisionView);
-    expect(wrapper.find(".vision-error").text()).toContain(expected);
+    const text = wrapper.find(".vision-error").text();
+    expect(text).toContain(expected);
+    expect(text).not.toContain("cargo");
+    expect(text).not.toContain("liva-config.json");
   });
 
   it("hiện kết quả, bật/dừng canh chừng và render mức thay đổi", async () => {

@@ -88,7 +88,7 @@
       "name": "Giọng đẹp VieNeu (opt-in)",
       "required": false,
       "broken": "LIVA_TTS_VIENEU=1 sẽ log lỗi rồi rơi xuống Piper.",
-      "note": "Tự hồi quy, RTF ~1,75 trên CPU — chậm hơn realtime, dùng như tier chất lượng."
+      "note": "Tự hồi quy, tốn CPU hơn Piper (nhất là khi chạy cùng LLM) — dùng như tầng chất lượng tuỳ chọn."
     },
     "tts-voice-clone": {
       "name": "Nhân bản giọng cục bộ VieNeu (tuỳ chọn)",

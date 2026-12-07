@@ -105,6 +105,8 @@ pub struct DatabasePool {
     pub writer_actor: crate::db_actor::DbActorHandle,
     pub csr_graph: Arc<ArcSwap<csr_graph::CsrGraph>>,
     pub(crate) csr_graph_generation: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) csr_db_generation: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) csr_rebuild_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl DatabasePool {
@@ -134,7 +136,8 @@ impl DatabasePool {
         let conn = writer.get()?;
         init_schemas(&conn)?;
 
-        let gen_before_load = csr_graph::l3_graph_generation();
+        let csr_db_generation = csr_graph::l3_generation_counter_for_conn(&conn, true);
+        let gen_before_load = csr_db_generation.load(std::sync::atomic::Ordering::Acquire);
         let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
         graph.compile_csr();
         let csr_graph = Arc::new(ArcSwap::from_pointee(graph.clone()));
@@ -147,6 +150,8 @@ impl DatabasePool {
             writer_actor,
             csr_graph,
             csr_graph_generation: Arc::new(std::sync::atomic::AtomicU64::new(gen_before_load)),
+            csr_db_generation,
+            csr_rebuild_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
 
@@ -182,7 +187,8 @@ impl DatabasePool {
         let conn = writer.get()?;
         init_schemas(&conn)?;
 
-        let gen_before_load = csr_graph::l3_graph_generation();
+        let csr_db_generation = csr_graph::l3_generation_counter_for_conn(&conn, true);
+        let gen_before_load = csr_db_generation.load(std::sync::atomic::Ordering::Acquire);
         let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
         graph.compile_csr();
         let csr_graph = Arc::new(ArcSwap::from_pointee(graph.clone()));
@@ -195,6 +201,8 @@ impl DatabasePool {
             writer_actor,
             csr_graph,
             csr_graph_generation: Arc::new(std::sync::atomic::AtomicU64::new(gen_before_load)),
+            csr_db_generation,
+            csr_rebuild_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
 
@@ -298,7 +306,37 @@ impl DatabasePool {
 
     /// Dựng lại toàn bộ ảnh chụp `CsrGraph` trong RAM từ bảng `l3_nodes`/`l3_edges` trên SQLite (K51).
     pub fn rebuild_csr_graph(&self) -> Result<(), rusqlite::Error> {
-        let gen_before = csr_graph::l3_graph_generation();
+        let _guard = self
+            .csr_rebuild_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gen_before = self
+            .csr_db_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let conn = self.read_conn()?;
+        let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
+        graph.compile_csr();
+        self.csr_graph.store(Arc::new(graph));
+        self.csr_graph_generation
+            .store(gen_before, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn rebuild_csr_graph_if_stale(&self) -> Result<(), rusqlite::Error> {
+        let _guard = self
+            .csr_rebuild_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gen_before = self
+            .csr_db_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self
+            .csr_graph_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == gen_before
+        {
+            return Ok(());
+        }
         let conn = self.read_conn()?;
         let mut graph = csr_graph::CsrGraph::from_db(&conn)?;
         graph.compile_csr();
@@ -313,16 +351,18 @@ impl DatabasePool {
     /// Invariants guaranteed:
     /// - Zero lock contention on steady-state reads (1 AtomicU64 Acquire + ArcSwap load).
     /// - Snapshot is always pre-compiled and clean (is_dirty() == false).
-    /// - Nếu `delete_conversation` / `delete_subject` / retention vừa xoá cạnh L3 trên SQLite,
-    ///   lần đọc tiếp theo tự dựng lại `CsrGraph` trước khi trả ảnh chụp (K51).
+    /// - Nếu `delete_conversation` / `delete_subject` / retention vừa xoá cạnh L3 trên đúng DB này,
+    ///   lần đọc tiếp theo tự dựng lại `CsrGraph` đúng một lần trước khi trả ảnh chụp (K51).
     pub fn get_compiled_csr_graph(&self) -> arc_swap::Guard<Arc<csr_graph::CsrGraph>> {
-        let global_gen = csr_graph::l3_graph_generation();
+        let db_gen = self
+            .csr_db_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         if self
             .csr_graph_generation
             .load(std::sync::atomic::Ordering::Acquire)
-            != global_gen
+            != db_gen
         {
-            if let Err(err) = self.rebuild_csr_graph() {
+            if let Err(err) = self.rebuild_csr_graph_if_stale() {
                 tracing::warn!(%err, "rebuild_csr_graph failed after L3 mutation");
             }
         }
@@ -2135,6 +2175,20 @@ fn persist_conversation_event_vectors_batch_tx(
     Ok(())
 }
 
+/// Đổi khoảng cách L2 lượng tử int8 (`vec_quantize_int8(..., 'unit')`) sang
+/// độ tương đồng cosine ước lượng trong `[0.0, 1.0]`.
+///
+/// Khớp công thức chuẩn của `search_similar_vectors`:
+/// `similarity = max(0, 1 - (distance / 120)^2 / 2)`.
+/// Với kết quả FTS-only (`distance = 999.0`) hoặc giá trị không hữu hạn, trả về `0.0`.
+pub fn vector_distance_to_similarity(distance: f64) -> f64 {
+    if !distance.is_finite() || distance < 0.0 {
+        return 0.0;
+    }
+    let dist_f32 = distance / 120.0;
+    (1.0 - (dist_f32 * dist_f32) / 2.0).max(0.0)
+}
+
 pub fn search_similar_vectors(
     conn: &Connection,
     engine: &EncryptionEngine,
@@ -2142,7 +2196,32 @@ pub fn search_similar_vectors(
     top_k: usize,
     filter: &MetadataFilter,
 ) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
+    search_similar_vectors_with_min_similarity(conn, engine, query_vector, top_k, filter, 0.0)
+}
+
+/// Tìm vector gần nhất kèm ngưỡng độ tương đồng cosine tối thiểu (`min_similarity`
+/// trong `[0.0, 1.0]`, đặt `0.0` để tắt cổng lọc).
+///
+/// Ngưỡng được áp trực tiếp trên `similarity` thuần (bất biến theo tuổi ký ức)
+/// **trước** bước sắp theo điểm có suy giảm Ebbinghaus và cắt `top_k`, giúp ký ức
+/// nhiễu mới tạo không đẩy ký ức cũ nhưng rất liên quan ra khỏi danh sách ứng viên.
+pub fn search_similar_vectors_with_min_similarity(
+    conn: &Connection,
+    engine: &EncryptionEngine,
+    query_vector: &[f32],
+    top_k: usize,
+    filter: &MetadataFilter,
+    min_similarity: f64,
+) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
     check_vector_dim(query_vector, "search_similar_vectors")?;
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let min_sim = if min_similarity.is_finite() {
+        min_similarity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let blob = bytemuck::cast_slice::<f32, u8>(query_vector);
 
     // As in JS: if there are filter conditions, fetch top_k * 3 to allow post-filtering.
@@ -2222,8 +2301,10 @@ pub fn search_similar_vectors(
 
         // Calculate similarity matching JS:
         // similarity = Math.max(0, 1.0 - (distF32 * distF32) / 2.0) where distF32 = distance / 120.0
-        let dist_f32 = distance / 120.0;
-        let similarity = (1.0 - (dist_f32 * dist_f32) / 2.0).max(0.0);
+        let similarity = vector_distance_to_similarity(distance);
+        if min_sim > 0.0 && similarity < min_sim {
+            continue;
+        }
         let score = similarity * decay_weight * decay_factor;
 
         results.push(VectorSearchResult {
@@ -2253,6 +2334,36 @@ pub fn search_similar_vectors(
     }
 
     Ok(results)
+}
+
+/// Lấy tối đa `limit` mã `vec_id` của các lượt hội thoại (`conversation_turn`) gần nhất
+/// trong cùng `(domain, category)`, sắp mới nhất trước (`created_at DESC, id DESC`).
+///
+/// Dùng cho K52 (`MEMORY-RELEVANCE-GATE`) để loại các lượt đang nằm sẵn trong cửa sổ
+/// lịch sử ngắn hạn của chính hội thoại đang trò chuyện, tránh chèn trùng vào prompt.
+pub fn list_recent_conversation_vec_ids(
+    conn: &Connection,
+    domain: &str,
+    category: &str,
+    limit: usize,
+) -> Result<Vec<String>, rusqlite::Error> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT vec_id FROM vectors_meta \
+         WHERE type = 'conversation_turn' AND domain = ?1 AND category = ?2 \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![domain, category, limit as i64], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut ids = Vec::with_capacity(limit);
+    for row in rows {
+        ids.push(row?);
+    }
+    Ok(ids)
 }
 
 fn prepare_fts_query(query_text: &str) -> String {
@@ -2396,9 +2507,46 @@ pub fn search_hybrid_vectors(
     dense_weight: f64,
     sparse_weight: f64,
 ) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
+    search_hybrid_vectors_with_min_similarity(
+        conn,
+        engine,
+        query_text,
+        query_vector,
+        top_k,
+        filter,
+        dense_weight,
+        sparse_weight,
+        0.0,
+    )
+}
+
+/// Truy xuất kết hợp dense + FTS5 kèm ngưỡng độ tương đồng tối thiểu `min_similarity`
+/// áp lên nhánh dense (`search_similar_vectors_with_min_similarity`).
+#[allow(clippy::too_many_arguments)]
+pub fn search_hybrid_vectors_with_min_similarity(
+    conn: &Connection,
+    engine: &EncryptionEngine,
+    query_text: &str,
+    query_vector: &[f32],
+    top_k: usize,
+    filter: &MetadataFilter,
+    dense_weight: f64,
+    sparse_weight: f64,
+    min_similarity: f64,
+) -> Result<Vec<VectorSearchResult>, rusqlite::Error> {
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
     // In hybrid search, we want to fetch a larger pool for fusion, top_k * 3
     let fusion_limit = top_k * 3;
-    let dense_results = search_similar_vectors(conn, engine, query_vector, fusion_limit, filter)?;
+    let dense_results = search_similar_vectors_with_min_similarity(
+        conn,
+        engine,
+        query_vector,
+        fusion_limit,
+        filter,
+        min_similarity,
+    )?;
     let sparse_results = search_fts_vectors(conn, query_text, fusion_limit, filter)?;
 
     let mut results: Vec<VectorSearchResult> = Vec::new();

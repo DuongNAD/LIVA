@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-timer-notification-enabled"
+description = "Enables the get_timer_notification_enabled command without any pre-configured scope."
+commands.allow = ["get_timer_notification_enabled"]
+
+[[permission]]
+identifier = "deny-get-timer-notification-enabled"
+description = "Denies the get_timer_notification_enabled command without any pre-configured scope."
+commands.deny = ["get_timer_notification_enabled"]

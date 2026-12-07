@@ -2,6 +2,7 @@ use liva_native_core::{
     authorize_command, handle_command_as, AppState, CommandPrincipal, VoiceCoordinator,
     VoiceIpcEvent, WakeProbeResponse,
 };
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -10,6 +11,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::Emitter;
 use tauri::Manager;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 
 /// K49 (BL-26 phần 1): Khởi động cùng hệ thống mặc định TẮT; vỏ desktop tuyệt đối
 /// không tự gọi `autolaunch().enable()` lúc khởi động.
@@ -111,6 +113,197 @@ fn get_global_shortcut_status(
 ) -> Result<GlobalShortcutStatus, String> {
     authorize_dashboard_only_command(window.label(), "get_global_shortcut_status")?;
     Ok(state.snapshot())
+}
+
+/// K64 (N60): Thông báo hệ thống khi hẹn giờ/báo thức đổ chuông — mặc định BẬT,
+/// chỉ gửi khi cửa sổ Lyra không ở trước mặt và không gửi loại thông báo nào khác.
+pub const TIMER_NOTIFICATION_DEFAULT_ENABLED: bool = true;
+
+/// Tên sự kiện Tauri chuyển tiếp từ kênh broadcast `TimerFiredEvent` sang giao diện.
+pub const TIMER_FIRED_EVENT: &str = "timer:fired";
+
+const TIMER_NOTIFICATION_PREF_FILE: &str = "timer_notification.json";
+const MAX_SEEN_TIMER_NOTIFICATION_IDS: usize = 256;
+const LYRA_WINDOW_LABELS: &[&str] = &["dashboard", "widget", "setup"];
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TimerNotificationPref {
+    pub enabled: bool,
+}
+
+/// Trạng thái bật/tắt thông báo hệ thống cho hẹn giờ/báo thức, lưu bền vào file riêng
+/// trong thư mục dữ liệu ứng dụng cục bộ để không chạm `commands/config.rs`.
+pub struct TimerNotificationState {
+    enabled: AtomicBool,
+    pref_path: Mutex<Option<std::path::PathBuf>>,
+}
+
+impl Default for TimerNotificationState {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(TIMER_NOTIFICATION_DEFAULT_ENABLED),
+            pref_path: Mutex::new(None),
+        }
+    }
+}
+
+impl TimerNotificationState {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Gắn đường dẫn file tuỳ chọn và nạp lại giá trị đã lưu (nếu có); không có hoặc hỏng
+    /// thì giữ nguyên mặc định bật (`TIMER_NOTIFICATION_DEFAULT_ENABLED`).
+    pub fn attach_and_load(&self, path: Option<std::path::PathBuf>) -> bool {
+        let loaded = match path.as_deref() {
+            Some(p) => load_timer_notification_pref(p),
+            None => TIMER_NOTIFICATION_DEFAULT_ENABLED,
+        };
+        {
+            let mut guard = self.pref_path.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = path;
+        }
+        self.enabled.store(loaded, Ordering::SeqCst);
+        loaded
+    }
+
+    /// Lưu tuỳ chọn xuống đĩa (nếu đã gắn đường dẫn) rồi cập nhật bộ nhớ.
+    pub fn set_enabled(&self, enabled: bool) -> Result<bool, String> {
+        let path_opt = self
+            .pref_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(path) = path_opt {
+            save_timer_notification_pref(&path, enabled)?;
+        }
+        self.enabled.store(enabled, Ordering::SeqCst);
+        Ok(enabled)
+    }
+}
+
+pub fn load_timer_notification_pref(path: &std::path::Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<TimerNotificationPref>(&raw) {
+            Ok(pref) => pref.enabled,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "File tuỳ chọn thông báo hẹn giờ hỏng, quay về mặc định bật: {err}"
+                );
+                TIMER_NOTIFICATION_DEFAULT_ENABLED
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            TIMER_NOTIFICATION_DEFAULT_ENABLED
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                "Không đọc được file tuỳ chọn thông báo hẹn giờ, quay về mặc định bật: {err}"
+            );
+            TIMER_NOTIFICATION_DEFAULT_ENABLED
+        }
+    }
+}
+
+pub fn save_timer_notification_pref(path: &std::path::Path, enabled: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Không tạo được thư mục lưu tuỳ chọn thông báo: {e}"))?;
+    }
+    let payload = serde_json::to_string(&TimerNotificationPref { enabled })
+        .map_err(|e| format!("Không tuần tự hoá được tuỳ chọn thông báo: {e}"))?;
+    std::fs::write(path, payload)
+        .map_err(|e| format!("Không ghi được tuỳ chọn thông báo hẹn giờ: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowVisibilityState {
+    pub visible: bool,
+    pub minimized: bool,
+    pub focused: bool,
+}
+
+/// Một cửa sổ Lyra chỉ được coi là đang ở trước mặt người dùng khi nó đang hiện,
+/// không bị thu nhỏ và đang giữ tiêu điểm (focused).
+pub fn is_window_in_foreground(state: WindowVisibilityState) -> bool {
+    state.visible && !state.minimized && state.focused
+}
+
+/// Kiểm tra xem có ít nhất một cửa sổ Lyra nào đang ở trước mặt người dùng không.
+pub fn is_any_window_in_foreground(windows: &[WindowVisibilityState]) -> bool {
+    windows.iter().copied().any(is_window_in_foreground)
+}
+
+/// Chỉ gửi thông báo hệ thống khi người dùng đang bật tuỳ chọn VÀ không có cửa sổ Lyra
+/// nào ở trước mặt.
+pub fn should_send_timer_notification(enabled: bool, lyra_in_foreground: bool) -> bool {
+    enabled && !lyra_in_foreground
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerSystemNotification {
+    pub timer_id: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Dựng tiêu đề và nội dung thông báo hệ thống từ [`liva_native_core::commands::timer::TimerFiredEvent`].
+pub fn build_timer_system_notification(
+    event: &liva_native_core::commands::timer::TimerFiredEvent,
+) -> TimerSystemNotification {
+    let clean_label: String = event
+        .label
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    let is_alarm = event.kind == "alarm";
+    let title = if is_alarm {
+        "Lyra — Báo thức".to_string()
+    } else {
+        "Lyra — Hết giờ".to_string()
+    };
+    let body = if clean_label.is_empty() {
+        if is_alarm {
+            "Báo thức đã đến giờ.".to_string()
+        } else {
+            "Hẹn giờ đã kết thúc.".to_string()
+        }
+    } else if is_alarm {
+        format!("Báo thức: {clean_label}")
+    } else {
+        format!("Hẹn giờ: {clean_label}")
+    };
+    TimerSystemNotification {
+        timer_id: event.id.clone(),
+        title,
+        body,
+    }
+}
+
+#[tauri::command]
+fn get_timer_notification_enabled(
+    window: tauri::Window,
+    state: tauri::State<'_, TimerNotificationState>,
+) -> Result<bool, String> {
+    authorize_dashboard_only_command(window.label(), "get_timer_notification_enabled")?;
+    Ok(state.is_enabled())
+}
+
+#[tauri::command]
+fn set_timer_notification_enabled(
+    window: tauri::Window,
+    state: tauri::State<'_, TimerNotificationState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    authorize_dashboard_only_command(window.label(), "set_timer_notification_enabled")?;
+    state.set_enabled(enabled)
 }
 
 pub const TRAY_ID: &str = "lyra-tray";
@@ -1363,6 +1556,106 @@ fn spawn_cup_status_forwarder(handle: tauri::AppHandle) -> tokio::task::JoinHand
     )
 }
 
+fn is_lyra_in_foreground(handle: &tauri::AppHandle) -> bool {
+    let states: Vec<WindowVisibilityState> = LYRA_WINDOW_LABELS
+        .iter()
+        .filter_map(|label| handle.get_webview_window(label))
+        .map(|w| WindowVisibilityState {
+            visible: w.is_visible().unwrap_or(false),
+            minimized: w.is_minimized().unwrap_or(false),
+            focused: w.is_focused().unwrap_or(false),
+        })
+        .collect();
+    is_any_window_in_foreground(&states)
+}
+
+/// Chuyển tiếp có thể kiểm thử mọi [`liva_native_core::commands::timer::TimerFiredEvent`]:
+/// khử trùng lặp theo `event.id` (bảo đảm mỗi hẹn giờ đổ chuông chỉ gửi tối đa một lần),
+/// đẩy sự kiện `timer:fired` ra giao diện và chỉ gọi `notify_fn` khi tuỳ chọn đang bật
+/// đồng thời không có cửa sổ Lyra nào đang ở trước mặt (K64).
+pub fn spawn_timer_notification_forwarder_with<E, G, F, N>(
+    mut rx: tokio::sync::broadcast::Receiver<liva_native_core::commands::timer::TimerFiredEvent>,
+    is_enabled_fn: E,
+    is_foreground_fn: G,
+    emit_fn: F,
+    notify_fn: N,
+) -> tokio::task::JoinHandle<()>
+where
+    E: Fn() -> bool + Send + Sync + 'static,
+    G: Fn() -> bool + Send + Sync + 'static,
+    F: Fn(&'static str, serde_json::Value) + Send + Sync + 'static,
+    N: Fn(TimerSystemNotification) + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut seen_order: VecDeque<String> =
+            VecDeque::with_capacity(MAX_SEEN_TIMER_NOTIFICATION_IDS);
+        let mut seen_set: HashSet<String> = HashSet::with_capacity(MAX_SEEN_TIMER_NOTIFICATION_IDS);
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if !seen_set.insert(event.id.clone()) {
+                        continue;
+                    }
+                    seen_order.push_back(event.id.clone());
+                    while seen_order.len() > MAX_SEEN_TIMER_NOTIFICATION_IDS {
+                        if let Some(oldest) = seen_order.pop_front() {
+                            seen_set.remove(&oldest);
+                        }
+                    }
+
+                    let payload = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
+                    emit_fn(TIMER_FIRED_EVENT, payload);
+
+                    if should_send_timer_notification(is_enabled_fn(), is_foreground_fn()) {
+                        notify_fn(build_timer_system_notification(&event));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "Kênh {TIMER_FIRED_EVENT} trễ {skipped} sự kiện — tiếp tục lắng nghe các hẹn giờ kế tiếp"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+/// Lắng nghe kênh [`liva_native_core::commands::timer::subscribe_timer_events`] TRƯỚC khi
+/// `spawn_background_services` khởi chạy vòng đếm giờ, chuyển tiếp `timer:fired` tới UI
+/// và hiện thông báo hệ thống khi hẹn giờ/báo thức đổ chuông lúc cửa sổ Lyra không ở trước mặt.
+/// Đây là điểm gọi duy nhất tới `tauri-plugin-notification` trong toàn bộ vỏ desktop (K64).
+fn spawn_timer_notification_forwarder(handle: tauri::AppHandle) -> tokio::task::JoinHandle<()> {
+    let rx = liva_native_core::commands::timer::subscribe_timer_events();
+    let handle_en = handle.clone();
+    let handle_fg = handle.clone();
+    let handle_emit = handle.clone();
+    spawn_timer_notification_forwarder_with(
+        rx,
+        move || handle_en.state::<TimerNotificationState>().is_enabled(),
+        move || is_lyra_in_foreground(&handle_fg),
+        move |event, payload| {
+            if let Err(err) = handle_emit.emit(event, &payload) {
+                tracing::warn!("Không phát được sự kiện {event}: {err}");
+            }
+        },
+        move |notif| {
+            if let Err(err) = handle
+                .notification()
+                .builder()
+                .title(&notif.title)
+                .body(&notif.body)
+                .show()
+            {
+                tracing::warn!(
+                    timer_id = %notif.timer_id,
+                    "Không gửi được thông báo hệ thống cho hẹn giờ/báo thức: {err}"
+                );
+            }
+        },
+    )
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
@@ -1510,6 +1803,7 @@ pub fn run() {
         .manage(StrongholdKey(Mutex::new(None)))
         .manage(StrongholdVaultLock::default())
         .manage(GlobalShortcutStatusState::default())
+        .manage(TimerNotificationState::default())
         .manage(VoiceCoordinatorState(Arc::new(tokio::sync::Mutex::new(
             None,
         ))))
@@ -1522,6 +1816,9 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        // K64 (N60): plugin thông báo hệ thống — chỉ dùng cho hẹn giờ/báo thức khi Lyra
+        // không ở trước mặt; không cấp quyền gửi thông báo tuỳ ý cho WebView.
+        .plugin(tauri_plugin_notification::init())
         // K49 (BL-26 phần 1): plugin khởi động cùng hệ thống — mặc định TẮT
         // (chỉ bật/tắt theo lựa chọn tường minh của người dùng trong Cài đặt).
         .plugin(tauri_plugin_autostart::init(
@@ -1580,10 +1877,21 @@ pub fn run() {
             // Guard phải sống hết closure: mọi `tokio::spawn` bên dưới đều cần
             // nó, kể cả các dịch vụ thêm về sau.
             let _rt_guard = tauri::async_runtime::handle().inner().enter();
-            // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed và CupStatus -> cup:status
-            // TRƯỚC khi spawn các dịch vụ nền để dashboard luôn nhận chuyển đổi ngay từ đầu.
+            // K64 (N60): nạp tuỳ chọn thông báo hẹn giờ/báo thức (mặc định bật) trước khi
+            // mở bộ chuyển tiếp sự kiện timer.
+            let timer_pref_path = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|dir| dir.join(TIMER_NOTIFICATION_PREF_FILE));
+            app.state::<TimerNotificationState>()
+                .attach_and_load(timer_pref_path);
+
+            // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed, CupStatus -> cup:status
+            // và TimerFiredEvent -> timer:fired (+ thông báo hệ thống) TRƯỚC khi spawn các dịch vụ nền.
             let consent_fwd = spawn_consent_state_forwarder(handle.clone());
             let cup_fwd = spawn_cup_status_forwarder(handle.clone());
+            let timer_fwd = spawn_timer_notification_forwarder(handle.clone());
             let mut services = liva_native_core::boot::spawn_background_services(
                 services_state,
                 liva_native_core::boot::ServiceOptions {
@@ -1605,6 +1913,7 @@ pub fn run() {
             );
             services.push(consent_fwd);
             services.push(cup_fwd);
+            services.push(timer_fwd);
             app.state::<BackgroundServicesState>()
                 .register_tasks(services);
 
@@ -1814,7 +2123,9 @@ pub fn run() {
             voice_interrupt,
             native_ipc_call,
             native_ipc_call_stream,
-            get_global_shortcut_status
+            get_global_shortcut_status,
+            get_timer_notification_enabled,
+            set_timer_notification_enabled
         ])
         .build(tauri::generate_context!())
         .expect("[LIVA Tauri] Fatal: Failed to build application")
@@ -2716,6 +3027,273 @@ mod k49_autostart_hotkey_tests {
         assert!(
             !prod_code.contains(".with_shortcut("),
             "không được đăng ký phím bằng .with_shortcut() vì xung đột sẽ làm chết app khi build"
+        );
+    }
+}
+
+#[cfg(test)]
+mod k64_timer_notify_tests {
+    use super::*;
+    use liva_native_core::commands::timer::TimerFiredEvent;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn sample_event(id: &str, kind: &str, label: &str) -> TimerFiredEvent {
+        TimerFiredEvent {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            label: label.to_string(),
+            fire_at_ms: 1_760_000_060_000,
+            fired_at_ms: 1_760_000_060_100,
+            cup_connected: false,
+            cup_device_id: None,
+            cup_detail: format!("timer_fired:{id}|{kind}|{label}"),
+        }
+    }
+
+    fn tmp_pref_path(tag: &str) -> std::path::PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "liva_k64_pref_{}_{}_{}.json",
+            tag,
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    #[test]
+    fn k64_mac_dinh_bat_va_luu_ben_tuy_chon_thong_bao() {
+        const {
+            assert!(
+                TIMER_NOTIFICATION_DEFAULT_ENABLED,
+                "thông báo hẹn giờ/báo thức phải mặc định bật theo yêu cầu K64"
+            );
+        }
+        let path = tmp_pref_path("roundtrip");
+        let _ = std::fs::remove_file(&path);
+
+        // Chưa có file -> mặc định bật
+        let st1 = TimerNotificationState::default();
+        assert!(st1.is_enabled());
+        assert!(st1.attach_and_load(Some(path.clone())));
+        assert!(st1.is_enabled());
+
+        // Tắt -> lưu xuống đĩa và còn tắt sau khi khởi động lại
+        assert!(!st1.set_enabled(false).expect("save disabled"));
+        assert!(!st1.is_enabled());
+
+        let st2 = TimerNotificationState::default();
+        assert!(!st2.attach_and_load(Some(path.clone())));
+        assert!(!st2.is_enabled());
+
+        // Bật lại -> lưu xuống đĩa và còn bật sau khi khởi động lại
+        assert!(st2.set_enabled(true).expect("save enabled"));
+        let st3 = TimerNotificationState::default();
+        assert!(st3.attach_and_load(Some(path.clone())));
+
+        // File hỏng -> fail-safe về mặc định bật
+        std::fs::write(&path, "{not-valid-json").expect("write corrupt");
+        assert!(load_timer_notification_pref(&path));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn k64_lenh_tuy_chon_thong_bao_chi_cho_dashboard() {
+        for cmd in [
+            "get_timer_notification_enabled",
+            "set_timer_notification_enabled",
+        ] {
+            assert!(authorize_dashboard_only_command("dashboard", cmd).is_ok());
+            for denied in ["widget", "setup", "unknown", ""] {
+                assert!(
+                    authorize_dashboard_only_command(denied, cmd).is_err(),
+                    "cửa sổ '{denied}' phải bị từ chối với {cmd}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn k64_quy_tac_hien_o_truoc_mat_va_dinh_dang_thong_bao() {
+        let fg_dashboard = WindowVisibilityState {
+            visible: true,
+            minimized: false,
+            focused: true,
+        };
+        let minimized_dashboard = WindowVisibilityState {
+            visible: true,
+            minimized: true,
+            focused: false,
+        };
+        let unfocused_widget = WindowVisibilityState {
+            visible: true,
+            minimized: false,
+            focused: false,
+        };
+        let hidden_window = WindowVisibilityState {
+            visible: false,
+            minimized: false,
+            focused: false,
+        };
+
+        assert!(is_window_in_foreground(fg_dashboard));
+        assert!(!is_window_in_foreground(minimized_dashboard));
+        assert!(!is_window_in_foreground(unfocused_widget));
+        assert!(!is_window_in_foreground(hidden_window));
+
+        // Widget alwaysOnTop nhưng không focus + Dashboard thu nhỏ => Lyra KHÔNG ở trước mặt
+        assert!(!is_any_window_in_foreground(&[
+            minimized_dashboard,
+            unfocused_widget
+        ]));
+        assert!(is_any_window_in_foreground(&[
+            fg_dashboard,
+            unfocused_widget
+        ]));
+
+        // Bảng chân trị gửi thông báo
+        assert!(!should_send_timer_notification(false, false));
+        assert!(!should_send_timer_notification(false, true));
+        assert!(!should_send_timer_notification(true, true));
+        assert!(should_send_timer_notification(true, false));
+
+        // Định dạng hẹn giờ vs báo thức & lọc ký tự điều khiển
+        let t_notif = build_timer_system_notification(&sample_event("t1", "timer", "Pha trà\n\t"));
+        assert_eq!(t_notif.title, "Lyra — Hết giờ");
+        assert_eq!(t_notif.body, "Hẹn giờ: Pha trà");
+
+        let a_notif = build_timer_system_notification(&sample_event("a1", "alarm", ""));
+        assert_eq!(a_notif.title, "Lyra — Báo thức");
+        assert_eq!(a_notif.body, "Báo thức đã đến giờ.");
+    }
+
+    #[tokio::test]
+    async fn k64_tat_khong_gui_bat_o_truoc_khong_gui_bat_an_gui_dung_mot_lan() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<TimerFiredEvent>(16);
+        let enabled = Arc::new(AtomicBool::new(false));
+        let in_foreground = Arc::new(AtomicBool::new(false));
+        let (ui_tx, mut ui_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(&'static str, serde_json::Value)>();
+        let (notif_tx, mut notif_rx) =
+            tokio::sync::mpsc::unbounded_channel::<TimerSystemNotification>();
+
+        let enabled_c = Arc::clone(&enabled);
+        let fg_c = Arc::clone(&in_foreground);
+        let fwd = spawn_timer_notification_forwarder_with(
+            rx,
+            move || enabled_c.load(Ordering::SeqCst),
+            move || fg_c.load(Ordering::SeqCst),
+            move |ev, payload| {
+                let _ = ui_tx.send((ev, payload));
+            },
+            move |notif| {
+                let _ = notif_tx.send(notif);
+            },
+        );
+
+        // 1. Tắt (enabled = false), cửa sổ ẩn -> KHÔNG gửi thông báo hệ thống (vẫn phát timer:fired ra UI)
+        tx.send(sample_event("t_disabled", "timer", "Tắt thông báo"))
+            .unwrap();
+        let ui1 = tokio::time::timeout(std::time::Duration::from_secs(2), ui_rx.recv())
+            .await
+            .expect("ui event 1")
+            .expect("ui payload 1");
+        assert_eq!(ui1.0, TIMER_FIRED_EVENT);
+        assert_eq!(ui1.1["id"], serde_json::json!("t_disabled"));
+        assert!(
+            notif_rx.try_recv().is_err(),
+            "khi tắt thông báo thì tuyệt đối không được gửi thông báo hệ thống"
+        );
+
+        // 2. Bật (enabled = true), cửa sổ Lyra ĐANG ở trước mặt -> KHÔNG gửi thông báo hệ thống
+        enabled.store(true, Ordering::SeqCst);
+        in_foreground.store(true, Ordering::SeqCst);
+        tx.send(sample_event("t_foreground", "alarm", "Đang nhìn Lyra"))
+            .unwrap();
+        let ui2 = tokio::time::timeout(std::time::Duration::from_secs(2), ui_rx.recv())
+            .await
+            .expect("ui event 2")
+            .expect("ui payload 2");
+        assert_eq!(ui2.1["id"], serde_json::json!("t_foreground"));
+        assert!(
+            notif_rx.try_recv().is_err(),
+            "khi cửa sổ Lyra đang ở trước mặt thì không được gửi thông báo hệ thống"
+        );
+
+        // 3. Bật (enabled = true), cửa sổ Lyra ẨN/THU NHỎ -> gửi ĐÚNG MỘT LẦN (gửi trùng ID cũng không bắn lần 2)
+        in_foreground.store(false, Ordering::SeqCst);
+        let hidden_ev = sample_event("t_hidden_once", "timer", "Tắt bếp sau 1 phút");
+        tx.send(hidden_ev.clone()).unwrap();
+        tx.send(hidden_ev).unwrap();
+
+        let ui3 = tokio::time::timeout(std::time::Duration::from_secs(2), ui_rx.recv())
+            .await
+            .expect("ui event 3")
+            .expect("ui payload 3");
+        assert_eq!(ui3.1["id"], serde_json::json!("t_hidden_once"));
+
+        let notif = tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
+            .await
+            .expect("must send OS notification once")
+            .expect("notif payload");
+        assert_eq!(notif.timer_id, "t_hidden_once");
+        assert_eq!(notif.title, "Lyra — Hết giờ");
+        assert_eq!(notif.body, "Hẹn giờ: Tắt bếp sau 1 phút");
+
+        // Cho task xử lý xong sự kiện trùng ID rồi xác nhận không có thông báo thứ 2
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            notif_rx.try_recv().is_err(),
+            "hẹn giờ đã gửi rồi không được gửi thông báo hệ thống lần thứ 2"
+        );
+        assert!(
+            ui_rx.try_recv().is_err(),
+            "sự kiện trùng ID cũng không được phát trùng lên UI"
+        );
+
+        fwd.abort();
+    }
+
+    #[test]
+    fn k64_chi_noi_plugin_thong_bao_cho_timer_va_dung_thu_tu_setup() {
+        let src = include_str!("lib.rs");
+        let prod = src
+            .split("mod k33_tray_quit_tests")
+            .next()
+            .expect("source before test modules");
+        let prod_code: String = prod
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            prod_code.contains(".plugin(tauri_plugin_notification::init())"),
+            "run() phải khởi tạo plugin tauri_plugin_notification"
+        );
+
+        // Chỉ có đúng 1 điểm gọi `.notification()` trong toàn bộ mã production (bộ chuyển tiếp timer)
+        assert_eq!(
+            prod_code.matches(".notification()").count(),
+            1,
+            "K64 chỉ được gửi thông báo hệ thống tại đúng 1 điểm (hẹn giờ/báo thức), không gửi loại khác"
+        );
+
+        let setup_start = prod_code.find(".setup(move |app|").expect("phải có .setup");
+        let setup_slice = &prod_code[setup_start..];
+        let timer_fwd_pos = setup_slice
+            .find("spawn_timer_notification_forwarder(")
+            .expect(".setup phải khởi động spawn_timer_notification_forwarder");
+        let bg_pos = setup_slice
+            .find("spawn_background_services(")
+            .expect(".setup phải khởi động spawn_background_services");
+        assert!(
+            timer_fwd_pos < bg_pos,
+            "spawn_timer_notification_forwarder phải đăng ký TRƯỚC spawn_background_services"
+        );
+        assert!(
+            setup_slice.contains("services.push(timer_fwd);"),
+            "timer_fwd phải được đăng ký vào services để dừng sạch khi Thoát từ tray"
         );
     }
 }

@@ -8,6 +8,7 @@ import { logger } from '../../utils/logger';
 // U20 bước 1 — công tắc đồng ý quan sát thụ động. Đặt ở Cài đặt vì đây là quyết
 // định quyền riêng tư, không phải một tuỳ chọn tính năng.
 import ObservationConsentPanel from './ObservationConsentPanel.vue';
+import PrivacyNoticePanel from '../PrivacyNoticePanel.vue';
 
 // Track pending reset timeout for cleanup
 let resetTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -71,6 +72,9 @@ const desktopRuntime = ref(isTauriDesktop());
 const autostartEnabled = ref(false);
 const autostartBusy = ref(false);
 const globalShortcutStatus = ref<GlobalShortcutStatus | null>(null);
+// K64 (N60): Thông báo hệ thống khi hẹn giờ/báo thức đổ chuông (mặc định bật)
+const timerNotifyEnabled = ref(true);
+const timerNotifyBusy = ref(false);
 let shortcutStatusUnlisten: (() => void) | null = null;
 let settingsUnmounted = false;
 
@@ -79,6 +83,7 @@ const syncDesktopStartupAndHotkey = async () => {
     if (!desktopRuntime.value) {
         autostartEnabled.value = false;
         globalShortcutStatus.value = null;
+        timerNotifyEnabled.value = true;
         return;
     }
 
@@ -103,6 +108,47 @@ const syncDesktopStartupAndHotkey = async () => {
         }
     } catch (error) {
         logger.warn('[SettingsView]', 'Không đọc được trạng thái phím tắt toàn cục:', error);
+    }
+
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const enabled = await invoke<boolean>('get_timer_notification_enabled');
+        if (!settingsUnmounted && typeof enabled === 'boolean') {
+            timerNotifyEnabled.value = enabled;
+        }
+    } catch (error) {
+        logger.warn('[SettingsView]', 'Không đọc được trạng thái thông báo hẹn giờ:', error);
+    }
+};
+
+const onTimerNotifyChange = async (event: Event) => {
+    const input = event.target as HTMLInputElement | null;
+    if (!input || !desktopRuntime.value || timerNotifyBusy.value) return;
+
+    const targetEnabled = input.checked;
+    const prevEnabled = timerNotifyEnabled.value;
+    timerNotifyBusy.value = true;
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const saved = await invoke<boolean>('set_timer_notification_enabled', {
+            enabled: targetEnabled,
+        });
+        timerNotifyEnabled.value = typeof saved === 'boolean' ? saved : targetEnabled;
+        toast.success(
+            t(
+                timerNotifyEnabled.value
+                    ? 'set_timer_notify_enabled_toast'
+                    : 'set_timer_notify_disabled_toast',
+            ),
+        );
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Cập nhật thông báo hẹn giờ thất bại:', detail);
+        timerNotifyEnabled.value = prevEnabled;
+        input.checked = prevEnabled;
+        toast.error(t('set_timer_notify_err', { error: detail }));
+    } finally {
+        timerNotifyBusy.value = false;
     }
 };
 
@@ -357,6 +403,27 @@ const cancelReset = () => {
                 </p>
             </div>
 
+            <!-- K64 (N60): Thông báo hệ thống khi hẹn giờ / báo thức đổ chuông (mặc định bật) -->
+            <div class="hotkey-status-row flex flex-col gap-1" data-testid="timer-notify-row">
+                <label class="toggle-label cursor-pointer" for="timerNotifyEnabled">
+                    <input
+                        type="checkbox"
+                        id="timerNotifyEnabled"
+                        name="timerNotifyEnabled"
+                        data-testid="timer-notify-toggle"
+                        :checked="timerNotifyEnabled"
+                        :disabled="!desktopRuntime || timerNotifyBusy"
+                        @change="onTimerNotifyChange"
+                        class="form-checkbox h-5 w-5 disabled-opacity"
+                    />
+                    <span class="font-medium">{{ t('set_timer_notify_label') }}</span>
+                    <span v-if="timerNotifyBusy" class="saving-text">({{ t('set_saving') }})</span>
+                </label>
+                <p class="form-help text-xs ml-8">
+                    {{ desktopRuntime ? t('set_timer_notify_desc') : t('set_timer_notify_desktop_only') }}
+                </p>
+            </div>
+
             <div class="hotkey-status-row" data-testid="global-shortcut-status">
                 <div class="flex items-center justify-between gap-2 flex-wrap">
                     <div class="flex items-center gap-2">
@@ -571,6 +638,9 @@ const cancelReset = () => {
             <p class="warning-text" v-html="t('set_geo_warn')"></p>
         </div>
     </div>
+
+    <!-- K43 / R6-9: Thông báo quyền riêng tư (đường ra mạng, nơi lưu trữ, cách xoá dữ liệu) -->
+    <PrivacyNoticePanel />
 
     <!-- [P5] Danger Zone — Memory Reset -->
     <div class="card danger-section animate-fadeIn">

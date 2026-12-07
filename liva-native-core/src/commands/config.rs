@@ -399,6 +399,7 @@ fn mac_dinh_ai() -> Value {
         "localModelsDir": crate::models_dir_fallback().to_string_lossy(),
         "routerModel": DEFAULT_ROUTER_MODEL,
         "expertModel": DEFAULT_EXPERT_MODEL,
+        "mmprojModel": "",
         "temperature": 0.3,
         "maxTokens": 2048,
         "topP": 0.9
@@ -1376,6 +1377,7 @@ mod tests {
     fn get_config_va_get_ai_config_cung_mot_mac_dinh() {
         let ai = mac_dinh_ai();
         assert_eq!(ai["routerModel"], DEFAULT_ROUTER_MODEL);
+        assert_eq!(ai["mmprojModel"], "");
         assert_eq!(
             ai["localModelsDir"],
             crate::models_dir_fallback().to_string_lossy().to_string()

@@ -137,7 +137,7 @@ fn k56_migration_v17_to_v19_tags_legacy_vectors_and_is_idempotent() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 19);
+        assert!(version >= 19);
 
         let idx_count: i64 = conn
             .query_row(

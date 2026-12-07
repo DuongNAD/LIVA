@@ -29,10 +29,9 @@ vi.mock('../../../../platform', () => ({
   detectPlatform: () => mockPlatform,
 }));
 
-vi.mock('../../../../composables/useI18n', () => ({
-  useI18n: () => ({
-    t: (key: string) => key,
-    currentLang: ref('vi-VN'),
+vi.mock('../../../../composables/useGateway', () => ({
+  useGateway: () => ({
+    userProfile: ref({ language: 'vi-VN' }),
   }),
 }));
 

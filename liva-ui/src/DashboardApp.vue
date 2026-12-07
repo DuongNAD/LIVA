@@ -169,7 +169,7 @@ onUnmounted(() => {
           </div>
           <Transition v-else name="page" mode="out-in">
             <KeepAlive>
-              <component :is="activePage" :key="activePageId" />
+              <component :is="activePage" :key="activePageId" @navigate="onNavigate" />
             </KeepAlive>
           </Transition>
         </main>

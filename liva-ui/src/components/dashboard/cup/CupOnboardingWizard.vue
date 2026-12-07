@@ -10,6 +10,7 @@
  *   5. Hoàn tất
  */
 import { computed, ref, watch } from 'vue';
+import { useI18n } from '../../../composables/useI18n';
 import { detectPlatform } from '../../../platform';
 import { renderQrSvg, type QrSvgRender } from '../../../utils/qrSvg';
 import {
@@ -40,12 +41,14 @@ const emit = defineEmits<{
   (e: 'complete'): void;
 }>();
 
-const STEP_LABELS: Array<{ id: CupOnboardingStep; title: string }> = [
-  { id: 1, title: '1. Bật Cốc' },
-  { id: 2, title: '2. Kiểm mạng' },
-  { id: 3, title: '3. Ghép đôi' },
-  { id: 4, title: '4. Loa & Mic' },
-  { id: 5, title: '5. Xong' },
+const { t } = useI18n();
+
+const STEP_LABELS: Array<{ id: CupOnboardingStep; titleKey: string }> = [
+  { id: 1, titleKey: 'cup_wiz_step_1' },
+  { id: 2, titleKey: 'cup_wiz_step_2' },
+  { id: 3, titleKey: 'cup_wiz_step_3' },
+  { id: 4, titleKey: 'cup_wiz_step_4' },
+  { id: 5, titleKey: 'cup_wiz_step_5' },
 ];
 
 const currentStep = ref<CupOnboardingStep>(computeInitialOnboardingStep(props.status));
@@ -60,8 +63,6 @@ const speakerError = ref<string | null>(null);
 const micState = ref<AudioCheckState>('idle');
 const micError = ref<string | null>(null);
 const wakeConfirmed = ref(false);
-
-const SPEAKER_TEST_TEXT = 'Xin chào, mình là Lyra. Loa Cốc đã sẵn sàng trò chuyện cùng bạn.';
 
 watch(
   () => props.status,
@@ -144,8 +145,7 @@ const testCupSpeaker = async () => {
   speakerError.value = null;
   if (!props.status?.connected) {
     speakerState.value = 'error';
-    speakerError.value =
-      'Cốc chưa kết nối trực tuyến nên chưa thể phát âm thanh thử ra loa Cốc.';
+    speakerError.value = t('cup_wiz_speaker_offline_err');
     return;
   }
   speakerState.value = 'testing';
@@ -153,7 +153,7 @@ const testCupSpeaker = async () => {
     const platform = detectPlatform();
     const res = await platform.invokeBackend('native_ipc_call', {
       command: 'voice:tts_speak',
-      payload: { text: SPEAKER_TEST_TEXT, flush: true },
+      payload: { text: t('cup_wiz_speaker_test_phrase'), flush: true },
     });
     if (res && typeof res === 'object' && 'error' in res && typeof (res as { error?: unknown }).error === 'string') {
       throw new Error((res as { error: string }).error);
@@ -170,8 +170,7 @@ const checkCupMicAndWake = () => {
   if (!props.status?.connected) {
     micState.value = 'error';
     wakeConfirmed.value = false;
-    micError.value =
-      'Cốc chưa kết nối nên micro trên Cốc chưa truyền được giọng về LIVA Core.';
+    micError.value = t('cup_wiz_mic_offline_err');
     return;
   }
   micState.value = 'ok';
@@ -180,8 +179,7 @@ const checkCupMicAndWake = () => {
 const markMicIssue = () => {
   micState.value = 'error';
   wakeConfirmed.value = false;
-  micError.value =
-    'Lyra chưa phản hồi câu "Hey Lyra". Hãy kiểm tra micro ReSpeaker XVF3800 và nút tắt tiếng trên Cốc.';
+  micError.value = t('cup_wiz_mic_no_reply_err');
 };
 </script>
 
@@ -189,9 +187,9 @@ const markMicIssue = () => {
   <section class="card cup-onboarding-card" data-test="cup-onboarding-wizard">
     <div class="wizard-header">
       <div>
-        <h2 class="section-subtitle">🧭 Thiết lập Cốc Lyra lần đầu</h2>
+        <h2 class="section-subtitle">🧭 {{ t('cup_wiz_title') }}</h2>
         <p class="wizard-subtitle">
-          Làm lần lượt 5 bước để bật Body Link an toàn trên Wi-Fi nhà, ghép đôi Cốc và kiểm tra loa/mic.
+          {{ t('cup_wiz_subtitle') }}
         </p>
       </div>
       <button
@@ -201,11 +199,11 @@ const markMicIssue = () => {
         :disabled="loading"
         @click="emit('refresh')"
       >
-        🔄 Kiểm tra lại
+        🔄 {{ t('cup_wiz_refresh') }}
       </button>
     </div>
 
-    <ol class="wizard-stepper" aria-label="Các bước thiết lập Cốc">
+    <ol class="wizard-stepper" :aria-label="t('cup_wiz_stepper_aria')">
       <li v-for="step in STEP_LABELS" :key="step.id" class="wizard-step-item">
         <button
           type="button"
@@ -214,32 +212,32 @@ const markMicIssue = () => {
           :data-test="`wizard-step-tab-${step.id}`"
           @click="goToStep(step.id)"
         >
-          {{ step.title }}
+          {{ t(step.titleKey) }}
         </button>
       </li>
     </ol>
 
     <div v-if="loadError" class="wizard-alert is-error" role="alert" data-test="wizard-load-error">
-      <strong>Không thể đọc trạng thái từ lõi:</strong> {{ loadError }}
-      <p class="wizard-fix-hint">Cách sửa: Kiểm tra LIVA Core đang chạy rồi nhấn "Kiểm tra lại".</p>
+      <strong>{{ t('cup_wiz_load_err_label') }}</strong> {{ loadError }}
+      <p class="wizard-fix-hint">{{ t('cup_wiz_load_err_hint') }}</p>
     </div>
 
     <!-- BƯỚC 1: Bật tính năng Cốc -->
     <div v-if="currentStep === 1" class="wizard-panel" data-test="wizard-panel-1">
-      <h3 class="wizard-panel-title">Bước 1 · Bật tính năng Cốc (Body Link)</h3>
+      <h3 class="wizard-panel-title">{{ t('cup_wiz_s1_title') }}</h3>
       <p class="wizard-desc">
-        Mặc định máy chủ Body Link tắt hoàn toàn (0 cổng mở) để bảo vệ máy tính khi bạn không dùng Cốc.
+        {{ t('cup_wiz_s1_desc') }}
       </p>
 
       <div v-if="isStep1Done" class="wizard-alert is-ok" data-test="wizard-step1-ok">
-        ✅ Tính năng Cốc đã sẵn sàng.
+        ✅ {{ t('cup_wiz_s1_ok') }}
       </div>
       <div v-else class="wizard-alert is-error" role="alert" data-test="wizard-step1-error">
-        <strong>Tính năng Cốc đang tắt.</strong>
+        <strong>{{ t('cup_wiz_s1_err_title') }}</strong>
         <ol class="wizard-fix-list">
-          <li>Bản cài hiện tại chưa có công tắc bật tính năng Cốc trực tiếp trên giao diện — cần bản cài mới hỗ trợ bật Cốc trong Cài đặt.</li>
-          <li>Khi tính năng Cốc được bật, hãy khởi động lại ứng dụng Lyra (trên Windows sẽ hiện cửa sổ UAC 1 lần để mở tường lửa cho Wi-Fi nhà).</li>
-          <li>Nhấn <strong>Kiểm tra lại</strong> để xác nhận máy chủ Cốc đã sẵn sàng.</li>
+          <li>{{ t('cup_wiz_s1_err_li1') }}</li>
+          <li>{{ t('cup_wiz_s1_err_li2') }}</li>
+          <li>{{ t('cup_wiz_s1_err_li3_pre') }} <strong>{{ t('cup_wiz_refresh') }}</strong> {{ t('cup_wiz_s1_err_li3_post') }}</li>
         </ol>
       </div>
 
@@ -251,17 +249,17 @@ const markMicIssue = () => {
           :disabled="!isStep1Done"
           @click="goNext"
         >
-          Tiếp tục sang Bước 2 →
+          {{ t('cup_wiz_next_2') }}
         </button>
       </div>
     </div>
 
     <!-- BƯỚC 2: Kiểm mạng (Private hay Public, theo C22) -->
     <div v-else-if="currentStep === 2" class="wizard-panel" data-test="wizard-panel-2">
-      <h3 class="wizard-panel-title">Bước 2 · Kiểm tra mạng LAN (Private / Public)</h3>
+      <h3 class="wizard-panel-title">{{ t('cup_wiz_s2_title') }}</h3>
       <p class="wizard-desc">
-        LIVA chỉ mở cổng Body Link trên mạng <strong>Private</strong> (Wi-Fi nhà) và tự chặn hoàn toàn trên mạng
-        <strong>Public</strong> (quán cà phê, sân bay) theo chính sách C22.
+        {{ t('cup_wiz_s2_desc_pre') }} <strong>{{ t('cup_wiz_s2_desc_private') }}</strong> {{ t('cup_wiz_s2_desc_mid') }}
+        <strong>{{ t('cup_wiz_s2_desc_public') }}</strong> {{ t('cup_wiz_s2_desc_post') }}
       </p>
 
       <div
@@ -274,7 +272,7 @@ const markMicIssue = () => {
         <strong>{{ networkDiag.headline }}</strong>
         <p class="wizard-detail">{{ networkDiag.detail }}</p>
         <div v-if="networkDiag.fixSteps.length > 0" class="wizard-fix-block">
-          <div class="wizard-fix-title">Cách khắc phục:</div>
+          <div class="wizard-fix-title">{{ t('cup_wiz_fix_title') }}</div>
           <ol class="wizard-fix-list">
             <li v-for="(step, idx) in networkDiag.fixSteps" :key="idx">{{ step }}</li>
           </ol>
@@ -282,7 +280,7 @@ const markMicIssue = () => {
       </div>
 
       <div class="wizard-actions">
-        <button type="button" class="btn btn-secondary" @click="goPrev">← Bước 1</button>
+        <button type="button" class="btn btn-secondary" @click="goPrev">{{ t('cup_wiz_prev_1') }}</button>
         <button
           type="button"
           class="btn btn-primary"
@@ -290,43 +288,43 @@ const markMicIssue = () => {
           :disabled="!isStep2Done"
           @click="goNext"
         >
-          Tiếp tục sang Bước 3 →
+          {{ t('cup_wiz_next_3') }}
         </button>
       </div>
     </div>
 
     <!-- BƯỚC 3: Ghép đôi (mã 6 số và QR) -->
     <div v-else-if="currentStep === 3" class="wizard-panel" data-test="wizard-panel-3">
-      <h3 class="wizard-panel-title">Bước 3 · Ghép đôi Cốc bằng mã 6 số hoặc QR</h3>
+      <h3 class="wizard-panel-title">{{ t('cup_wiz_s3_title') }}</h3>
       <p class="wizard-desc">
-        Mã ghép đôi dùng giao thức SPAKE2 xác thực hai chiều TLS 1.3, tự hết hạn sau 120 giây và không bao giờ lưu vào log.
+        {{ t('cup_wiz_s3_desc') }}
       </p>
 
       <div v-if="actionError" class="wizard-alert is-error" role="alert" data-test="wizard-pair-error">
-        <strong>Không tạo được mã ghép đôi:</strong> {{ actionError }}
+        <strong>{{ t('cup_wiz_pair_err_label') }}</strong> {{ actionError }}
         <p class="wizard-fix-hint">
-          Cách sửa: Kiểm tra Bước 2 đã xanh (máy chủ đang chạy) và thử tạo mã mới.
+          {{ t('cup_wiz_pair_err_hint') }}
         </p>
       </div>
 
       <div v-if="ticketExpiredNotice" class="wizard-alert is-warning" data-test="wizard-ticket-expired">
-        ⚠️ Mã ghép đôi vừa hết hạn (120 giây). Hãy bấm <strong>Tạo mã & QR mới</strong> để ghép đôi lại.
+        ⚠️ {{ t('cup_wiz_ticket_expired_pre') }} <strong>{{ t('cup_wiz_ticket_expired_btn') }}</strong> {{ t('cup_wiz_ticket_expired_post') }}
       </div>
 
       <div v-if="isPaired" class="wizard-alert is-ok" data-test="wizard-step3-paired">
-        ✅ Đã ghép đôi thành công với
-        <strong>{{ status?.activeDeviceName || status?.pairedDevices[0]?.deviceName || 'Cốc Lyra' }}</strong>.
+        ✅ {{ t('cup_wiz_paired_prefix') }}
+        <strong>{{ status?.activeDeviceName || status?.pairedDevices[0]?.deviceName || t('cup_wiz_default_device') }}</strong>.
       </div>
 
       <div v-if="!ticket" class="wizard-pair-controls">
         <label class="wizard-host-field">
-          <span>IP / Host LAN tuỳ chọn (để trống sẽ tự lấy IP Private):</span>
+          <span>{{ t('cup_wiz_host_label') }}</span>
           <input
             v-model="hostInput"
             type="text"
             class="input"
             data-test="wizard-host-input"
-            placeholder="VD: 192.168.1.42"
+            :placeholder="t('cup_wiz_host_ph')"
             :disabled="!isStep2Done || busyAction === 'pair_start'"
           />
         </label>
@@ -337,7 +335,7 @@ const markMicIssue = () => {
           :disabled="!isStep2Done || busyAction === 'pair_start'"
           @click="onStartPair"
         >
-          {{ busyAction === 'pair_start' ? '⏳ Đang tạo mã…' : '🔗 Tạo mã & QR ghép đôi' }}
+          {{ busyAction === 'pair_start' ? t('cup_wiz_pair_creating') : t('cup_wiz_pair_start') }}
         </button>
       </div>
 
@@ -349,17 +347,17 @@ const markMicIssue = () => {
             :viewBox="qrRender.viewBox"
             shape-rendering="crispEdges"
             role="img"
-            aria-label="Mã QR ghép đôi Cốc Lyra"
+            :aria-label="t('cup_wiz_qr_aria')"
           >
             <rect width="100%" height="100%" fill="#ffffff" />
             <path :d="qrRender.path" fill="#0f172a" />
           </svg>
         </div>
         <div class="wizard-ticket-info">
-          <div class="wizard-code-caption">Mã ghép đôi 6 số (còn {{ countdownText }}):</div>
+          <div class="wizard-code-caption">{{ t('cup_wiz_code_caption', { countdown: countdownText }) }}</div>
           <div class="wizard-code-display mono" data-test="wizard-pair-code">{{ ticket.code }}</div>
           <p class="wizard-desc">
-            Quét mã QR hoặc nhập 6 số này trên Cốc. Khi Cốc ghép xong, nhấn <strong>Kiểm tra lại</strong>.
+            {{ t('cup_wiz_code_hint_pre') }} <strong>{{ t('cup_wiz_refresh') }}</strong>{{ t('cup_wiz_code_hint_post') }}
           </p>
           <button
             type="button"
@@ -368,13 +366,13 @@ const markMicIssue = () => {
             :disabled="busyAction === 'pair_cancel'"
             @click="emit('pair-cancel')"
           >
-            Huỷ mã hiện tại
+            {{ t('cup_wiz_pair_cancel') }}
           </button>
         </div>
       </div>
 
       <div class="wizard-actions">
-        <button type="button" class="btn btn-secondary" @click="goPrev">← Bước 2</button>
+        <button type="button" class="btn btn-secondary" @click="goPrev">{{ t('cup_wiz_prev_2') }}</button>
         <button
           type="button"
           class="btn btn-primary"
@@ -382,26 +380,26 @@ const markMicIssue = () => {
           :disabled="!isPaired"
           @click="goNext"
         >
-          Tiếp tục sang Bước 4 →
+          {{ t('cup_wiz_next_4') }}
         </button>
       </div>
     </div>
 
     <!-- BƯỚC 4: Thử loa và mic ("Nói thử 'Hey Lyra'") -->
     <div v-else-if="currentStep === 4" class="wizard-panel" data-test="wizard-panel-4">
-      <h3 class="wizard-panel-title">Bước 4 · Thử loa và micro (“Nói thử ‘Hey Lyra’”)</h3>
+      <h3 class="wizard-panel-title">{{ t('cup_wiz_s4_title') }}</h3>
       <p class="wizard-desc">
-        Xác nhận âm thanh hai chiều trên Cốc hoạt động rõ ràng trước khi hoàn tất.
+        {{ t('cup_wiz_s4_desc') }}
       </p>
 
       <div v-if="!status?.connected" class="wizard-alert is-warning" data-test="wizard-cup-offline">
-        ⚠️ Cốc đang ngoại tuyến. Hãy cấp nguồn cho Cốc và chờ biểu tượng kết nối chuyển xanh rồi nhấn <strong>Kiểm tra lại</strong>.
+        ⚠️ {{ t('cup_wiz_offline_pre') }} <strong>{{ t('cup_wiz_refresh') }}</strong>{{ t('cup_wiz_offline_post') }}
       </div>
 
       <div class="wizard-audio-grid">
         <div class="wizard-audio-card">
-          <div class="wizard-audio-title">1. Thử loa Cốc</div>
-          <p class="wizard-desc">Phát một câu chào mẫu qua loa gắn vào ReSpeaker XVF3800.</p>
+          <div class="wizard-audio-title">{{ t('cup_wiz_speaker_title') }}</div>
+          <p class="wizard-desc">{{ t('cup_wiz_speaker_desc') }}</p>
           <button
             type="button"
             class="btn btn-secondary"
@@ -409,24 +407,24 @@ const markMicIssue = () => {
             :disabled="speakerState === 'testing'"
             @click="testCupSpeaker"
           >
-            {{ speakerState === 'testing' ? '⏳ Đang phát…' : '🔊 Phát câu thử qua loa' }}
+            {{ speakerState === 'testing' ? t('cup_wiz_speaker_testing') : t('cup_wiz_speaker_btn') }}
           </button>
           <div v-if="speakerState === 'ok'" class="wizard-alert is-ok" data-test="wizard-speaker-ok">
-            ✅ Đã gửi câu chào tới loa Cốc thành công.
+            ✅ {{ t('cup_wiz_speaker_ok') }}
           </div>
           <div v-else-if="speakerState === 'error'" class="wizard-alert is-error" role="alert" data-test="wizard-speaker-error">
-            <strong>Thử loa thất bại:</strong> {{ speakerError }}
+            <strong>{{ t('cup_wiz_speaker_err_label') }}</strong> {{ speakerError }}
             <ol class="wizard-fix-list">
-              <li>Kiểm tra Cốc đang trực tuyến và cắm chặt dây USB vào ReSpeaker XVF3800.</li>
-              <li>Kiểm tra loa 4 Ω cắm đúng cổng loa của XVF3800 và âm lượng chưa bị tắt.</li>
+              <li>{{ t('cup_wiz_speaker_err_li1') }}</li>
+              <li>{{ t('cup_wiz_speaker_err_li2') }}</li>
             </ol>
           </div>
         </div>
 
         <div class="wizard-audio-card">
-          <div class="wizard-audio-title">2. Thử mic — Nói thử “Hey Lyra”</div>
+          <div class="wizard-audio-title">{{ t('cup_wiz_mic_title') }}</div>
           <p class="wizard-desc">
-            Đứng cách Cốc 0,5–1,5 m và nói rõ <strong>“Hey Lyra”</strong>, kiểm tra Cốc tỉnh dậy và trả lời.
+            {{ t('cup_wiz_mic_desc_pre') }} <strong>“Hey Lyra”</strong>{{ t('cup_wiz_mic_desc_post') }}
           </p>
           <div class="wizard-inline-actions">
             <button
@@ -435,7 +433,7 @@ const markMicIssue = () => {
               data-test="wizard-test-mic"
               @click="checkCupMicAndWake"
             >
-              🎙️ Kiểm tra đường mic Cốc
+              {{ t('cup_wiz_mic_check_btn') }}
             </button>
             <button
               type="button"
@@ -443,33 +441,33 @@ const markMicIssue = () => {
               data-test="wizard-mic-trouble"
               @click="markMicIssue"
             >
-              Chưa nghe Lyra trả lời
+              {{ t('cup_wiz_mic_trouble_btn') }}
             </button>
           </div>
           <div v-if="micState === 'ok'" class="wizard-alert is-ok" data-test="wizard-mic-ok">
-            ✅ Đường truyền âm thanh từ Cốc đang trực tuyến.
+            ✅ {{ t('cup_wiz_mic_ok') }}
             <label class="wizard-confirm-wake">
               <input
                 v-model="wakeConfirmed"
                 type="checkbox"
                 data-test="wizard-wake-confirm"
               />
-              Tôi đã nói thử “Hey Lyra” và thấy Lyra phản hồi bình thường.
+              {{ t('cup_wiz_wake_confirm') }}
             </label>
           </div>
           <div v-else-if="micState === 'error'" class="wizard-alert is-error" role="alert" data-test="wizard-mic-error">
-            <strong>Chưa xác nhận được micro Cốc:</strong> {{ micError }}
+            <strong>{{ t('cup_wiz_mic_err_label') }}</strong> {{ micError }}
             <ol class="wizard-fix-list">
-              <li>Kiểm tra đèn nút tắt mic trên Cốc không bị đỏ/tắt tiếng.</li>
-              <li>Chạy <code>deploy/cup/check-pi-audio.sh</code> trên Pi để kiểm tra thiết bị thu XVF3800.</li>
-              <li>Nói lại “Hey Lyra” ở khoảng cách gần hơn rồi thử kiểm tra lại.</li>
+              <li>{{ t('cup_wiz_mic_err_li1') }}</li>
+              <li>{{ t('cup_wiz_mic_err_li2_pre') }} <code>deploy/cup/check-pi-audio.sh</code> {{ t('cup_wiz_mic_err_li2_post') }}</li>
+              <li>{{ t('cup_wiz_mic_err_li3') }}</li>
             </ol>
           </div>
         </div>
       </div>
 
       <div class="wizard-actions">
-        <button type="button" class="btn btn-secondary" @click="goPrev">← Bước 3</button>
+        <button type="button" class="btn btn-secondary" @click="goPrev">{{ t('cup_wiz_prev_3') }}</button>
         <button
           type="button"
           class="btn btn-primary"
@@ -477,32 +475,32 @@ const markMicIssue = () => {
           :disabled="!isStep4Done"
           @click="goNext"
         >
-          Tiếp tục sang Bước 5 →
+          {{ t('cup_wiz_next_5') }}
         </button>
       </div>
     </div>
 
     <!-- BƯỚC 5: Xong -->
     <div v-else class="wizard-panel" data-test="wizard-panel-5">
-      <h3 class="wizard-panel-title">Bước 5 · Hoàn tất thiết lập Cốc Lyra!</h3>
+      <h3 class="wizard-panel-title">{{ t('cup_wiz_s5_title') }}</h3>
       <div class="wizard-alert is-ok" data-test="wizard-step5-done">
-        <strong>🎉 Cốc Lyra đã sẵn sàng sử dụng hàng ngày.</strong>
+        <strong>{{ t('cup_wiz_s5_done_title') }}</strong>
         <ul class="wizard-summary-list">
-          <li><strong>Địa chỉ LAN Private:</strong> <code>{{ status?.bindAddr || '—' }}</code></li>
-          <li><strong>Thiết bị đã ghép đôi:</strong> {{ status?.activeDeviceName || status?.pairedDevices[0]?.deviceName || 'Cốc Lyra' }}</li>
-          <li><strong>Loa & micro (“Hey Lyra”):</strong> {{ isStep4Done ? 'Đã kiểm tra đạt' : 'Chưa chạy kiểm tra âm thanh' }}</li>
+          <li><strong>{{ t('cup_wiz_s5_lan_label') }}</strong> <code>{{ status?.bindAddr || '—' }}</code></li>
+          <li><strong>{{ t('cup_wiz_s5_device_label') }}</strong> {{ status?.activeDeviceName || status?.pairedDevices[0]?.deviceName || t('cup_wiz_default_device') }}</li>
+          <li><strong>{{ t('cup_wiz_s5_audio_label') }}</strong> {{ isStep4Done ? t('cup_wiz_s5_audio_ok') : t('cup_wiz_s5_audio_pending') }}</li>
         </ul>
       </div>
 
       <div class="wizard-actions">
-        <button type="button" class="btn btn-secondary" @click="goPrev">← Bước 4</button>
+        <button type="button" class="btn btn-secondary" @click="goPrev">{{ t('cup_wiz_prev_4') }}</button>
         <button
           type="button"
           class="btn btn-primary"
           data-test="wizard-finish"
           @click="emit('complete')"
         >
-          Hoàn tất & đóng hướng dẫn
+          {{ t('cup_wiz_finish') }}
         </button>
       </div>
     </div>

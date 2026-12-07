@@ -69,6 +69,8 @@ export type IpcClientCommand =
     | 'get_memory_data'
     | 'memory:set_fact'
     | 'memory:get_fact'
+    | 'memory:update_fact'
+    | 'memory:preview_profile_block'
     | 'delete_memory_fact'
     | 'memory:delete_conversation'
     | 'memory:delete_subject'

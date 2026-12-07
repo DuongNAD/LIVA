@@ -23,18 +23,15 @@ const onAsk = () => {
 
 const errorText = (code: string): string => {
   if (code === 'timeout') {
-    return 'Hết thời gian chờ. Đảm bảo Lyra Core chạy bản release (vision cần release).';
+    return 'Hết thời gian chờ phản hồi từ tính năng Nhìn màn hình. Vui lòng thử lại hoặc cập nhật lên bản cài mới.';
   }
   if (code === 'not_connected') return 'Chưa kết nối tới Lyra Core.';
-  // Lõi nay trả về lý do thật thay vì để client chờ hết giờ. Trường hợp hay
-  // gặp nhất là chạy bản debug — dịch sang tiếng Việt kèm cách khắc phục,
-  // thay vì ném nguyên văn tiếng Anh của llama.cpp vào giao diện.
+  // K35 (BL-20): dịch sang hướng dẫn cho người dùng bản cài, không đưa lệnh cargo/JSON nội bộ.
   if (code.includes('requires a release build')) {
-    return 'Vision cần bản build release. Chạy lõi bằng `cargo build --release` rồi thử lại '
-      + '(bản debug bung assert trong bộ nạp mmproj của llama.cpp).';
+    return 'Tính năng Nhìn màn hình chỉ hỗ trợ trên bản cài phát hành chính thức. Bạn cần bản cài mới để sử dụng tính năng này.';
   }
   if (code.includes('mmproj')) {
-    return 'Chưa cấu hình mô hình thị giác. Kiểm tra `ai.mmprojModel` trong data/liva-config.json.';
+    return 'Chưa cài đặt mô hình thị giác trên máy. Hãy tải gói hỗ trợ thị giác trong màn hình tải model hoặc cập nhật bản cài mới.';
   }
   return code;
 };

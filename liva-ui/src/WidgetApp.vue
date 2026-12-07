@@ -181,6 +181,7 @@ interface Message {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  action?: 'open_setup';
   thinking?: string;
   thinkingStartTime?: number;
   thinkingEndTime?: number;
@@ -661,7 +662,13 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
         voice.setPassive();
       }
 
-      const cleanFinalReply = stripAvatarControlTags(data.payload.text);
+      const rawPayload = data.payload as { text: string; action?: string };
+      const isNoModel =
+        rawPayload.action === 'open_setup' || /\bNo model loaded\b/i.test(rawPayload.text ?? '');
+      const msgAction: 'open_setup' | undefined = isNoModel ? 'open_setup' : undefined;
+      const cleanFinalReply = isNoModel
+        ? t('wg_no_model_loaded')
+        : stripAvatarControlTags(rawPayload.text);
       avatarControlStream.reset();
       const finalReply = cleanFinalReply.replace(/\n/g, '<br/>');
 
@@ -700,6 +707,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       const lastMsg = filteredMsgs[filteredMsgs.length - 1];
       if (lastMsg && lastMsg.role === 'assistant') {
         lastMsg.text = finalReply;
+        lastMsg.action = msgAction;
         if (thinkingText) {
           lastMsg.thinking = thinkingText
             .replace(/<br\s*\/?>/gi, '\n')
@@ -721,6 +729,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
             id: generateMsgId(),
             role: 'assistant',
             text: finalReply,
+            action: msgAction,
             thinking: cleanThinking || undefined,
           },
         ];
@@ -1207,6 +1216,21 @@ const openDashboard = () => {
   if (platform) platform.invokeBackend('open_dashboard');
 };
 
+/** K35 (BL-19): mở màn hình tải model (`open_setup`), tự lùi về Dashboard nếu quyền cửa sổ widget từ chối. */
+const openModelSetup = async () => {
+  if (!platform) return;
+  try {
+    await platform.invokeBackend('open_setup');
+  } catch (err) {
+    logger.warn('[WidgetApp]', 'open_setup unavailable from widget, falling back to open_dashboard:', err);
+    try {
+      await platform.invokeBackend('open_dashboard');
+    } catch (dashErr) {
+      logger.warn('[WidgetApp]', 'Failed to open dashboard fallback:', dashErr);
+    }
+  }
+};
+
 // ═══════════════════════════════════════════════════════
 //  Lifecycle
 // ═══════════════════════════════════════════════════════
@@ -1500,6 +1524,15 @@ onDeactivated(() => {
               class="w-full"
               @click="handleRichTextClick"
             ></div>
+            <button
+              v-if="msg.action === 'open_setup'"
+              type="button"
+              data-testid="open-setup-btn"
+              class="mt-1.5 self-start px-3 py-1 rounded-full text-xs font-medium bg-purple-600/90 hover:bg-purple-500 text-white transition cursor-pointer"
+              @click="openModelSetup"
+            >
+              {{ t('wg_open_setup_btn') }}
+            </button>
           </div>
         </template>
         <!-- Thinking indicator -->

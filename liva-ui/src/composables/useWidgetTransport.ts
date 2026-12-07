@@ -112,6 +112,12 @@ export const WIDGET_STREAM_SAFETY_TIMEOUT_MS = 300_000;
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** K35 (BL-19): khớp đúng chuỗi lõi `ERR_NO_MODEL` (`llm/engine.rs:26`) mà không đổi chuỗi lõi. */
+export const isNoModelLoadedError = (raw: string): boolean => /\bNo model loaded\b/i.test(raw);
+
+export const NO_MODEL_LOADED_FRIENDLY_VI =
+  'Lyra chưa có mô hình AI nào sẵn sàng (đang nạp hoặc chưa tải model). Bạn hãy chờ giây lát hoặc mở màn tải model.';
+
 function createVoiceChannel(): Channel<VoiceIpcEvent> {
   if (typeof window !== 'undefined' && !(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
@@ -244,7 +250,15 @@ export function useWidgetTransport(options: UseWidgetTransportOptions) {
       settled = true;
       stopListening();
       logger.warn('[WidgetTransport]', 'chat:completion failed:', err);
-      emitEvent('ai_spoken_response', { text: `⚠️ ${errorText(err)}` });
+      const rawErr = errorText(err);
+      if (isNoModelLoadedError(rawErr)) {
+        emitEvent('ai_spoken_response', {
+          text: `⚠️ ${NO_MODEL_LOADED_FRIENDLY_VI}`,
+          action: 'open_setup',
+        });
+      } else {
+        emitEvent('ai_spoken_response', { text: `⚠️ ${rawErr}` });
+      }
     }
     emitEvent('ai_thinking_end');
   };

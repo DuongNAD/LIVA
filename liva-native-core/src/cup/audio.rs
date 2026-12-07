@@ -49,7 +49,7 @@ pub const CUP_EVENT_CHANNEL_CAPACITY: usize = 32;
 /// Chu kỳ tối thiểu giữa hai cảnh báo / khung `ERR_BACKPRESSURE` liên tiếp.
 pub const BACKPRESSURE_WARN_INTERVAL: Duration = Duration::from_secs(2);
 
-const MAX_SPEAKER_OUT_I16_SAMPLES: usize = (MAX_SPEAKER_OUT_PAYLOAD_BYTES - 12) / 2;
+pub(crate) const MAX_SPEAKER_OUT_I16_SAMPLES: usize = (MAX_SPEAKER_OUT_PAYLOAD_BYTES - 12) / 2;
 
 /// Tuyến thoại độc quyền đang hoạt động (`QD-M23-B6b` #1 Option A).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
@@ -282,11 +282,13 @@ pub(crate) enum CtrlFrame {
     Shutdown,
 }
 
-/// Thông điệp media đi ra socket (giữ nguyên thứ tự FIFO: `Viseme` trước `SpeakerOut`).
+/// Thông điệp media đi ra socket (giữ nguyên thứ tự FIFO: `Viseme` trước `SpeakerOut`,
+/// và `StateAfterMedia` chạy đúng sau các khung media của cùng `turn_epoch`).
 #[derive(Debug)]
 pub(crate) enum MediaFrame {
     Viseme(Viseme),
     SpeakerOut(SpeakerOut),
+    StateAfterMedia(StatePayload),
 }
 
 impl MediaFrame {
@@ -294,6 +296,7 @@ impl MediaFrame {
         match self {
             Self::Viseme(v) => v.turn_epoch,
             Self::SpeakerOut(s) => s.turn_epoch,
+            Self::StateAfterMedia(st) => st.turn_epoch,
         }
     }
 
@@ -301,6 +304,7 @@ impl MediaFrame {
         match self {
             Self::Viseme(v) => BodyLinkMessage::Viseme(v),
             Self::SpeakerOut(s) => BodyLinkMessage::SpeakerOut(s),
+            Self::StateAfterMedia(st) => BodyLinkMessage::State(st),
         }
     }
 }
@@ -659,7 +663,7 @@ fn purge_stale_media(
     }
 }
 
-async fn send_media_with_flush_preempt(
+pub(crate) async fn send_media_with_flush_preempt(
     media_tx: &mpsc::Sender<MediaFrame>,
     flush_signal: &FlushSignal,
     frame: MediaFrame,
@@ -907,6 +911,10 @@ impl CupAudioSession {
 
     pub(crate) fn has_aec(&self) -> bool {
         self.coordinator.has_aec()
+    }
+
+    pub(crate) fn coordinator(&self) -> Arc<VoiceCoordinator> {
+        Arc::clone(&self.coordinator)
     }
 
     /// Đẩy khung `MIC_IN` vào hàng đợi giới hạn 64 gói mà KHÔNG chặn luồng đọc TLS.

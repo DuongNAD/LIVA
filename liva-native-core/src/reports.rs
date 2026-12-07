@@ -610,6 +610,15 @@ where
         })
         .await?;
 
+    // K28 (BL-03): đọc tiêu đề đã che bí mật của báo cáo mức cao (`important`/`urgent`) ra loa Cốc
+    // khi đủ 3 điều kiện (Cốc đang nối, `LIVA_CUP_ANNOUNCE` bật — mặc định TẮT, và không có lượt thoại đang chạy).
+    // Tuyệt đối không đọc `body` ra loa (giữ nguyên hợp đồng riêng tư `SEC-A2-06`).
+    crate::cup::announce::spawn_report_announce_if_eligible(
+        Arc::clone(state),
+        level,
+        scrub_push_title(&title),
+    );
+
     if push {
         let db = state.db.clone();
         let push_title = scrub_push_title(&title);

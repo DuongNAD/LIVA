@@ -102,6 +102,14 @@ fn widget_khong_co_quyen_vault_setup_dialog_hay_process() {
         "autostart:allow-disable",
         "global-shortcut:default",
         "global-shortcut:allow-register",
+        "allow-get-timer-notification-enabled",
+        "allow-set-timer-notification-enabled",
+        "notification:default",
+        "notification:allow-notify",
+        "notification:allow-show",
+        "notification:allow-batch",
+        "notification:allow-is-permission-granted",
+        "notification:allow-request-permission",
     ] {
         assert!(!permissions.contains(forbidden), "widget thừa {forbidden}");
     }
@@ -139,6 +147,14 @@ fn setup_chi_co_quyen_tai_artifact_va_dong_cua_so() {
         "autostart:allow-disable",
         "global-shortcut:default",
         "global-shortcut:allow-register",
+        "allow-get-timer-notification-enabled",
+        "allow-set-timer-notification-enabled",
+        "notification:default",
+        "notification:allow-notify",
+        "notification:allow-show",
+        "notification:allow-batch",
+        "notification:allow-is-permission-granted",
+        "notification:allow-request-permission",
     ] {
         assert!(!permissions.contains(forbidden), "setup thừa {forbidden}");
     }
@@ -158,9 +174,13 @@ fn dashboard_co_vault_nhung_khong_dieu_khien_widget() {
         "process:allow-exit",
         "process:allow-restart",
         "allow-get-global-shortcut-status",
+        "allow-get-timer-notification-enabled",
+        "allow-set-timer-notification-enabled",
         "autostart:allow-is-enabled",
         "autostart:allow-enable",
         "autostart:allow-disable",
+        "notification:allow-is-permission-granted",
+        "notification:allow-request-permission",
     ] {
         assert!(permissions.contains(required), "dashboard thiếu {required}");
     }
@@ -178,6 +198,10 @@ fn dashboard_co_vault_nhung_khong_dieu_khien_widget() {
         "global-shortcut:allow-register",
         "global-shortcut:allow-unregister",
         "global-shortcut:allow-unregister-all",
+        "notification:default",
+        "notification:allow-notify",
+        "notification:allow-show",
+        "notification:allow-batch",
     ] {
         assert!(
             !permissions.contains(forbidden),
@@ -198,6 +222,8 @@ fn test_tauri_ipc_channel_commands_registered_in_build_manifest() {
         "\"native_ipc_call\"",
         "\"native_ipc_call_stream\"",
         "\"get_global_shortcut_status\"",
+        "\"get_timer_notification_enabled\"",
+        "\"set_timer_notification_enabled\"",
     ] {
         assert!(
             build_rs.contains(cmd),

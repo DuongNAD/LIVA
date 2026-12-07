@@ -118,7 +118,7 @@ describe("AISettings.vue", () => {
     await flushPromises();
 
     const pickButtons = wrapper.findAll(".input-with-btn button");
-    expect(pickButtons).toHaveLength(2);
+    expect(pickButtons).toHaveLength(3);
 
     // 1. Cancel dialog
     dialogOpenMock.mockResolvedValueOnce(null);
@@ -223,6 +223,7 @@ describe("AISettings.vue", () => {
         localModelsDir: "/models",
         routerModel: "r.gguf",
         expertModel: "e.gguf",
+        mmprojModel: "",
       },
     });
     expect(wrapper.find('[data-testid="ai-legacy-cloud-warning"]').exists()).toBe(false);
@@ -240,6 +241,102 @@ describe("AISettings.vue", () => {
 
     expect(toastMock.error).toHaveBeenCalledWith("ai_save_err:disk full");
     expect(wrapper.text()).toContain("ai_save_err:disk full");
+    wrapper.unmount();
+  });
+
+  it("renders mmproj input (blank = auto), hydrates configured value, picks relative/external paths, and persists trimmed value (K61)", async () => {
+    configDataRef.value = {
+      ai: {
+        provider: "local",
+        localModelsDir: "D:\\01_AI_Models\\liva-llm",
+        routerModel: "gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        expertModel: "",
+        mmprojModel: "gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf",
+      },
+    };
+    const wrapper = mount(AISettings);
+    await flushPromises();
+
+    const mmprojInput = wrapper.get('[data-testid="mmproj-model-input"]');
+    expect(mmprojInput.attributes("placeholder")).toBe("ai_mmproj_ph");
+    expect(wrapper.get('[data-testid="mmproj-model-help"]').text()).toBe("ai_mmproj_label");
+    expect(wrapper.find('label[for="mmproj-model"]').text()).toBe("ai_mmproj_title");
+    expect((mmprojInput.element as HTMLInputElement).value).toBe(
+      "gemma-4-E4B-it-qat-GGUF/mmproj-F16.gguf"
+    );
+
+    const mmprojBtn = wrapper.get('[data-testid="mmproj-picker-btn"]');
+
+    // 1. Pick file INSIDE localModelsDir -> keeps localModelsDir and stores relative path
+    dialogOpenMock.mockResolvedValueOnce(
+      "D:\\01_AI_Models\\liva-llm\\Qwen3-VL-2B-Instruct-GGUF\\mmproj-F16.gguf"
+    );
+    await mmprojBtn.trigger("click");
+    await flushPromises();
+    expect((wrapper.get("#local-models-dir").element as HTMLInputElement).value).toBe(
+      "D:\\01_AI_Models\\liva-llm"
+    );
+    expect((mmprojInput.element as HTMLInputElement).value).toBe(
+      "Qwen3-VL-2B-Instruct-GGUF/mmproj-F16.gguf"
+    );
+
+    // 2. Pick file OUTSIDE localModelsDir -> updates localModelsDir + filename
+    dialogOpenMock.mockResolvedValueOnce("/opt/custom-vision/mmproj-custom.gguf");
+    await mmprojBtn.trigger("click");
+    await flushPromises();
+    expect((wrapper.get("#local-models-dir").element as HTMLInputElement).value).toBe(
+      "/opt/custom-vision"
+    );
+    expect((mmprojInput.element as HTMLInputElement).value).toBe("mmproj-custom.gguf");
+
+    // 3. Plain bare filename via dialog
+    dialogOpenMock.mockResolvedValueOnce("bare-mmproj.gguf");
+    await mmprojBtn.trigger("click");
+    await flushPromises();
+    expect((mmprojInput.element as HTMLInputElement).value).toBe("bare-mmproj.gguf");
+
+    // 4. Native dialog rejects -> fallback web file input without .path
+    const hiddenInput = wrapper.get('input[type="file"]');
+    dialogOpenMock.mockRejectedValueOnce(new Error("no tauri"));
+    await mmprojBtn.trigger("click");
+    await flushPromises();
+    Object.defineProperty(hiddenInput.element as HTMLInputElement, "files", {
+      configurable: true,
+      value: [{ name: "web-mmproj.gguf" }],
+    });
+    await hiddenInput.trigger("change");
+    expect((mmprojInput.element as HTMLInputElement).value).toBe("web-mmproj.gguf");
+
+    // 5. Save explicit mmproj value
+    const saveBtn = wrapper
+      .findAll("button")
+      .find((b) => b.text().includes("ai_save") || b.classes("btn-primary"));
+    await saveBtn!.trigger("click");
+    await flushPromises();
+    expect(gatewayMock.updateConfig).toHaveBeenLastCalledWith({
+      ai: {
+        provider: "local",
+        localModelsDir: "/opt/custom-vision",
+        routerModel: "gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        expertModel: "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+        mmprojModel: "web-mmproj.gguf",
+      },
+    });
+
+    // 6. Clear mmproj (whitespace -> trimmed empty string = auto mode) and save
+    await mmprojInput.setValue("   ");
+    await saveBtn!.trigger("click");
+    await flushPromises();
+    expect(gatewayMock.updateConfig).toHaveBeenLastCalledWith({
+      ai: {
+        provider: "local",
+        localModelsDir: "/opt/custom-vision",
+        routerModel: "gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        expertModel: "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+        mmprojModel: "",
+      },
+    });
+
     wrapper.unmount();
   });
 });

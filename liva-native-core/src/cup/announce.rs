@@ -160,15 +160,17 @@ impl CupAnnounceChannel {
             .map(|c| c.current_turn_epoch())
             .unwrap_or(0);
         let floor = coord_epoch.max(self.flush_signal.pending_epoch());
-        let mut allocated = 1u32;
-        let _ = self
-            .next_announce_epoch
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
-                let next = prev.max(floor).saturating_add(1).max(1);
-                allocated = next;
-                Some(next)
-            });
-        allocated
+        loop {
+            let prev = self.next_announce_epoch.load(Ordering::SeqCst);
+            let next = prev.max(floor).saturating_add(1).max(1);
+            if self
+                .next_announce_epoch
+                .compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 
     /// Đẩy PCM đã tổng hợp ra loa Cốc qua `CupSessionWriter` với `turn_epoch` mới, tuyệt đối không

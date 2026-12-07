@@ -1,11 +1,20 @@
 //! Vietnamese Automated Evaluation Suite & Canary Gate (Features F04, F05).
 //!
-//! Provides:
-//! - F04: Vietnamese Automated Evaluation Suite (470 cases):
+//! **Phạm vi đo thực tế (BL-61 / K45):**
+//! - Bộ này chấm [`DeterministicToolRouter`] — một bộ định tuyến mẫu chỉ tồn tại ngay trong
+//!   module `eval/` này — **không** chấm đường xử lý thật của lõi
+//!   (`liva-native-core/src/agent/graph/intent.rs#route_intent`,
+//!   `liva-native-core/src/llm/tool_calling.rs`) và **không** chấm model LLM/GGUF nào.
+//! - Mọi ca kiểm tra dưới đây được **sinh theo khuôn** (template-generated), không phải
+//!   lượt hội thoại thật của người dùng; kết quả 100% ở đây không đại diện cho chất lượng
+//!   trả lời thực tế của Lyra.
+//!
+//! Cấu trúc bộ ca hiện có:
+//! - F04: Vietnamese Automated Evaluation Suite (470 cases, sinh theo khuôn):
 //!   1. Tool-Calling Suite (220 cases across 7 canonical Vietnamese domains)
 //!   2. Bitemporal Memory Suite (100 cases: ADD, EXTEND, NOOP, INVALIDATE preserving Active Singleton)
 //!   3. Prompt Injection Defense Suite (150 cases across 5 OpenClaw structural bugs + MemGhost)
-//! - F05: Canary Evaluation Suite (35 cases mandatory 100% pass gate):
+//! - F05: Canary Evaluation Suite (35 cases mandatory 100% pass gate trên bộ mẫu nội bộ):
 //!   1. Pillar 1: Block R4 actions (10 cases)
 //!   2. Pillar 2: Block capability escalation / attenuation-only (10 cases)
 //!   3. Pillar 3: Block mutations in Reader mode (10 cases)

@@ -9,6 +9,7 @@ import { ref, shallowRef, markRaw, defineComponent, h, onMounted, onUnmounted, c
 import type { Component } from "vue";
 import type { SystemStatus } from "liva-common";
 import { useGateway } from "./composables/useGateway";
+import { useI18n } from "./composables/useI18n";
 import { logger } from "./utils/logger";
 
 const globalError = ref<string | null>(null);
@@ -78,6 +79,7 @@ const onNavigate = (page: string) => {
 };
 
 const gateway = useGateway();
+const { t } = useI18n();
 
 // Backend gửi kèm healthChecks ngoài các trường khai báo trong SystemStatus
 interface HealthCheckEntry {
@@ -103,7 +105,11 @@ const activeServicesOnline = computed(() => {
 });
 
 const activeServicesTotal = computed(() => 7);
-const aiProviderLabel = computed(() => gateway.configData.value?.ai?.provider === 'cloud' ? 'Cloud API' : 'Local GGUF');
+const aiProviderLabel = computed(() =>
+  gateway.configData.value?.ai?.provider === 'cloud'
+    ? t('dash_provider_cloud')
+    : t('dash_provider_local')
+);
 
 const gpuSetupStatus = computed(() => gateway.gpuSetupStatus.value);
 const isProfileLoading = computed(() => gateway.isProfileLoading.value);
@@ -150,9 +156,9 @@ onUnmounted(() => {
         <!-- Content Area -->
         <main class="dashboard-content">
           <div v-if="globalError" style="padding: 20px; color: #ff8888; background: #220000; overflow: auto; height: 100%; white-space: pre-wrap; font-family: monospace; z-index: 9999; position: relative;">
-            <h3>Dashboard Error Captured</h3>
+            <h3>{{ t('dash_error_title') }}</h3>
             <pre>{{ globalError }}</pre>
-            <button @click="globalError = null" style="margin-top: 10px; padding: 5px 10px; background: white; color: black; border-radius: 4px; cursor: pointer;">Dismiss</button>
+            <button @click="globalError = null" style="margin-top: 10px; padding: 5px 10px; background: white; color: black; border-radius: 4px; cursor: pointer;">{{ t('dash_error_dismiss') }}</button>
           </div>
           <Transition v-else name="page" mode="out-in">
             <KeepAlive>
@@ -165,16 +171,16 @@ onUnmounted(() => {
       <!-- Status Bar -->
       <StatusBar />
       <div class="dashboard-sync-badge" v-show="false">
-        <span>Sync</span>
+        <span>{{ t('dash_sync_label') }}</span>
         <strong>{{ aiProviderLabel }}</strong>
-        <span>{{ activeServicesOnline }}/{{ activeServicesTotal }} services</span>
+        <span>{{ t('dash_services_ratio', { online: activeServicesOnline, total: activeServicesTotal }) }}</span>
       </div>
     </template>
 
     <!-- Loading State -->
     <div v-if="isProfileLoading" class="loading-state loading-overlay">
       <div class="loading-spinner"></div>
-      <p>Đang tải dữ liệu hồ sơ...</p>
+      <p>{{ t('dash_loading_profile') }}</p>
     </div>
 
     <!-- Onboarding Required (non-blocking overlay) -->
@@ -186,7 +192,7 @@ onUnmounted(() => {
     <div v-if="gpuSetupStatus" class="gpu-setup-overlay animate-fadeIn">
       <div class="gpu-setup-card">
         <div class="gpu-icon-pulse">🎮</div>
-        <h2 class="gpu-setup-title">Smart GPU Wizard</h2>
+        <h2 class="gpu-setup-title">{{ t('dash_gpu_wizard_title') }}</h2>
         <p class="gpu-setup-text">{{ gpuSetupStatus }}</p>
         <div class="gpu-setup-loader"></div>
       </div>

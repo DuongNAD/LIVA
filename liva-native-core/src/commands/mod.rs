@@ -53,5 +53,6 @@ pub mod reports;
 pub mod setup;
 pub mod skill_store;
 pub mod task;
+pub mod timer;
 pub mod vision;
 pub mod voice;

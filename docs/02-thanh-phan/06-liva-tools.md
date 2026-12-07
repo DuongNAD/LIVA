@@ -93,7 +93,7 @@ Không kiểm CUDA/VRAM. Cờ `--check-models` được khai báo nhưng không 
 
 ### 3.4. `eval`
 
-`eval` không kèm đích chạy `recall`, `retrieval`, `stress`, `tool_calling`, `vietnamese` (`crates/liva-tools/src/main.rs#run_eval`). Các đích nhận tham số riêng: `tool_calling --dataset`, `recall --suite` (alias `liva`), `retrieval --queries`, `stress --rounds`, `vietnamese --out-markdown` (alias `vi`) (`crates/liva-tools/src/main.rs#EvalTarget`).
+`eval` không kèm đích chạy `recall`, `retrieval`, `stress`, `tool_calling`, `vietnamese` (`crates/liva-tools/src/main.rs#run_eval`). Các đích nhận tham số riêng: `tool_calling --dataset`, `recall --suite` (alias `liva`), `retrieval --queries`, `stress --rounds`, `vietnamese --out-markdown` (alias `vi`) (`crates/liva-tools/src/main.rs#EvalTarget`). Lưu ý: đích `vietnamese` gọi `liva-native-core/src/eval/vietnamese_suite.rs#run_vietnamese_evaluation_suite`, chỉ chấm bộ định tuyến mẫu `DeterministicToolRouter` trên các ca sinh theo khuôn (không chấm đường xử lý thật của lõi hay model GGUF cục bộ).
 
 ## 4. Quan hệ với `liva-native-core/src/bin/`
 

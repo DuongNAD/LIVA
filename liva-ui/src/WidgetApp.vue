@@ -53,6 +53,7 @@ import type {
 } from './types/gateway';
 import { useWidgetWindow } from './composables/useWidgetWindow';
 import { createConsentStateSync } from './composables/consentStateSync';
+import { useTimerNotifications } from './composables/useTimerNotifications';
 import type { ToolPanelView } from './types/ui';
 import CoTAccordion from './components/CoTAccordion.vue';
 import { StreamBatcher } from './utils/streamBatcher';
@@ -766,6 +767,8 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       pushAssistantLine(`🛑 ${t('wg_cua_stopped')}`);
     } else if (data.event === 'cua:emergency_stop_error') {
       pushAssistantLine(`⚠️ ${data.payload?.error || t('wg_cua_stop_failed')}`);
+    } else if (data.event === 'timer:fired') {
+      pushTimerFired(data.payload);
     } else if (data.event === 'ai_expert_suggestion') {
       const expertPayload = data.payload as { goi_y_expert?: boolean } | undefined;
       if (expertPayload?.goi_y_expert) {
@@ -925,6 +928,12 @@ const widgetConsentSync = createConsentStateSync();
 const observationRecordingActive = ref(false);
 const observationRevoking = ref(false);
 let consentChangedUnlisten: (() => void) | null = null;
+let timerFiredUnlisten: (() => void) | null = null;
+const {
+  activeAlerts: timerAlerts,
+  pushTimerFired,
+  dismissTimerAlert,
+} = useTimerNotifications();
 let widgetUnmounted = false;
 
 const syncObservationRecordingFlag = (nextActive: boolean) => {
@@ -1277,25 +1286,48 @@ onMounted(() => {
   // chuyển đổi active: false -> true của collector trong lúc widget vừa mount.
   if (platform?.platformName === 'tauri') {
     import('@tauri-apps/api/event')
-      .then(({ listen }) =>
+      .then(({ listen }) => {
         listen('consent:changed', (ev: { payload: unknown }) => {
           applyWidgetConsentEvent(ev.payload);
-        }),
-      )
-      .then((unlisten) => {
-        if (widgetUnmounted) {
-          Promise.resolve()
-            .then(() => unlisten())
-            .catch((err) => {
-              logger.warn('[Widget] Failed to unlisten consent:changed:', err);
-            });
-          return;
-        }
-        consentChangedUnlisten = unlisten;
-        void syncWidgetConsentStatus();
+        })
+          .then((unlisten) => {
+            if (widgetUnmounted) {
+              Promise.resolve()
+                .then(() => unlisten())
+                .catch((err) => {
+                  logger.warn('[Widget] Failed to unlisten consent:changed:', err);
+                });
+              return;
+            }
+            consentChangedUnlisten = unlisten;
+            void syncWidgetConsentStatus();
+          })
+          .catch((err) => {
+            logger.warn('[Widget] Failed to listen consent:changed:', err);
+            if (!widgetUnmounted) {
+              void syncWidgetConsentStatus();
+            }
+          });
+
+        // K27 (BL-02): lắng nghe sự kiện hẹn giờ/báo thức hết giờ từ lõi.
+        listen('timer:fired', (ev: { payload: unknown }) => {
+          pushTimerFired(ev.payload);
+        })
+          .then((unlisten) => {
+            if (widgetUnmounted) {
+              Promise.resolve()
+                .then(() => unlisten())
+                .catch(() => undefined);
+              return;
+            }
+            timerFiredUnlisten = unlisten;
+          })
+          .catch((err) => {
+            logger.warn('[Widget] Failed to listen timer:fired:', err);
+          });
       })
       .catch((err) => {
-        logger.warn('[Widget] Failed to listen consent:changed:', err);
+        logger.warn('[Widget] Failed to load @tauri-apps/api/event:', err);
         if (!widgetUnmounted) {
           void syncWidgetConsentStatus();
         }
@@ -1305,6 +1337,13 @@ onMounted(() => {
 
 onUnmounted(() => {
   widgetUnmounted = true;
+  if (timerFiredUnlisten) {
+    const unlisten = timerFiredUnlisten;
+    timerFiredUnlisten = null;
+    Promise.resolve()
+      .then(() => unlisten())
+      .catch(() => undefined);
+  }
   if (consentChangedUnlisten) {
     const unlisten = consentChangedUnlisten;
     consentChangedUnlisten = null;
@@ -1492,6 +1531,41 @@ onDeactivated(() => {
           </svg>
         </button>
       </div>
+      <!-- K27 (BL-02): Thông báo khi hẹn giờ hoặc báo thức hết giờ -->
+      <div
+        v-if="timerAlerts.length > 0"
+        data-testid="timer-fired-banner"
+        role="alert"
+        aria-live="assertive"
+        class="pointer-events-auto mb-2 flex flex-col gap-1.5 w-full"
+      >
+        <div
+          v-for="alert in timerAlerts"
+          :key="alert.id"
+          :data-testid="`timer-fired-item-${alert.id}`"
+          class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400/60 text-amber-100 backdrop-blur-md text-xs shadow-lg"
+        >
+          <div class="flex flex-col min-w-0">
+            <span class="font-semibold truncate">
+              ⏰ {{ alert.kind === 'alarm' ? t('wg_alarm_fired_title') : t('wg_timer_fired_title') }}:
+              {{ alert.label }}
+            </span>
+            <span v-if="alert.cupConnected" class="text-[10px] text-amber-200/80">
+              {{ t('wg_timer_cup_synced') }}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="timer-fired-dismiss"
+            :aria-label="t('wg_timer_dismiss')"
+            class="shrink-0 px-2 py-0.5 rounded-md bg-amber-400/25 hover:bg-amber-400/40 text-amber-50 font-medium transition-colors"
+            @click="dismissTimerAlert(alert.id)"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
       <!-- Messages (scrollable) -->
       <div
         ref="chatContainer"

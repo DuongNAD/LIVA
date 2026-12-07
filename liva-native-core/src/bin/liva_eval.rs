@@ -2,15 +2,24 @@
 //!
 //! Inspired by DeepSeek Harness / Cordis benchmark runners.
 //! Measures Raw TTFT, Visible TTFT, TPS, Tool Call Accuracy, Argument Validation,
-//! and CoT Soundness across Local GGUF models and Cloud APIs.
+//! and CoT Soundness trên `MockProvider` (mặc định) và `CloudApiProvider` (HTTP OpenAI-compatible).
 //!
-//! Usage:
+//! **Giới hạn thực tế (BL-61 / K45):**
+//! - **Chưa có provider chạy model GGUF cục bộ** (`liva-native-core/src/eval/runner.rs` chỉ
+//!   cài `EvaluationProvider` cho `MockProvider` và `CloudApiProvider`).
+//! - Provider `cloud` gọi API kiểu OpenAI nên về nguyên tắc có thể trỏ vào API tương thích
+//!   OpenAI của chính lõi (`LIVA_OPENAI_PORT`) — **chưa thử**.
+//! - Thư mục `benchmarks/` hiện **chưa tồn tại** trong repo; khi dùng `--suite` cần tự truyền
+//!   đường dẫn tới file JSON bộ câu của bạn.
+//! - `liva-native-core/Cargo.toml` đặt `autobins = false` và không khai báo `[[bin]]` cho file này.
+//!
+//! Usage (tham khảo khi build thủ công với suite tự chuẩn bị):
 //! ```powershell
-//! # Run default benchmark suite with mock provider:
+//! # Run default built-in suite with mock provider:
 //! cargo run --bin liva_eval
 //!
-//! # Run custom suite with cloud API:
-//! cargo run --bin liva_eval -- --suite benchmarks/core.json --provider cloud --api-base https://api.deepseek.com/v1 --api-key $env:DEEPSEEK_API_KEY --model deepseek-chat
+//! # Run custom suite JSON (lưu ý: thư mục `benchmarks/` chưa có sẵn trong repo) with cloud API:
+//! cargo run --bin liva_eval -- --suite path/to/suite.json --provider cloud --api-base https://api.deepseek.com/v1 --api-key $env:DEEPSEEK_API_KEY --model deepseek-chat
 //!
 //! # CI Gate check:
 //! cargo run --bin liva_eval -- --min-accuracy 0.90 --max-ttft-p95 850 --out json

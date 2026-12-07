@@ -191,6 +191,10 @@ const enUS = {
   wg_cua_halted_title: 'Computer control halted — reset in Dashboard',
   wg_cua_stopped: 'Emergency stop triggered: computer control is halted.',
   wg_cua_stop_failed: 'Could not trigger computer control emergency stop.',
+  wg_timer_fired_title: 'Timer finished',
+  wg_alarm_fired_title: 'Alarm',
+  wg_timer_dismiss: 'Dismiss timer alert',
+  wg_timer_cup_synced: 'Synced to Cup',
   wg_stop_mic: 'Stop Recording',
   wg_start_mic: 'Talk to Lyra',
   wg_listening_via_cup: 'Listening via Cup',
@@ -421,7 +425,24 @@ const enUS = {
   set_close: 'Close',
   set_saving: 'Saving...',
   set_saved: '✓ System settings saved!',
-  set_save_err: 'Could not save settings: {error}'
+  set_save_err: 'Could not save settings: {error}',
+
+  // K48 PR 1 — DashboardApp, CoTAccordion, ResourceMeter, SkeletonLoader, ToastContainer
+  dash_provider_cloud: 'Cloud API',
+  dash_provider_local: 'Local GGUF',
+  dash_error_title: 'Dashboard Error Captured',
+  dash_error_dismiss: 'Dismiss',
+  dash_sync_label: 'Sync',
+  dash_services_ratio: '{online}/{total} services',
+  dash_loading_profile: 'Loading profile data...',
+  dash_gpu_wizard_title: 'Smart GPU Wizard',
+  cot_reasoning_streaming: 'Reasoning Process...',
+  cot_reasoning_done: 'Reasoning Process',
+  cot_tokens: '{count} tokens',
+  res_meter_machine: 'Host',
+  res_meter_yield_title: 'Governor lowered priority to yield host resources',
+  skeleton_loading_aria: 'Loading...',
+  toast_close_aria: 'Close notification'
 };
 
 const viVN = {
@@ -614,6 +635,10 @@ const viVN = {
   wg_cua_halted_title: 'Điều khiển máy tính đang tạm dừng khẩn — mở lại trong Dashboard',
   wg_cua_stopped: 'Đã dừng khẩn điều khiển máy tính.',
   wg_cua_stop_failed: 'Không gửi được lệnh dừng khẩn điều khiển máy tính.',
+  wg_timer_fired_title: 'Hết giờ hẹn',
+  wg_alarm_fired_title: 'Báo thức',
+  wg_timer_dismiss: 'Đóng thông báo hẹn giờ',
+  wg_timer_cup_synced: 'Đã đồng bộ cốc',
   wg_stop_mic: 'Dừng ghi âm',
   wg_start_mic: 'Nói với Lyra',
   wg_listening_via_cup: 'Đang nghe qua cốc',
@@ -842,7 +867,24 @@ const viVN = {
   set_close: 'Đóng',
   set_saving: 'Đang lưu...',
   set_saved: '✓ Đã lưu cài đặt hệ thống!',
-  set_save_err: 'Không thể lưu cài đặt: {error}'
+  set_save_err: 'Không thể lưu cài đặt: {error}',
+
+  // K48 PR 1 — DashboardApp, CoTAccordion, ResourceMeter, SkeletonLoader, ToastContainer
+  dash_provider_cloud: 'Cloud API',
+  dash_provider_local: 'GGUF cục bộ',
+  dash_error_title: 'Đã bắt lỗi giao diện Dashboard',
+  dash_error_dismiss: 'Đóng',
+  dash_sync_label: 'Đồng bộ',
+  dash_services_ratio: '{online}/{total} dịch vụ',
+  dash_loading_profile: 'Đang tải dữ liệu hồ sơ...',
+  dash_gpu_wizard_title: 'Trợ lý thiết lập GPU thông minh',
+  cot_reasoning_streaming: 'Đang suy luận...',
+  cot_reasoning_done: 'Quá trình suy luận',
+  cot_tokens: '{count} token',
+  res_meter_machine: 'Máy',
+  res_meter_yield_title: 'Governor đang hạ ưu tiên để nhường máy',
+  skeleton_loading_aria: 'Đang tải...',
+  toast_close_aria: 'Đóng thông báo'
 };
 
 const dictionaries: Record<string, Record<string, string>> = {

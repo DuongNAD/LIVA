@@ -93,6 +93,9 @@ import {
   parseCupTimerDetail,
   type CupTimerBannerState,
 } from '../composables/useTimerNotifications';
+import { useI18n } from './cupI18n';
+
+const { t } = useI18n();
 
 interface CupAvatarEngineApi {
   startAudioLipSync?: (analyser: AnalyserNode) => void;
@@ -329,16 +332,16 @@ watch(isBridgeMicMuted, (muted) => {
 });
 
 const micButtonLabel = computed(() => {
-  if (isBridgeMicMuted.value || micMode.value === 'muted') return 'Mic đang tắt';
-  if (micMode.value === 'talking') return 'Đang nói…';
-  return 'Bấm để nói';
+  if (isBridgeMicMuted.value || micMode.value === 'muted') return t('cup_talk_muted');
+  if (micMode.value === 'talking') return t('cup_talk_talking');
+  return t('cup_talk_idle');
 });
 
 const micButtonHint = computed(() => {
-  if (isBridgeMicMuted.value) return 'Đã khoá bằng nút trên đế · bấm nút đế để mở';
-  if (micMode.value === 'muted') return 'Bấm nói · Giữ mở mic (Space)';
-  if (micMode.value === 'talking') return 'Bấm dừng · Giữ tắt mic (Space)';
-  return 'Bấm nói · Giữ tắt mic (Space)';
+  if (isBridgeMicMuted.value) return t('cup_talk_hint_hw_muted');
+  if (micMode.value === 'muted') return t('cup_talk_hint_muted');
+  if (micMode.value === 'talking') return t('cup_talk_hint_talking');
+  return t('cup_talk_hint_idle');
 });
 
 function onTalkPressStart(): void {
@@ -453,10 +456,10 @@ const presenceTracker = new CupPresenceTracker({
 });
 
 const presenceLabel = computed(() => {
-  if (!isPresenceCameraOn.value) return 'Hiện diện: tắt';
-  if (presenceState.value === 'present') return 'Có người';
-  if (presenceState.value === 'away') return 'Vắng mặt';
-  return 'Đang quan sát…';
+  if (!isPresenceCameraOn.value) return t('cup_presence_off');
+  if (presenceState.value === 'present') return t('cup_presence_present');
+  if (presenceState.value === 'away') return t('cup_presence_away');
+  return t('cup_presence_watching');
 });
 
 async function togglePresenceCamera(): Promise<void> {
@@ -1027,9 +1030,9 @@ defineExpose({
         aria-live="polite"
       >
         <span class="cup-mic-muted-dot" aria-hidden="true" />
-        <span class="cup-mic-muted-label">Mic đang tắt</span>
+        <span class="cup-mic-muted-label">{{ t('cup_mic_muted_label') }}</span>
         <span class="cup-mic-muted-detail">
-          {{ isBridgeMicMuted ? 'Đã khoá bằng nút trên đế' : 'Nhấn giữ hoặc bấm để mở lại' }}
+          {{ isBridgeMicMuted ? t('cup_mic_muted_hw') : t('cup_mic_muted_ui') }}
         </span>
       </div>
 
@@ -1060,8 +1063,8 @@ defineExpose({
         aria-live="polite"
       >
         <span class="cup-speaking-led" data-testid="cup-speaking-led" aria-hidden="true" />
-        <span class="cup-speaking-label">Đang nói</span>
-        <span class="cup-speaking-detail">Lyra đang trả lời</span>
+        <span class="cup-speaking-label">{{ t('cup_speaking_label') }}</span>
+        <span class="cup-speaking-detail">{{ t('cup_speaking_detail') }}</span>
       </div>
 
       <!-- K27 (BL-02): Đếm ngược / báo thức trên màn Cốc qua trường `STATE.detail` có sẵn -->
@@ -1081,9 +1084,9 @@ defineExpose({
           {{
             cupTimerOverlay.mode === 'fired'
               ? cupTimerOverlay.kind === 'alarm'
-                ? '⏰ Báo thức'
-                : '⏰ Hết giờ'
-              : '⏳ Đếm ngược'
+                ? t('cup_timer_alarm')
+                : t('cup_timer_fired')
+              : t('cup_timer_countdown')
           }}: {{ cupTimerOverlay.label }}
         </span>
         <span v-if="cupTimerOverlay.mode === 'countdown'" class="cup-timer-clock" data-testid="cup-timer-clock">
@@ -1107,7 +1110,7 @@ defineExpose({
       <!-- Lớp phủ ngủ & màn tối dần khi mất kết nối LIVA (GĐ5) -->
       <div v-if="isSleeping" class="cup-sleep-overlay" data-testid="cup-sleep-overlay" role="status">
         <span class="cup-sleep-zzz" aria-hidden="true">Z z z</span>
-        <span class="cup-sleep-text">Lyra đang nghỉ — chờ nối lại với LIVA</span>
+        <span class="cup-sleep-text">{{ t('cup_sleep_text') }}</span>
       </div>
 
       <!-- Lớp làm tối dần khi vắng người lâu theo PRESENCE (D27) -->
@@ -1121,7 +1124,7 @@ defineExpose({
         role="status"
       >
         <span v-if="dimSnapshot.level === 'dimmed'" class="cup-presence-dim-hint">
-          Vắng người · chạm màn hình hoặc tiến lại gần để sáng lại
+          {{ t('cup_presence_dim_hint') }}
         </span>
       </div>
 

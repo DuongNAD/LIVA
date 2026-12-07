@@ -1,8 +1,8 @@
 ---
 title: "Crate liva-cua: tự động hoá máy tính (CUA)"
-updated: 2026-12-03
+updated: 2026-12-07
 commit: 6d951fdb
-stale-ok: dfd9c011
+stale-ok: 2351b08d
 status: living
 covers:
   - crates/liva-cua/Cargo.toml
@@ -69,7 +69,7 @@ Ba đường đọc giao diện:
 
 - Windows (`perception/`): duyệt control con bằng `EnumChildWindows` (`crates/liva-cua/src/perception/win32.rs:1-10`) để đánh số Set-of-Mark.
 - Windows UI Automation chỉ-đọc (`crates/liva-cua/src/uia_finder.rs#find_uia_elements_in_window`, K39): duyệt cây ControlView có giới hạn chiều sâu/node/thời gian, bỏ qua trường mật khẩu fail-closed để tìm toạ độ `CuaRect` của nút trong cửa sổ đang mở.
-- Lớp phủ Show-Me-How (`crates/liva-cua/src/overlay.rs#ShowMeOverlayController`, K63): tạo cửa sổ Win32 trong suốt luôn-ở-trên, **click xuyên qua** (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, `LWA_COLORKEY`, `WM_NCHITTEST -> HTTRANSPARENT`, `WM_MOUSEACTIVATE -> MA_NOACTIVATE`, `SW_SHOWNOACTIVATE`) khoanh đúng biên ngoài phần tử, tự tắt sau `duration_ms` (mặc định `5000` ms, kẹp `[200, 30000]`) hoặc tắt ngay khi gọi `cua:show_me` với `{"dismiss": true}` hay khi `CuaEngine::trigger_emergency_halt` / `CuaEngine::shutdown` chạy. Đường `cua:show_me` kiểm `CuaEngine::validate_show_me_target` (chặn cửa sổ LIVA, denylist bảo vệ, cửa sổ thu nhỏ/ẩn), tuyệt đối không gửi đầu vào chuột/phím và không đổi focus.
+- Lớp phủ Show-Me-How (`crates/liva-cua/src/overlay.rs#ShowMeOverlayController::show`, K63): tạo cửa sổ Win32 trong suốt luôn-ở-trên, **click xuyên qua** (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, `LWA_COLORKEY`, `WM_NCHITTEST -> HTTRANSPARENT`, `WM_MOUSEACTIVATE -> MA_NOACTIVATE`, `SW_SHOWNOACTIVATE`) khoanh đúng biên ngoài phần tử, tự tắt sau `duration_ms` (mặc định `5000` ms, kẹp `[200, 30000]`) hoặc tắt ngay khi gọi `cua:show_me` với `{"dismiss": true}` hay khi `CuaEngine::trigger_emergency_halt` / `CuaEngine::shutdown` chạy. Đường `cua:show_me` kiểm `CuaEngine::validate_show_me_target` (chặn cửa sổ LIVA, denylist bảo vệ, cửa sổ thu nhỏ/ẩn), tuyệt đối không gửi đầu vào chuột/phím và không đổi focus.
 - Android: phân tích XML của `uiautomator dump` (`crates/liva-cua/src/adb/parser.rs#parse_uiautomator_xml`).
 
 Cây được đánh số Set-of-Mark để mô hình chọn phần tử theo chỉ số (`crates/liva-cua/src/perception/indexer.rs#SoMIndexer::index_tree`). Khi cây không có phần tử tương tác nào, `crates/liva-cua/src/perception/engine.rs#PerceptionEngine::perceive` chụp vùng cửa sổ qua `ScreenCapturerTrait` làm phương án dự phòng. Crate không có OCR và không gọi mô hình thị giác.

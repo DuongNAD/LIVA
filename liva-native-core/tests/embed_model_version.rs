@@ -192,7 +192,8 @@ fn k56_migration_v17_to_v19_tags_legacy_vectors_and_is_idempotent() {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 19);
+        assert_eq!(v, SCHEMA_VERSION);
+        assert!(v >= 19);
         let preserved: String = conn
             .query_row(
                 "SELECT embedding_model_id FROM vectors_meta WHERE vec_id = 'legacy_2'",

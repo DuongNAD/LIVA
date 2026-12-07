@@ -16,6 +16,7 @@ import type {
   MemoryFactItem,
   MemoryEventItem,
   MemoryVectorItem,
+  ProfileBlockPreview,
 } from "../../composables/useGateway";
 import { useI18n } from "../../composables/useI18n";
 import MemoryViewerHeader from "./memory/MemoryViewerHeader.vue";
@@ -60,17 +61,54 @@ const triggerConsolidation = () => {
 };
 
 // ═══════════════════════════════════════════════════════
-//  Facts Selectors & Filtering
+//  Facts Selectors & Filtering (K57 PR 4: origin, edit, 2-step delete, preview)
 // ═══════════════════════════════════════════════════════
+type FactFilterKind = "all" | "in_prompt" | "user_edited" | "explicit" | "inferred" | "locked";
+const factFilter = ref<FactFilterKind>("all");
+
+const normalizedOrigin = (fact: MemoryFactItem): string => {
+  const raw = String(fact.origin || "").trim().toLowerCase();
+  if (raw === "user_edited" || raw === "explicit" || raw === "inferred" || raw === "imported") {
+    return raw;
+  }
+  return "explicit";
+};
+
+const originBadgeText = (fact: MemoryFactItem): string => {
+  const vi = currentLang.value === "vi-VN";
+  switch (normalizedOrigin(fact)) {
+    case "user_edited":
+      return vi ? "Bạn tự sửa" : "Edited by you";
+    case "inferred":
+      return vi ? "Lyra tự rút ra" : "Inferred by Lyra";
+    case "imported":
+      return vi ? "Đã nhập" : "Imported";
+    default:
+      return vi ? "Bạn bảo nhớ" : "You asked to remember";
+  }
+};
+
 const filteredFacts = computed(() => {
   const list = Array.isArray(gateway.memoryData.value?.facts) ? gateway.memoryData.value.facts : [];
-  const validList = list.filter((f: MemoryFactItem) => f && typeof f === 'object' && f.key);
+  let validList = list.filter((f: MemoryFactItem) => f && typeof f === 'object' && f.key);
+  if (factFilter.value === "in_prompt") {
+    validList = validList.filter((f: MemoryFactItem) => f.inPromptProfile === true);
+  } else if (factFilter.value === "user_edited") {
+    validList = validList.filter((f: MemoryFactItem) => normalizedOrigin(f) === "user_edited");
+  } else if (factFilter.value === "explicit") {
+    validList = validList.filter((f: MemoryFactItem) => normalizedOrigin(f) === "explicit");
+  } else if (factFilter.value === "inferred") {
+    validList = validList.filter((f: MemoryFactItem) => normalizedOrigin(f) === "inferred");
+  } else if (factFilter.value === "locked") {
+    validList = validList.filter((f: MemoryFactItem) => Boolean(f.locked));
+  }
   if (!factQuery.value.trim()) return validList;
   const q = factQuery.value.toLowerCase();
   return validList.filter((f: MemoryFactItem) =>
-    String(f.key || "").toLowerCase().includes(q) || 
+    String(f.key || "").toLowerCase().includes(q) ||
     String(f.value || "").toLowerCase().includes(q) ||
-    (f.category && String(f.category).toLowerCase().includes(q))
+    (f.category && String(f.category).toLowerCase().includes(q)) ||
+    (f.predicate && String(f.predicate).toLowerCase().includes(q))
   );
 });
 
@@ -80,16 +118,153 @@ const lockedCount = computed(() => {
   return list.filter((f: MemoryFactItem) => f?.locked).length;
 });
 
+// Action feedback (edit / add / delete / preview)
+const factActionError = ref("");
+
+// 2-step delete confirmation (không dùng window.confirm theo K53/K46)
+const pendingDeleteKey = ref<string | null>(null);
+
 const deleteFact = (key: string) => {
   // Không cho xóa ký ức đang khóa (không đọc được thì không biết đang xóa gì).
   // Backend cũng từ chối; đây là guard UI phòng hờ.
   const list = Array.isArray(gateway.memoryData.value?.facts) ? gateway.memoryData.value.facts : [];
   if (list.find((f: MemoryFactItem) => f.key === key)?.locked) return;
-  if (confirm(currentLang.value === 'vi-VN'
-    ? `Bạn có chắc chắn muốn xóa sự thật "${key}" khỏi trí nhớ không?`
-    : `Are you sure you want to delete the fact "${key}" from memory?`
-  )) {
-    gateway.sendMsg("delete_memory_fact", { key });
+  factActionError.value = "";
+  pendingDeleteKey.value = key;
+};
+
+const cancelDeleteFact = () => {
+  pendingDeleteKey.value = null;
+};
+
+const confirmDeleteFact = async (fact: MemoryFactItem) => {
+  if (fact.locked) {
+    pendingDeleteKey.value = null;
+    return;
+  }
+  factActionError.value = "";
+  const payload: { key: string; factId?: string } = fact.factId
+    ? { key: fact.key, factId: fact.factId }
+    : { key: fact.key };
+  try {
+    if (typeof gateway.deleteMemoryFact === "function") {
+      await gateway.deleteMemoryFact(payload);
+    } else {
+      gateway.sendMsg("delete_memory_fact", payload);
+    }
+    pendingDeleteKey.value = null;
+  } catch (err) {
+    factActionError.value = err instanceof Error ? err.message : String(err);
+  }
+};
+
+// Inline edit fact (`memory:update_fact` -> atomic_supersede_fact, origin = user_edited)
+const editingFactKey = ref<string | null>(null);
+const editingFactValue = ref("");
+const isSavingEdit = ref(false);
+
+const startEditFact = (fact: MemoryFactItem) => {
+  if (fact.locked) return;
+  factActionError.value = "";
+  pendingDeleteKey.value = null;
+  editingFactKey.value = fact.key;
+  editingFactValue.value = fact.value || "";
+};
+
+const cancelEditFact = () => {
+  editingFactKey.value = null;
+  editingFactValue.value = "";
+};
+
+const saveEditFact = async (fact: MemoryFactItem) => {
+  if (fact.locked || isSavingEdit.value) return;
+  const trimmed = editingFactValue.value.trim();
+  if (!trimmed) return;
+  isSavingEdit.value = true;
+  factActionError.value = "";
+  const payload: { factId?: string; key: string; value: string } = fact.factId
+    ? { factId: fact.factId, key: fact.key, value: trimmed }
+    : { key: fact.key, value: trimmed };
+  try {
+    if (typeof gateway.updateMemoryFact === "function") {
+      await gateway.updateMemoryFact(payload);
+    } else {
+      gateway.sendMsg("memory:update_fact", payload);
+    }
+    editingFactKey.value = null;
+    editingFactValue.value = "";
+    refreshMemory();
+  } catch (err) {
+    factActionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isSavingEdit.value = false;
+  }
+};
+
+// Add memory form (`memory:set_fact`, origin = user_edited)
+const showAddFactForm = ref(false);
+const newFactPredicate = ref("");
+const newFactValue = ref("");
+const newFactCategory = ref("profile");
+const isAddingFact = ref(false);
+
+const submitAddFact = async () => {
+  const pred = newFactPredicate.value.trim();
+  const val = newFactValue.value.trim();
+  if (!pred || !val || isAddingFact.value) return;
+  isAddingFact.value = true;
+  factActionError.value = "";
+  const payload = {
+    predicate: pred,
+    value: val,
+    category: newFactCategory.value.trim() || "profile",
+    scope: "personal",
+    subject: "user",
+    origin: "user_edited",
+  };
+  try {
+    if (typeof gateway.setMemoryFact === "function") {
+      await gateway.setMemoryFact(payload);
+    } else {
+      gateway.sendMsg("memory:set_fact", payload);
+    }
+    newFactPredicate.value = "";
+    newFactValue.value = "";
+    showAddFactForm.value = false;
+    refreshMemory();
+  } catch (err) {
+    factActionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isAddingFact.value = false;
+  }
+};
+
+// Preview active `<user_profile>` block (`memory:preview_profile_block`)
+const showProfilePreview = ref(false);
+const isLoadingPreview = ref(false);
+const profilePreview = ref<ProfileBlockPreview | null>(null);
+const previewError = ref("");
+
+const loadProfilePreview = async () => {
+  isLoadingPreview.value = true;
+  previewError.value = "";
+  try {
+    if (typeof gateway.previewProfileBlock === "function") {
+      profilePreview.value = await gateway.previewProfileBlock();
+    } else {
+      gateway.sendMsg("memory:preview_profile_block", {});
+    }
+  } catch (err) {
+    previewError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isLoadingPreview.value = false;
+  }
+};
+
+const toggleProfilePreview = async () => {
+  showProfilePreview.value = !showProfilePreview.value;
+  if (showProfilePreview.value) {
+    await loadProfilePreview();
   }
 };
 
@@ -442,7 +617,7 @@ onDeactivated(() => {
     <!-- TAB 1: Structured Facts Board             -->
     <!-- ========================================== -->
     <div v-if="activeTab === 'facts'" class="tab-content animate-fadeIn">
-      <div class="filter-bar">
+      <div class="filter-bar facts-toolbar">
         <div class="search-box">
           <span class="search-icon">🔍</span>
           <input
@@ -451,6 +626,165 @@ onDeactivated(() => {
             :placeholder="currentLang === 'vi-VN' ? 'Tìm kiếm sự thật theo từ khóa hoặc nhãn...' : 'Search facts by keyword or category...'"
           />
         </div>
+        <div class="facts-toolbar-actions">
+          <button
+            type="button"
+            class="btn-fact-action"
+            data-testid="toggle-add-fact-btn"
+            @click="showAddFactForm = !showAddFactForm"
+          >
+            {{ currentLang === 'vi-VN' ? '+ Thêm ghi nhớ' : '+ Add memory' }}
+          </button>
+          <button
+            type="button"
+            class="btn-fact-action btn-preview-profile"
+            data-testid="btn-preview-profile"
+            @click="toggleProfilePreview"
+          >
+            {{
+              showProfilePreview
+                ? (currentLang === 'vi-VN' ? 'Đóng xem trước' : 'Hide preview')
+                : (currentLang === 'vi-VN' ? '👁️ Xem trước <user_profile>' : '👁️ Preview <user_profile>')
+            }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Quick filter pills (K57 PR 4) -->
+      <div class="fact-filter-pills" data-testid="fact-filter-pills">
+        <button
+          type="button"
+          class="filter-pill"
+          :class="{ active: factFilter === 'all' }"
+          data-testid="filter-pill-all"
+          @click="factFilter = 'all'"
+        >
+          {{ currentLang === 'vi-VN' ? 'Tất cả' : 'All' }}
+        </button>
+        <button
+          type="button"
+          class="filter-pill"
+          :class="{ active: factFilter === 'in_prompt' }"
+          data-testid="filter-pill-in_prompt"
+          @click="factFilter = 'in_prompt'"
+        >
+          {{ currentLang === 'vi-VN' ? 'Trong hồ sơ prompt' : 'In prompt profile' }}
+        </button>
+        <button
+          type="button"
+          class="filter-pill"
+          :class="{ active: factFilter === 'user_edited' }"
+          data-testid="filter-pill-user_edited"
+          @click="factFilter = 'user_edited'"
+        >
+          {{ currentLang === 'vi-VN' ? 'Bạn tự sửa' : 'Edited by you' }}
+        </button>
+        <button
+          type="button"
+          class="filter-pill"
+          :class="{ active: factFilter === 'explicit' }"
+          data-testid="filter-pill-explicit"
+          @click="factFilter = 'explicit'"
+        >
+          {{ currentLang === 'vi-VN' ? 'Bạn bảo nhớ' : 'You asked to remember' }}
+        </button>
+        <button
+          type="button"
+          class="filter-pill"
+          :class="{ active: factFilter === 'inferred' }"
+          data-testid="filter-pill-inferred"
+          @click="factFilter = 'inferred'"
+        >
+          {{ currentLang === 'vi-VN' ? 'Lyra tự rút ra' : 'Inferred by Lyra' }}
+        </button>
+        <button
+          type="button"
+          class="filter-pill"
+          :class="{ active: factFilter === 'locked' }"
+          data-testid="filter-pill-locked"
+          @click="factFilter = 'locked'"
+        >
+          {{ currentLang === 'vi-VN' ? 'Đang khoá 🔒' : 'Locked 🔒' }}
+        </button>
+      </div>
+
+      <!-- Inline Add Fact Form -->
+      <div v-if="showAddFactForm" class="card add-fact-panel" data-testid="add-fact-form">
+        <div class="add-fact-grid">
+          <input
+            v-model="newFactPredicate"
+            class="input"
+            data-testid="add-fact-predicate"
+            :placeholder="currentLang === 'vi-VN' ? 'Chủ đề / khoá (VD: works_at, lives_in)' : 'Topic / key (e.g. works_at, lives_in)'"
+          />
+          <input
+            v-model="newFactValue"
+            class="input"
+            data-testid="add-fact-value"
+            :placeholder="currentLang === 'vi-VN' ? 'Nội dung cần nhớ...' : 'Detail to remember...'"
+          />
+          <input
+            v-model="newFactCategory"
+            class="input"
+            data-testid="add-fact-category"
+            :placeholder="currentLang === 'vi-VN' ? 'Nhóm (profile)' : 'Category (profile)'"
+          />
+        </div>
+        <div class="add-fact-actions">
+          <button
+            type="button"
+            class="btn-inline-save"
+            data-testid="btn-submit-add-fact"
+            :disabled="isAddingFact || !newFactPredicate.trim() || !newFactValue.trim()"
+            @click="submitAddFact"
+          >
+            {{ currentLang === 'vi-VN' ? 'Lưu ghi nhớ' : 'Save memory' }}
+          </button>
+          <button
+            type="button"
+            class="btn-inline-cancel"
+            @click="showAddFactForm = false"
+          >
+            {{ currentLang === 'vi-VN' ? 'Huỷ' : 'Cancel' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Preview `<user_profile>` Panel -->
+      <div v-if="showProfilePreview" class="card profile-preview-panel" data-testid="profile-preview-panel">
+        <div class="preview-header">
+          <div>
+            <strong>{{ currentLang === 'vi-VN' ? 'Khối <user_profile> đang đưa vào prompt' : 'Active <user_profile> prompt block' }}</strong>
+            <span v-if="profilePreview" class="preview-stats" data-testid="profile-preview-stats">
+              {{
+                currentLang === 'vi-VN'
+                  ? `${profilePreview.entryCount} mục · ${profilePreview.charCount}/${profilePreview.maxChars} ký tự (~${profilePreview.estimatedTokens} token)`
+                  : `${profilePreview.entryCount} entries · ${profilePreview.charCount}/${profilePreview.maxChars} chars (~${profilePreview.estimatedTokens} tokens)`
+              }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn-inline-cancel"
+            data-testid="btn-refresh-profile-preview"
+            :disabled="isLoadingPreview"
+            @click="loadProfilePreview"
+          >
+            {{ currentLang === 'vi-VN' ? 'Làm mới' : 'Refresh' }}
+          </button>
+        </div>
+        <p v-if="previewError" class="fact-action-error">{{ previewError }}</p>
+        <p v-else-if="isLoadingPreview" class="preview-hint">
+          {{ currentLang === 'vi-VN' ? 'Đang tải xem trước...' : 'Loading preview...' }}
+        </p>
+        <pre v-else-if="profilePreview?.block" class="markdown-code preview-code" data-testid="profile-preview-block">{{ profilePreview.block }}</pre>
+        <p v-else class="preview-hint" data-testid="profile-preview-empty">
+          {{ currentLang === 'vi-VN' ? 'Hiện chưa có mục hồ sơ nào được đưa vào prompt (0 token).' : 'No active profile data is currently injected into prompts (0 tokens).' }}
+        </p>
+      </div>
+
+      <div v-if="factActionError" class="locked-banner" data-testid="fact-action-error">
+        ⚠️ {{ factActionError }}
       </div>
 
       <div v-if="lockedCount > 0" class="locked-banner">
@@ -468,24 +802,66 @@ onDeactivated(() => {
       <div v-else class="facts-grid">
         <div
           v-for="fact in filteredFacts"
-          :key="fact.key"
+          :key="fact.factId || fact.key"
           class="card fact-card"
           :class="{ 'fact-locked': fact.locked }"
         >
           <div class="fact-header">
-            <span class="fact-category" :class="fact.category ? 'has-cat' : 'no-cat'">
-              {{ fact.category || (currentLang === 'vi-VN' ? 'Chung' : 'General') }}
-            </span>
-            <button
-              class="btn-delete"
-              :disabled="fact.locked"
-              @click="deleteFact(fact.key)"
-              :title="fact.locked
-                ? (currentLang === 'vi-VN' ? 'Không thể xóa ký ức đang khóa' : 'Cannot delete a locked memory')
-                : (currentLang === 'vi-VN' ? 'Xóa sự thật này' : 'Delete this fact')"
-            >
-              🗑️
-            </button>
+            <div class="fact-badges">
+              <span class="fact-category" :class="fact.category ? 'has-cat' : 'no-cat'">
+                {{ fact.category || (currentLang === 'vi-VN' ? 'Chung' : 'General') }}
+              </span>
+              <span
+                class="fact-origin-badge"
+                :class="`origin-${normalizedOrigin(fact)}`"
+                data-testid="fact-origin-badge"
+              >
+                {{ originBadgeText(fact) }}
+              </span>
+              <span
+                v-if="fact.inPromptProfile"
+                class="fact-prompt-badge"
+                data-testid="fact-in-prompt-badge"
+              >
+                {{ currentLang === 'vi-VN' ? '📌 Trong hồ sơ prompt' : '📌 In prompt profile' }}
+              </span>
+              <span
+                v-if="(fact.supersededCount ?? 0) > 0"
+                class="fact-history-badge"
+                data-testid="fact-history-badge"
+              >
+                {{
+                  currentLang === 'vi-VN'
+                    ? `🕒 Đã cập nhật ${fact.supersededCount} lần`
+                    : `🕒 Updated ${fact.supersededCount}x`
+                }}
+              </span>
+            </div>
+            <div class="fact-card-actions">
+              <button
+                type="button"
+                class="btn-edit"
+                data-testid="btn-edit-fact"
+                :disabled="fact.locked"
+                @click="startEditFact(fact)"
+                :title="fact.locked
+                  ? (currentLang === 'vi-VN' ? 'Không thể sửa ký ức đang khóa' : 'Cannot edit a locked memory')
+                  : (currentLang === 'vi-VN' ? 'Sửa sự thật này' : 'Edit this fact')"
+              >
+                ✏️
+              </button>
+              <button
+                type="button"
+                class="btn-delete"
+                :disabled="fact.locked"
+                @click="deleteFact(fact.key)"
+                :title="fact.locked
+                  ? (currentLang === 'vi-VN' ? 'Không thể xóa ký ức đang khóa' : 'Cannot delete a locked memory')
+                  : (currentLang === 'vi-VN' ? 'Xóa sự thật này' : 'Delete this fact')"
+              >
+                🗑️
+              </button>
+            </div>
           </div>
 
           <div class="fact-body">
@@ -498,7 +874,66 @@ onDeactivated(() => {
                 ? 'Không mở được — sai khóa mã hóa (dữ liệu gốc còn nguyên)'
                 : 'Locked — wrong encryption key (original data intact)' }}
             </p>
+            <div v-else-if="editingFactKey === fact.key" class="inline-edit-box" data-testid="inline-edit-box">
+              <input
+                v-model="editingFactValue"
+                class="input inline-edit-input"
+                data-testid="edit-fact-input"
+              />
+              <div class="inline-edit-actions">
+                <button
+                  type="button"
+                  class="btn-inline-save"
+                  data-testid="btn-save-edit-fact"
+                  :disabled="isSavingEdit || !editingFactValue.trim()"
+                  @click="saveEditFact(fact)"
+                >
+                  {{ currentLang === 'vi-VN' ? 'Lưu' : 'Save' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-inline-cancel"
+                  data-testid="btn-cancel-edit-fact"
+                  @click="cancelEditFact"
+                >
+                  {{ currentLang === 'vi-VN' ? 'Huỷ' : 'Cancel' }}
+                </button>
+              </div>
+            </div>
             <p v-else class="fact-value">{{ fact.value }}</p>
+
+            <!-- 2-step delete confirmation inline (không dùng window.confirm) -->
+            <div
+              v-if="pendingDeleteKey === fact.key && !fact.locked"
+              class="delete-confirm-box"
+              data-testid="delete-fact-confirm-box"
+            >
+              <span class="delete-confirm-text">
+                {{
+                  currentLang === 'vi-VN'
+                    ? `Xác nhận xoá "${fact.key}" khỏi ký ức đang hiệu lực?`
+                    : `Confirm deleting "${fact.key}" from active memory?`
+                }}
+              </span>
+              <div class="delete-confirm-actions">
+                <button
+                  type="button"
+                  class="btn-confirm-delete-fact"
+                  data-testid="btn-confirm-delete-fact"
+                  @click="confirmDeleteFact(fact)"
+                >
+                  {{ currentLang === 'vi-VN' ? 'Xác nhận xoá' : 'Confirm delete' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-inline-cancel"
+                  data-testid="btn-cancel-delete-fact"
+                  @click="cancelDeleteFact"
+                >
+                  {{ currentLang === 'vi-VN' ? 'Huỷ' : 'Cancel' }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <div class="fact-footer">
@@ -1704,5 +2139,239 @@ onDeactivated(() => {
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--border-default);
+}
+
+/* K57 PR 4: Profile Memory Management controls */
+.facts-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.facts-toolbar-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.btn-fact-action {
+  padding: 0.45rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-fact-action:hover {
+  border-color: var(--accent-start);
+}
+
+.fact-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1rem;
+}
+
+.filter-pill {
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filter-pill.active {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(99, 102, 241, 0.6);
+  color: var(--text-primary);
+}
+
+.add-fact-panel,
+.profile-preview-panel {
+  margin-bottom: 1rem;
+  padding: 0.9rem 1rem;
+}
+
+.add-fact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+}
+
+.add-fact-actions,
+.inline-edit-actions,
+.delete-confirm-actions {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.preview-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.preview-stats {
+  margin-left: 0.6rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.preview-code {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+  padding: 0.75rem;
+  border-radius: 8px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-default);
+  font-size: 0.82rem;
+}
+
+.preview-hint {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.fact-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.fact-origin-badge,
+.fact-prompt-badge,
+.fact-history-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+}
+
+.fact-origin-badge.origin-user_edited {
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.fact-origin-badge.origin-explicit {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.fact-origin-badge.origin-inferred {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.fact-origin-badge.origin-imported {
+  color: #c084fc;
+  background: rgba(168, 85, 247, 0.14);
+}
+
+.fact-prompt-badge {
+  color: #a78bfa;
+  background: rgba(139, 92, 246, 0.14);
+}
+
+.fact-history-badge {
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.fact-card-actions {
+  display: flex;
+  gap: 0.25rem;
+  align-items: center;
+}
+
+.btn-edit {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 6px;
+  opacity: 0.8;
+}
+
+.btn-edit:hover:not(:disabled) {
+  opacity: 1;
+  background: rgba(99, 102, 241, 0.14);
+}
+
+.btn-edit:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.inline-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.4rem;
+}
+
+.btn-inline-save {
+  padding: 0.3rem 0.7rem;
+  border-radius: 6px;
+  border: none;
+  background: #4f46e5;
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-inline-cancel {
+  padding: 0.3rem 0.7rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.delete-confirm-box {
+  margin-top: 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.delete-confirm-text {
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.btn-confirm-delete-fact {
+  padding: 0.3rem 0.7rem;
+  border-radius: 6px;
+  border: none;
+  background: #dc2626;
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
 }
 </style>

@@ -159,6 +159,8 @@ export interface MemoryL0Item {
   userMsg?: string;
   aiReply?: string;
 }
+export type MemoryFactOrigin = 'user_edited' | 'explicit' | 'inferred' | 'imported';
+
 export interface MemoryFactItem {
   key: string;
   value: string;
@@ -170,6 +172,26 @@ export interface MemoryFactItem {
   // Không giải mã được bằng khoá hiện tại (sai LIVA_ENCRYPTION_KEY). Khi true,
   // `value` luôn rỗng (backend không rò ciphertext). Bản gốc vẫn còn trên đĩa.
   locked?: boolean;
+  // Siêu dữ liệu bitemporal & nguồn gốc hồ sơ (K57 PR 4 / BL-53 / N77)
+  factId?: string;
+  subject?: string;
+  predicate?: string;
+  scope?: string;
+  origin?: MemoryFactOrigin | string;
+  sensitivity?: string;
+  inPromptProfile?: boolean;
+  supersededCount?: number;
+  sourceTurnId?: string | null;
+}
+
+export interface ProfileBlockPreview {
+  block: string | null;
+  entryCount: number;
+  truncatedEntries: number;
+  charCount: number;
+  maxChars: number;
+  estimatedTokens: number;
+  blake3Hash: string;
 }
 export interface MemoryEventItem {
   eventId: string;
@@ -317,7 +339,14 @@ const mapTauriResponse = (
       if (res && typeof res === 'object' && !Array.isArray(res) && ('ai' in res || 'voice' in res || 'general' in res || 'system' in res)) {
         applyConfigPayload(res);
       } else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-        configData.value = { ...configData.value, ...(payload as Partial<LivaConfig>) };
+        const patch = payload as Partial<LivaConfig>;
+        configData.value = {
+          ...configData.value,
+          ...patch,
+          ...(patch.memory
+            ? { memory: { ...(configData.value.memory ?? {}), ...patch.memory } }
+            : {}),
+        };
       }
       break;
     case 'get_ai_config':
@@ -392,8 +421,24 @@ const mapTauriResponse = (
       memoryData.value = (res as typeof memoryData.value) || { l0: [], l0_5: "", facts: [], events: [], vectors: [] };
       break;
     case 'delete_memory_fact':
-      if ((res as { success?: boolean })?.success && (payload as { key?: string })?.key) {
-        memoryData.value.facts = memoryData.value.facts.filter((f) => f.key !== (payload as { key: string }).key);
+      if (
+        (res as { success?: boolean; dryRun?: boolean })?.success &&
+        !(res as { dryRun?: boolean })?.dryRun
+      ) {
+        const p = payload as { key?: string; factId?: string } | null;
+        if (p?.factId || p?.key) {
+          memoryData.value.facts = memoryData.value.facts.filter((f) => {
+            if (p.factId && f.factId) return f.factId !== p.factId;
+            if (p.key) return f.key !== p.key;
+            return true;
+          });
+        }
+      }
+      break;
+    case 'memory:set_fact':
+    case 'memory:update_fact':
+      if ((res as { success?: boolean })?.success) {
+        emitMemoryUpdated();
       }
       break;
     case 'consolidate_memory':
@@ -781,6 +826,25 @@ export function useGateway() {
   const setVoiceLanguage = async (uiLang: string): Promise<VoiceCoreLanguageCode> =>
     setVoiceLanguageCore(uiLang);
 
+  const setMemoryFact = async (payload: Record<string, unknown>): Promise<unknown> =>
+    sendMsgAsync('memory:set_fact', payload);
+
+  const updateMemoryFact = async (payload: {
+    factId?: string;
+    key?: string;
+    value: string;
+    category?: string;
+  }): Promise<unknown> => sendMsgAsync('memory:update_fact', payload);
+
+  const deleteMemoryFact = async (payload: {
+    factId?: string;
+    key?: string;
+    dryRun?: boolean;
+  }): Promise<unknown> => sendMsgAsync('delete_memory_fact', payload);
+
+  const previewProfileBlock = async (): Promise<ProfileBlockPreview> =>
+    (await sendMsgAsync('memory:preview_profile_block', {})) as ProfileBlockPreview;
+
   /** Giữ chữ ký tương thích ngược; luôn trả `null` sau khi gỡ đường WebSocket (N4). */
   const getRawWs = (): null => null;
 
@@ -947,6 +1011,10 @@ export function useGateway() {
     updateConfig,
     saveUserProfile,
     setVoiceLanguage,
+    setMemoryFact,
+    updateMemoryFact,
+    deleteMemoryFact,
+    previewProfileBlock,
     lastSyncedVoiceLanguage,
     sendMsg,
     cancelLlm,

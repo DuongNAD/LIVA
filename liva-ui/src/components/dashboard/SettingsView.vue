@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, onActivated, onMounted, onDeactivated } from 'vue';
-import type { LivaConfig } from 'liva-common';
+import { ref, computed, watch, onActivated, onMounted, onDeactivated } from 'vue';
+import type { LivaConfig, ProfileMemoryMode } from 'liva-common';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
 import { useToast } from '../../composables/useToast';
@@ -57,6 +57,24 @@ const digestFocusTopics = ref("");
 const isSaving = ref(false);
 let lastConfirmedGeo = false;
 
+// K57 PR 4 / QD-MEMORY-0712: chế độ tự rút hồ sơ từ trò chuyện (mặc định `auto`)
+const profileMemoryMode = ref<ProfileMemoryMode>('auto');
+const autoExtractNoticeShown = ref(false);
+const isSavingProfileMemory = ref(false);
+let lastConfirmedProfileMode: ProfileMemoryMode = 'auto';
+let lastConfirmedNoticeShown = false;
+
+const showAutoExtractNotice = computed(
+    () => profileMemoryMode.value === 'auto' && !autoExtractNoticeShown.value,
+);
+
+const normalizeProfileMode = (raw: unknown): ProfileMemoryMode => {
+    if (raw === 'explicit_only' || raw === 'off' || raw === 'auto') {
+        return raw;
+    }
+    return 'auto';
+};
+
 // [P5] Memory Reset State
 const showResetConfirm = ref(false);
 const isResetting = ref(false);
@@ -83,6 +101,12 @@ const syncConfig = () => {
     digestFocusDeliverZalo.value = sys?.digestFocusDeliverZalo ?? false;
     digestFocusDeliverEmail.value = sys?.digestFocusDeliverEmail ?? false;
     digestFocusTopics.value = sys?.digestFocusTopics ?? "";
+
+    const mem = gateway.configData.value?.memory;
+    profileMemoryMode.value = normalizeProfileMode(mem?.profileMode);
+    autoExtractNoticeShown.value = Boolean(mem?.autoExtractNoticeShown ?? false);
+    lastConfirmedProfileMode = profileMemoryMode.value;
+    lastConfirmedNoticeShown = autoExtractNoticeShown.value;
 };
 
 // ANTI-ZOMBIE RAM (Rule 4.8): Component trong <KeepAlive> phải sync dữ liệu khi quay lại tab
@@ -128,6 +152,50 @@ watch(() => gateway.configData.value?.system, (newVal) => {
         if (newVal.digestFocusTopics !== undefined) digestFocusTopics.value = newVal.digestFocusTopics;
     }
 }, { deep: true });
+
+watch(() => gateway.configData.value?.memory, (newMem) => {
+    if (newMem) {
+        if (newMem.profileMode !== undefined) {
+            profileMemoryMode.value = normalizeProfileMode(newMem.profileMode);
+            lastConfirmedProfileMode = profileMemoryMode.value;
+        }
+        if (newMem.autoExtractNoticeShown !== undefined) {
+            autoExtractNoticeShown.value = Boolean(newMem.autoExtractNoticeShown);
+            lastConfirmedNoticeShown = autoExtractNoticeShown.value;
+        }
+    }
+}, { deep: true });
+
+const saveProfileMemorySettings = async (markNoticeShown = true) => {
+    isSavingProfileMemory.value = true;
+    const nextNoticeShown = markNoticeShown ? true : autoExtractNoticeShown.value;
+    try {
+        const payload = {
+            memory: {
+                profileMode: profileMemoryMode.value,
+                autoExtractNoticeShown: nextNoticeShown,
+            },
+        };
+        logger.info('[SettingsView]', 'Saving profile memory settings', payload);
+        await gateway.updateConfig(payload as unknown as Partial<LivaConfig>);
+        autoExtractNoticeShown.value = nextNoticeShown;
+        lastConfirmedProfileMode = profileMemoryMode.value;
+        lastConfirmedNoticeShown = nextNoticeShown;
+        toast.success(t('set_saved'));
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Cập nhật chế độ hồ sơ thất bại', detail);
+        profileMemoryMode.value = lastConfirmedProfileMode;
+        autoExtractNoticeShown.value = lastConfirmedNoticeShown;
+        toast.error(t('set_save_err', { error: detail }));
+    } finally {
+        isSavingProfileMemory.value = false;
+    }
+};
+
+const dismissAutoExtractNotice = async () => {
+    await saveProfileMemorySettings(true);
+};
 
 const saveSettings = async () => {
     isSaving.value = true;
@@ -378,6 +446,47 @@ const cancelReset = () => {
         </div>
     </div>
 
+    <!-- K57 PR 4 (QD-MEMORY-0712): Chế độ tự rút hồ sơ từ trò chuyện -->
+    <div class="card settings-section animate-fadeIn" data-testid="profile-memory-settings-card">
+        <h2 class="section-subtitle mb-2">{{ t('set_profile_mem_title') }}</h2>
+        <p class="text-xs text-gray-400 mb-3">{{ t('set_profile_mem_desc') }}</p>
+
+        <div
+            v-if="showAutoExtractNotice"
+            class="profile-memory-notice mb-3"
+            data-testid="profile-memory-first-notice"
+        >
+            <p class="profile-memory-notice-text">{{ t('set_profile_mem_first_notice') }}</p>
+            <button
+                type="button"
+                class="btn-notice-ack"
+                data-testid="btn-dismiss-profile-notice"
+                :disabled="isSavingProfileMemory"
+                @click="dismissAutoExtractNotice"
+            >
+                {{ t('set_profile_mem_notice_ack') }}
+            </button>
+        </div>
+
+        <div class="profile-memory-mode-row">
+            <label for="profileMemoryMode" class="font-medium">{{ t('set_profile_mem_mode_label') }}</label>
+            <select
+                id="profileMemoryMode"
+                name="profileMemoryMode"
+                data-testid="profile-memory-mode-select"
+                v-model="profileMemoryMode"
+                class="input profile-mode-select"
+                :disabled="isSavingProfileMemory"
+                @change="saveProfileMemorySettings(true)"
+            >
+                <option value="auto">{{ t('set_profile_mem_mode_auto') }}</option>
+                <option value="explicit_only">{{ t('set_profile_mem_mode_explicit') }}</option>
+                <option value="off">{{ t('set_profile_mem_mode_off') }}</option>
+            </select>
+            <span v-if="isSavingProfileMemory" class="saving-text">({{ t('set_saving') }})</span>
+        </div>
+    </div>
+
     <div class="card settings-section animate-fadeIn">
         <h2 class="section-subtitle mb-4">{{ t('set_privacy') }}</h2>
         
@@ -566,6 +675,49 @@ const cancelReset = () => {
     padding: 10px;
     border-radius: var(--radius-sm);
     border-left: 3px solid #3b82f6;
+}
+.profile-memory-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(59, 130, 246, 0.08);
+    border-left: 3px solid #3b82f6;
+    flex-wrap: wrap;
+}
+.profile-memory-notice-text {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    margin: 0;
+    flex: 1;
+}
+.btn-notice-ack {
+    padding: 6px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(59, 130, 246, 0.45);
+    background: rgba(59, 130, 246, 0.16);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.profile-memory-mode-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+.profile-mode-select {
+    max-width: 380px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    font-size: 13.5px;
 }
 
 /* ═══ Danger Zone ═══ */

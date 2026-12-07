@@ -1,13 +1,44 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
 import { useGateway } from '../../composables/useGateway';
+import type { MemoryFactItem } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
 import { useToast } from '../../composables/useToast';
 import { mapUiLanguageToVoiceCore } from '../../utils/voiceLanguage';
 
+const emit = defineEmits<{
+  (e: 'navigate', page: string): void;
+}>();
+
 const gateway = useGateway();
 const { t } = useI18n();
 const toast = useToast();
+
+const rememberedFacts = computed<MemoryFactItem[]>(() => {
+  const list = Array.isArray(gateway.memoryData?.value?.facts)
+    ? gateway.memoryData.value.facts
+    : [];
+  return list
+    .filter((f: MemoryFactItem) => f && !f.locked && f.value && f.inPromptProfile !== false)
+    .slice(0, 5);
+});
+
+const originLabelKey = (origin: string | undefined): string => {
+  switch (origin) {
+    case 'user_edited':
+      return 'mem_origin_user_edited';
+    case 'inferred':
+      return 'mem_origin_inferred';
+    case 'imported':
+      return 'mem_origin_imported';
+    default:
+      return 'mem_origin_explicit';
+  }
+};
+
+const openMemoryManager = () => {
+  emit('navigate', 'memory');
+};
 
 const form = ref({
   name: '',
@@ -244,6 +275,49 @@ watch(() => form.value.language, (newLang, oldLang) => {
       </button>
       <span v-if="saveMessage" class="save-message animate-fadeIn" :class="{ 'is-error': saveIsError }">{{ saveMessage }}</span>
     </div>
+
+    <!-- K57 PR 4: Xem nhanh top 5 mục hồ sơ active + đường dẫn sang Bộ nhớ -->
+    <div class="card settings-section remembered-card animate-fadeIn" data-testid="profile-remembered-card">
+      <div class="remembered-header">
+        <div>
+          <h2 class="remembered-title">🧠 {{ t('pr_remembered_title') }}</h2>
+          <p class="remembered-desc">{{ t('pr_remembered_desc') }}</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-manage-memory"
+          data-testid="btn-manage-memory-from-profile"
+          @click="openMemoryManager"
+        >
+          {{ t('pr_manage_memory_btn') }}
+        </button>
+      </div>
+
+      <p v-if="rememberedFacts.length === 0" class="remembered-empty" data-testid="profile-remembered-empty">
+        {{ t('pr_remembered_empty') }}
+      </p>
+
+      <ul v-else class="remembered-list">
+        <li
+          v-for="fact in rememberedFacts"
+          :key="fact.factId || fact.key"
+          class="remembered-item"
+          data-testid="profile-remembered-item"
+        >
+          <div class="remembered-item-main">
+            <span class="remembered-key">{{ fact.predicate || fact.key }}</span>
+            <span class="remembered-val">{{ fact.value }}</span>
+          </div>
+          <span
+            class="remembered-origin"
+            :class="`origin-${fact.origin || 'explicit'}`"
+            data-testid="profile-remembered-origin"
+          >
+            {{ t(originLabelKey(fact.origin)) }}
+          </span>
+        </li>
+      </ul>
+    </div>
   </div>
 </template>
 
@@ -320,5 +394,105 @@ watch(() => form.value.language, (newLang, oldLang) => {
 
 .save-message.is-error {
   color: #ef4444;
+}
+
+.remembered-card {
+  margin-top: var(--space-lg);
+}
+
+.remembered-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-md);
+  margin-bottom: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.remembered-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.remembered-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin: 4px 0 0;
+}
+
+.remembered-empty {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.remembered-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.remembered-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-default);
+}
+
+.remembered-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.remembered-key {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.remembered-val {
+  font-size: 13.5px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.remembered-origin {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+}
+
+.remembered-origin.origin-user_edited {
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.remembered-origin.origin-explicit {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.remembered-origin.origin-inferred {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.remembered-origin.origin-imported {
+  color: #c084fc;
+  background: rgba(168, 85, 247, 0.14);
 }
 </style>

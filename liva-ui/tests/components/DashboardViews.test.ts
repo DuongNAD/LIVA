@@ -353,7 +353,10 @@ describe("Dashboard Views", () => {
     expect(vm.l0_5Size).toBe("7 B");
 
     vm.deleteFact("locked");
+    expect(vm.pendingDeleteKey).toBeNull();
     vm.deleteFact("name");
+    expect(vm.pendingDeleteKey).toBe("name");
+    await vm.confirmDeleteFact(memoryDataRef.value.facts[0]);
     expect(gatewayMock.sendMsg).toHaveBeenCalledWith("delete_memory_fact", { key: "name" });
     expect(vm.formatPercent(null)).toBe("100%");
     expect(vm.formatPercent(0.456)).toBe("46%");

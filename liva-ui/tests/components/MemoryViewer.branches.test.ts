@@ -147,30 +147,37 @@ describe("MemoryViewer.vue — D30 branch coverage (tabs, filters, locks, restar
     expect(wrapper.findAll(".fact-category")[1].text()).toBe("Chung");
 
     // Gọi delete trên ký ức khoá: nút bị disabled trên DOM, và kể cả khi gỡ thuộc tính disabled
-    // để kích thẳng handler deleteFact() thì chốt ở MemoryViewer.vue vẫn chặn confirm & sendMsg
+    // để kích thẳng handler deleteFact() thì chốt ở MemoryViewer.vue vẫn chặn xác nhận 2 bước & sendMsg
     const deleteBtns = wrapper.findAll(".btn-delete");
     expect(deleteBtns[2].attributes("disabled")).toBeDefined();
     deleteBtns[2].element.removeAttribute("disabled");
     await deleteBtns[2].trigger("click");
     expect(confirmSpy).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="delete-fact-confirm-box"]').exists()).toBe(false);
     expect(sendMsgMock).not.toHaveBeenCalledWith("delete_memory_fact", expect.anything());
 
-    // Huỷ xác nhận xoá ký ức mở -> không gửi delete_memory_fact
-    confirmSpy.mockReturnValueOnce(false);
+    // Xoá 2 bước (không dùng window.confirm): bước 1 mở hộp xác nhận VI, bấm Huỷ -> không gửi IPC
     await deleteBtns[0].trigger("click");
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-    expect(confirmSpy.mock.calls[0][0]).toContain("Bạn có chắc chắn");
+    await nextTick();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-testid="delete-fact-confirm-box"]').text()).toContain("Xác nhận xoá");
+    await wrapper.get('[data-testid="btn-cancel-delete-fact"]').trigger("click");
+    await nextTick();
+    expect(wrapper.find('[data-testid="delete-fact-confirm-box"]').exists()).toBe(false);
     expect(sendMsgMock).not.toHaveBeenCalledWith("delete_memory_fact", expect.anything());
 
-    // Chuyển EN + xác nhận xoá -> gửi delete_memory_fact đúng key
+    // Chuyển EN + xác nhận xoá 2 bước -> gửi delete_memory_fact đúng key, không gọi window.confirm
     currentLangRef.value = "en-US";
     await nextTick();
     expect(wrapper.get(".locked-banner").text()).toContain("1 memories can't be decrypted");
     expect(wrapper.findAll(".fact-category")[1].text()).toBe("General");
 
-    confirmSpy.mockReturnValueOnce(true);
     await wrapper.findAll(".btn-delete")[0].trigger("click");
-    expect(confirmSpy.mock.calls[1][0]).toContain("Are you sure");
+    await nextTick();
+    expect(wrapper.get('[data-testid="delete-fact-confirm-box"]').text()).toContain("Confirm deleting");
+    await wrapper.get('[data-testid="btn-confirm-delete-fact"]').trigger("click");
+    await flushPromises();
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(sendMsgMock).toHaveBeenCalledWith("delete_memory_fact", { key: "user_city" });
 
     // Lọc theo từ khoá khớp category / value và khớp rỗng

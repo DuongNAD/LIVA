@@ -122,6 +122,14 @@ export interface SystemConfig {
     digestFocusTopics: string;
 }
 
+// ─── Memory Profile Config (QD-MEMORY-0712 / K57) ───
+export type ProfileMemoryMode = 'auto' | 'explicit_only' | 'off';
+
+export interface MemoryProfileConfig {
+    profileMode?: ProfileMemoryMode;
+    autoExtractNoticeShown?: boolean;
+}
+
 // ─── Top-Level Config (liva-config.json) ───
 export interface LivaConfig {
     avatar: AvatarConfig;
@@ -129,6 +137,7 @@ export interface LivaConfig {
     voice: VoiceConfig;
     ui: UIConfig;
     system: SystemConfig;
+    memory?: MemoryProfileConfig;
     integrations?: IntegrationConfig;
 }
 

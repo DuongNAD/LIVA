@@ -6,7 +6,19 @@
 use crate::AppState;
 use liva_cua::audit::{AuditQueryFilter, CuaAuditStore, SecurityVerdict};
 use liva_cua::execution::{ExecutionProfile, ProfileAction, ProfilePlan};
-use liva_cua::types::{CuaAction, CuaDeliveryMode, CuaError, MouseButton, PermissionMode};
+use liva_cua::overlay::{
+    ShowMeOverlayRequest, clamp_overlay_border_width_px, clamp_overlay_duration_ms,
+    clamp_overlay_padding_px,
+};
+use liva_cua::perception::types::UiRole;
+use liva_cua::types::{
+    CuaAction, CuaDeliveryMode, CuaError, CuaWindowInfo, MouseButton, PermissionMode,
+    WindowStateVerdict,
+};
+use liva_cua::uia_finder::{
+    UiaFindOptions, UiaFindQuery, UiaSearchReport, enable_per_monitor_dpi_awareness,
+    find_open_window, find_uia_elements_in_window,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -45,6 +57,7 @@ pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<
         "get_status" => get_status(state).await,
         "query_audit_logs" => query_audit_logs(state, payload).await,
         "inspect_ui_tree" => inspect_ui_tree(state, payload).await,
+        "show_me" => show_me(state, payload).await,
         "execute_som_action" => execute_som_action(state, payload).await,
         "run_profile" => run_profile(state, payload).await,
         "list_devices" => list_devices(state, payload).await,
@@ -492,4 +505,634 @@ async fn list_devices(state: Arc<AppState>, _payload: Value) -> Result<Value, St
             "android_devices": android_devices.len()
         }
     }))
+}
+
+fn parse_show_me_role(raw: &str) -> Result<UiRole, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "button" | "splitbutton" => Ok(UiRole::Button),
+        "edit" | "textfield" | "text_field" | "input" => Ok(UiRole::Edit),
+        "text" | "statictext" | "label" => Ok(UiRole::Text),
+        "checkbox" | "check_box" => Ok(UiRole::CheckBox),
+        "radiobutton" | "radio_button" => Ok(UiRole::RadioButton),
+        "combobox" | "combo_box" | "dropdown" => Ok(UiRole::ComboBox),
+        "listbox" | "list_box" => Ok(UiRole::ListBox),
+        "listitem" | "list_item" => Ok(UiRole::ListItem),
+        "menuitem" | "menu_item" => Ok(UiRole::MenuItem),
+        "tabitem" | "tab_item" | "tab" => Ok(UiRole::TabItem),
+        "scrollbar" | "scroll_bar" => Ok(UiRole::ScrollBar),
+        "slider" => Ok(UiRole::Slider),
+        "hyperlink" | "link" => Ok(UiRole::Hyperlink),
+        "image" => Ok(UiRole::Image),
+        "progressbar" | "progress_bar" => Ok(UiRole::ProgressBar),
+        "window" => Ok(UiRole::Window),
+        "dialog" => Ok(UiRole::Dialog),
+        "pane" => Ok(UiRole::Pane),
+        "group" => Ok(UiRole::Group),
+        "custom" => Ok(UiRole::Custom),
+        other => Err(map_invalid_param(&format!(
+            "Unsupported 'role' for cua:show_me: '{other}'"
+        ))),
+    }
+}
+
+fn show_me_window_hints(hint: &str) -> (Vec<&str>, Vec<&str>) {
+    match hint.trim().to_ascii_lowercase().as_str() {
+        "notepad" => (vec!["notepad.exe", "notepad"], vec![]),
+        "settings" => (
+            vec!["systemsettings.exe", "settings", "cài đặt"],
+            vec!["ApplicationFrameWindow"],
+        ),
+        "explorer" | "file explorer" => {
+            (vec!["explorer.exe", "file explorer"], vec!["CabinetWClass"])
+        }
+        "control" | "control panel" => (
+            vec!["control panel", "all control panel items"],
+            vec!["CabinetWClass"],
+        ),
+        _ => (vec![hint.trim()], vec![]),
+    }
+}
+
+fn is_show_me_dismiss_request(payload: &Value) -> bool {
+    if payload
+        .get("dismiss")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    matches!(
+        payload
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("dismiss" | "hide" | "clear" | "off")
+    )
+}
+
+/// K63 (N75 bước 2): Lệnh chỉ-đọc `cua:show_me`.
+///
+/// Tìm phần tử UIA bằng bộ tìm chỉ-đọc K39 rồi vẽ khung nổi bật click-xuyên-qua, luôn ở trên,
+/// tự tắt sau thời gian cố định hoặc tắt ngay khi gửi `{ "dismiss": true }`.
+/// Tuyệt đối KHÔNG gọi `execute_action`, KHÔNG gửi sự kiện chuột/phím và KHÔNG đổi focus.
+async fn show_me(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
+    let cua = Arc::clone(&state.cua);
+    show_me_with_resolver(
+        &cua,
+        payload,
+        |hwnd_opt, hint_opt| {
+            let cua_inner = Arc::clone(&cua);
+            async move {
+                if let Some(hwnd) = hwnd_opt {
+                    match cua_inner.driver().inspect_window(hwnd).await? {
+                        WindowStateVerdict::Valid {
+                            hwnd,
+                            pid,
+                            title,
+                            bounds,
+                            window_info,
+                        } => Ok(window_info.unwrap_or(CuaWindowInfo {
+                            hwnd,
+                            pid,
+                            title,
+                            class_name: String::new(),
+                            process_name: None,
+                            bounds,
+                            is_on_screen: true,
+                            is_minimized: false,
+                            z_index: 0,
+                            is_uwp_frame: false,
+                            uwp_app_pid: None,
+                        })),
+                        WindowStateVerdict::Minimized { hwnd, .. } => {
+                            Err(CuaError::WindowMinimized(hwnd))
+                        }
+                        WindowStateVerdict::Hidden { hwnd } => Err(CuaError::WindowHidden(hwnd)),
+                        WindowStateVerdict::NotFound { hwnd } => {
+                            Err(CuaError::WindowNotFound(hwnd))
+                        }
+                    }
+                } else if let Some(hint) = hint_opt {
+                    tokio::task::spawn_blocking(move || {
+                        let (title_hints, class_hints) = show_me_window_hints(&hint);
+                        find_open_window(&title_hints, &class_hints)?.ok_or_else(|| {
+                            CuaError::InvalidParameter(format!(
+                                "No open visible window matched hint '{hint}'"
+                            ))
+                        })
+                    })
+                    .await
+                    .map_err(|e| {
+                        CuaError::Win32Error(format!("show_me window lookup failed: {e}"))
+                    })?
+                } else {
+                    Err(CuaError::WindowNotFound(0))
+                }
+            }
+        },
+        |hwnd, query, opts| async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = enable_per_monitor_dpi_awareness();
+                find_uia_elements_in_window(hwnd, &query, &opts)
+            })
+            .await
+            .map_err(|e| CuaError::Win32Error(format!("show_me UIA search task failed: {e}")))?
+        },
+    )
+    .await
+}
+
+async fn show_me_with_resolver<W, WFut, F, FFut>(
+    cua: &liva_cua::CuaEngine,
+    payload: Value,
+    resolve_window: W,
+    find_elements: F,
+) -> Result<Value, String>
+where
+    W: FnOnce(Option<u64>, Option<String>) -> WFut,
+    WFut: std::future::Future<Output = Result<CuaWindowInfo, CuaError>>,
+    F: FnOnce(u64, UiaFindQuery, UiaFindOptions) -> FFut,
+    FFut: std::future::Future<Output = Result<UiaSearchReport, CuaError>>,
+{
+    // Tắt lớp phủ luôn được phép ngay cả khi kill-switch đang kích hoạt.
+    if is_show_me_dismiss_request(&payload) {
+        let had_active = cua.show_me_overlay().dismiss();
+        return Ok(json!({
+            "shown": false,
+            "dismissed": true,
+            "had_active": had_active
+        }));
+    }
+
+    if cua.kill_switch.is_halted() {
+        return Err(map_cua_error(CuaError::EmergencyHalted));
+    }
+
+    let target_hwnd = payload
+        .get("target_hwnd")
+        .or_else(|| payload.get("hwnd"))
+        .and_then(Value::as_u64)
+        .filter(|&h| h != 0);
+
+    let window_hint = payload
+        .get("window")
+        .or_else(|| payload.get("app"))
+        .or_else(|| payload.get("window_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if target_hwnd.is_none() && window_hint.is_none() {
+        return Err(map_invalid_param(
+            "Missing target window: provide 'hwnd'/'target_hwnd' or 'window'/'app' (or set 'dismiss': true)",
+        ));
+    }
+
+    let raw_name = payload
+        .get("name")
+        .or_else(|| payload.get("button"))
+        .or_else(|| payload.get("element"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let automation_id = payload
+        .get("automation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if raw_name.is_none() && automation_id.is_none() {
+        return Err(map_invalid_param(
+            "Missing target element: provide 'name' (or 'button'/'element'/'automation_id')",
+        ));
+    }
+
+    let exact_name = payload
+        .get("exact_name")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let role = match payload.get("role").and_then(Value::as_str) {
+        Some(r) if !r.trim().is_empty() => Some(parse_show_me_role(r)?),
+        _ => None,
+    };
+
+    let mut query = match raw_name {
+        Some(name) if exact_name => UiaFindQuery::by_exact_name(name),
+        Some(name) => UiaFindQuery::by_name(name).also_match_automation_id(true),
+        None => UiaFindQuery::default(),
+    };
+    if let Some(r) = role {
+        query = query.with_role(r);
+    }
+    if let Some(aid) = automation_id {
+        query = query.with_automation_id(aid);
+    }
+
+    let target_window = resolve_window(target_hwnd, window_hint)
+        .await
+        .map_err(map_cua_error)?;
+
+    // Bảo vệ fail-closed: chặn cửa sổ LIVA, denylist hệ thống/mật khẩu, cửa sổ thu nhỏ/ẩn.
+    cua.validate_show_me_target(&target_window)
+        .map_err(map_cua_error)?;
+
+    let opts = UiaFindOptions {
+        max_results: 4,
+        ..Default::default()
+    };
+    let report = find_elements(target_window.hwnd, query, opts)
+        .await
+        .map_err(map_cua_error)?;
+
+    let matched = report.matches.into_iter().next().ok_or_else(|| {
+        json!({
+            "error": {
+                "code": "element_not_found",
+                "message": format!(
+                    "No matching UIA element found in window '{}' (visited {} nodes in {} ms)",
+                    target_window.title, report.visited_nodes, report.elapsed_ms
+                ),
+                "subsystem": "cua"
+            }
+        })
+        .to_string()
+    })?;
+
+    let duration_ms = clamp_overlay_duration_ms(payload.get("duration_ms").and_then(Value::as_u64));
+    let padding_px = clamp_overlay_padding_px(
+        payload
+            .get("padding_px")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32),
+    );
+    let border_width_px = clamp_overlay_border_width_px(
+        payload
+            .get("border_width_px")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32),
+    );
+
+    let overlay_req = ShowMeOverlayRequest::for_rect(matched.bounds)
+        .with_duration_ms(duration_ms)
+        .with_padding_px(padding_px)
+        .with_border_width_px(border_width_px)
+        .with_label(matched.name.clone());
+
+    let overlay_state = cua
+        .show_me_overlay()
+        .show(overlay_req)
+        .map_err(map_cua_error)?;
+
+    Ok(json!({
+        "shown": true,
+        "dismissed": false,
+        "window": {
+            "hwnd": target_window.hwnd,
+            "pid": target_window.pid,
+            "title": target_window.title,
+            "process_name": target_window.process_name,
+        },
+        "element": {
+            "name": matched.name,
+            "role": matched.role,
+            "control_type_id": matched.control_type_id,
+            "automation_id": matched.automation_id,
+            "bounds": matched.bounds,
+        },
+        "overlay": {
+            "session_id": overlay_state.session_id,
+            "rect": overlay_state.overlay_rect,
+            "duration_ms": overlay_state.duration_ms,
+            "padding_px": overlay_state.padding_px,
+            "border_width_px": overlay_state.border_width_px,
+            "overlay_hwnd": overlay_state.overlay_hwnd,
+            "click_through": overlay_state.click_through,
+            "no_activate": overlay_state.no_activate,
+        },
+        "search": {
+            "visited_nodes": report.visited_nodes,
+            "elapsed_ms": report.elapsed_ms,
+            "truncated": report.truncated,
+        }
+    }))
+}
+
+#[cfg(test)]
+mod k63_show_me_tests {
+    use super::*;
+    use liva_cua::mock::MockCuaDriver;
+    use liva_cua::overlay::ShowMeOverlayController;
+    use liva_cua::types::{CuaConfig, CuaRect};
+    use liva_cua::uia_finder::UiaFoundElement;
+
+    fn make_mock_engine(mode: PermissionMode) -> (liva_cua::CuaEngine, Arc<MockCuaDriver>) {
+        let driver = Arc::new(MockCuaDriver::new());
+        let cfg = CuaConfig {
+            permission_mode: mode,
+            kill_switch_enabled: false,
+            audit_logging_enabled: false,
+            ..Default::default()
+        };
+        let engine = liva_cua::CuaEngine::new_with_driver(cfg, driver.clone())
+            .with_show_me_overlay(Arc::new(ShowMeOverlayController::new_headless()));
+        (engine, driver)
+    }
+
+    fn sample_notepad_window() -> CuaWindowInfo {
+        CuaWindowInfo {
+            hwnd: 0x123456,
+            pid: 4242,
+            title: "Untitled - Notepad".into(),
+            class_name: "Notepad".into(),
+            process_name: Some("notepad.exe".into()),
+            bounds: CuaRect {
+                x: 100,
+                y: 100,
+                width: 900,
+                height: 600,
+            },
+            is_on_screen: true,
+            is_minimized: false,
+            z_index: 0,
+            is_uwp_frame: false,
+            uwp_app_pid: None,
+        }
+    }
+
+    fn sample_button_report(hwnd: u64) -> UiaSearchReport {
+        UiaSearchReport {
+            hwnd,
+            visited_nodes: 18,
+            truncated: false,
+            elapsed_ms: 42,
+            matches: vec![UiaFoundElement {
+                name: "Headings".into(),
+                automation_id: String::new(),
+                control_type_id: 50000,
+                control_type_name: "Button".into(),
+                role: UiRole::Button,
+                bounds: CuaRect {
+                    x: 530,
+                    y: 460,
+                    width: 56,
+                    height: 32,
+                },
+                depth: 4,
+                is_enabled: true,
+                is_offscreen: false,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn k63_show_me_khong_sinh_su_kien_chuot_hay_phim_va_tat_duoc() {
+        // Hoạt động ngay cả ở chế độ chỉ-đọc PermissionMode::Standard
+        let (engine, driver) = make_mock_engine(PermissionMode::Standard);
+
+        let res = show_me_with_resolver(
+            &engine,
+            json!({
+                "window": "notepad",
+                "name": "Headings",
+                "role": "button",
+                "duration_ms": 10_000
+            }),
+            |_hwnd, _hint| async { Ok(sample_notepad_window()) },
+            |hwnd, query, _opts| async move {
+                assert_eq!(query.role, Some(UiRole::Button));
+                assert_eq!(query.name_contains.as_deref(), Some("Headings"));
+                Ok(sample_button_report(hwnd))
+            },
+        )
+        .await
+        .expect("cua:show_me must succeed");
+
+        assert_eq!(res["shown"], json!(true));
+        assert_eq!(res["dismissed"], json!(false));
+        assert_eq!(res["overlay"]["click_through"], json!(true));
+        assert_eq!(res["overlay"]["no_activate"], json!(true));
+        assert_eq!(res["element"]["name"], json!("Headings"));
+        assert!(engine.show_me_overlay().is_active());
+
+        // Bất biến an ninh K63: KHÔNG BAO GIỜ sinh bất kỳ sự kiện chuột, phím hay đổi focus nào!
+        assert!(
+            driver.get_dispatched_actions().is_empty(),
+            "cua:show_me tuyệt đối không được gọi driver dispatch_action (recorded={:?})",
+            driver.get_dispatched_actions()
+        );
+        assert!(
+            driver.get_typed_characters().is_empty(),
+            "cua:show_me tuyệt đối không được gõ phím nào"
+        );
+        assert_eq!(
+            engine.get_status().await.total_actions_executed,
+            0,
+            "total_actions_executed phải giữ nguyên 0 sau cua:show_me"
+        );
+
+        // Gọi lệnh tắt `{ "dismiss": true }` đóng ngay lớp phủ
+        let off = show_me_with_resolver(
+            &engine,
+            json!({ "dismiss": true }),
+            |_h, _w| async { unreachable!("dismiss must not inspect windows") },
+            |_h, _q, _o| async { unreachable!("dismiss must not walk UIA") },
+        )
+        .await
+        .expect("dismiss must succeed");
+        assert_eq!(off["shown"], json!(false));
+        assert_eq!(off["dismissed"], json!(true));
+        assert_eq!(off["had_active"], json!(true));
+        assert!(!engine.show_me_overlay().is_active());
+        assert!(driver.get_dispatched_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn k63_show_me_tu_choi_cua_so_liva_va_denylist_bao_ve() {
+        let (engine, driver) = make_mock_engine(PermissionMode::Bounded);
+
+        // 1. Cửa sổ của chính LIVA bị từ chối fail-closed
+        let mut liva_win = sample_notepad_window();
+        liva_win.pid = std::process::id();
+        liva_win.process_name = Some("liva-desktop.exe".into());
+        let err_self = show_me_with_resolver(
+            &engine,
+            json!({ "window": "lyra", "name": "Settings" }),
+            |_, _| async { Ok(liva_win) },
+            |_, _, _| async { unreachable!("self window must be blocked before UIA") },
+        )
+        .await
+        .expect_err("self LIVA window must be rejected");
+        assert!(err_self.contains("permission_denied"));
+        assert!(!engine.show_me_overlay().is_active());
+
+        // 2. Cửa sổ trong denylist bảo vệ (password vault / UAC) bị từ chối fail-closed
+        let mut vault_win = sample_notepad_window();
+        vault_win.process_name = Some("keepass.exe".into());
+        vault_win.title = "KeePass Password Safe".into();
+        let err_vault = show_me_with_resolver(
+            &engine,
+            json!({ "window": "keepass", "name": "Copy" }),
+            |_, _| async { Ok(vault_win) },
+            |_, _, _| async { unreachable!("protected vault must be blocked before UIA") },
+        )
+        .await
+        .expect_err("password vault window must be rejected");
+        assert!(
+            err_vault.contains("permission_denied"),
+            "unexpected protected vault error: {err_vault}"
+        );
+        assert!(!engine.show_me_overlay().is_active());
+        assert!(driver.get_dispatched_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn k63_show_me_chan_khi_emergency_halt_nhung_van_cho_dismiss() {
+        let (engine, _driver) = make_mock_engine(PermissionMode::Bounded);
+        engine.trigger_emergency_halt().expect("halt");
+
+        let err = show_me_with_resolver(
+            &engine,
+            json!({ "window": "notepad", "name": "File" }),
+            |_, _| async { Ok(sample_notepad_window()) },
+            |h, _, _| async move { Ok(sample_button_report(h)) },
+        )
+        .await
+        .expect_err("emergency halt must block new overlay");
+        assert!(err.contains("emergency_halt"));
+
+        // dismiss vẫn luôn chạy được khi halt
+        let off = show_me_with_resolver(
+            &engine,
+            json!({ "dismiss": true }),
+            |_, _| async { unreachable!() },
+            |_, _, _| async { unreachable!() },
+        )
+        .await
+        .expect("dismiss while halted must still succeed");
+        assert_eq!(off["dismissed"], json!(true));
+    }
+
+    fn create_test_app_state() -> Arc<AppState> {
+        let pool = crate::db::DatabasePool::new_in_memory().expect("in-memory db");
+        Arc::new(AppState {
+            db: pool,
+            crypto: crate::crypto::EncryptionEngine::new("00000000000000000000000000000000"),
+            stt: tokio::sync::Mutex::new(crate::stt::SttManager::new(".")),
+            tts: tokio::sync::Mutex::new(None),
+            tts_player: crate::tts::audio::TtsAudioPlayer::new(None),
+            llm: AppState::mock_llm(),
+            vad: tokio::sync::Mutex::new(None),
+            denoiser: tokio::sync::Mutex::new(None),
+            turn_shadow: tokio::sync::Mutex::new(None),
+            aec: tokio::sync::Mutex::new(None),
+            mcp_server: Arc::new(crate::mcp::server::NativeMcpServer::new("test_vault")),
+            vision: tokio::sync::Mutex::new(crate::vision::VisionManager::new(
+                Arc::new(crate::vision::capture::MockScreenCapturer::new(
+                    64,
+                    64,
+                    crate::vision::capture::PixelFormat::Rgba,
+                )),
+                crate::vision::VisionConfig::default(),
+            )),
+            embedder: AppState::empty_embedder(),
+            active_recall: Arc::new(crate::active_recall::ActiveRecallManager::new()),
+            cua: AppState::mock_cua(),
+        })
+    }
+
+    #[tokio::test]
+    async fn k63_show_me_tu_choi_principal_khong_duoc_phep_qua_handle_command_as() {
+        let state = create_test_app_state();
+        // Telegram và TauriSetup đều bị từ chối ngay ở cổng phân quyền trước khi vào handler
+        let err_tg = crate::handle_command_as(
+            liva_core_types::CommandPrincipal::Telegram,
+            state.clone(),
+            "cua:show_me",
+            json!({ "dismiss": true }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("Telegram must be denied cua:show_me");
+        assert!(
+            err_tg.contains("not authorized"),
+            "unexpected Telegram error: {err_tg}"
+        );
+
+        let err_setup = crate::handle_command_as(
+            liva_core_types::CommandPrincipal::TauriSetup,
+            state.clone(),
+            "cua:show_me",
+            json!({ "dismiss": true }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("TauriSetup must be denied cua:show_me");
+        assert!(
+            err_setup.contains("not authorized"),
+            "unexpected TauriSetup error: {err_setup}"
+        );
+
+        // TauriWidget và TauriDashboard được phép gọi dismiss (không tạo cửa sổ Win32 hay input)
+        let ok_widget = crate::handle_command_as(
+            liva_core_types::CommandPrincipal::TauriWidget,
+            state.clone(),
+            "cua:show_me",
+            json!({ "dismiss": true }),
+            None,
+            None,
+        )
+        .await
+        .expect("TauriWidget must be allowed cua:show_me");
+        assert_eq!(ok_widget["dismissed"], json!(true));
+
+        let ok_dash = crate::handle_command_as(
+            liva_core_types::CommandPrincipal::TauriDashboard,
+            state,
+            "cua:show_me",
+            json!({ "dismiss": true }),
+            None,
+            None,
+        )
+        .await
+        .expect("TauriDashboard must be allowed cua:show_me");
+        assert_eq!(ok_dash["dismissed"], json!(true));
+    }
+
+    #[test]
+    fn k63_show_me_khong_nam_trong_native_autoexec_va_khong_goi_execute_action() {
+        let tool_calling_src = include_str!("../llm/tool_calling.rs");
+        assert!(
+            !tool_calling_src.contains("show_me"),
+            "K63 không được nối cua:show_me vào tool của LLM hay NATIVE_AUTOEXEC"
+        );
+
+        let cua_cmd_src = include_str!("cua.rs");
+        let show_me_section = cua_cmd_src
+            .split("async fn show_me(")
+            .nth(1)
+            .expect("show_me function")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("show_me production body");
+        for forbidden in [
+            "execute_action",
+            "dispatch_action",
+            "SendInput",
+            "SetForegroundWindow",
+            "SetFocus",
+        ] {
+            assert!(
+                !show_me_section.contains(forbidden),
+                "cua:show_me production path must never reference {forbidden}"
+            );
+        }
+    }
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onActivated, onMounted, onDeactivated } from 'vue';
+import type { LivaConfig } from 'liva-common';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
 import { useToast } from '../../composables/useToast';
@@ -111,29 +112,13 @@ const saveSettings = async () => {
     isSaving.value = true;
     try {
         const payload = {
-            system: { 
+            system: {
                 geolocationEnabled: isGeoEnabled.value,
-                digestInterestsEnabled: digestInterestsEnabled.value,
-                digestInterestsHour: Number(digestInterestsHour.value),
-                digestInterestsMinute: Number(digestInterestsMinute.value),
-                digestInterestsDeliverUI: digestInterestsDeliverUI.value,
-                digestInterestsDeliverTelegram: digestInterestsDeliverTelegram.value,
-                digestInterestsDeliverZalo: digestInterestsDeliverZalo.value,
-                digestInterestsDeliverEmail: digestInterestsDeliverEmail.value,
-                
-                digestFocusEnabled: digestFocusEnabled.value,
-                digestFocusHour: Number(digestFocusHour.value),
-                digestFocusMinute: Number(digestFocusMinute.value),
-                digestFocusDeliverUI: digestFocusDeliverUI.value,
-                digestFocusDeliverTelegram: digestFocusDeliverTelegram.value,
-                digestFocusDeliverZalo: digestFocusDeliverZalo.value,
-                digestFocusDeliverEmail: digestFocusDeliverEmail.value,
-                digestFocusTopics: digestFocusTopics.value
             }
         };
 
         logger.info('[SettingsView]', 'Saving settings', payload);
-        await gateway.updateConfig(payload);
+        await gateway.updateConfig(payload as unknown as Partial<LivaConfig>);
         lastConfirmedGeo = isGeoEnabled.value;
         toast.success(t('set_saved'));
         logger.info('[SettingsView]', 'Settings saved by core');
@@ -207,54 +192,57 @@ const cancelReset = () => {
     <ObservationConsentPanel />
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
-        <!-- Bản tin Quan tâm (Bên trái) -->
-        <div class="card settings-section animate-fadeIn h-full mb-0">
-            <h2 class="section-subtitle mb-4">{{ t('set_digest_focus') }}</h2>
+        <!-- Bản tin Quan tâm (Bên trái — chưa nối lõi, K34 / BL-18) -->
+        <div class="card settings-section settings-section-inactive animate-fadeIn h-full mb-0" data-testid="digest-focus-card">
+            <div class="section-header-row mb-2">
+                <h2 class="section-subtitle mb-0">{{ t('set_digest_focus') }}</h2>
+                <span class="badge-not-active" data-testid="digest-focus-not-active-badge">{{ t('not_active_badge') }}</span>
+            </div>
+            <p class="not-active-hint mb-3" data-testid="digest-focus-not-active-hint">{{ t('set_digest_not_active_hint') }}</p>
             <div class="flex flex-col gap-4">
-                <label class="toggle-label cursor-pointer" for="digestFocusEnabled">
+                <label class="toggle-label toggle-disabled" for="digestFocusEnabled">
                     <input 
                         type="checkbox" 
                         id="digestFocusEnabled"
                         name="digestFocusEnabled"
-                        v-model="digestFocusEnabled" 
-                        @change="saveSettings"
-                        :disabled="isSaving"
+                        :checked="digestFocusEnabled"
+                        disabled
+                        aria-disabled="true"
                         class="form-checkbox h-5 w-5 disabled-opacity"
                     />
                     <div class="flex flex-col">
                         <span class="font-medium">{{ t('set_digest_focus_en') }}</span>
                         <span class="text-xs text-gray-400">{{ t('set_digest_focus_desc') }}</span>
                     </div>
-                    <span v-if="isSaving" class="saving-text">({{ t('set_saving') }})</span>
                 </label>
 
                 <div v-if="digestFocusEnabled" class="proactive-settings-panel animate-fadeIn">
                     <!-- Thời gian -->
                     <div class="flex items-center gap-2 mb-4">
                         <span class="text-sm font-medium">{{ t('set_schedule') }}</span>
-                        <input type="number" id="digestFocusHour" name="digestFocusHour" v-model="digestFocusHour" @change="saveSettings" min="0" max="23" class="input time-input" :disabled="isSaving" />
+                        <input type="number" id="digestFocusHour" name="digestFocusHour" :value="digestFocusHour" min="0" max="23" class="input time-input" disabled aria-disabled="true" />
                         <span class="text-sm">:</span>
-                        <input type="number" id="digestFocusMinute" name="digestFocusMinute" v-model="digestFocusMinute" @change="saveSettings" min="0" max="59" step="5" class="input time-input" :disabled="isSaving" />
+                        <input type="number" id="digestFocusMinute" name="digestFocusMinute" :value="digestFocusMinute" min="0" max="59" step="5" class="input time-input" disabled aria-disabled="true" />
                     </div>
 
                     <!-- Phương thức nhận tin -->
                     <div class="mb-4">
                         <span class="text-sm font-medium block mb-2">{{ t('set_delivery') }}</span>
                         <div class="flex flex-wrap gap-4">
-                            <label class="toggle-label cursor-pointer text-sm" for="digestFocusDeliverUI">
-                                <input type="checkbox" id="digestFocusDeliverUI" name="digestFocusDeliverUI" v-model="digestFocusDeliverUI" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestFocusDeliverUI">
+                                <input type="checkbox" id="digestFocusDeliverUI" name="digestFocusDeliverUI" :checked="digestFocusDeliverUI" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Lyra UI
                             </label>
-                            <label class="toggle-label cursor-pointer text-sm" for="digestFocusDeliverTelegram">
-                                <input type="checkbox" id="digestFocusDeliverTelegram" name="digestFocusDeliverTelegram" v-model="digestFocusDeliverTelegram" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestFocusDeliverTelegram">
+                                <input type="checkbox" id="digestFocusDeliverTelegram" name="digestFocusDeliverTelegram" :checked="digestFocusDeliverTelegram" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Telegram
                             </label>
-                            <label class="toggle-label cursor-pointer text-sm" for="digestFocusDeliverZalo">
-                                <input type="checkbox" id="digestFocusDeliverZalo" name="digestFocusDeliverZalo" v-model="digestFocusDeliverZalo" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestFocusDeliverZalo">
+                                <input type="checkbox" id="digestFocusDeliverZalo" name="digestFocusDeliverZalo" :checked="digestFocusDeliverZalo" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Zalo
                             </label>
-                            <label class="toggle-label cursor-pointer text-sm" for="digestFocusDeliverEmail">
-                                <input type="checkbox" id="digestFocusDeliverEmail" name="digestFocusDeliverEmail" v-model="digestFocusDeliverEmail" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestFocusDeliverEmail">
+                                <input type="checkbox" id="digestFocusDeliverEmail" name="digestFocusDeliverEmail" :checked="digestFocusDeliverEmail" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Email
                             </label>
                         </div>
@@ -266,9 +254,9 @@ const cancelReset = () => {
                         <textarea 
                             id="digestFocusTopics"
                             name="digestFocusTopics"
-                            v-model="digestFocusTopics" 
-                            @blur="saveSettings"
-                            :disabled="isSaving"
+                            :value="digestFocusTopics"
+                            disabled
+                            aria-disabled="true"
                             class="input w-full h-16 text-sm resize-none" 
                             :placeholder="t('set_topics_ph')"></textarea>
                         <span class="form-help text-xs">{{ t('set_topics_desc') }}</span>
@@ -277,55 +265,58 @@ const cancelReset = () => {
             </div>
         </div>
 
-        <!-- Bản tin Sở thích (Bên phải) -->
-        <div class="card settings-section animate-fadeIn h-full mb-0">
-            <h2 class="section-subtitle mb-4">{{ t('set_digest_interest') }}</h2>
+        <!-- Bản tin Sở thích (Bên phải — chưa nối lõi, K34 / BL-18) -->
+        <div class="card settings-section settings-section-inactive animate-fadeIn h-full mb-0" data-testid="digest-interests-card">
+            <div class="section-header-row mb-2">
+                <h2 class="section-subtitle mb-0">{{ t('set_digest_interest') }}</h2>
+                <span class="badge-not-active" data-testid="digest-interests-not-active-badge">{{ t('not_active_badge') }}</span>
+            </div>
+            <p class="not-active-hint mb-3" data-testid="digest-interests-not-active-hint">{{ t('set_digest_not_active_hint') }}</p>
             
             <div class="flex flex-col gap-4">
-                <label class="toggle-label cursor-pointer" for="digestInterestsEnabled">
+                <label class="toggle-label toggle-disabled" for="digestInterestsEnabled">
                     <input 
                         type="checkbox" 
                         id="digestInterestsEnabled"
                         name="digestInterestsEnabled"
-                        v-model="digestInterestsEnabled" 
-                        @change="saveSettings"
-                        :disabled="isSaving"
+                        :checked="digestInterestsEnabled"
+                        disabled
+                        aria-disabled="true"
                         class="form-checkbox h-5 w-5 disabled-opacity"
                     />
                     <div class="flex flex-col">
                         <span class="font-medium">{{ t('set_digest_interest_en') }}</span>
                         <span class="text-xs text-gray-400">{{ t('set_digest_interest_desc') }}</span>
                     </div>
-                    <span v-if="isSaving" class="saving-text">({{ t('set_saving') }})</span>
                 </label>
 
                 <div v-if="digestInterestsEnabled" class="proactive-settings-panel animate-fadeIn">
                     <!-- Thời gian -->
                     <div class="flex items-center gap-2 mb-4">
                         <span class="text-sm font-medium">{{ t('set_schedule') }}</span>
-                        <input type="number" id="digestInterestsHour" name="digestInterestsHour" v-model="digestInterestsHour" @change="saveSettings" min="0" max="23" class="input time-input" :disabled="isSaving" />
+                        <input type="number" id="digestInterestsHour" name="digestInterestsHour" :value="digestInterestsHour" min="0" max="23" class="input time-input" disabled aria-disabled="true" />
                         <span class="text-sm">:</span>
-                        <input type="number" id="digestInterestsMinute" name="digestInterestsMinute" v-model="digestInterestsMinute" @change="saveSettings" min="0" max="59" step="5" class="input time-input" :disabled="isSaving" />
+                        <input type="number" id="digestInterestsMinute" name="digestInterestsMinute" :value="digestInterestsMinute" min="0" max="59" step="5" class="input time-input" disabled aria-disabled="true" />
                     </div>
 
                     <!-- Phương thức nhận tin -->
                     <div class="mb-4">
                         <span class="text-sm font-medium block mb-2">{{ t('set_delivery') }}</span>
                         <div class="flex flex-wrap gap-4">
-                            <label class="toggle-label cursor-pointer text-sm" for="digestInterestsDeliverUI">
-                                <input type="checkbox" id="digestInterestsDeliverUI" name="digestInterestsDeliverUI" v-model="digestInterestsDeliverUI" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestInterestsDeliverUI">
+                                <input type="checkbox" id="digestInterestsDeliverUI" name="digestInterestsDeliverUI" :checked="digestInterestsDeliverUI" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Lyra UI
                             </label>
-                            <label class="toggle-label cursor-pointer text-sm" for="digestInterestsDeliverTelegram">
-                                <input type="checkbox" id="digestInterestsDeliverTelegram" name="digestInterestsDeliverTelegram" v-model="digestInterestsDeliverTelegram" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestInterestsDeliverTelegram">
+                                <input type="checkbox" id="digestInterestsDeliverTelegram" name="digestInterestsDeliverTelegram" :checked="digestInterestsDeliverTelegram" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Telegram
                             </label>
-                            <label class="toggle-label cursor-pointer text-sm" for="digestInterestsDeliverZalo">
-                                <input type="checkbox" id="digestInterestsDeliverZalo" name="digestInterestsDeliverZalo" v-model="digestInterestsDeliverZalo" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestInterestsDeliverZalo">
+                                <input type="checkbox" id="digestInterestsDeliverZalo" name="digestInterestsDeliverZalo" :checked="digestInterestsDeliverZalo" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Zalo
                             </label>
-                            <label class="toggle-label cursor-pointer text-sm" for="digestInterestsDeliverEmail">
-                                <input type="checkbox" id="digestInterestsDeliverEmail" name="digestInterestsDeliverEmail" v-model="digestInterestsDeliverEmail" @change="saveSettings" :disabled="isSaving" class="form-checkbox h-4 w-4" />
+                            <label class="toggle-label toggle-disabled text-sm" for="digestInterestsDeliverEmail">
+                                <input type="checkbox" id="digestInterestsDeliverEmail" name="digestInterestsDeliverEmail" :checked="digestInterestsDeliverEmail" disabled aria-disabled="true" class="form-checkbox h-4 w-4" />
                                 Email
                             </label>
                         </div>
@@ -469,6 +460,33 @@ const cancelReset = () => {
 }
 .disabled-opacity {
     opacity: 0.5;
+}
+.settings-section-inactive {
+    opacity: 0.8;
+}
+.section-header-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.badge-not-active {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(148, 163, 184, 0.16);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-default);
+}
+.not-active-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+}
+.toggle-disabled {
+    cursor: not-allowed;
 }
 .proactive-settings-panel {
     margin-left: 32px;

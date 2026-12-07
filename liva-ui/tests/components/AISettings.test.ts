@@ -2,14 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import { ref, nextTick } from "vue";
 
-const { dialogOpenMock, platformMock, toastMock, gatewayMock } = vi.hoisted(() => ({
+const { dialogOpenMock, toastMock, gatewayMock } = vi.hoisted(() => ({
   dialogOpenMock: vi.fn(),
-  platformMock: {
-    platformName: "tauri" as const,
-    hasVaultSecret: vi.fn(),
-    storeVaultSecret: vi.fn(),
-    deleteVaultSecret: vi.fn(),
-  },
   toastMock: {
     success: vi.fn(),
     error: vi.fn(),
@@ -24,10 +18,6 @@ const { dialogOpenMock, platformMock, toastMock, gatewayMock } = vi.hoisted(() =
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: dialogOpenMock,
-}));
-
-vi.mock("../../src/platform", () => ({
-  detectPlatform: () => platformMock,
 }));
 
 vi.mock("../../src/composables/useToast", () => ({
@@ -52,7 +42,8 @@ vi.mock("../../src/composables/useGateway", () => ({
 
 vi.mock("../../src/composables/useI18n", () => ({
   useI18n: () => ({
-    t: (key: string) => key,
+    t: (key: string, params?: Record<string, string>) =>
+      params?.error ? `${key}:${params.error}` : key,
   }),
 }));
 
@@ -63,8 +54,7 @@ describe("AISettings.vue", () => {
     vi.clearAllMocks();
     vi.useFakeTimers();
     configDataRef.value = {};
-    platformMock.hasVaultSecret.mockResolvedValue(false);
-    platformMock.storeVaultSecret.mockResolvedValue(undefined);
+    gatewayMock.updateConfig.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -72,39 +62,38 @@ describe("AISettings.vue", () => {
     vi.restoreAllMocks();
   });
 
-  it("mounts with empty config (requests get_config), toggles providers & password visibility, and switches to FBX", async () => {
-    platformMock.hasVaultSecret.mockResolvedValueOnce(true);
+  it("mounts with empty config (requests get_config), disables Cloud API and unread inference sliders, and shows FBX limits", async () => {
     const wrapper = mount(AISettings, {
       props: { currentModelFormat: "fbx" },
     });
     await flushPromises();
 
-    expect(platformMock.hasVaultSecret).toHaveBeenCalledWith("ai/cloud_api_key");
     expect(gatewayMock.sendMsg).toHaveBeenCalledWith("get_config");
 
-    // Toggle to cloud provider
-    const providerBtns = wrapper.findAll(".provider-btn");
-    await providerBtns[1].trigger("click");
-    const apiInput = wrapper.find("#cloud-api-key");
-    expect(apiInput.exists()).toBe(true);
-    expect(apiInput.attributes("type")).toBe("password");
-
-    // Toggle API key visibility
-    await wrapper.find(".toggle-visibility").trigger("click");
-    expect(wrapper.find("#cloud-api-key").attributes("type")).toBe("text");
-
-    // Toggle back to local provider
-    await providerBtns[0].trigger("click");
+    // Cloud API button is disabled with explanation
+    const cloudBtn = wrapper.get('[data-testid="provider-cloud-btn"]');
+    expect((cloudBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect(wrapper.find('[data-testid="ai-cloud-unsupported-hint"]').exists()).toBe(true);
+    await cloudBtn.trigger("click");
     expect(wrapper.find("#local-models-dir").exists()).toBe(true);
+    expect(wrapper.find("#cloud-api-key").exists()).toBe(false);
+
+    // Local button keeps local active
+    await wrapper.get('[data-testid="provider-local-btn"]').trigger("click");
+    expect(wrapper.find("#local-models-dir").exists()).toBe(true);
+
+    // Unread inference sliders are disabled
+    expect((wrapper.get("#temp-slider").element as HTMLInputElement).disabled).toBe(true);
+    expect((wrapper.get("#max-tokens").element as HTMLInputElement).disabled).toBe(true);
+    expect((wrapper.get("#top-p-slider").element as HTMLInputElement).disabled).toBe(true);
+
     wrapper.unmount();
   });
 
-  it("hydrates config from gateway without re-requesting get_config when already populated", async () => {
+  it("hydrates local config without re-requesting get_config and warns if legacy config has provider=cloud", async () => {
     configDataRef.value = {
       ai: {
         provider: "cloud",
-        cloudBaseUrl: "https://example.invalid/v1",
-        cloudModel: "gpt-custom",
         localModelsDir: "/models",
         routerModel: "r.gguf",
         expertModel: "e.gguf",
@@ -117,8 +106,10 @@ describe("AISettings.vue", () => {
     await flushPromises();
 
     expect(gatewayMock.sendMsg).not.toHaveBeenCalled();
-    expect((wrapper.find("#cloud-base-url").element as HTMLInputElement).value).toBe("https://example.invalid/v1");
-    expect((wrapper.find("#cloud-model").element as HTMLInputElement).value).toBe("gpt-custom");
+    expect(wrapper.find('[data-testid="ai-legacy-cloud-warning"]').exists()).toBe(true);
+    expect((wrapper.find("#local-models-dir").element as HTMLInputElement).value).toBe("/models");
+    expect((wrapper.find("#router-model").element as HTMLInputElement).value).toBe("r.gguf");
+    expect((wrapper.find("#expert-model").element as HTMLInputElement).value).toBe("e.gguf");
     wrapper.unmount();
   });
 
@@ -209,22 +200,32 @@ describe("AISettings.vue", () => {
     wrapper.unmount();
   });
 
-  it("saves config with and without cloud API key, and surfaces vault store error", async () => {
+  it("saves active local GGUF config only and surfaces updateConfig errors", async () => {
+    configDataRef.value = {
+      ai: {
+        provider: "cloud",
+        localModelsDir: "/models",
+        routerModel: "r.gguf",
+        expertModel: "e.gguf",
+      },
+    };
     const wrapper = mount(AISettings);
     await flushPromises();
-
-    // Switch to cloud & enter API key
-    await wrapper.findAll(".provider-btn")[1].trigger("click");
-    await wrapper.find("#cloud-api-key").setValue("sk-secret-value");
 
     const saveBtn = wrapper.findAll("button").find((b) => b.text().includes("ai_save") || b.classes("btn-primary"));
     expect(saveBtn).toBeDefined();
     await saveBtn!.trigger("click");
     await flushPromises();
 
-    expect(platformMock.storeVaultSecret).toHaveBeenCalledWith("ai/cloud_api_key", "sk-secret-value");
-    expect((wrapper.find("#cloud-api-key").element as HTMLInputElement).value).toBe("");
-    expect(gatewayMock.updateConfig).toHaveBeenCalledTimes(1);
+    expect(gatewayMock.updateConfig).toHaveBeenCalledWith({
+      ai: {
+        provider: "local",
+        localModelsDir: "/models",
+        routerModel: "r.gguf",
+        expertModel: "e.gguf",
+      },
+    });
+    expect(wrapper.find('[data-testid="ai-legacy-cloud-warning"]').exists()).toBe(false);
     expect(toastMock.success).toHaveBeenCalledWith("ai_saved");
     expect(wrapper.text()).toContain("ai_saved");
 
@@ -233,13 +234,12 @@ describe("AISettings.vue", () => {
     expect(wrapper.find(".save-message").exists()).toBe(false);
 
     // Save failure branch
-    await wrapper.find("#cloud-api-key").setValue("sk-fail");
-    platformMock.storeVaultSecret.mockRejectedValueOnce(new Error("vault locked"));
+    gatewayMock.updateConfig.mockRejectedValueOnce(new Error("disk full"));
     await saveBtn!.trigger("click");
     await flushPromises();
 
-    expect(toastMock.error).toHaveBeenCalled();
-    expect(wrapper.text()).toContain("Không thể lưu secret:");
+    expect(toastMock.error).toHaveBeenCalledWith("ai_save_err:disk full");
+    expect(wrapper.text()).toContain("ai_save_err:disk full");
     wrapper.unmount();
   });
 });

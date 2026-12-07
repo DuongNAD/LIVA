@@ -23,10 +23,10 @@ describe('CoTAccordion.vue', () => {
 
     expect(wrapper.find('[data-testid="cot-accordion"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="cot-pulse-dot"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="cot-status-text"]').text()).toBe('Reasoning Process...');
+    expect(wrapper.find('[data-testid="cot-status-text"]').text()).toBe('Đang suy luận...');
 
     const expectedTokens = Math.max(1, Math.round(thinking.length / 3.2));
-    expect(wrapper.find('[data-testid="cot-tokens"]').text()).toBe(`${expectedTokens} tokens`);
+    expect(wrapper.find('[data-testid="cot-tokens"]').text()).toBe(`${expectedTokens} token`);
 
     expect(wrapper.find('[data-testid="cot-body"]').text()).toContain('Bước 1: Phân tích yêu cầu');
   });
@@ -103,7 +103,7 @@ describe('CoTAccordion.vue', () => {
 
     expect((wrapper.vm as any).isOpen).toBe(false);
     expect(wrapper.find('[data-testid="cot-content"]').element.style.display).toBe('none');
-    expect(wrapper.find('[data-testid="cot-status-text"]').text()).toBe('Reasoning Process');
+    expect(wrapper.find('[data-testid="cot-status-text"]').text()).toBe('Quá trình suy luận');
 
     wrapper.unmount();
   });

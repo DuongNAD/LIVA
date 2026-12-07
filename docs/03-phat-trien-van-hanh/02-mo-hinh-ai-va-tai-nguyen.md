@@ -30,7 +30,7 @@ Lõi đọc tên model từ `liva-config.json` (mục `ai`) và đặt chúng d�
 | Expert | `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf` | — | không có trong manifest |
 | Router/vision thay thế | `Qwen3-VL-2B-Instruct-Q4_K_M.gguf` + `mmproj-F16.gguf` | 1,11 GB + 0,82 GB | `none` — không tải mặc định (`data/models-manifest.json:153`, `data/models-manifest.json:163`) |
 
-Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`liva-native-core/src/paths.rs#DEFAULT_ROUTER_MODEL`). Expert không có giá trị dự phòng: thiếu `ai.expertModel` (và `LIVA_EXPERT_MODEL_PATH`) thì không có expert. `ai.localModelsDir` trống thì thư mục LLM là `<cha của data_dir>/models/llm` (`liva-native-core/src/paths.rs#models_dir_fallback`).
+Khi config không ghi `routerModel`, lõi dùng cùng tên router ở trên (`liva-native-core/src/paths.rs#DEFAULT_ROUTER_MODEL`). Khi config không ghi `mmprojModel` (hoặc để trống) và router đang là model mặc định, `liva-native-core/src/paths.rs#configured_mmproj_path` tự trả đường dẫn file projector nhóm `vision` từ `data/models-manifest.json` nếu file đó tồn tại trên đĩa (router khác mặc định giữ `None` vì projector phải khớp kiến trúc model; bước kiểm SHA-256 ở `liva-native-core/src/lib.rs#load_configured_router_model` vẫn chạy bình thường). Expert không có giá trị dự phòng: thiếu `ai.expertModel` (và `LIVA_EXPERT_MODEL_PATH`) thì không có expert. `ai.localModelsDir` trống thì thư mục LLM là `<cha của data_dir>/models/llm` (`liva-native-core/src/paths.rs#models_dir_fallback`).
 
 ### 1.2. Model ONNX và tài nguyên khác
 

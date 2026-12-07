@@ -63,6 +63,12 @@ jobs:
     - name: Conflict marker gate tests
       run: npm run test:conflict-markers
 
+    - name: Validate installer config
+      run: npm run check:installer
+
+    - name: Installer config tests
+      run: npm run test:installer
+
     - name: ESLint
       working-directory: liva-ui
       run: npx eslint . --max-warnings 0 --no-warn-ignored

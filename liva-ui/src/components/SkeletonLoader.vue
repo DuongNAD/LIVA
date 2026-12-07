@@ -6,6 +6,10 @@
  * line counts, animated gradient shimmer, and responsive layouts.
  */
 
+import { useI18n } from '../composables/useI18n';
+
+const { t } = useI18n();
+
 export interface SkeletonProps {
   type?: 'text' | 'card' | 'avatar' | 'button' | 'list' | 'table' | 'circle' | 'rect';
   lines?: number;
@@ -57,7 +61,7 @@ const getItemStyle = (index: number) => {
     :style="{ gap }"
     role="status"
     aria-busy="true"
-    aria-label="Loading..."
+    :aria-label="t('skeleton_loading_aria')"
   >
     <!-- Text Skeleton (Repeated lines) -->
     <template v-if="type === 'text'">

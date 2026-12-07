@@ -43,6 +43,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::AppState;
 use crate::crypto::EncryptionEngine;
+use crate::cup::announce::{
+    CupAnnounceChannel, CupAnnounceConfig, CupAnnounceOutcome, sanitize_announcement_text,
+    synthesize_tts_for_announce,
+};
 use crate::cup::audio::{CtrlFrame, CupAudioSession, CupSessionWriter, VoiceRouteController};
 use crate::cup::mcp::{BodyLinkMcpClient, CUP_MCP_CAPABILITY, CUP_MCP_SERVER_NAME};
 use crate::cup::store::{CupTrustStore, PairedDeviceEntry};
@@ -655,6 +659,7 @@ struct ActiveSessionHandle {
     device_name: String,
     has_aec: Option<bool>,
     mic_mute: MicMuteTracker,
+    announce: Option<Arc<CupAnnounceChannel>>,
     disconnect_tx: watch::Sender<Option<(ErrorCode, &'static str)>>,
     abort_handle: tokio::task::AbortHandle,
 }
@@ -1186,6 +1191,104 @@ impl CupHandle {
             removed_device_ids,
             disconnected_active,
         })
+    }
+
+    fn active_announce_channel(&self) -> Option<Arc<CupAnnounceChannel>> {
+        let active = self
+            .shared
+            .active_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.as_ref().and_then(|s| s.announce.clone())
+    }
+
+    /// Đánh dấu thủ công trạng thái lượt hội thoại đang chạy trên phiên Cốc hiện tại
+    /// (phục vụ kiểm thử hoặc bộ điều phối bên ngoài chặn chen thông báo ngoài lượt — K28).
+    pub fn set_turn_active_override(&self, active: bool) -> bool {
+        if let Some(ch) = self.active_announce_channel() {
+            ch.set_manual_turn_active(active);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Phát trực tiếp PCM đã tổng hợp ra loa Cốc **ngoài lượt hội thoại** (K28 / BL-03).
+    /// Bắt buộc đủ 3 điều kiện: `cfg.enabled`, Cốc đang nối, và không có lượt hội thoại nào đang chạy.
+    pub async fn announce_pcm(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        detail: Option<String>,
+        cfg: CupAnnounceConfig,
+    ) -> CupAnnounceOutcome {
+        if !cfg.enabled {
+            return CupAnnounceOutcome::SkippedDisabled;
+        }
+        let Some(ch) = self.active_announce_channel() else {
+            return CupAnnounceOutcome::SkippedDisconnected;
+        };
+        ch.send_pcm(samples, sample_rate, detail).await
+    }
+
+    /// Phát một câu thông báo ra loa Cốc ngoài lượt hội thoại bằng TTS sẵn có trong [`AppState`].
+    pub async fn announce_text(
+        &self,
+        state: &Arc<AppState>,
+        text: &str,
+        cfg: CupAnnounceConfig,
+    ) -> CupAnnounceOutcome {
+        if !cfg.enabled {
+            return CupAnnounceOutcome::SkippedDisabled;
+        }
+        let clean = sanitize_announcement_text(text);
+        if clean.is_empty() {
+            return CupAnnounceOutcome::SkippedEmptyText;
+        }
+        let Some(ch) = self.active_announce_channel() else {
+            return CupAnnounceOutcome::SkippedDisconnected;
+        };
+        if ch.is_conversation_active() {
+            return CupAnnounceOutcome::SkippedBusyTurn;
+        }
+        let (samples, sample_rate) = match synthesize_tts_for_announce(state, &clean).await {
+            Ok(pcm) => pcm,
+            Err(outcome) => return outcome,
+        };
+        ch.send_pcm(&samples, sample_rate, Some("cup_announce".to_string()))
+            .await
+    }
+
+    /// Phiên bản tiêm bộ tổng hợp TTS (dùng trong test tích hợp `liva-body-sim` không cần ONNX).
+    /// Kiểm tra đủ 3 điều kiện TRƯỚC khi tổng hợp và kiểm tra lại bận lượt SAU khi tổng hợp (chống TOCTOU).
+    pub async fn announce_text_with_synthesizer<F>(
+        &self,
+        text: &str,
+        cfg: CupAnnounceConfig,
+        synthesize: F,
+    ) -> CupAnnounceOutcome
+    where
+        F: FnOnce(&str) -> Result<(Vec<f32>, u32), String> + Send + 'static,
+    {
+        if !cfg.enabled {
+            return CupAnnounceOutcome::SkippedDisabled;
+        }
+        let clean = sanitize_announcement_text(text);
+        if clean.is_empty() {
+            return CupAnnounceOutcome::SkippedEmptyText;
+        }
+        let Some(ch) = self.active_announce_channel() else {
+            return CupAnnounceOutcome::SkippedDisconnected;
+        };
+        if ch.is_conversation_active() {
+            return CupAnnounceOutcome::SkippedBusyTurn;
+        }
+        let (samples, sample_rate) = match synthesize(&clean) {
+            Ok(pcm) => pcm,
+            Err(_) => return CupAnnounceOutcome::SkippedNoTts,
+        };
+        ch.send_pcm(&samples, sample_rate, Some("cup_announce".to_string()))
+            .await
     }
 
     /// Yêu cầu dừng listener và mọi kết nối đang mở.
@@ -2257,6 +2360,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                 device_name: peer.device_name.clone(),
                 has_aec: None,
                 mic_mute: MicMuteTracker::new(),
+                announce: None,
                 disconnect_tx,
                 abort_handle,
             });
@@ -2492,8 +2596,8 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                 &hello_capabilities,
                 lease,
                 ctrl_tx.clone(),
-                media_tx,
-                flush_signal,
+                media_tx.clone(),
+                Arc::clone(&flush_signal),
                 Arc::clone(&shared.dropped_mic_chunks),
                 #[cfg(any(test, feature = "test-voice-hooks"))]
                 shared.test_voice_hooks.clone(),
@@ -2514,6 +2618,23 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         }
         _ => None,
     };
+
+    // Gắn kênh phát thông báo ngoài lượt hội thoại (K28 / BL-03) vào phiên đang hoạt động.
+    {
+        let announce_channel = Arc::new(CupAnnounceChannel::new(
+            peer.device_id.clone(),
+            ctrl_tx.clone(),
+            media_tx,
+            flush_signal,
+            audio_session.as_ref().map(|s| s.coordinator()),
+        ));
+        let mut active = shared.active_session.lock().expect("active mutex");
+        if let Some(curr) = active.as_mut()
+            && curr.session_id == session_id
+        {
+            curr.announce = Some(announce_channel);
+        }
+    }
 
     if let Some(ref client) = mcp_client {
         let init_client = Arc::clone(client);
@@ -3456,6 +3577,7 @@ mod tests {
             device_name: "R3 Cup".to_string(),
             has_aec: None,
             mic_mute: MicMuteTracker::new(),
+            announce: None,
             disconnect_tx,
             abort_handle: join.abort_handle(),
         };
@@ -3758,6 +3880,7 @@ mod tests {
             device_name: "Cốc M1".to_string(),
             has_aec: None,
             mic_mute: MicMuteTracker::new(),
+            announce: None,
             disconnect_tx,
             abort_handle: session_task.abort_handle(),
         });

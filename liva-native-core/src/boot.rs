@@ -777,6 +777,26 @@ pub fn spawn_background_services(
         state.clone(),
     ));
 
+    // 9c. Dọn tự động lịch sử hiển thị quá hạn sau khởi động (K59 PR 3a / `QD-K46-0712`).
+    //     Chạy một lần không chặn boot, CHỈ gọi `db::sweep_history_retention` (xoá `conversations`
+    //     + `conversation_messages` quá hạn chưa ghim; giữ nguyên `events`, `vectors_meta`, `vec_idx`,
+    //     `facts` và mọi hội thoại đã ghim). Bỏ qua hoàn toàn khi `history.retentionDays == null`.
+    {
+        let state_for_history = state.clone();
+        tasks.push(tokio::spawn(async move {
+            let delay_secs = std::env::var("LIVA_HISTORY_SWEEP_STARTUP_DELAY_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(5)
+                .min(300);
+            if delay_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            }
+            let cfg = crate::commands::config::load_history_config();
+            let _ = run_startup_history_retention_sweep(&state_for_history, cfg, None).await;
+        }));
+    }
+
     // 8. Governor ưu tiên CPU: hạ tiến trình xuống BELOW_NORMAL khi có game.
     //
     //    Là `std::thread` chứ không phải task tokio vì `SetPriorityClass` tác
@@ -793,6 +813,94 @@ pub fn spawn_background_services(
     }
 
     tasks
+}
+
+/// Tóm tắt kết quả một lượt dọn lịch sử hiển thị tự động sau khởi động (K59 PR 3a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartupHistorySweepSummary {
+    pub batches_run: usize,
+    pub deleted_conversations: i64,
+    pub deleted_messages: i64,
+    pub skipped_pinned: i64,
+    pub has_more: bool,
+}
+
+const MAX_STARTUP_HISTORY_SWEEP_BATCHES: usize = 20;
+const STARTUP_HISTORY_SWEEP_BATCH_LIMIT: usize = 25;
+
+/// Chạy lượt dọn tự động lịch sử hiển thị quá hạn theo `HistoryConfig` (`QD-K46-0712` + `QD-MEMORY-0712`).
+///
+/// - Khi `config.retention_days` là `None` ("Không tự xoá") -> trả `None`, 0 ghi DB.
+/// - Khi `Some(days)` -> chỉ gọi [`db::sweep_history_retention`] giới hạn tối đa
+///   `20 * 25 = 500` hội thoại mỗi lần khởi động để không giữ writer quá lâu; tuyệt đối
+///   không chạm `events`, `vectors_meta`, `vec_idx`, `facts` hay hội thoại đã ghim.
+pub async fn run_startup_history_retention_sweep(
+    state: &Arc<AppState>,
+    config: crate::commands::config::HistoryConfig,
+    now_ms: Option<i64>,
+) -> Option<StartupHistorySweepSummary> {
+    let retention_days = config.retention_days?;
+    if !(1..=36_500).contains(&retention_days) {
+        return None;
+    }
+    let ts_ms = now_ms.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    let age_ms = i64::from(retention_days).checked_mul(86_400_000)?;
+    let cutoff_ms = ts_ms.checked_sub(age_ms)?;
+    if cutoff_ms <= 0 {
+        return None;
+    }
+
+    let mut summary = StartupHistorySweepSummary::default();
+    for _ in 0..MAX_STARTUP_HISTORY_SWEEP_BATCHES {
+        let batch_res = state
+            .db
+            .writer_actor
+            .execute(move |conn| {
+                db::sweep_history_retention(
+                    conn,
+                    "local",
+                    cutoff_ms,
+                    STARTUP_HISTORY_SWEEP_BATCH_LIMIT,
+                    false,
+                )
+                .map_err(|e| format!("Startup history retention sweep failed: {e}"))
+            })
+            .await;
+
+        match batch_res {
+            Ok(report) => {
+                summary.batches_run += 1;
+                summary.deleted_conversations += report.deleted_conversations;
+                summary.deleted_messages += report.deleted_messages;
+                summary.skipped_pinned = report.skipped_pinned;
+                summary.has_more = report.has_more;
+                if !report.has_more || report.deleted_conversations == 0 {
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("[Maintenance] Dọn lịch sử hiển thị sau khởi động thất bại: {err}");
+                break;
+            }
+        }
+    }
+
+    if summary.deleted_conversations > 0 {
+        info!(
+            "[Maintenance] Đã dọn tự động {} hội thoại ({} tin nhắn hiển thị quá {} ngày, giữ nguyên {} hội thoại ghim và toàn bộ ký ức RAG/facts)",
+            summary.deleted_conversations,
+            summary.deleted_messages,
+            retention_days,
+            summary.skipped_pinned
+        );
+    }
+
+    Some(summary)
 }
 
 /// Result report from a voice engine idle unload sweep.

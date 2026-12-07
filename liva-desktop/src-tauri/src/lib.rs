@@ -5,8 +5,95 @@ use liva_native_core::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Emitter;
 use tauri::Manager;
+
+pub const TRAY_ID: &str = "lyra-tray";
+pub const TRAY_MENU_OPEN_ID: &str = "tray_open";
+pub const TRAY_MENU_HIDE_ID: &str = "tray_hide";
+pub const TRAY_MENU_QUIT_ID: &str = "tray_quit";
+pub const TRAY_LABEL_OPEN: &str = "Mở Lyra";
+pub const TRAY_LABEL_HIDE: &str = "Ẩn";
+pub const TRAY_LABEL_QUIT: &str = "Thoát";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Open,
+    Hide,
+    Quit,
+}
+
+pub fn parse_tray_menu_id(id: &str) -> Option<TrayAction> {
+    match id {
+        TRAY_MENU_OPEN_ID => Some(TrayAction::Open),
+        TRAY_MENU_HIDE_ID => Some(TrayAction::Hide),
+        TRAY_MENU_QUIT_ID => Some(TrayAction::Quit),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosePolicy {
+    HideInstead,
+    AllowClose,
+}
+
+/// Đóng cửa sổ Dashboard vẫn chỉ ẩn (giữ Lyra chạy dưới tray), chỉ cho đóng hẳn
+/// khi người dùng đã chọn "Thoát" từ tray.
+pub fn window_close_policy(window_label: &str, is_quitting: bool) -> ClosePolicy {
+    if is_quitting {
+        return ClosePolicy::AllowClose;
+    }
+    if window_label == "dashboard" {
+        ClosePolicy::HideInstead
+    } else {
+        ClosePolicy::AllowClose
+    }
+}
+
+/// Giữ toàn bộ tác vụ nền do vỏ desktop sở hữu (dịch vụ lõi + bộ chuyển tiếp
+/// sự kiện) để đường "Thoát" từ tray huỷ và đợi chúng dừng sạch trước khi rời
+/// vòng lặp Tauri, không dùng kill tiến trình.
+#[derive(Default)]
+struct BackgroundServicesState {
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    quitting: AtomicBool,
+}
+
+impl BackgroundServicesState {
+    fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    /// Trả về `true` đúng một lần ở lần gọi đầu tiên (chống gọi lặp khi bấm Thoát hai lần).
+    fn begin_quit(&self) -> bool {
+        !self.quitting.swap(true, Ordering::SeqCst)
+    }
+
+    fn register_tasks(&self, handles: impl IntoIterator<Item = tokio::task::JoinHandle<()>>) {
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.extend(handles);
+    }
+
+    fn take_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    async fn shutdown_registered_tasks(&self) {
+        let tasks = self.take_tasks();
+        if tasks.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            liva_native_core::boot::stop_background_services(tasks),
+        )
+        .await;
+    }
+}
 
 struct NativeCoreState(Arc<AppState>);
 
@@ -134,6 +221,147 @@ fn open_dashboard(handle: tauri::AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| format!("Failed to create dashboard window: {}", e))?;
     }
+    Ok(())
+}
+
+fn show_lyra_windows(handle: &tauri::AppHandle) {
+    if let Some(widget) = handle.get_webview_window("widget") {
+        if let Err(e) = widget.show() {
+            tracing::warn!("Không hiện được cửa sổ widget từ tray: {e}");
+        }
+    }
+    if let Err(e) = open_dashboard(handle.clone()) {
+        tracing::warn!("Không mở được Dashboard từ tray: {e}");
+    }
+}
+
+fn hide_lyra_windows(handle: &tauri::AppHandle) {
+    for label in ["dashboard", "widget", "setup"] {
+        if let Some(window) = handle.get_webview_window(label) {
+            if let Err(e) = window.hide() {
+                tracing::warn!("Không ẩn được cửa sổ '{label}' từ tray: {e}");
+            }
+        }
+    }
+}
+
+/// Tắt sạch lõi (`boot::stop_background_services`, dừng voice/TTS/watcher) rồi
+/// gọi `app.exit(0)` theo vòng đời chuẩn của Tauri thay vì kill tiến trình.
+fn request_graceful_quit(handle: &tauri::AppHandle) {
+    let bg_state = handle.state::<BackgroundServicesState>();
+    if !bg_state.begin_quit() {
+        return;
+    }
+
+    tracing::info!("[LIVA Tauri] Tray Quit requested — starting graceful shutdown...");
+    hide_lyra_windows(handle);
+
+    let app_handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(mut watcher) = VOICE_ROUTE_WATCHER.lock() {
+            if let Some(task) = watcher.take() {
+                task.abort();
+            }
+        }
+
+        let coordinator_state = app_handle.state::<VoiceCoordinatorState>();
+        {
+            let mut coord_guard = coordinator_state.0.lock().await;
+            let _ = coord_guard.take();
+        }
+
+        let core_state = app_handle.state::<NativeCoreState>().0.clone();
+        core_state.tts_player.stop().await;
+        if let Ok(mut tts_guard) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), core_state.tts.lock()).await
+        {
+            if let Some(ref mut tts_mgr) = *tts_guard {
+                tts_mgr.stop().await;
+            }
+        }
+
+        let bg_state = app_handle.state::<BackgroundServicesState>();
+        bg_state.shutdown_registered_tasks().await;
+
+        let _ = app_handle.remove_tray_by_id(TRAY_ID);
+        tracing::info!("[LIVA Tauri] Core background services stopped; exiting cleanly.");
+        app_handle.exit(0);
+    });
+}
+
+fn handle_tray_menu_event(handle: &tauri::AppHandle, menu_id: &str) {
+    match parse_tray_menu_id(menu_id) {
+        Some(TrayAction::Open) => show_lyra_windows(handle),
+        Some(TrayAction::Hide) => hide_lyra_windows(handle),
+        Some(TrayAction::Quit) => request_graceful_quit(handle),
+        None => tracing::debug!("Bỏ qua mục menu tray không rõ: {menu_id}"),
+    }
+}
+
+fn setup_system_tray(handle: &tauri::AppHandle) -> Result<(), String> {
+    let open_item = MenuItem::with_id(
+        handle,
+        TRAY_MENU_OPEN_ID,
+        TRAY_LABEL_OPEN,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("Không tạo được mục tray '{TRAY_LABEL_OPEN}': {e}"))?;
+    let hide_item = MenuItem::with_id(
+        handle,
+        TRAY_MENU_HIDE_ID,
+        TRAY_LABEL_HIDE,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("Không tạo được mục tray '{TRAY_LABEL_HIDE}': {e}"))?;
+    let sep = PredefinedMenuItem::separator(handle)
+        .map_err(|e| format!("Không tạo được đường ngăn menu tray: {e}"))?;
+    let quit_item = MenuItem::with_id(
+        handle,
+        TRAY_MENU_QUIT_ID,
+        TRAY_LABEL_QUIT,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("Không tạo được mục tray '{TRAY_LABEL_QUIT}': {e}"))?;
+
+    let menu = MenuBuilder::new(handle)
+        .items(&[&open_item, &hide_item, &sep, &quit_item])
+        .build()
+        .map_err(|e| format!("Không dựng được menu tray: {e}"))?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("Lyra")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| {
+            handle_tray_menu_event(app, event.id().as_ref());
+        })
+        .on_tray_icon_event(|tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                show_lyra_windows(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = handle.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder
+        .build(handle)
+        .map_err(|e| format!("Không khởi tạo được biểu tượng system tray: {e}"))?;
+
     Ok(())
 }
 
@@ -968,8 +1196,8 @@ where
 ///
 /// Phải đăng ký `subscribe_capture_state()` TRƯỚC khi `spawn_background_services` khởi chạy
 /// collector để không bao giờ bỏ lỡ chuyển đổi `active: false -> true` ở tick đầu tiên.
-fn spawn_consent_state_forwarder(handle: tauri::AppHandle) {
-    drop(spawn_consent_state_forwarder_with(
+fn spawn_consent_state_forwarder(handle: tauri::AppHandle) -> tokio::task::JoinHandle<()> {
+    spawn_consent_state_forwarder_with(
         liva_native_core::consent::global_runtime(),
         liva_native_core::consent::consent_file_path(),
         move |event, payload| {
@@ -977,7 +1205,7 @@ fn spawn_consent_state_forwarder(handle: tauri::AppHandle) {
                 tracing::warn!("Không phát được sự kiện {event}: {err}");
             }
         },
-    ));
+    )
 }
 
 fn cup_status_to_json(status: &liva_native_core::cup::CupStatus) -> serde_json::Value {
@@ -1019,9 +1247,9 @@ where
 ///
 /// Phải đăng ký `subscribe_cup_status()` TRƯỚC khi `spawn_background_services` khởi chạy
 /// Body Link server để không bỏ lỡ trạng thái khởi động hoặc lần kết nối đầu tiên.
-fn spawn_cup_status_forwarder(handle: tauri::AppHandle) {
+fn spawn_cup_status_forwarder(handle: tauri::AppHandle) -> tokio::task::JoinHandle<()> {
     let rx = liva_native_core::cup::subscribe_cup_status();
-    drop(spawn_cup_status_forwarder_with(
+    spawn_cup_status_forwarder_with(
         rx,
         liva_native_core::cup::active_status_snapshot,
         move |event, payload| {
@@ -1029,7 +1257,7 @@ fn spawn_cup_status_forwarder(handle: tauri::AppHandle) {
                 tracing::warn!("Không phát được sự kiện {event}: {err}");
             }
         },
-    ));
+    )
 }
 
 #[tauri::command]
@@ -1173,6 +1401,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(native_state)
+        .manage(BackgroundServicesState::default())
         .manage(InteractiveZones::default())
         .manage(EcoModeState::default())
         .manage(StrongholdKey(Mutex::new(None)))
@@ -1243,9 +1472,9 @@ pub fn run() {
             let _rt_guard = tauri::async_runtime::handle().inner().enter();
             // Đăng ký chuyển tiếp CaptureStateEvent -> consent:changed và CupStatus -> cup:status
             // TRƯỚC khi spawn các dịch vụ nền để dashboard luôn nhận chuyển đổi ngay từ đầu.
-            spawn_consent_state_forwarder(handle.clone());
-            spawn_cup_status_forwarder(handle.clone());
-            let _services = liva_native_core::boot::spawn_background_services(
+            let consent_fwd = spawn_consent_state_forwarder(handle.clone());
+            let cup_fwd = spawn_cup_status_forwarder(handle.clone());
+            let mut services = liva_native_core::boot::spawn_background_services(
                 services_state,
                 liva_native_core::boot::ServiceOptions {
                     ipc_tx: None,
@@ -1264,6 +1493,14 @@ pub fn run() {
                     llm_n_gpu_layers,
                 },
             );
+            services.push(consent_fwd);
+            services.push(cup_fwd);
+            app.state::<BackgroundServicesState>()
+                .register_tasks(services);
+
+            if let Err(e) = setup_system_tray(&handle) {
+                tracing::error!("{e}");
+            }
 
             // Start global cursor hit-test thread for widget window
             let handle_clone = handle.clone();
@@ -1276,6 +1513,12 @@ pub fn run() {
                 let mut last_property_check = std::time::Instant::now();
 
                 loop {
+                    if handle_clone
+                        .state::<BackgroundServicesState>()
+                        .is_quitting()
+                    {
+                        break;
+                    }
                     std::thread::sleep(sleep_duration);
 
                     let eco_state = handle_clone.state::<EcoModeState>();
@@ -1366,6 +1609,20 @@ pub fn run() {
             println!("✅ [LIVA Tauri] Desktop shell ready. Widget + Dashboard windows active.");
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let quitting = window
+                    .app_handle()
+                    .state::<BackgroundServicesState>()
+                    .is_quitting();
+                if window_close_policy(window.label(), quitting) == ClosePolicy::HideInstead {
+                    api.prevent_close();
+                    if let Err(e) = window.hide() {
+                        tracing::warn!("Không ẩn được cửa sổ '{}': {e}", window.label());
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             toggle_ghost_mode,
             set_eco_mode,
@@ -1382,8 +1639,15 @@ pub fn run() {
             native_ipc_call,
             native_ipc_call_stream
         ])
-        .run(tauri::generate_context!())
-        .expect("[LIVA Tauri] Fatal: Failed to start application");
+        .build(tauri::generate_context!())
+        .expect("[LIVA Tauri] Fatal: Failed to build application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !app_handle.state::<BackgroundServicesState>().is_quitting() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -2058,5 +2322,120 @@ mod h2_migration_tests {
         );
 
         let _ = std::fs::remove_file(&tmp_consent);
+    }
+}
+
+#[cfg(test)]
+mod k33_tray_quit_tests {
+    use super::{
+        parse_tray_menu_id, window_close_policy, BackgroundServicesState, ClosePolicy, TrayAction,
+        TRAY_LABEL_HIDE, TRAY_LABEL_OPEN, TRAY_LABEL_QUIT, TRAY_MENU_HIDE_ID, TRAY_MENU_OPEN_ID,
+        TRAY_MENU_QUIT_ID,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn tray_menu_ids_parse_all_three_actions_and_reject_unknown() {
+        assert_eq!(
+            parse_tray_menu_id(TRAY_MENU_OPEN_ID),
+            Some(TrayAction::Open)
+        );
+        assert_eq!(
+            parse_tray_menu_id(TRAY_MENU_HIDE_ID),
+            Some(TrayAction::Hide)
+        );
+        assert_eq!(
+            parse_tray_menu_id(TRAY_MENU_QUIT_ID),
+            Some(TrayAction::Quit)
+        );
+        assert_eq!(parse_tray_menu_id("unknown"), None);
+        assert_eq!(parse_tray_menu_id(""), None);
+
+        assert_eq!(TRAY_LABEL_OPEN, "Mở Lyra");
+        assert_eq!(TRAY_LABEL_HIDE, "Ẩn");
+        assert_eq!(TRAY_LABEL_QUIT, "Thoát");
+    }
+
+    #[test]
+    fn dashboard_close_hides_unless_quitting_while_other_windows_allow_close() {
+        assert_eq!(
+            window_close_policy("dashboard", false),
+            ClosePolicy::HideInstead
+        );
+        assert_eq!(
+            window_close_policy("dashboard", true),
+            ClosePolicy::AllowClose
+        );
+        assert_eq!(window_close_policy("setup", false), ClosePolicy::AllowClose);
+        assert_eq!(
+            window_close_policy("widget", false),
+            ClosePolicy::AllowClose
+        );
+        assert_eq!(window_close_policy("widget", true), ClosePolicy::AllowClose);
+    }
+
+    #[tokio::test]
+    async fn background_services_state_begin_quit_is_idempotent_and_drains_tasks() {
+        let state = BackgroundServicesState::default();
+        assert!(!state.is_quitting());
+        assert!(state.begin_quit(), "first quit must claim shutdown");
+        assert!(state.is_quitting());
+        assert!(!state.begin_quit(), "duplicate quit must be ignored");
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let flag_clone = Arc::clone(&dropped);
+        let long_task = tokio::spawn(async move {
+            let _guard = DropFlag(flag_clone);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("background task must start");
+
+        state.register_tasks([long_task]);
+        state.shutdown_registered_tasks().await;
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "shutdown_registered_tasks must abort & drain background services cleanly"
+        );
+        assert!(
+            state.take_tasks().is_empty(),
+            "task registry must be empty after shutdown"
+        );
+    }
+
+    #[test]
+    fn setup_wires_system_tray_background_handles_and_exit_guard() {
+        let src = include_str!("lib.rs");
+        let prod = src
+            .split("mod k33_tray_quit_tests")
+            .next()
+            .expect("source before k33_tray_quit_tests");
+        assert!(
+            prod.contains("setup_system_tray(&handle)"),
+            ".setup() must initialize the system tray"
+        );
+        assert!(
+            prod.contains(".register_tasks(services)"),
+            "background service handles must be registered instead of discarded"
+        );
+        assert!(
+            !prod.contains("let _services = liva_native_core::boot::spawn_background_services"),
+            "spawn_background_services handles must not be dropped into _services"
+        );
+        assert!(
+            prod.contains("tauri::WindowEvent::CloseRequested")
+                && prod.contains("tauri::RunEvent::ExitRequested"),
+            "window close hide policy and tray-resident exit guard must be wired"
+        );
     }
 }

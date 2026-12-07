@@ -59,6 +59,7 @@ import CoTAccordion from './components/CoTAccordion.vue';
 import { StreamBatcher } from './utils/streamBatcher';
 import { calculateClockOffset } from './composables/useAvatarWorkerBridge';
 import { deriveAvatarRimState, setAvatarRimState } from './composables/useAvatarRimState';
+import { attachFontSizeStorageSync, initFontSize } from './composables/useFontSize';
 
 const platform = inject<IPlatformAdapter>('platform');
 
@@ -182,6 +183,7 @@ interface Message {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  action?: 'open_setup';
   thinking?: string;
   thinkingStartTime?: number;
   thinkingEndTime?: number;
@@ -662,7 +664,13 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
         voice.setPassive();
       }
 
-      const cleanFinalReply = stripAvatarControlTags(data.payload.text);
+      const rawPayload = data.payload as { text: string; action?: string };
+      const isNoModel =
+        rawPayload.action === 'open_setup' || /\bNo model loaded\b/i.test(rawPayload.text ?? '');
+      const msgAction: 'open_setup' | undefined = isNoModel ? 'open_setup' : undefined;
+      const cleanFinalReply = isNoModel
+        ? t('wg_no_model_loaded')
+        : stripAvatarControlTags(rawPayload.text);
       avatarControlStream.reset();
       const finalReply = cleanFinalReply.replace(/\n/g, '<br/>');
 
@@ -701,6 +709,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       const lastMsg = filteredMsgs[filteredMsgs.length - 1];
       if (lastMsg && lastMsg.role === 'assistant') {
         lastMsg.text = finalReply;
+        lastMsg.action = msgAction;
         if (thinkingText) {
           lastMsg.thinking = thinkingText
             .replace(/<br\s*\/?>/gi, '\n')
@@ -722,6 +731,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
             id: generateMsgId(),
             role: 'assistant',
             text: finalReply,
+            action: msgAction,
             thinking: cleanThinking || undefined,
           },
         ];
@@ -919,6 +929,7 @@ const widgetConsentSync = createConsentStateSync();
 const observationRecordingActive = ref(false);
 const observationRevoking = ref(false);
 let consentChangedUnlisten: (() => void) | null = null;
+let globalSensoryCaptureUnlisten: (() => void) | null = null;
 let timerFiredUnlisten: (() => void) | null = null;
 const {
   activeAlerts: timerAlerts,
@@ -1132,19 +1143,26 @@ const scrollToBottom = async () => {
 };
 
 // ═══════════════════════════════════════════════════════
-//  Sensory Capture (Ctrl+Shift+S)
+//  Sensory Capture (Ctrl+Shift+S — local keydown + K49 global shortcut)
 // ═══════════════════════════════════════════════════════
+const triggerSensoryCapture = () => {
+  isSensing.value = true;
+  try {
+    sendMsg('vision:capture');
+  } catch {
+    // ignore
+  }
+  if (sensingTimeout) {
+    clearTimeout(sensingTimeout);
+  }
+  sensingTimeout = setTimeout(() => {
+    isSensing.value = false;
+  }, 30000);
+};
+
 const handleKeydown = async (e: KeyboardEvent) => {
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
-    isSensing.value = true;
-    try {
-      sendMsg('vision:capture');
-    } catch {
-      // ignore
-    }
-    sensingTimeout = setTimeout(() => {
-      isSensing.value = false;
-    }, 30000);
+    triggerSensoryCapture();
   }
 };
 
@@ -1216,10 +1234,29 @@ const openDashboard = () => {
   if (platform) platform.invokeBackend('open_dashboard');
 };
 
+/** K35 (BL-19): mở màn hình tải model (`open_setup`), tự lùi về Dashboard nếu quyền cửa sổ widget từ chối. */
+const openModelSetup = async () => {
+  if (!platform) return;
+  try {
+    await platform.invokeBackend('open_setup');
+  } catch (err) {
+    logger.warn('[WidgetApp]', 'open_setup unavailable from widget, falling back to open_dashboard:', err);
+    try {
+      await platform.invokeBackend('open_dashboard');
+    } catch (dashErr) {
+      logger.warn('[WidgetApp]', 'Failed to open dashboard fallback:', dashErr);
+    }
+  }
+};
+
 // ═══════════════════════════════════════════════════════
 //  Lifecycle
 // ═══════════════════════════════════════════════════════
+let detachFontSizeSync: (() => void) | null = null;
+
 onMounted(() => {
+  initFontSize();
+  detachFontSizeSync = attachFontSizeStorageSync();
   globalThis.addEventListener('keydown', handleKeydown);
 
   // Initialize theme properly on mount so the first click doesn't bug out
@@ -1263,6 +1300,26 @@ onMounted(() => {
   if (platform?.platformName === 'tauri') {
     import('@tauri-apps/api/event')
       .then(({ listen }) => {
+        // K49 (BL-26 phần 1): nghe phím tắt toàn cục Ctrl+Shift+S từ vỏ Rust,
+        // gọi đúng cùng hàm triggerSensoryCapture() như phím cục bộ handleKeydown.
+        listen('liva:global-sensory-capture', () => {
+          triggerSensoryCapture();
+        })
+          .then((unlisten) => {
+            if (widgetUnmounted) {
+              Promise.resolve()
+                .then(() => unlisten())
+                .catch((err) => {
+                  logger.warn('[Widget] Failed to unlisten liva:global-sensory-capture:', err);
+                });
+              return;
+            }
+            globalSensoryCaptureUnlisten = unlisten;
+          })
+          .catch((err) => {
+            logger.warn('[Widget] Failed to listen liva:global-sensory-capture:', err);
+          });
+
         listen('consent:changed', (ev: { payload: unknown }) => {
           applyWidgetConsentEvent(ev.payload);
         })
@@ -1313,6 +1370,17 @@ onMounted(() => {
 
 onUnmounted(() => {
   widgetUnmounted = true;
+  detachFontSizeSync?.();
+  detachFontSizeSync = null;
+  if (globalSensoryCaptureUnlisten) {
+    const unlisten = globalSensoryCaptureUnlisten;
+    globalSensoryCaptureUnlisten = null;
+    Promise.resolve()
+      .then(() => unlisten())
+      .catch((err) => {
+        logger.warn('[Widget] Failed to unlisten liva:global-sensory-capture:', err);
+      });
+  }
   if (timerFiredUnlisten) {
     const unlisten = timerFiredUnlisten;
     timerFiredUnlisten = null;
@@ -1367,6 +1435,8 @@ onDeactivated(() => {
         <span>⚠️ Shield: Component Error</span>
         <button
           @click="widgetError = null"
+          :title="t('a11y_dismiss_error')"
+          :aria-label="t('a11y_dismiss_error')"
           style="background: transparent; border: none; color: #aaa; cursor: pointer; font-size: 14px; padding: 0 4px;"
         >×</button>
       </div>
@@ -1459,6 +1529,7 @@ onDeactivated(() => {
         <button
           class="floating-mini-icon w-8 h-8 flex items-center justify-center transition-all hover:scale-105"
           :title="t('wg_new_chat')"
+          :aria-label="t('wg_new_chat')"
           @click="startNewChat"
         >
           <svg
@@ -1574,6 +1645,15 @@ onDeactivated(() => {
               class="w-full"
               @click="handleRichTextClick"
             ></div>
+            <button
+              v-if="msg.action === 'open_setup'"
+              type="button"
+              data-testid="open-setup-btn"
+              class="mt-1.5 self-start px-3 py-1 rounded-full text-xs font-medium bg-purple-600/90 hover:bg-purple-500 text-white transition cursor-pointer"
+              @click="openModelSetup"
+            >
+              {{ t('wg_open_setup_btn') }}
+            </button>
           </div>
         </template>
         <!-- Thinking indicator -->
@@ -1844,7 +1924,8 @@ onDeactivated(() => {
           v-if="inputText.trim()"
           @click="sendMessage"
           class="send-btn"
-          :title="t('wg_send') || 'Send'"
+          :title="t('wg_send')"
+          :aria-label="t('wg_send')"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -1866,7 +1947,12 @@ onDeactivated(() => {
           :class="snapPosition === 'left' ? 'flex-row-reverse pl-1' : 'pr-1'"
         >
           <!-- Toggle Collapse Button -->
-          <button @click="toggleCollapse" class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center" :title="t('wg_collapse')">
+          <button
+            @click="toggleCollapse"
+            class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center"
+            :title="t('wg_collapse')"
+            :aria-label="t('wg_collapse')"
+          >
             <svg
               v-if="snapPosition === 'left'"
               xmlns="http://www.w3.org/2000/svg"
@@ -1900,6 +1986,7 @@ onDeactivated(() => {
             @click="toggleTheme"
             class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center"
             :title="t('wg_theme')"
+            :aria-label="t('wg_theme')"
           >
             <svg
               v-if="isLightMode"
@@ -1943,6 +2030,7 @@ onDeactivated(() => {
                 : 'text-slate-400 hover:text-slate-200'
             "
             title="Diagnostics"
+            :aria-label="t('a11y_toggle_diagnostics')"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -1973,6 +2061,7 @@ onDeactivated(() => {
             @click="openDashboard"
             class="chat-icon-btn bg-transparent border-none outline-none w-8 h-8 rounded-full flex justify-center items-center"
             :title="t('wg_settings')"
+            :aria-label="t('wg_settings')"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -2012,6 +2101,15 @@ onDeactivated(() => {
                 : 'mic-btn',
             ]"
             :title="
+              isGenerating
+                ? t('wg_interrupt')
+                : isCupRouteActive
+                  ? t('wg_listening_via_cup')
+                  : isListening
+                    ? t('wg_stop_mic')
+                    : t('wg_start_mic')
+            "
+            :aria-label="
               isGenerating
                 ? t('wg_interrupt')
                 : isCupRouteActive
@@ -2102,7 +2200,13 @@ onDeactivated(() => {
         <div class="absolute inset-0 rounded-full border-[2px] border-white/10 hover:border-purple-400/40 cursor-move transition-colors duration-300 z-10" @mousedown.stop="onDragStart" :title="t('wg_drag')"></div>
 
         <!-- Expand Button — LIVA Sparkle Icon -->
-        <button @mousedown.stop @click="toggleCollapse" class="bg-transparent border-none outline-none w-9 h-9 rounded-full flex justify-center items-center z-20 transition-all duration-200 hover:scale-110" :title="t('wg_collapse')">
+        <button
+          @mousedown.stop
+          @click="toggleCollapse"
+          class="bg-transparent border-none outline-none w-9 h-9 rounded-full flex justify-center items-center z-20 transition-all duration-200 hover:scale-110"
+          :title="t('wg_collapse')"
+          :aria-label="t('a11y_expand_widget')"
+        >
           <svg
             xmlns="http://www.w3.org/2000/svg"
             fill="none"

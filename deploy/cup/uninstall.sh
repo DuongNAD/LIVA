@@ -13,7 +13,8 @@ AUTOSTART_DEST="/etc/xdg/autostart/liva-cup-kiosk.desktop"
 BIN_DEST="/usr/local/bin/liva-cup-bridge"
 KIOSK_DEST="/usr/local/bin/liva-cup-kiosk"
 AUDIO_CHECK_DEST="/usr/local/bin/liva-cup-check-audio"
-WIREPLUMBER_RULE_DEST="/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua"
+WIREPLUMBER_LUA_DEST="/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua"
+WIREPLUMBER_CONF_DEST="/etc/wireplumber/wireplumber.conf.d/51-liva-xvf3800-default.conf"
 STATE_DIR="/var/lib/liva-cup-bridge"
 WEB_ROOT="/opt/liva-cup"
 
@@ -48,7 +49,7 @@ if [[ "$NO_SYSTEMCTL" -eq 0 && -d /run/systemd/system ]] && command -v systemctl
   systemctl daemon-reload || true
 fi
 
-rm -f "$SERVICE_DEST" "$AUTOSTART_DEST" "$BIN_DEST" "$KIOSK_DEST" "$AUDIO_CHECK_DEST" "$WIREPLUMBER_RULE_DEST"
+rm -f "$SERVICE_DEST" "$AUTOSTART_DEST" "$BIN_DEST" "$KIOSK_DEST" "$AUDIO_CHECK_DEST" "$WIREPLUMBER_LUA_DEST" "$WIREPLUMBER_CONF_DEST"
 rm -rf "$WEB_ROOT"
 
 if [[ "$PURGE_STATE" -eq 1 ]]; then

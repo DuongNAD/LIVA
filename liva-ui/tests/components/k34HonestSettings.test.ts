@@ -170,6 +170,7 @@ describe("K34 HONEST-SETTINGS (BL-16, BL-17, BL-18) — bilingual vi/en & disabl
         localModelsDir: "/models",
         routerModel: "router.gguf",
         expertModel: "expert.gguf",
+        mmprojModel: "",
       },
     });
     expect(platformMock.storeVaultSecret).not.toHaveBeenCalled();

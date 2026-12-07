@@ -12,10 +12,16 @@ pub mod conversation_delete;
 pub mod crypto_boot_e2e;
 #[path = "../duong_dan_ban_cai.rs"]
 pub mod duong_dan_ban_cai;
+#[path = "../embed_model_version.rs"]
+pub mod embed_model_version;
 #[path = "../hipporag_m1_adversarial_benchmark.rs"]
 pub mod hipporag_m1_adversarial_benchmark;
 #[path = "../history_storage.rs"]
 pub mod history_storage;
+#[path = "../l3_scope_delete.rs"]
+pub mod l3_scope_delete;
+#[path = "../l3_supersede.rs"]
+pub mod l3_supersede;
 #[path = "../learning_hub_tests.rs"]
 pub mod learning_hub_tests;
 #[path = "../m1_active_recall_concurrency_challenge.rs"]

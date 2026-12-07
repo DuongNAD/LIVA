@@ -1,20 +1,28 @@
 <script setup lang="ts">
-import { ref, watch, onActivated, onMounted, onDeactivated } from 'vue';
+import { ref, watch, onActivated, onMounted, onDeactivated, onUnmounted } from 'vue';
 import type { LivaConfig } from 'liva-common';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
+import { useFontSize, type FontSizeLevel } from '../../composables/useFontSize';
 import { useToast } from '../../composables/useToast';
 import { logger } from '../../utils/logger';
 // U20 bước 1 — công tắc đồng ý quan sát thụ động. Đặt ở Cài đặt vì đây là quyết
 // định quyền riêng tư, không phải một tuỳ chọn tính năng.
 import ObservationConsentPanel from './ObservationConsentPanel.vue';
+import PrivacyNoticePanel from '../PrivacyNoticePanel.vue';
 
 // Track pending reset timeout for cleanup
 let resetTimeout: ReturnType<typeof setTimeout> | null = null;
 
 const gateway = useGateway();
 const { t, currentLang } = useI18n();
+const { fontSize, options: fontSizeOptions, initFontSize, setFontSize } = useFontSize();
 const toast = useToast();
+
+const selectFontSize = (level: FontSizeLevel) => {
+    const applied = setFontSize(level);
+    toast.success(t('set_font_size_toast', { size: t(applied.labelKey) }));
+};
 const isOpeningSetup = ref(false);
 const isDesktopTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -57,6 +65,129 @@ const digestFocusTopics = ref("");
 const isSaving = ref(false);
 let lastConfirmedGeo = false;
 
+// K49 (BL-26 phần 1): Khởi động cùng Windows (mặc định tắt) & trạng thái phím tắt toàn cục Ctrl+Shift+S
+interface GlobalShortcutStatus {
+    shortcut: string;
+    registered: boolean;
+    error: string | null;
+}
+
+const isTauriDesktop = (): boolean =>
+    typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+const desktopRuntime = ref(isTauriDesktop());
+const autostartEnabled = ref(false);
+const autostartBusy = ref(false);
+const globalShortcutStatus = ref<GlobalShortcutStatus | null>(null);
+// K64 (N60): Thông báo hệ thống khi hẹn giờ/báo thức đổ chuông (mặc định bật)
+const timerNotifyEnabled = ref(true);
+const timerNotifyBusy = ref(false);
+let shortcutStatusUnlisten: (() => void) | null = null;
+let settingsUnmounted = false;
+
+const syncDesktopStartupAndHotkey = async () => {
+    desktopRuntime.value = isTauriDesktop();
+    if (!desktopRuntime.value) {
+        autostartEnabled.value = false;
+        globalShortcutStatus.value = null;
+        timerNotifyEnabled.value = true;
+        return;
+    }
+
+    try {
+        const { isEnabled } = await import('@tauri-apps/plugin-autostart');
+        const enabled = await isEnabled();
+        if (!settingsUnmounted) {
+            autostartEnabled.value = Boolean(enabled);
+        }
+    } catch (error) {
+        logger.warn('[SettingsView]', 'Không đọc được trạng thái autostart:', error);
+        if (!settingsUnmounted) {
+            autostartEnabled.value = false;
+        }
+    }
+
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const status = await invoke<GlobalShortcutStatus>('get_global_shortcut_status');
+        if (!settingsUnmounted && status) {
+            globalShortcutStatus.value = status;
+        }
+    } catch (error) {
+        logger.warn('[SettingsView]', 'Không đọc được trạng thái phím tắt toàn cục:', error);
+    }
+
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const enabled = await invoke<boolean>('get_timer_notification_enabled');
+        if (!settingsUnmounted && typeof enabled === 'boolean') {
+            timerNotifyEnabled.value = enabled;
+        }
+    } catch (error) {
+        logger.warn('[SettingsView]', 'Không đọc được trạng thái thông báo hẹn giờ:', error);
+    }
+};
+
+const onTimerNotifyChange = async (event: Event) => {
+    const input = event.target as HTMLInputElement | null;
+    if (!input || !desktopRuntime.value || timerNotifyBusy.value) return;
+
+    const targetEnabled = input.checked;
+    const prevEnabled = timerNotifyEnabled.value;
+    timerNotifyBusy.value = true;
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const saved = await invoke<boolean>('set_timer_notification_enabled', {
+            enabled: targetEnabled,
+        });
+        timerNotifyEnabled.value = typeof saved === 'boolean' ? saved : targetEnabled;
+        toast.success(
+            t(
+                timerNotifyEnabled.value
+                    ? 'set_timer_notify_enabled_toast'
+                    : 'set_timer_notify_disabled_toast',
+            ),
+        );
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Cập nhật thông báo hẹn giờ thất bại:', detail);
+        timerNotifyEnabled.value = prevEnabled;
+        input.checked = prevEnabled;
+        toast.error(t('set_timer_notify_err', { error: detail }));
+    } finally {
+        timerNotifyBusy.value = false;
+    }
+};
+
+const onAutostartChange = async (event: Event) => {
+    const input = event.target as HTMLInputElement | null;
+    if (!input || !desktopRuntime.value || autostartBusy.value) return;
+
+    const targetEnabled = input.checked;
+    const prevEnabled = autostartEnabled.value;
+    autostartBusy.value = true;
+    try {
+        const { enable, disable } = await import('@tauri-apps/plugin-autostart');
+        if (targetEnabled) {
+            await enable();
+        } else {
+            await disable();
+        }
+        autostartEnabled.value = targetEnabled;
+        toast.success(
+            t(targetEnabled ? 'set_autostart_enabled_toast' : 'set_autostart_disabled_toast'),
+        );
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Cập nhật autostart thất bại:', detail);
+        autostartEnabled.value = prevEnabled;
+        input.checked = prevEnabled;
+        toast.error(t('set_autostart_err', { error: detail }));
+    } finally {
+        autostartBusy.value = false;
+    }
+};
+
 // [P5] Memory Reset State
 const showResetConfirm = ref(false);
 const isResetting = ref(false);
@@ -87,19 +218,62 @@ const syncConfig = () => {
 
 // ANTI-ZOMBIE RAM (Rule 4.8): Component trong <KeepAlive> phải sync dữ liệu khi quay lại tab
 onMounted(() => {
+    settingsUnmounted = false;
+    initFontSize();
     // If config isn't loaded yet, request it
     if (!gateway.configData.value || Object.keys(gateway.configData.value).length === 0) {
         gateway.sendMsg('get_config');
     } else {
         syncConfig();
     }
+    void syncDesktopStartupAndHotkey();
+
+    if (isTauriDesktop()) {
+        import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<GlobalShortcutStatus>('liva:global-shortcut-status', (ev) => {
+                    if (!settingsUnmounted && ev.payload) {
+                        globalShortcutStatus.value = ev.payload;
+                    }
+                }),
+            )
+            .then((unlisten) => {
+                if (settingsUnmounted) {
+                    Promise.resolve()
+                        .then(() => unlisten())
+                        .catch((err) => {
+                            logger.warn('[SettingsView] Failed to unlisten shortcut status:', err);
+                        });
+                    return;
+                }
+                shortcutStatusUnlisten = unlisten;
+            })
+            .catch((err) => {
+                logger.warn('[SettingsView] Failed to listen liva:global-shortcut-status:', err);
+            });
+    }
 });
-onActivated(syncConfig);
+onActivated(() => {
+    syncConfig();
+    void syncDesktopStartupAndHotkey();
+});
 onDeactivated(() => {
     // Cancel any pending reset timeout when tab is deactivated
     if (resetTimeout) {
         clearTimeout(resetTimeout);
         resetTimeout = null;
+    }
+});
+onUnmounted(() => {
+    settingsUnmounted = true;
+    if (shortcutStatusUnlisten) {
+        const unlisten = shortcutStatusUnlisten;
+        shortcutStatusUnlisten = null;
+        Promise.resolve()
+            .then(() => unlisten())
+            .catch((err) => {
+                logger.warn('[SettingsView] Failed to unlisten shortcut status:', err);
+            });
     }
 });
 
@@ -211,6 +385,109 @@ const cancelReset = () => {
     </div>
 
     <ObservationConsentPanel />
+
+    <!-- K68 (N62 phần 2): Tuỳ chọn cỡ chữ 3 mức (Nhỏ / Mặc định / Lớn) qua biến CSS gốc & localStorage -->
+    <div class="card settings-section animate-fadeIn" data-testid="font-size-setting-card">
+        <h2 class="section-subtitle mb-2">{{ t('set_font_size_section') }}</h2>
+        <div class="font-size-row">
+            <div class="flex flex-col gap-1">
+                <span id="fontSizeGroupLabel" class="font-medium">{{ t('set_font_size_label') }}</span>
+                <p class="form-help text-xs">{{ t('set_font_size_desc') }}</p>
+            </div>
+            <div
+                class="font-size-group"
+                role="radiogroup"
+                aria-labelledby="fontSizeGroupLabel"
+                data-testid="font-size-radiogroup"
+            >
+                <button
+                    v-for="opt in fontSizeOptions"
+                    :key="opt.id"
+                    type="button"
+                    role="radio"
+                    :aria-checked="fontSize === opt.id ? 'true' : 'false'"
+                    :data-testid="`font-size-btn-${opt.id}`"
+                    :class="['font-size-btn', { 'font-size-btn--active': fontSize === opt.id }]"
+                    @click="selectFontSize(opt.id)"
+                >
+                    {{ t(opt.labelKey) }}
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- K49 (BL-26 phần 1): Khởi động cùng Windows (mặc định tắt) & Phím tắt toàn cục Ctrl+Shift+S -->
+    <div class="card settings-section animate-fadeIn" data-testid="desktop-startup-hotkey-card">
+        <h2 class="section-subtitle mb-4">{{ t('set_desktop_section') }}</h2>
+
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-1">
+                <label class="toggle-label cursor-pointer" for="autostartEnabled">
+                    <input
+                        type="checkbox"
+                        id="autostartEnabled"
+                        name="autostartEnabled"
+                        data-testid="autostart-toggle"
+                        :checked="autostartEnabled"
+                        :disabled="!desktopRuntime || autostartBusy"
+                        @change="onAutostartChange"
+                        class="form-checkbox h-5 w-5 disabled-opacity"
+                    />
+                    <span class="font-medium">{{ t('set_autostart_label') }}</span>
+                    <span v-if="autostartBusy" class="saving-text">({{ t('set_saving') }})</span>
+                </label>
+                <p class="form-help text-xs ml-8">
+                    {{ desktopRuntime ? t('set_autostart_desc') : t('set_autostart_desktop_only') }}
+                </p>
+            </div>
+
+            <!-- K64 (N60): Thông báo hệ thống khi hẹn giờ / báo thức đổ chuông (mặc định bật) -->
+            <div class="hotkey-status-row flex flex-col gap-1" data-testid="timer-notify-row">
+                <label class="toggle-label cursor-pointer" for="timerNotifyEnabled">
+                    <input
+                        type="checkbox"
+                        id="timerNotifyEnabled"
+                        name="timerNotifyEnabled"
+                        data-testid="timer-notify-toggle"
+                        :checked="timerNotifyEnabled"
+                        :disabled="!desktopRuntime || timerNotifyBusy"
+                        @change="onTimerNotifyChange"
+                        class="form-checkbox h-5 w-5 disabled-opacity"
+                    />
+                    <span class="font-medium">{{ t('set_timer_notify_label') }}</span>
+                    <span v-if="timerNotifyBusy" class="saving-text">({{ t('set_saving') }})</span>
+                </label>
+                <p class="form-help text-xs ml-8">
+                    {{ desktopRuntime ? t('set_timer_notify_desc') : t('set_timer_notify_desktop_only') }}
+                </p>
+            </div>
+
+            <div class="hotkey-status-row" data-testid="global-shortcut-status">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div class="flex items-center gap-2">
+                        <span class="font-medium text-sm">{{ t('set_hotkey_title') }}</span>
+                        <kbd class="hotkey-kbd">{{ globalShortcutStatus?.shortcut ?? 'Ctrl+Shift+S' }}</kbd>
+                    </div>
+                    <span
+                        v-if="globalShortcutStatus?.registered"
+                        class="badge-hotkey-active"
+                        data-testid="global-shortcut-active-badge"
+                    >
+                        {{ t('set_hotkey_active') }}
+                    </span>
+                </div>
+                <p class="form-help text-xs mt-1">{{ t('set_hotkey_desc') }}</p>
+                <p
+                    v-if="globalShortcutStatus && !globalShortcutStatus.registered && globalShortcutStatus.error"
+                    role="alert"
+                    class="warning-text mt-2"
+                    data-testid="global-shortcut-conflict-warning"
+                >
+                    ⚠️ {{ t('set_hotkey_conflict', { error: globalShortcutStatus.error }) }}
+                </p>
+            </div>
+        </div>
+    </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
         <!-- Bản tin Quan tâm (Bên trái — chưa nối lõi, K34 / BL-18) -->
@@ -399,6 +676,9 @@ const cancelReset = () => {
             <p class="warning-text" v-html="t('set_geo_warn')"></p>
         </div>
     </div>
+
+    <!-- K43 / R6-9: Thông báo quyền riêng tư (đường ra mạng, nơi lưu trữ, cách xoá dữ liệu) -->
+    <PrivacyNoticePanel />
 
     <!-- [P5] Danger Zone — Memory Reset -->
     <div class="card danger-section animate-fadeIn">
@@ -721,5 +1001,66 @@ const cancelReset = () => {
     25% { content: '.'; }
     50% { content: '..'; }
     75% { content: '...'; }
+}
+.hotkey-status-row {
+    padding-top: var(--space-sm, 8px);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.hotkey-kbd {
+    display: inline-block;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-family: monospace;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.badge-hotkey-active {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(34, 197, 94, 0.15);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    color: #86efac;
+}
+.font-size-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+.font-size-group {
+    display: inline-flex;
+    gap: 6px;
+    padding: 4px;
+    border-radius: var(--radius-sm, 8px);
+    background: var(--bg-inset, rgba(0, 0, 0, 0.25));
+    border: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
+}
+.font-size-btn {
+    padding: 6px 14px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary, #94a3b8);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+.font-size-btn:hover {
+    color: var(--text-primary, #f1f5f9);
+    background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+.font-size-btn:focus-visible {
+    outline: 2px solid var(--accent-start, #a855f7);
+    outline-offset: 2px;
+}
+.font-size-btn--active {
+    background: var(--accent-gradient, linear-gradient(135deg, #a855f7, #6366f1));
+    color: #ffffff;
+    box-shadow: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.4));
 }
 </style>

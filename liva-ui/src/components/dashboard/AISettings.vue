@@ -30,6 +30,7 @@ const legacyCloudConfigured = ref(false);
 const localModelsDir = ref('E:\\AI_Models');
 const routerModel = ref('gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf');
 const expertModel = ref('gemma-4-12B-it-qat-UD-Q4_K_XL.gguf');
+const mmprojModel = ref('');
 
 // Parameters (displayed read-only — not yet read from liva-config.json by core)
 const temperature = ref(0.3);
@@ -47,10 +48,53 @@ const toggleProvider = (p: AIProvider) => {
 };
 
 // Open file picker for local models
-let currentPickerTarget: 'router' | 'expert' = 'router';
+type PickerTarget = 'router' | 'expert' | 'mmproj';
+let currentPickerTarget: PickerTarget = 'router';
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
-const openModelPicker = async (target: 'router' | 'expert') => {
+const resolveRelativeToModelsDir = (fullPath: string, modelsDir: string): string | null => {
+  const normDir = modelsDir.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normDir) return null;
+  const normPath = fullPath.replace(/\\/g, '/');
+  const isWinDrive = /^[a-zA-Z]:\//.test(normDir);
+  const cmpDir = isWinDrive ? normDir.toLowerCase() : normDir;
+  const cmpPath = isWinDrive ? normPath.toLowerCase() : normPath;
+  if (cmpPath.startsWith(`${cmpDir}/`)) {
+    const rel = normPath.slice(normDir.length + 1);
+    return rel || null;
+  }
+  return null;
+};
+
+const applyPickedModelPath = (target: PickerTarget, fullPath: string) => {
+  if (target === 'mmproj') {
+    const rel = resolveRelativeToModelsDir(fullPath, localModelsDir.value);
+    if (rel) {
+      mmprojModel.value = rel;
+      return;
+    }
+  }
+  const lastSlash = Math.max(fullPath.lastIndexOf('\\'), fullPath.lastIndexOf('/'));
+  if (lastSlash !== -1) {
+    localModelsDir.value = fullPath.substring(0, lastSlash);
+    const filename = fullPath.substring(lastSlash + 1);
+    if (target === 'router') {
+      routerModel.value = filename;
+    } else if (target === 'expert') {
+      expertModel.value = filename;
+    } else {
+      mmprojModel.value = filename;
+    }
+  } else if (target === 'router') {
+    routerModel.value = fullPath;
+  } else if (target === 'expert') {
+    expertModel.value = fullPath;
+  } else {
+    mmprojModel.value = fullPath;
+  }
+};
+
+const openModelPicker = async (target: PickerTarget) => {
   currentPickerTarget = target;
   try {
     const { open } = await import('@tauri-apps/plugin-dialog');
@@ -58,28 +102,13 @@ const openModelPicker = async (target: 'router' | 'expert') => {
       multiple: false,
       directory: false,
       filters: [{ name: 'GGUF Models', extensions: ['gguf'] }],
-      title: 'Chọn file model GGUF (.gguf)'
+      title: t('ai_pick_gguf_dialog_title')
     });
     if (!selected) return;
 
     const fullPath = Array.isArray(selected) ? selected[0] : selected;
     if (typeof fullPath === 'string' && fullPath) {
-      const lastSlash = Math.max(fullPath.lastIndexOf('\\'), fullPath.lastIndexOf('/'));
-      if (lastSlash !== -1) {
-        localModelsDir.value = fullPath.substring(0, lastSlash);
-        const filename = fullPath.substring(lastSlash + 1);
-        if (target === 'router') {
-          routerModel.value = filename;
-        } else {
-          expertModel.value = filename;
-        }
-      } else {
-        if (target === 'router') {
-          routerModel.value = fullPath;
-        } else {
-          expertModel.value = fullPath;
-        }
-      }
+      applyPickedModelPath(target, fullPath);
     }
   } catch (e) {
     logger.debug('[AISettings]', 'Native dialog unavailable, falling back to file input', e);
@@ -96,21 +125,15 @@ const onFileSelected = (e: Event) => {
     // In Electron, file has a 'path' property
     const fullPath = (file as File & { path?: string }).path;
     if (fullPath) {
-      const lastSlash = Math.max(fullPath.lastIndexOf('\\'), fullPath.lastIndexOf('/'));
-      if (lastSlash !== -1) {
-        localModelsDir.value = fullPath.substring(0, lastSlash);
-        if (currentPickerTarget === 'router') {
-          routerModel.value = fullPath.substring(lastSlash + 1);
-        } else {
-          expertModel.value = fullPath.substring(lastSlash + 1);
-        }
-      }
+      applyPickedModelPath(currentPickerTarget, fullPath);
     } else {
       // Fallback if path is blocked by web security
       if (currentPickerTarget === 'router') {
         routerModel.value = file.name;
-      } else {
+      } else if (currentPickerTarget === 'expert') {
         expertModel.value = file.name;
+      } else {
+        mmprojModel.value = file.name;
       }
     }
   }
@@ -125,14 +148,16 @@ const toast = useToast();
 // Watch for external config updates (e.g. from backend on initial load)
 watch(() => gateway.configData.value, (newVal) => {
   if (newVal && newVal.ai) {
-    legacyCloudConfigured.value = newVal.ai.provider === 'cloud';
+    const aiCfg = newVal.ai as typeof newVal.ai & { mmprojModel?: string };
+    legacyCloudConfigured.value = aiCfg.provider === 'cloud';
     provider.value = 'local';
-    localModelsDir.value = newVal.ai.localModelsDir || 'E:\\AI_Models';
-    routerModel.value = newVal.ai.routerModel || 'gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf';
-    expertModel.value = newVal.ai.expertModel || 'gemma-4-12B-it-qat-UD-Q4_K_XL.gguf';
-    temperature.value = newVal.ai.temperature ?? 0.3;
-    maxTokens.value = newVal.ai.maxTokens ?? 2048;
-    topP.value = newVal.ai.topP ?? 0.9;
+    localModelsDir.value = aiCfg.localModelsDir || 'E:\\AI_Models';
+    routerModel.value = aiCfg.routerModel || 'gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf';
+    expertModel.value = aiCfg.expertModel || 'gemma-4-12B-it-qat-UD-Q4_K_XL.gguf';
+    mmprojModel.value = aiCfg.mmprojModel ?? '';
+    temperature.value = aiCfg.temperature ?? 0.3;
+    maxTokens.value = aiCfg.maxTokens ?? 2048;
+    topP.value = aiCfg.topP ?? 0.9;
   }
 }, { immediate: true, deep: true });
 
@@ -148,6 +173,7 @@ const saveConfig = async () => {
         localModelsDir: localModelsDir.value,
         routerModel: routerModel.value,
         expertModel: expertModel.value,
+        mmprojModel: mmprojModel.value.trim(),
       }
     } as unknown as Partial<LivaConfig>);
 
@@ -232,7 +258,7 @@ onMounted(() => {
           <label class="form-label" for="router-model">Router Model (Light)</label>
           <div class="input-with-btn">
             <input id="router-model" v-model="routerModel" class="input" placeholder="gemma-4..." />
-            <button class="btn btn-secondary" @click="openModelPicker('router')" :title="t('ai_pick_gguf')">📂</button>
+            <button class="btn btn-secondary" @click="openModelPicker('router')" :title="t('ai_pick_gguf')" :aria-label="t('a11y_pick_router_model')">📂</button>
           </div>
           <span class="form-help">{{ t('ai_router_label') }}</span>
         </div>
@@ -241,10 +267,32 @@ onMounted(() => {
           <label class="form-label" for="expert-model">Expert Model (Heavy)</label>
           <div class="input-with-btn">
             <input id="expert-model" v-model="expertModel" class="input" placeholder="(optional)" />
-            <button class="btn btn-secondary" @click="openModelPicker('expert')" :title="t('ai_pick_gguf')">📂</button>
+            <button class="btn btn-secondary" @click="openModelPicker('expert')" :title="t('ai_pick_gguf')" :aria-label="t('a11y_pick_expert_model')">📂</button>
           </div>
           <span class="form-help">{{ t('ai_deep_label') }}</span>
         </div>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label" for="mmproj-model">{{ t('ai_mmproj_title') }}</label>
+        <div class="input-with-btn">
+          <input
+            id="mmproj-model"
+            v-model="mmprojModel"
+            class="input"
+            data-testid="mmproj-model-input"
+            :placeholder="t('ai_mmproj_ph')"
+          />
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="mmproj-picker-btn"
+            @click="openModelPicker('mmproj')"
+            :title="t('ai_pick_gguf')"
+            :aria-label="t('a11y_pick_mmproj_model')"
+          >📂</button>
+        </div>
+        <span class="form-help" data-testid="mmproj-model-help">{{ t('ai_mmproj_label') }}</span>
       </div>
     </div>
 

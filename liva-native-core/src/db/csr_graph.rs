@@ -7,6 +7,90 @@
 
 use rusqlite::Connection;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Phạm vi chủ sở hữu mặc định cho cạnh L3 nội bộ / dữ liệu trước K51.
+pub const DEFAULT_L3_OWNER_DOMAIN: &str = "memory_owner:local";
+/// Nhãn hội thoại mặc định cho cạnh L3 thêm trực tiếp (không qua consolidation).
+pub const DEFAULT_L3_CATEGORY: &str = "conversation:default";
+
+static L3_DB_GENERATIONS: OnceLock<RwLock<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+static NEXT_IN_MEMORY_APP_ID: AtomicI32 = AtomicI32::new(1);
+
+fn l3_db_generations() -> &'static RwLock<HashMap<String, Arc<AtomicU64>>> {
+    L3_DB_GENERATIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn db_identity_key(conn: &Connection) -> Option<String> {
+    if let Some(path) = conn.path() {
+        if !path.is_empty() {
+            let normalized = std::fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.to_string());
+            return Some(format!("file:{normalized}"));
+        }
+    }
+    let app_id: i32 = conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .unwrap_or(0);
+    if app_id != 0 {
+        Some(format!("mem:{app_id}"))
+    } else {
+        None
+    }
+}
+
+/// Lấy (hoặc khởi tạo) bộ đếm thế hệ L3 gắn riêng cho đúng DB của `conn`.
+///
+/// Cô lập theo từng DB (đường dẫn file chuẩn hoá hoặc `PRAGMA application_id`
+/// cho `DatabasePool::new_in_memory`) để thao tác xoá trên DB này tuyệt đối
+/// không ép `DatabasePool` của DB khác dựng lại `CsrGraph` song song.
+pub fn l3_generation_counter_for_conn(conn: &Connection, ensure_mem_id: bool) -> Arc<AtomicU64> {
+    let key = match db_identity_key(conn) {
+        Some(k) => k,
+        None if ensure_mem_id => {
+            let app_id = NEXT_IN_MEMORY_APP_ID.fetch_add(1, Ordering::Relaxed);
+            let _ = conn.execute_batch(&format!("PRAGMA application_id = {app_id};"));
+            format!("mem:{app_id}")
+        }
+        None => return Arc::new(AtomicU64::new(0)),
+    };
+    if let Ok(guard) = l3_db_generations().read() {
+        if let Some(counter) = guard.get(&key) {
+            return Arc::clone(counter);
+        }
+    }
+    let mut guard = l3_db_generations()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+    )
+}
+
+/// Đánh dấu đồ thị L3 trên đúng DB của `conn` đã bị xoá/sửa ngoài `DbActor`,
+/// chỉ buộc các `DatabasePool` mở cùng DB đó dựng lại ảnh chụp `CsrGraph`
+/// trước lần đọc tiếp theo.
+pub fn mark_l3_graph_mutated(conn: &Connection) -> u64 {
+    let Some(key) = db_identity_key(conn) else {
+        return 0;
+    };
+    if let Ok(guard) = l3_db_generations().read() {
+        if let Some(counter) = guard.get(&key) {
+            return counter.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+    }
+    let mut guard = l3_db_generations()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let counter = guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+    counter.fetch_add(1, Ordering::AcqRel) + 1
+}
 
 /// Chuẩn hoá chuỗi để so khớp tên thực thể: NFC rồi chữ thường. Chuỗi tiếng Việt gõ
 /// dạng tổ hợp (NFD, "a" + dấu) và dạng dựng sẵn (NFC) trông giống nhau nhưng
@@ -24,6 +108,10 @@ pub struct DynamicEdge {
     pub weight: f32,
     /// `true` nếu đây là cạnh ngược tự thêm cho đồ thị hai chiều (không phải chiều gốc).
     pub reverse: bool,
+    /// Phạm vi chủ sở hữu (`memory_owner:<owner_id>`).
+    pub owner_domain: String,
+    /// Phạm vi hội thoại / nguồn (`conversation:<conversation_id>`).
+    pub category: String,
 }
 
 /// Compressed Sparse Row (CSR) Graph Cache in RAM.
@@ -55,6 +143,10 @@ pub struct CsrGraph {
     edge_relations: Vec<String>,
     /// Cờ cạnh ngược song song với `edge_relations`: length M.
     edge_reverse: Vec<bool>,
+    /// Phạm vi chủ sở hữu song song với `edge_relations`: length M.
+    edge_owner_domains: Vec<String>,
+    /// Phạm vi hội thoại song song với `edge_relations`: length M.
+    edge_categories: Vec<String>,
 
     /// Flag indicating whether CSR flat arrays need recompilation after graph mutations.
     dirty: bool,
@@ -82,6 +174,8 @@ impl CsrGraph {
             weights: Vec::new(),
             edge_relations: Vec::new(),
             edge_reverse: Vec::new(),
+            edge_owner_domains: Vec::new(),
+            edge_categories: Vec::new(),
             dirty: false,
         }
     }
@@ -150,7 +244,7 @@ impl CsrGraph {
         }
     }
 
-    /// Adds a directed edge from `source` to `target` with a given relation and weight.
+    /// Adds a directed edge from `source` to `target` with default local scope.
     /// If `bidirectional` is true, an edge in the opposite direction is also added.
     pub fn add_edge(
         &mut self,
@@ -159,6 +253,29 @@ impl CsrGraph {
         relation: &str,
         weight: f32,
         bidirectional: bool,
+    ) {
+        self.add_scoped_edge(
+            source,
+            target,
+            relation,
+            weight,
+            bidirectional,
+            DEFAULT_L3_OWNER_DOMAIN,
+            DEFAULT_L3_CATEGORY,
+        );
+    }
+
+    /// Adds a directed edge tagged with explicit `owner_domain` and `category` scope (K51).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_scoped_edge(
+        &mut self,
+        source: &str,
+        target: &str,
+        relation: &str,
+        weight: f32,
+        bidirectional: bool,
+        owner_domain: &str,
+        category: &str,
     ) {
         let u = match self.node_to_idx.get(source) {
             Some(&idx) => idx,
@@ -170,16 +287,17 @@ impl CsrGraph {
         };
 
         // Add u -> v
-        self.add_or_update_adjacency(u, v, relation, weight, false);
+        self.add_or_update_adjacency(u, v, relation, weight, false, owner_domain, category);
 
         // Add v -> u if bidirectional
         if bidirectional {
-            self.add_or_update_adjacency(v, u, relation, weight, true);
+            self.add_or_update_adjacency(v, u, relation, weight, true, owner_domain, category);
         }
 
         self.dirty = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_or_update_adjacency(
         &mut self,
         u: usize,
@@ -187,11 +305,15 @@ impl CsrGraph {
         relation: &str,
         weight: f32,
         reverse: bool,
+        owner_domain: &str,
+        category: &str,
     ) {
-        if let Some(existing) = self.adjacency[u]
-            .iter_mut()
-            .find(|e| e.target == v && e.relation == relation)
-        {
+        if let Some(existing) = self.adjacency[u].iter_mut().find(|e| {
+            e.target == v
+                && e.relation == relation
+                && e.owner_domain == owner_domain
+                && e.category == category
+        }) {
             existing.weight = weight;
             // Một cạnh gốc cùng chiều luôn thắng cạnh ngược tự thêm.
             existing.reverse = existing.reverse && reverse;
@@ -201,6 +323,8 @@ impl CsrGraph {
                 relation: relation.to_string(),
                 weight,
                 reverse,
+                owner_domain: owner_domain.to_string(),
+                category: category.to_string(),
             });
         }
     }
@@ -216,6 +340,8 @@ impl CsrGraph {
         let mut weights = Vec::with_capacity(total_edges);
         let mut edge_relations = Vec::with_capacity(total_edges);
         let mut edge_reverse = Vec::with_capacity(total_edges);
+        let mut edge_owner_domains = Vec::with_capacity(total_edges);
+        let mut edge_categories = Vec::with_capacity(total_edges);
 
         let mut current_offset = 0;
         row_ptr.push(0);
@@ -237,6 +363,8 @@ impl CsrGraph {
                 col_indices.push(edge.target);
                 edge_relations.push(edge.relation.clone());
                 edge_reverse.push(edge.reverse);
+                edge_owner_domains.push(edge.owner_domain.clone());
+                edge_categories.push(edge.category.clone());
 
                 let norm_weight = if raw_sum > 0.0 {
                     edge.weight.max(0.0) / raw_sum
@@ -255,6 +383,8 @@ impl CsrGraph {
         self.weights = weights;
         self.edge_relations = edge_relations;
         self.edge_reverse = edge_reverse;
+        self.edge_owner_domains = edge_owner_domains;
+        self.edge_categories = edge_categories;
         if self.node_ids_lower.len() != self.idx_to_node.len() {
             self.node_ids_lower = self.idx_to_node.iter().map(|s| fold_for_match(s)).collect();
         }
@@ -282,8 +412,112 @@ impl CsrGraph {
             weights: self.weights.clone(),
             edge_relations: self.edge_relations.clone(),
             edge_reverse: self.edge_reverse.clone(),
+            edge_owner_domains: self.edge_owner_domains.clone(),
+            edge_categories: self.edge_categories.clone(),
             dirty: false,
         }
+    }
+
+    /// Trả đồ thị con đã biên dịch chỉ chứa các cạnh (và hai nút đầu mút) khớp
+    /// `owner_domain` và tuỳ chọn `required_category` (K51).
+    ///
+    /// Fail-closed: `owner_domain` rỗng luôn trả đồ thị rỗng; nút chỉ thuộc phạm
+    /// vi khác không xuất hiện trong đồ thị con nên không thể khớp hạt giống hay
+    /// lan truyền qua PPR.
+    pub fn filter_by_scope(&self, owner_domain: &str, required_category: Option<&str>) -> Self {
+        let owner_domain = owner_domain.trim();
+        if owner_domain.is_empty() || self.idx_to_node.is_empty() {
+            return Self::new();
+        }
+
+        let matches_scope = |dom: &str, cat: &str| -> bool {
+            if dom != owner_domain {
+                return false;
+            }
+            match required_category {
+                Some(req_cat) => cat == req_cat,
+                None => true,
+            }
+        };
+
+        let mut scoped = Self::new();
+        let ensure_node = |g: &mut Self, idx: usize| {
+            let id = &self.idx_to_node[idx];
+            if g.node_to_idx.contains_key(id) {
+                return;
+            }
+            let label = self
+                .node_labels
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| id.clone());
+            let props = self
+                .node_properties
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| "{}".to_string());
+            g.add_node(id.clone(), label, props);
+        };
+
+        if !self.dirty {
+            let n = self.idx_to_node.len();
+            for u in 0..n {
+                let start = self.row_ptr[u];
+                let end = self.row_ptr[u + 1];
+                for e in start..end {
+                    if self.edge_reverse[e] {
+                        continue;
+                    }
+                    let dom = self
+                        .edge_owner_domains
+                        .get(e)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let cat = self
+                        .edge_categories
+                        .get(e)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !matches_scope(dom, cat) {
+                        continue;
+                    }
+                    let v = self.col_indices[e];
+                    ensure_node(&mut scoped, u);
+                    ensure_node(&mut scoped, v);
+                    scoped.add_scoped_edge(
+                        &self.idx_to_node[u],
+                        &self.idx_to_node[v],
+                        &self.edge_relations[e],
+                        self.weights[e],
+                        true,
+                        dom,
+                        cat,
+                    );
+                }
+            }
+        } else {
+            for (u, edges) in self.adjacency.iter().enumerate() {
+                for edge in edges {
+                    if edge.reverse || !matches_scope(&edge.owner_domain, &edge.category) {
+                        continue;
+                    }
+                    ensure_node(&mut scoped, u);
+                    ensure_node(&mut scoped, edge.target);
+                    scoped.add_scoped_edge(
+                        &self.idx_to_node[u],
+                        &self.idx_to_node[edge.target],
+                        &edge.relation,
+                        edge.weight,
+                        true,
+                        &edge.owner_domain,
+                        &edge.category,
+                    );
+                }
+            }
+        }
+
+        scoped.compile_csr();
+        scoped
     }
 
     /// Loads graph structure from SQLite `l3_nodes` and `l3_edges` tables.
@@ -305,22 +539,35 @@ impl CsrGraph {
             graph.add_node(id, label, properties);
         }
 
-        // 2. Load active edges (obsolete = 0)
-        let mut edge_stmt = conn
-            .prepare("SELECT source, target, relation, weight FROM l3_edges WHERE obsolete = 0")?;
+        // 2. Load active edges (obsolete = 0, valid_to IS NULL) kèm nhãn phạm vi (K51)
+        let mut edge_stmt = conn.prepare(
+            "SELECT source, target, relation, weight, owner_domain, category
+             FROM l3_edges
+             WHERE obsolete = 0 AND valid_to IS NULL",
+        )?;
         let edge_rows = edge_stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, f64>(3)? as f32,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?;
 
         for row in edge_rows {
-            let (source, target, relation, weight) = row?;
+            let (source, target, relation, weight, owner_domain, category) = row?;
             // By default, treat knowledge relations bidirectionally for HippoRAG multi-hop spreading
-            graph.add_edge(&source, &target, &relation, weight, true);
+            graph.add_scoped_edge(
+                &source,
+                &target,
+                &relation,
+                weight,
+                true,
+                &owner_domain,
+                &category,
+            );
         }
 
         // 3. Compile into contiguous flat CSR arrays

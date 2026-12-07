@@ -47,6 +47,7 @@ const WIDGET_COMMANDS: &[&str] = &[
     "get_user_profile",
     "get_avatar_models",
     "llm:health_check",
+    "llm:cancel",
     "chat:completion",
     "vision:capture",
     "vision:ask",
@@ -65,11 +66,15 @@ const WIDGET_COMMANDS: &[&str] = &[
     // granting consent remains strictly Dashboard-only)
     "consent:get",
     "consent:revoke",
-    // CUA Subsystem (Read-Only Inspection & One-Way Emergency Halt Only)
+    // CUA Subsystem (Read-Only Inspection, Click-Through Show-Me-How & One-Way Emergency Halt Only)
+    // K63: `cua:show_me` nằm ở WIDGET_COMMANDS và DASHBOARD_COMMANDS (từ chối TauriSetup & Telegram)
+    // vì chỉ đọc cây UIA (đã lọc trường mật khẩu & chặn cửa sổ LIVA/denylist) rồi vẽ khung click-xuyên-qua
+    // tự tắt, tuyệt đối không tổng hợp chuột/phím hay đổi focus — cùng mức rủi ro với `cua:inspect_ui_tree`.
     "cua:list_windows",
     "cua:emergency_stop",
     "cua:get_status",
     "cua:inspect_ui_tree",
+    "cua:show_me",
     "cua:list_devices",
 ];
 
@@ -107,6 +112,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "integrations:list",
     "llm:embed",
     "llm:health_check",
+    "llm:cancel",
     "chat:completion",
     "task_plan_chat",
     "get_memory_data",
@@ -165,6 +171,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "cua:get_status",
     "cua:query_audit_logs",
     "cua:inspect_ui_tree",
+    "cua:show_me",
     "cua:execute_som_action",
     "cua:run_profile",
     "cua:list_devices",
@@ -277,6 +284,7 @@ mod tests {
             "cua:list_windows",
             "cua:get_status",
             "cua:inspect_ui_tree",
+            "cua:show_me",
             "cua:list_devices",
             "cua:emergency_stop",
         ] {
@@ -309,6 +317,7 @@ mod tests {
             "cua:get_status",
             "cua:query_audit_logs",
             "cua:inspect_ui_tree",
+            "cua:show_me",
             "cua:execute_som_action",
             "cua:run_profile",
             "cua:list_devices",
@@ -323,6 +332,27 @@ mod tests {
             authorize_command(CommandPrincipal::TauriSetup, "cua:reset_emergency_stop").is_err()
         );
         assert!(authorize_command(CommandPrincipal::Telegram, "cua:reset_emergency_stop").is_err());
+    }
+
+    #[test]
+    fn k63_cua_show_me_chi_mo_cho_widget_va_dashboard_tu_choi_setup_va_telegram() {
+        assert!(is_known_command("cua:show_me"));
+        assert!(
+            authorize_command(CommandPrincipal::TauriWidget, "cua:show_me").is_ok(),
+            "TauriWidget phải gọi được cua:show_me (chỉ-đọc + khung click-xuyên-qua)"
+        );
+        assert!(
+            authorize_command(CommandPrincipal::TauriDashboard, "cua:show_me").is_ok(),
+            "TauriDashboard phải gọi được cua:show_me"
+        );
+        assert!(
+            authorize_command(CommandPrincipal::TauriSetup, "cua:show_me").is_err(),
+            "TauriSetup phải bị từ chối cua:show_me"
+        );
+        assert!(
+            authorize_command(CommandPrincipal::Telegram, "cua:show_me").is_err(),
+            "Telegram (kênh từ xa) phải bị từ chối cua:show_me"
+        );
     }
 
     #[test]
@@ -366,5 +396,31 @@ mod tests {
         }
         assert!(authorize_command(CommandPrincipal::TauriDashboard, "cup:unknown").is_err());
         assert!(authorize_command(CommandPrincipal::LocalCli, "cup:unknown").is_err());
+    }
+
+    #[test]
+    fn llm_cancel_cho_widget_va_dashboard_cam_telegram_va_setup() {
+        let cmd = "llm:cancel";
+        assert!(
+            is_known_command(cmd),
+            "{cmd} phải nằm trong is_known_command"
+        );
+        for allowed in [
+            CommandPrincipal::TauriWidget,
+            CommandPrincipal::TauriDashboard,
+            CommandPrincipal::LocalCli,
+            CommandPrincipal::Test,
+        ] {
+            assert!(
+                authorize_command(allowed, cmd).is_ok(),
+                "{allowed:?} phải được phép gọi {cmd} (nút dừng K31)"
+            );
+        }
+        for denied in [CommandPrincipal::TauriSetup, CommandPrincipal::Telegram] {
+            assert!(
+                authorize_command(denied, cmd).is_err(),
+                "{denied:?} phải bị từ chối với {cmd}"
+            );
+        }
     }
 }

@@ -1,8 +1,8 @@
 ---
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
-updated: 2026-12-05
+updated: 2026-12-07
 commit: cbd1020
-stale-ok: 5f1730ab
+stale-ok: fb8973b8
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -30,9 +30,9 @@ Tài liệu này mô tả cách giao diện và các tiến trình khác gửi l
 
 Chế độ "ghost" của widget không dùng hook chuột hệ thống: một luồng nền hỏi `cursor_position()` định kỳ, so với các vùng tương tác do UI gửi lên (`liva-desktop/src-tauri/src/lib.rs#check_cursor_in_zones`) rồi bật/tắt `set_ignore_cursor_events` cho cửa sổ `widget`.
 
-## 2. Mười bốn lệnh Tauri
+## 2. Mười bảy lệnh Tauri
 
-`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 14 lệnh, cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
+`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 17 lệnh (thêm `get_global_shortcut_status` chỉ-dashboard ở K49 và cặp `get_timer_notification_enabled` / `set_timer_notification_enabled` chỉ-dashboard ở K64), cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
 
 | Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
 |---|---|---|---|
@@ -46,6 +46,8 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 | `open_dashboard` | widget, setup | Không | Hiện hoặc tạo lại cửa sổ `dashboard` |
 | `open_setup` | dashboard | Không | Mở cửa sổ `setup` |
 | `vault_secret_present`, `store_vault_secret`, `delete_vault_secret` | dashboard | Không | Đọc/ghi/xoá bí mật trong kho Stronghold (kiểm `window.label() == "dashboard"` cả phía Rust) |
+| `get_global_shortcut_status` | dashboard | Có, qua `authorize_dashboard_only_command` | Trả trạng thái đăng ký phím tắt toàn cục `Ctrl+Shift+S` |
+| `get_timer_notification_enabled`, `set_timer_notification_enabled` | dashboard | Có, qua `authorize_dashboard_only_command` | Đọc và bật/tắt (lưu bền trong `timer_notification.json`, mặc định bật) thông báo hệ thống khi hẹn giờ/báo thức đổ chuông lúc cửa sổ Lyra không ở trước mặt (`liva-desktop/src-tauri/src/lib.rs#spawn_timer_notification_forwarder_with`) |
 
 ## 3. Phân quyền theo principal
 
@@ -53,7 +55,7 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 | Nguồn | Principal | Lệnh được phép |
 |---|---|---|
-| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat, thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, quyền đồng ý quan sát một chiều (`consent:get` chỉ đọc và `consent:revoke` dừng khẩn cấp kèm xoá sạch bảng `visual_observations` ở mức byte từ đèn báo góc màn hình — không có `consent:grant`, `consent:stats` hay lệnh xoá độc lập `consent:purge`), và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
+| Cửa sổ `widget` | `TauriWidget` | `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`: chat (kèm `llm:cancel` để nút dừng huỷ lượt sinh đang chạy, test `liva-native-core/src/authorization/mod.rs#llm_cancel_cho_widget_va_dashboard_cam_telegram_va_setup`), thị giác, năm lệnh `voice:` (`stt_start`, `stt_chunk`, `stt_stop`, `tts_speak`, `tts_stop`), `message:draft`/`message:confirm`/`message:cancel`/`message:pending`, quyền đồng ý quan sát một chiều (`consent:get` chỉ đọc và `consent:revoke` dừng khẩn cấp kèm xoá sạch bảng `visual_observations` ở mức byte từ đèn báo góc màn hình — không có `consent:grant`, `consent:stats` hay lệnh xoá độc lập `consent:purge`), và chỉ nhóm CUA đọc (`cua:list_windows`, `cua:get_status`, `cua:inspect_ui_tree`, `cua:list_devices`) kèm `cua:emergency_stop` một chiều (chỉ kích hoạt dừng); không có `cua:set_mode`, `cua:execute_*`, `cua:run_profile`, `cua:reset_emergency_stop`, `update_config` hay lệnh xoá bộ nhớ |
 | Cửa sổ `dashboard` | `TauriDashboard` | `liva-native-core/src/authorization/mod.rs#DASHBOARD_COMMANDS`: thêm cấu hình, bộ nhớ, danh bạ, tác vụ, kỹ năng, MCP, đồng ý (`consent:get`, `consent:grant`, `consent:revoke` kèm xoá sạch bảng `visual_observations` ở mức byte, cùng `consent:stats` và `consent:purge` từ U20 PR 2), toàn bộ nhóm CUA gồm `cua:set_mode`, `cua:execute_action`, `cua:execute_som_action`, `cua:run_profile`, `cua:reset_emergency_stop`, `cua:query_audit_logs`, từ N22a (`750d3e1d`) hai lệnh sổ báo cáo `reports:list`, `reports:mark_read`, từ N28 (`158545ea`) `reports:refresh_learning` (đọc lại Sirius/Vega qua MCP, chỉ công cụ đọc), và từ M42 (`4267d67f`) `reports:export_daily_summary` (xuất tóm tắt ngày chỉ-metadata sau cờ tắt `LIVA_REPORT_OBSIDIAN_DAILY`; không cấp cho widget, setup, Telegram; test `liva-native-core/src/authorization/mod.rs#reports_chi_mo_cho_dashboard`), từ R6-5 (`64caa8c0`), `diagnostics:log_info` (chỉ trả đường dẫn và dung lượng file log cục bộ, không đọc nội dung; test `liva-native-core/src/authorization/mod.rs#xuat_log_chi_mo_cho_dashboard`), và từ M19 B6a (`65aa7b80`), nhóm điều khiển ghép đôi Body Link `cup:pair_start`, `cup:pair_cancel`, `cup:status`, `cup:unpair` (chỉ cửa sổ dashboard; test `liva-native-core/src/authorization/mod.rs#cup_chi_mo_cho_dashboard_tu_choi_widget_setup_telegram_va_local_cli`)… |
 | Cửa sổ `setup` | `TauriSetup` | Chỉ `setup:status`, `setup:paths`, `setup:fetch` (`liva-native-core/src/authorization/mod.rs#SETUP_COMMANDS`) |
 | Bot Telegram | `Telegram` | Danh sách `liva-native-core/src/authorization/mod.rs#TELEGRAM_COMMANDS` (`ping`, `status`, `chat:completion`) có trong `authorize_command`, nhưng bot không đi qua nó: `liva-native-core/src/telegram.rs` gọi thẳng `handle_chat_completion_scoped` với phạm vi bộ nhớ `telegram:<id>`/`telegram_chat:<chat>`. Ranh giới thật là `TELEGRAM_ALLOWED_IDS` (rỗng thì từ chối tất cả) |
@@ -130,7 +132,7 @@ Từ N23b (`4b3a10ed`) lõi có điểm vào cho xác nhận đã phát từ cli
 
 - **Kênh thoại không mang chữ của lượt nói.** Chat gõ chữ của widget nhận chữ qua luồng mảnh (mục 4), nhưng lượt nói chỉ đẩy `Speaker`, `Viseme`, `Flush` và vài `TextEvent` về điều phối lượt, đánh thức và công cụ (mục 5): không sự kiện nào mang chữ câu trả lời hay thẻ điều khiển avatar của lượt thoại, nên widget không hiện được chữ của lượt đó. Chi tiết ở [liva-ui](../02-thanh-phan/08-liva-ui.md) mục 3.4 và 8.
 - **Nhánh luồng của `useGateway` không có lời gọi.** `liva-ui/src/composables/useGateway.ts#sendMsg` chỉ đi nhánh luồng khi payload có `stream: true`, và không nơi nào trong `liva-ui/src` gửi payload như vậy qua nó; chat của widget gọi `native_ipc_call_stream` thẳng từ `useWidgetTransport`. **[MỘT PHẦN]**
-- **Widget không huỷ được lượt chat đang sinh.** `voice_interrupt` không chạm tới cờ huỷ của engine; `liva-native-core/src/llm/engine.rs#request_cancel` chỉ được gọi từ lệnh `llm:cancel`, mà lệnh này không có trong `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS`.
+- **Widget huỷ lượt chat đang sinh qua `llm:cancel` (đã mở từ K31).** Trước K31, `llm:cancel` không nằm trong `liva-native-core/src/authorization/mod.rs#WIDGET_COMMANDS` nên widget không gọi được `liva-native-core/src/llm/engine.rs#request_cancel`. Nay `llm:cancel` nằm trong cả `WIDGET_COMMANDS` và `DASHBOARD_COMMANDS` (từ chối `TauriSetup` và `Telegram`, test `liva-native-core/src/authorization/mod.rs#llm_cancel_cho_widget_va_dashboard_cam_telegram_va_setup`). Riêng `voice_interrupt` vẫn chỉ ngắt kênh thoại, không gọi `request_cancel`.
 - **`voice_interrupt` bỏ qua `epoch_id`.** UI gửi `{ epoch_id }` nhưng hàm Rust không có tham số nào; mọi lời gọi ngắt lượt hiện tại bất kể epoch.
 - **Lệnh `vault_*` không kiểm nhãn cửa sổ trong code Rust.** Lớp chặn duy nhất là capability `dashboard.json`; sửa nhầm file capability là mở kho bí mật cho cửa sổ khác. Các lệnh `toggle_ghost_mode`, `set_eco_mode`, `update_interactive_zones`, `open_*` cũng chỉ dựa vào capability.
 - **Widget được phép chạy CUA.** `cua:execute_action` và `cua:set_mode` nằm trong danh sách của widget, nên giao diện nổi có thể đổi chế độ quyền CUA.

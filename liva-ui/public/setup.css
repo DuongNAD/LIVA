@@ -43,3 +43,60 @@ pre {
 .loi { color: #ff8a7a; }
 details { margin-top: 16px; }
 summary { cursor: pointer; color: #9aa0a6; }
+
+/* K78: chuyển toàn bộ kiểu chọn gói mô hình (K36) khỏi setup.html để tuân thủ CSP style-src 'self' */
+.profiles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 16px;
+  border: 0;
+  padding: 0;
+}
+.profiles-legend {
+  margin-bottom: 6px;
+}
+.profile-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #1b1e23;
+  border: 1px solid #2b3038;
+  cursor: pointer;
+}
+.profile-opt:has(input:checked) {
+  border-color: #4a9eff;
+  background: #1a2433;
+}
+.profile-opt input {
+  margin-top: 3px;
+}
+.profile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+.profile-title {
+  font-weight: 600;
+  color: #e6e8ea;
+}
+.profile-size {
+  color: #9aa0a6;
+  font-size: 12.5px;
+}
+.canhbao-dia {
+  margin: 10px 0 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: rgba(224, 86, 63, 0.14);
+  border: 1px solid rgba(224, 86, 63, 0.45);
+  color: #ff9f90;
+  font-size: 13px;
+}
+button.huy {
+  background: #6b2626;
+  color: #ffdede;
+}

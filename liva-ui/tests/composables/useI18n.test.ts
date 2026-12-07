@@ -59,6 +59,10 @@ describe('useI18n — Translation vi-VN', () => {
     expect(t('connected')).toBe('Đã kết nối');
     expect(t('lang_code')).toBe('vi-VN');
     expect(t('nav_avatar')).toBe('Avatar');
+    expect(t('ai_mmproj_title')).toContain('mmproj');
+    expect(t('ai_mmproj_ph')).toContain('tự động');
+    expect(t('ai_mmproj_label')).toContain('Để trống');
+    expect(t('ai_pick_gguf_dialog_title')).toContain('.gguf');
   });
 });
 
@@ -70,6 +74,10 @@ describe('useI18n — Translation en-US', () => {
     expect(t('connected')).toBe('Connected');
     expect(t('lang_code')).toBe('en-US');
     expect(t('nav_avatar')).toBe('Avatar');
+    expect(t('ai_mmproj_title')).toContain('mmproj');
+    expect(t('ai_mmproj_ph').toLowerCase()).toContain('automatic');
+    expect(t('ai_mmproj_label').toLowerCase()).toContain('leave blank');
+    expect(t('ai_pick_gguf_dialog_title')).toContain('.gguf');
   });
 });
 

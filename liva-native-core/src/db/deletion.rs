@@ -11,6 +11,18 @@ pub struct ConversationDeletionCounts {
     pub dlq: i64,
     pub facts: i64,
     pub fact_backups: i64,
+    #[serde(default)]
+    pub conversations: i64,
+    #[serde(default)]
+    pub conversation_messages: i64,
+    #[serde(default)]
+    pub fact_evidence: i64,
+    #[serde(default)]
+    pub facts_fts: i64,
+    #[serde(default)]
+    pub evidence_tombstoned: i64,
+    #[serde(default)]
+    pub facts_user_edited_preserved: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +52,16 @@ pub struct SubjectDeletionCounts {
     pub turns: i64,
     pub l3_edges: i64,
     pub l3_nodes: i64,
+    #[serde(default)]
+    pub conversations: i64,
+    #[serde(default)]
+    pub conversation_messages: i64,
+    #[serde(default)]
+    pub fact_evidence: i64,
+    #[serde(default)]
+    pub facts_fts: i64,
+    #[serde(default)]
+    pub evidence_tombstoned: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,20 +172,106 @@ pub fn delete_conversation(
              SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
          )",
     )?;
-    let facts = count(
+    let is_local_owner = i64::from(owner_id == "local");
+    let is_matching_telegram_dm = i64::from(
+        owner_id
+            .strip_prefix("telegram:")
+            .zip(conversation_id.strip_prefix("telegram_chat:"))
+            .is_some_and(|(uid, chat_id)| {
+                !uid.is_empty() && uid == chat_id && !chat_id.starts_with('-')
+            }),
+    );
+    let turn_scope: [&dyn rusqlite::ToSql; 5] = [
+        &owner_domain,
+        &conversation_category,
+        &is_local_owner,
+        &conversation_id,
+        &is_matching_telegram_dm,
+    ];
+    let count_turn_scoped = |sql: &str| -> Result<i64, rusqlite::Error> {
+        tx.query_row(sql, turn_scope.as_slice(), |row| row.get(0))
+    };
+    const CONVERSATION_TURN_IDS_SQL: &str = "
+        SELECT eventId FROM events
+        WHERE domain = ?1 AND category = ?2
+        UNION
+        SELECT source_event_id FROM conversation_messages
+        WHERE owner_domain = ?1 AND conversation_id = ?4
+          AND source_event_id IS NOT NULL AND source_event_id != ''
+        UNION
+        SELECT turn_id FROM evidence_log
+        WHERE turn_id IS NOT NULL AND turn_id != ''
+          AND session_id IN (?2, ?4)
+          AND (
+              (?3 = 1 AND COALESCE(channel, 'desktop') NOT IN ('telegram', 'telegram_owner_dm'))
+              OR (?5 = 1 AND channel = 'telegram_owner_dm')
+          )
+    ";
+    let facts = count_turn_scoped(&format!(
         "SELECT COUNT(*) FROM facts
-         WHERE sourceTurnId IN (
-             SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
-         )",
-    )?;
-    let fact_backups = count(
+         WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+         AND COALESCE(origin, '') != 'user_edited'"
+    ))?;
+    let facts_user_edited_preserved = count_turn_scoped(&format!(
+        "SELECT COUNT(*) FROM facts
+         WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+         AND origin = 'user_edited'"
+    ))?;
+    let fact_backups = count_turn_scoped(&format!(
         "SELECT COUNT(*) FROM facts_locked_backup
          WHERE key IN (
              SELECT key FROM facts
-             WHERE sourceTurnId IN (
-                 SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
-             )
-         )",
+             WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+             AND COALESCE(origin, '') != 'user_edited'
+         )"
+    ))?;
+    let fact_evidence = count_turn_scoped(&format!(
+        "SELECT COUNT(*) FROM fact_evidence
+         WHERE fact_id IN (
+             SELECT fact_id FROM facts
+             WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+             AND COALESCE(origin, '') != 'user_edited'
+         )"
+    ))?;
+    let facts_fts = count_turn_scoped(&format!(
+        "SELECT COUNT(*) FROM facts_fts
+         WHERE fact_id IN (
+             SELECT fact_id FROM facts
+             WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+             AND COALESCE(origin, '') != 'user_edited'
+         )"
+    ))?;
+    let conversations: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM conversations
+         WHERE owner_domain = ?1 AND conversation_id = ?2",
+        [&owner_domain, conversation_id],
+        |row| row.get(0),
+    )?;
+    let conversation_messages: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM conversation_messages
+         WHERE owner_domain = ?1 AND conversation_id = ?2",
+        [&owner_domain, conversation_id],
+        |row| row.get(0),
+    )?;
+    let evidence_tombstoned = count_turn_scoped(
+        "SELECT COUNT(*) FROM evidence_log
+         WHERE tombstoned_at IS NULL
+           AND (
+               turn_id IN (
+                   SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                   UNION
+                   SELECT source_event_id FROM conversation_messages
+                   WHERE owner_domain = ?1 AND conversation_id = ?4
+                     AND source_event_id IS NOT NULL AND source_event_id != ''
+               )
+               OR (
+                   session_id IN (?2, ?4)
+                   AND (
+                       (?3 = 1 AND COALESCE(channel, 'desktop') NOT IN ('telegram', 'telegram_owner_dm'))
+                       OR (?5 = 1 AND channel = 'telegram_owner_dm')
+                   )
+               )
+           )",
     )?;
     let checkpoints = if owner_id == "local" {
         tx.query_row(
@@ -183,6 +291,12 @@ pub fn delete_conversation(
         dlq,
         facts,
         fact_backups,
+        conversations,
+        conversation_messages,
+        fact_evidence,
+        facts_fts,
+        evidence_tombstoned,
+        facts_user_edited_preserved,
     };
     let counts_json = serde_json::to_string(&counts)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -195,27 +309,122 @@ pub fn delete_conversation(
 
     if !dry_run {
         let deleted = tx.execute(
-            "DELETE FROM facts_locked_backup
-             WHERE key IN (
-                 SELECT key FROM facts
-                 WHERE sourceTurnId IN (
-                     SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
-                 )
-             )",
-            scope,
+            &format!(
+                "DELETE FROM facts_locked_backup
+                 WHERE key IN (
+                     SELECT key FROM facts
+                     WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+                     AND COALESCE(origin, '') != 'user_edited'
+                 )"
+            ),
+            turn_scope.as_slice(),
         )?;
         if deleted as i64 != fact_backups {
             return Err(mismatch("facts_locked_backup", fact_backups, deleted));
         }
         let deleted = tx.execute(
-            "DELETE FROM facts
-             WHERE sourceTurnId IN (
-                 SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
-             )",
-            scope,
+            &format!(
+                "DELETE FROM fact_evidence
+                 WHERE fact_id IN (
+                     SELECT fact_id FROM facts
+                     WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+                     AND COALESCE(origin, '') != 'user_edited'
+                 )"
+            ),
+            turn_scope.as_slice(),
+        )?;
+        if deleted as i64 != fact_evidence {
+            return Err(mismatch("fact_evidence", fact_evidence, deleted));
+        }
+        let deleted = tx.execute(
+            &format!(
+                "DELETE FROM facts_fts
+                 WHERE fact_id IN (
+                     SELECT fact_id FROM facts
+                     WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+                     AND COALESCE(origin, '') != 'user_edited'
+                 )"
+            ),
+            turn_scope.as_slice(),
+        )?;
+        if deleted as i64 != facts_fts {
+            return Err(mismatch("facts_fts", facts_fts, deleted));
+        }
+        tx.execute(
+            &format!(
+                "UPDATE facts
+                 SET superseded_by = NULL
+                 WHERE superseded_by IN (
+                     SELECT fact_id FROM facts
+                     WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+                     AND COALESCE(origin, '') != 'user_edited'
+                 )"
+            ),
+            turn_scope.as_slice(),
+        )?;
+        let deleted = tx.execute(
+            &format!(
+                "DELETE FROM facts
+                 WHERE sourceTurnId IN ({CONVERSATION_TURN_IDS_SQL})
+                 AND COALESCE(origin, '') != 'user_edited'"
+            ),
+            turn_scope.as_slice(),
         )?;
         if deleted as i64 != facts {
             return Err(mismatch("facts", facts, deleted));
+        }
+        let tombstoned = tx.execute(
+            "UPDATE evidence_log
+             SET tombstoned_at = ?6,
+                 tombstone_reason = 'conversation_deleted'
+             WHERE tombstoned_at IS NULL
+               AND (
+                   turn_id IN (
+                       SELECT eventId FROM events WHERE domain = ?1 AND category = ?2
+                       UNION
+                       SELECT source_event_id FROM conversation_messages
+                       WHERE owner_domain = ?1 AND conversation_id = ?4
+                         AND source_event_id IS NOT NULL AND source_event_id != ''
+                   )
+                   OR (
+                       session_id IN (?2, ?4)
+                       AND (
+                           (?3 = 1 AND COALESCE(channel, 'desktop') NOT IN ('telegram', 'telegram_owner_dm'))
+                           OR (?5 = 1 AND channel = 'telegram_owner_dm')
+                       )
+                   )
+               )",
+            rusqlite::params![
+                &owner_domain,
+                &conversation_category,
+                is_local_owner,
+                conversation_id,
+                is_matching_telegram_dm,
+                now
+            ],
+        )?;
+        if tombstoned as i64 != evidence_tombstoned {
+            return Err(mismatch("evidence_log", evidence_tombstoned, tombstoned));
+        }
+        let deleted = tx.execute(
+            "DELETE FROM conversation_messages
+             WHERE owner_domain = ?1 AND conversation_id = ?2",
+            [&owner_domain, conversation_id],
+        )?;
+        if deleted as i64 != conversation_messages {
+            return Err(mismatch(
+                "conversation_messages",
+                conversation_messages,
+                deleted,
+            ));
+        }
+        let deleted = tx.execute(
+            "DELETE FROM conversations
+             WHERE owner_domain = ?1 AND conversation_id = ?2",
+            [&owner_domain, conversation_id],
+        )?;
+        if deleted as i64 != conversations {
+            return Err(mismatch("conversations", conversations, deleted));
         }
         let deleted = tx.execute(
             "DELETE FROM dlq_consolidation
@@ -349,9 +558,17 @@ pub fn delete_subject(
     conn.execute_batch("PRAGMA secure_delete = ON;")?;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
 
-    let (events, vectors_meta, vec_idx, vectors_fts, dlq, vector_dlq) = if let Some(ref leg) =
-        legacy_domain
-    {
+    let (
+        events,
+        vectors_meta,
+        vec_idx,
+        vectors_fts,
+        dlq,
+        vector_dlq,
+        conversations,
+        conversation_messages,
+        evidence_tombstoned,
+    ) = if let Some(ref leg) = legacy_domain {
         let domains = [&owner_domain, leg];
         let count_domains = |sql: &str| -> Result<i64, rusqlite::Error> {
             tx.query_row(sql, domains, |row| row.get(0))
@@ -381,7 +598,36 @@ pub fn delete_subject(
             "SELECT COUNT(*) FROM vector_dlq
              WHERE instr(delete_filter, ?1) > 0 OR instr(delete_filter, ?2) > 0",
         )?;
-        (events, vectors_meta, vec_idx, vectors_fts, dlq, vector_dlq)
+        let conversations =
+            count_domains("SELECT COUNT(*) FROM conversations WHERE owner_domain IN (?1, ?2)")?;
+        let conversation_messages = count_domains(
+            "SELECT COUNT(*) FROM conversation_messages WHERE owner_domain IN (?1, ?2)",
+        )?;
+        let evidence_tombstoned = count_domains(
+            "SELECT COUNT(*) FROM evidence_log
+             WHERE tombstoned_at IS NULL
+               AND (
+                   turn_id IN (
+                       SELECT eventId FROM events WHERE domain IN (?1, ?2)
+                       UNION
+                       SELECT source_event_id FROM conversation_messages
+                       WHERE owner_domain IN (?1, ?2)
+                         AND source_event_id IS NOT NULL AND source_event_id != ''
+                   )
+                   OR COALESCE(channel, 'desktop') != 'telegram'
+               )",
+        )?;
+        (
+            events,
+            vectors_meta,
+            vec_idx,
+            vectors_fts,
+            dlq,
+            vector_dlq,
+            conversations,
+            conversation_messages,
+            evidence_tombstoned,
+        )
     } else {
         let domains = [&owner_domain];
         let count_domains = |sql: &str| -> Result<i64, rusqlite::Error> {
@@ -411,7 +657,32 @@ pub fn delete_subject(
             "SELECT COUNT(*) FROM vector_dlq
              WHERE instr(delete_filter, ?1) > 0",
         )?;
-        (events, vectors_meta, vec_idx, vectors_fts, dlq, vector_dlq)
+        let conversations =
+            count_domains("SELECT COUNT(*) FROM conversations WHERE owner_domain = ?1")?;
+        let conversation_messages =
+            count_domains("SELECT COUNT(*) FROM conversation_messages WHERE owner_domain = ?1")?;
+        let evidence_tombstoned = count_domains(
+            "SELECT COUNT(*) FROM evidence_log
+             WHERE tombstoned_at IS NULL
+               AND turn_id IN (
+                   SELECT eventId FROM events WHERE domain = ?1
+                   UNION
+                   SELECT source_event_id FROM conversation_messages
+                   WHERE owner_domain = ?1
+                     AND source_event_id IS NOT NULL AND source_event_id != ''
+               )",
+        )?;
+        (
+            events,
+            vectors_meta,
+            vec_idx,
+            vectors_fts,
+            dlq,
+            vector_dlq,
+            conversations,
+            conversation_messages,
+            evidence_tombstoned,
+        )
     };
 
     let scalar_count = |table: &str| -> Result<i64, rusqlite::Error> {
@@ -458,6 +729,19 @@ pub fn delete_subject(
         } else {
             0
         },
+        conversations,
+        conversation_messages,
+        fact_evidence: if is_local {
+            scalar_count("fact_evidence")?
+        } else {
+            0
+        },
+        facts_fts: if is_local {
+            scalar_count("facts_fts")?
+        } else {
+            0
+        },
+        evidence_tombstoned,
     };
 
     let counts_json = serde_json::to_string(&counts)
@@ -485,11 +769,63 @@ pub fn delete_subject(
                 counts.fact_backups,
                 "facts_locked_backup",
             )?;
+            exact_delete(
+                "DELETE FROM fact_evidence",
+                counts.fact_evidence,
+                "fact_evidence",
+            )?;
+            exact_delete("DELETE FROM facts_fts", counts.facts_fts, "facts_fts")?;
+            tx.execute(
+                "UPDATE facts SET superseded_by = NULL WHERE superseded_by IS NOT NULL",
+                [],
+            )?;
             exact_delete("DELETE FROM facts", counts.facts, "facts")?;
         }
 
         if let Some(ref leg) = legacy_domain {
             let domains = [&owner_domain, leg];
+            let tombstoned = tx.execute(
+                "UPDATE evidence_log
+                 SET tombstoned_at = ?3,
+                     tombstone_reason = 'subject_deleted'
+                 WHERE tombstoned_at IS NULL
+                   AND (
+                       turn_id IN (
+                           SELECT eventId FROM events WHERE domain IN (?1, ?2)
+                           UNION
+                           SELECT source_event_id FROM conversation_messages
+                           WHERE owner_domain IN (?1, ?2)
+                             AND source_event_id IS NOT NULL AND source_event_id != ''
+                       )
+                       OR COALESCE(channel, 'desktop') != 'telegram'
+                   )",
+                rusqlite::params![&owner_domain, leg, now],
+            )?;
+            if tombstoned as i64 != counts.evidence_tombstoned {
+                return Err(mismatch(
+                    "evidence_log",
+                    counts.evidence_tombstoned,
+                    tombstoned,
+                ));
+            }
+            let deleted = tx.execute(
+                "DELETE FROM conversation_messages WHERE owner_domain IN (?1, ?2)",
+                domains,
+            )?;
+            if deleted as i64 != counts.conversation_messages {
+                return Err(mismatch(
+                    "conversation_messages",
+                    counts.conversation_messages,
+                    deleted,
+                ));
+            }
+            let deleted = tx.execute(
+                "DELETE FROM conversations WHERE owner_domain IN (?1, ?2)",
+                domains,
+            )?;
+            if deleted as i64 != counts.conversations {
+                return Err(mismatch("conversations", counts.conversations, deleted));
+            }
             let deleted = tx.execute(
                 "DELETE FROM dlq_consolidation
                  WHERE session_id IN (
@@ -536,6 +872,43 @@ pub fn delete_subject(
             }
         } else {
             let domains = [&owner_domain];
+            let tombstoned = tx.execute(
+                "UPDATE evidence_log
+                 SET tombstoned_at = ?2,
+                     tombstone_reason = 'subject_deleted'
+                 WHERE tombstoned_at IS NULL
+                   AND turn_id IN (
+                       SELECT eventId FROM events WHERE domain = ?1
+                       UNION
+                       SELECT source_event_id FROM conversation_messages
+                       WHERE owner_domain = ?1
+                         AND source_event_id IS NOT NULL AND source_event_id != ''
+                   )",
+                rusqlite::params![&owner_domain, now],
+            )?;
+            if tombstoned as i64 != counts.evidence_tombstoned {
+                return Err(mismatch(
+                    "evidence_log",
+                    counts.evidence_tombstoned,
+                    tombstoned,
+                ));
+            }
+            let deleted = tx.execute(
+                "DELETE FROM conversation_messages WHERE owner_domain = ?1",
+                domains,
+            )?;
+            if deleted as i64 != counts.conversation_messages {
+                return Err(mismatch(
+                    "conversation_messages",
+                    counts.conversation_messages,
+                    deleted,
+                ));
+            }
+            let deleted =
+                tx.execute("DELETE FROM conversations WHERE owner_domain = ?1", domains)?;
+            if deleted as i64 != counts.conversations {
+                return Err(mismatch("conversations", counts.conversations, deleted));
+            }
             let deleted = tx.execute(
                 "DELETE FROM dlq_consolidation
                  WHERE session_id IN (

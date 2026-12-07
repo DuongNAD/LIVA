@@ -33,6 +33,12 @@ const OWNED: &[&str] = &[
     "memory:delete_conversation",
     "memory:delete_subject",
     "memory:sweep_retention",
+    "memory:list_conversations",
+    "memory:get_conversation",
+    "memory:create_conversation",
+    "memory:set_conversation_pinned",
+    "memory:sweep_history_retention",
+    "memory:export_data",
     "consolidate_memory",
     "reset_memory",
     "memory:search_hybrid",
@@ -440,6 +446,257 @@ pub async fn handle(state: Arc<AppState>, command: &str, payload: Value) -> Resu
             serde_json::to_value(report)
                 .map_err(|e| format!("Serialize retention report failed: {e}"))
         }
+        "memory:list_conversations" => {
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, db::history::MAX_LIST_LIMIT as u64) as usize;
+            let before_updated_at_ms = payload.get("beforeUpdatedAtMs").and_then(Value::as_i64);
+            let channel = payload
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let encryption_status = db::history::encryption_status(&state.crypto);
+            let page = tokio::task::spawn_blocking(move || {
+                let conn = state
+                    .db
+                    .readers
+                    .get()
+                    .map_err(|e| format!("Failed to acquire read connection: {e}"))?;
+                db::history::list_conversations(
+                    &conn,
+                    &state.crypto,
+                    "local",
+                    limit,
+                    before_updated_at_ms,
+                    channel.as_deref(),
+                )
+                .map_err(|e| format!("List conversations failed: {e}"))
+            })
+            .await
+            .map_err(|e| format!("List conversations task failed: {e}"))??;
+
+            let mut value = serde_json::to_value(page)
+                .map_err(|e| format!("Serialize conversation list failed: {e}"))?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "encryptionStatus".to_string(),
+                    Value::String(encryption_status.to_string()),
+                );
+            }
+            Ok(value)
+        }
+        "memory:get_conversation" => {
+            let conversation_id = payload
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing non-empty 'conversationId'".to_string())?
+                .to_string();
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, db::history::MAX_MESSAGES_LIMIT as u64) as usize;
+            let before_seq = payload.get("beforeSeq").and_then(Value::as_i64);
+
+            let detail = tokio::task::spawn_blocking(move || {
+                let conn = state
+                    .db
+                    .readers
+                    .get()
+                    .map_err(|e| format!("Failed to acquire read connection: {e}"))?;
+                db::history::get_conversation(
+                    &conn,
+                    &state.crypto,
+                    "local",
+                    &conversation_id,
+                    limit,
+                    before_seq,
+                )
+                .map_err(|e| format!("Get conversation failed: {e}"))?
+                .ok_or_else(|| format!("Conversation '{conversation_id}' not found"))
+            })
+            .await
+            .map_err(|e| format!("Get conversation task failed: {e}"))??;
+
+            serde_json::to_value(detail)
+                .map_err(|e| format!("Serialize conversation detail failed: {e}"))
+        }
+        "memory:create_conversation" => {
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let channel = match payload
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("") | Some("widget") => "widget".to_string(),
+                Some("dashboard") => "dashboard".to_string(),
+                Some("voice") => "voice".to_string(),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid channel '{other}' for desktop create_conversation; expected 'widget', 'dashboard', or 'voice'"
+                    ));
+                }
+            };
+            let crypto = state.crypto.clone();
+            let created = state
+                .db
+                .writer_actor
+                .execute(move |conn| {
+                    db::history::create_conversation(
+                        conn,
+                        &crypto,
+                        "local",
+                        None,
+                        &channel,
+                        title.as_deref(),
+                        None,
+                    )
+                    .map_err(|e| format!("Create conversation failed: {e}"))
+                })
+                .await?;
+
+            Ok(serde_json::json!({
+                "conversationId": created.conversation_id,
+                "createdAtMs": created.created_at_ms,
+                "channel": created.channel,
+                "title": created.title,
+            }))
+        }
+        "memory:set_conversation_pinned" => {
+            let conversation_id = payload
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing non-empty 'conversationId'".to_string())?
+                .to_string();
+            let pinned = payload
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "Missing boolean 'pinned'".to_string())?;
+            let conv_id_out = conversation_id.clone();
+            let updated = state
+                .db
+                .writer_actor
+                .execute(move |conn| {
+                    db::history::set_conversation_pinned(conn, "local", &conversation_id, pinned)
+                        .map_err(|e| format!("Set conversation pinned failed: {e}"))
+                })
+                .await?;
+            Ok(serde_json::json!({
+                "conversationId": conv_id_out,
+                "pinned": pinned,
+                "updated": updated,
+            }))
+        }
+        "memory:sweep_history_retention" => {
+            let max_age_days = payload
+                .get("maxAgeDays")
+                .and_then(Value::as_u64)
+                .filter(|days| (1..=36_500).contains(days))
+                .ok_or_else(|| {
+                    "'maxAgeDays' must be an integer from 1 through 36500".to_string()
+                })?;
+            let batch_limit = payload
+                .get("batchLimit")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, db::history::MAX_RETENTION_BATCH_LIMIT as u64)
+                as usize;
+            let dry_run = payload
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| format!("System clock is before UNIX epoch: {e}"))?
+                .as_millis() as i64;
+            let age_ms = i64::try_from(max_age_days)
+                .ok()
+                .and_then(|days| days.checked_mul(86_400_000))
+                .ok_or_else(|| "Retention age overflows milliseconds".to_string())?;
+            let cutoff_ms = now_ms
+                .checked_sub(age_ms)
+                .ok_or_else(|| "Retention cutoff is before supported time range".to_string())?;
+            let report = state
+                .db
+                .writer_actor
+                .execute(move |conn| {
+                    db::sweep_history_retention(conn, "local", cutoff_ms, batch_limit, dry_run)
+                        .map_err(|e| format!("History retention sweep failed: {e}"))
+                })
+                .await?;
+
+            serde_json::to_value(report)
+                .map_err(|e| format!("Serialize history retention report failed: {e}"))
+        }
+        "memory:export_data" => {
+            use crate::commands::memory_export::{
+                ExportFormat, ExportRequest, ExportScope, export_personal_data,
+            };
+
+            let scope_raw = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or_else(|| "Missing 'scope' ('single' or 'all')".to_string())?;
+            let (scope, default_format, default_include_facts) = match scope_raw.as_str() {
+                "single" => {
+                    let conv_id = payload
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "Missing non-empty 'conversationId' for scope 'single'".to_string()
+                        })?
+                        .to_string();
+                    (ExportScope::Single(conv_id), ExportFormat::Markdown, false)
+                }
+                "all" => (ExportScope::All, ExportFormat::Json, true),
+                other => {
+                    return Err(format!(
+                        "Invalid export scope '{other}'; expected 'single' or 'all'"
+                    ));
+                }
+            };
+            let format = match payload.get("format").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => ExportFormat::parse(raw)?,
+                _ => default_format,
+            };
+            let include_facts = payload
+                .get("includeFacts")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_include_facts);
+            let request = ExportRequest {
+                format,
+                scope,
+                include_facts,
+            };
+
+            let output = tokio::task::spawn_blocking(move || {
+                let conn = state
+                    .db
+                    .readers
+                    .get()
+                    .map_err(|e| format!("Failed to acquire read connection: {e}"))?;
+                export_personal_data(&conn, &state.crypto, &request, None)
+            })
+            .await
+            .map_err(|e| format!("Export personal data task failed: {e}"))??;
+
+            serde_json::to_value(output).map_err(|e| format!("Serialize export output failed: {e}"))
+        }
         // Hai màn hình (SettingsView, SystemView) gửi lệnh này và chờ
         // `{success, error}`, nhưng lõi chưa từng có nhánh nào cho nó — nên UI
         // chỉ quay spinner rồi im lặng hết giờ. Trả lỗi RÕ RÀNG còn hơn im
@@ -644,7 +901,7 @@ mod tests {
 
     #[test]
     fn owns_dung_tam_lenh_va_khong_om_lenh_khac() {
-        assert_eq!(OWNED.len(), 11);
+        assert_eq!(OWNED.len(), 17);
         for name in OWNED {
             assert!(owns(name));
         }
@@ -654,6 +911,12 @@ mod tests {
         assert!(owns("memory:delete_conversation"));
         assert!(owns("memory:delete_subject"));
         assert!(owns("memory:sweep_retention"));
+        assert!(owns("memory:list_conversations"));
+        assert!(owns("memory:get_conversation"));
+        assert!(owns("memory:create_conversation"));
+        assert!(owns("memory:set_conversation_pinned"));
+        assert!(owns("memory:sweep_history_retention"));
+        assert!(owns("memory:export_data"));
         assert!(owns("consolidate_memory"));
         assert!(owns("reset_memory"));
         // Nhưng không ôm lệnh của miền khác:

@@ -24,6 +24,7 @@ vi.mock("../../src/composables/useGateway", () => ({
     init: initMock,
     sendMsg: sendMsgMock,
     systemStatus: systemStatusRef,
+    userProfile: ref(null),
   }),
 }));
 

@@ -7,8 +7,10 @@
  */
 import { useToast } from '../composables/useToast';
 import type { ToastItem } from '../composables/useToast';
+import { useI18n } from '../composables/useI18n';
 
 const { toasts, dismiss } = useToast();
+const { t } = useI18n();
 
 const handleAction = (toast: ToastItem) => {
   if (toast.action?.onClick) {
@@ -68,7 +70,7 @@ const handleAction = (toast: ToastItem) => {
         <button
           v-if="toast.dismissible"
           class="toast-close-btn"
-          aria-label="Close notification"
+          :aria-label="t('toast_close_aria')"
           @click="dismiss(toast.id)"
         >
           &times;

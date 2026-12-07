@@ -337,9 +337,53 @@ fn get_config() -> Result<Value, String> {
                 "language": "vi-VN",
                 "sampleRate": 16000,
                 "trainingEnabled": false
+            },
+            "memory": {
+                "profileMode": "auto",
+                "autoExtractNoticeShown": false
             }
         }))
     }
+}
+
+/// Đọc chế độ tự rút ký ức hồ sơ từ tệp cấu hình cụ thể (`QD-MEMORY-0712`: mặc định `Auto`).
+pub fn load_profile_memory_mode_from(
+    path: &std::path::Path,
+) -> crate::cognitive::deterministic_writer::ProfileMemoryMode {
+    use crate::cognitive::deterministic_writer::ProfileMemoryMode;
+
+    if !path.exists() {
+        return ProfileMemoryMode::Auto;
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return ProfileMemoryMode::Auto;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return ProfileMemoryMode::Auto;
+    };
+    let raw_mode = val
+        .pointer("/memory/profileMode")
+        .or_else(|| val.pointer("/memory/profile_mode"))
+        .or_else(|| val.pointer("/profile_memory/mode"))
+        .and_then(Value::as_str);
+
+    match raw_mode {
+        Some(raw) => ProfileMemoryMode::from_config_str(raw),
+        None => ProfileMemoryMode::Auto,
+    }
+}
+
+/// Đọc chế độ tự rút ký ức hồ sơ hiện hành (ưu tiên biến môi trường `LIVA_PROFILE_MEMORY_MODE`,
+/// sau đó tệp `liva-config.json`; mặc định `Auto` theo `QD-MEMORY-0712`).
+pub fn load_profile_memory_mode() -> crate::cognitive::deterministic_writer::ProfileMemoryMode {
+    use crate::cognitive::deterministic_writer::ProfileMemoryMode;
+
+    if let Ok(env_val) = std::env::var("LIVA_PROFILE_MEMORY_MODE")
+        && !env_val.trim().is_empty()
+    {
+        return ProfileMemoryMode::from_config_str(&env_val);
+    }
+    load_profile_memory_mode_from(&config_file_path())
 }
 
 /// Khối `ai` mặc định. Trước đây khai HAI lần y hệt nhau (`get_config` và
@@ -2166,5 +2210,28 @@ mod tests {
                 .iter()
                 .any(|s| s["name"] == "<size_limit_reached>")
         );
+    }
+
+    #[test]
+    fn k57_profile_memory_mode_mac_dinh_auto_va_doc_tu_file_cau_hinh() {
+        use crate::cognitive::deterministic_writer::ProfileMemoryMode;
+
+        let (_guard, dir) = tao_thu_muc_tam("k57_profile_mode");
+        let cfg = dir.join("liva-config.json");
+
+        // Không có file -> mặc định Auto theo QD-MEMORY-0712
+        assert_eq!(load_profile_memory_mode_from(&cfg), ProfileMemoryMode::Auto);
+
+        std::fs::write(&cfg, r#"{"memory":{"profileMode":"off"}}"#).unwrap();
+        assert_eq!(load_profile_memory_mode_from(&cfg), ProfileMemoryMode::Off);
+
+        std::fs::write(&cfg, r#"{"memory":{"profileMode":"explicit_only"}}"#).unwrap();
+        assert_eq!(
+            load_profile_memory_mode_from(&cfg),
+            ProfileMemoryMode::ExplicitOnly
+        );
+
+        std::fs::write(&cfg, r#"{"memory":{"profileMode":"auto"}}"#).unwrap();
+        assert_eq!(load_profile_memory_mode_from(&cfg), ProfileMemoryMode::Auto);
     }
 }

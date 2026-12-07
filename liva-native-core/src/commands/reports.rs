@@ -106,7 +106,10 @@ async fn list(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
             })
         })
         .collect();
-    Ok(json!({ "reports": reports }))
+    Ok(json!({
+        "reports": reports,
+        "cupAnnounceEnabled": crate::cup::announce::cup_announce_enabled(),
+    }))
 }
 
 async fn mark_read(state: Arc<AppState>, payload: Value) -> Result<Value, String> {

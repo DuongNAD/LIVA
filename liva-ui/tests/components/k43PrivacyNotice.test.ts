@@ -174,13 +174,33 @@ describe("K43 PRIVACY-NOTICE (R6-9 / BL-41)", () => {
     expect(text).toContain("liva_vault.app");
     expect(text).toContain("LIVA_VAULT_PATH");
 
-    // Đủ 5 cách xoá dữ liệu
+    // Đủ 5 cách xoá dữ liệu và câu chữ đã duyệt (QD-K43-0712)
     for (const item of PRIVACY_DELETE_KEYS) {
       expect(wrapper.find(`[data-testid="privacy-del-${item.id}"]`).exists()).toBe(true);
     }
-    expect(text).toContain("memory:delete_subject");
-    expect(text).toContain("delete_memory_fact");
-    expect(text).toContain("consent:revoke");
+    expect(text).toContain("Bản desktop không mở cổng mạng nào theo mặc định");
+    expect(text).toContain("luôn được mã hoá AES-256-GCM");
+    expect(text).toContain("DPAPI");
+    expect(text).toContain("lưu thường");
+    expect(text).toContain("khoá đã sao lưu lúc chạy lần đầu");
+    expect(text).toContain("Reset trí nhớ");
+    expect(text).toContain("Quyền quan sát thụ động");
+
+    // Không còn chuỗi lỗi thời / tên lệnh nội bộ / tên bảng (QD-K43-0712)
+    for (const forbidden of [
+      "llama-server",
+      "WebSocket",
+      "khi có khoá",
+      "when a key is configured",
+      "memory:delete_subject",
+      "delete_memory_fact",
+      "consent:revoke",
+      "consent:purge",
+      "visual_observations",
+      "vault_delete_secret",
+    ]) {
+      expect(text).not.toContain(forbidden);
+    }
 
     wrapper.unmount();
   });
@@ -197,9 +217,30 @@ describe("K43 PRIVACY-NOTICE (R6-9 / BL-41)", () => {
     expect(text).toContain("not legal advice or a legal commitment");
     expect(text).toContain("structured_memory.sqlite");
     expect(text).toContain("liva_vault.app");
-    expect(text).toContain("memory:delete_subject");
+    expect(text).toContain("opens no network ports by default");
+    expect(text).toContain("always encrypted with AES-256-GCM");
+    expect(text).toContain("Windows DPAPI");
+    expect(text).toContain("stored unencrypted");
+    expect(text).toContain("backup key saved on first run");
+    expect(text).toContain("Reset Memory");
     // Không rò khoá chưa dịch
     expect(text).not.toContain("priv_");
+
+    // Không còn chuỗi lỗi thời / tên lệnh nội bộ / tên bảng ở cả bản tiếng Anh (QD-K43-0712)
+    for (const forbidden of [
+      "llama-server",
+      "WebSocket",
+      "khi có khoá",
+      "when a key is configured",
+      "memory:delete_subject",
+      "delete_memory_fact",
+      "consent:revoke",
+      "consent:purge",
+      "visual_observations",
+      "vault_delete_secret",
+    ]) {
+      expect(text).not.toContain(forbidden);
+    }
 
     // Cảnh báo định vị ở SettingsView phải trỏ đúng ipwho.is (không còn ip-api.com lỗi thời)
     expect(t("set_geo_warn")).toContain("ipwho.is");

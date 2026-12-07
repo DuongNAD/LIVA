@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kiểm thử "Pi giả lập" lặp lại được trong container Debian Bookworm arm64 (Thẻ M35 + M39).
+# Kiểm thử "Pi giả lập" lặp lại được trong container Debian Trixie / Bookworm arm64 (Thẻ M35, M39, K72).
 # Gồm 5 bước độc lập, đo thời gian từng bước, in bảng PASS/FAIL và thoát != 0 nếu có bước hỏng:
-#   1. Build binary arm64 bằng deploy/cup/build-arm64.sh
+#   1. Build binary arm64 bằng deploy/cup/build-arm64.sh (giữ image rust:<ver>-bookworm để chạy được trên cả Bookworm & Trixie)
 #   2. Chạy cargo test -p liva-cup-bridge trong image rust:<bản trong build-arm64.sh>-bookworm (linux/arm64)
-#   3. Trong container Debian Bookworm arm64 có systemd: install.sh x2, systemd-analyze verify, uninstall.sh x2 (+ --purge-state)
+#   3. Trong container Debian Trixie hoặc Bookworm arm64 có systemd + wireplumber:
+#      install.sh x2, kiểm quy tắc WirePlumber (0.5 .conf + NC xoá .conf trên Trixie; 0.4 .lua trên Bookworm),
+#      systemd-analyze verify, uninstall.sh x2 (+ --purge-state, gỡ cả 2 loại quy tắc)
 #   4. Chạy liva-cup-bridge dưới user liva, xác nhận trả cup.html có <meta name="liva-cup-token"> và token/identity quyền 0600
-#   5. Chạy liva-cup-selftest --non-interactive với phần cứng giả + NC throttle + shellcheck
+#   5. Chạy liva-cup-selftest --non-interactive với phần cứng giả (gồm cú pháp gpiomon v1/v2) + NC throttle + shellcheck
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -26,15 +28,16 @@ Sử dụng: ./deploy/cup/test-in-container.sh [tuỳ chọn]
 Chạy bộ kiểm thử 5 bước "Pi giả lập" cho liva-cup-bridge trong container linux/arm64:
   1. build-arm64.sh -> binary ELF aarch64
   2. cargo test -p liva-cup-bridge trong rust:<ver>-bookworm (--platform linux/arm64)
-  3. Container Bookworm arm64 có systemd: install.sh x2, systemd-analyze verify, uninstall.sh x2
+  3. Container Debian Trixie/Bookworm arm64 có systemd + wireplumber: install.sh x2, kiểm quy tắc WirePlumber (+ NC trên Trixie), systemd-analyze verify, uninstall.sh x2
   4. Bridge chạy dưới user liva trả http://127.0.0.1:9444/cup.html kèm token 0600
-  5. Tự kiểm phần cứng 7 bước (selftest.sh) + NC throttle + shellcheck
+  5. Tự kiểm phần cứng 7 bước (selftest.sh, gpiomon v1/v2) + NC throttle + shellcheck
 
 Tuỳ chọn:
   --deploy-dir <dir>      Thư mục deploy/cup dùng cho bước 3 & 4 (mặc định: deploy/cup của repo;
                           hữu ích khi chạy đối chứng âm với bản sao tạm của unit systemd)
-  --runtime-image <img>   Image Debian Bookworm arm64 cho bước 3 & 4 (mặc định: dùng chung image
-                          rust:<ver>-bookworm lấy từ build-arm64.sh để không phải tải thêm image)
+  --runtime-image <img>   Image Debian Trixie hoặc Bookworm arm64 cho bước 3, 4 & 5
+                          (ví dụ: debian:trixie, debian:bookworm, rust:1.100-trixie; mặc định:
+                          dùng chung image rust:<ver>-bookworm lấy từ build-arm64.sh)
   --out-dir <dir>         Thư mục tạm chứa binary build ra (mặc định: mktemp)
   --keep-artifacts        Không xoá thư mục tạm khi kết thúc
   -h, --help              Hiển thị hướng dẫn này
@@ -237,10 +240,14 @@ step_3_systemd_install_uninstall() {
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-if ! command -v systemd-analyze >/dev/null 2>&1; then
+if ! command -v systemd-analyze >/dev/null 2>&1 || ! command -v wireplumber >/dev/null 2>&1; then
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends systemd >/dev/null
+  apt-get install -y -qq --no-install-recommends systemd wireplumber >/dev/null
 fi
+
+CODENAME="$(sed -nE 's/^VERSION_CODENAME="?([^"]+)"?$/\1/p' /etc/os-release | head -n 1)"
+WP_VER="$(wireplumber --version 2>&1 | sed -nE 's/.*libwireplumber[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
+echo "[step3] Runtime OS=${CODENAME:-unknown}, WirePlumber=${WP_VER:-unknown}"
 
 cp -a /tmp/in/cup /tmp/cup-stage
 
@@ -268,6 +275,116 @@ test -x /usr/local/bin/liva-cup-selftest
 test -f /opt/liva-cup/web/cup.html
 test -f /etc/systemd/system/liva-cup-bridge.service
 
+WP_LUA="/etc/wireplumber/main.lua.d/51-liva-xvf3800-default.lua"
+WP_CONF="/etc/wireplumber/wireplumber.conf.d/51-liva-xvf3800-default.conf"
+WP_MAJOR="${WP_VER%%.*}"
+WP_REST="${WP_VER#*.}"
+WP_MINOR="${WP_REST%%.*}"
+
+if [[ -n "$WP_MAJOR" && -n "$WP_MINOR" ]] && (( WP_MAJOR > 0 || (WP_MAJOR == 0 && WP_MINOR >= 5) )); then
+  echo "[step3] Kiểm quy tắc WirePlumber 0.5+ (SPA-JSON .conf) bằng wpexec thật..."
+  test -f "$WP_CONF"
+  test ! -e "$WP_LUA"
+  cat > /tmp/check_wp05.lua <<'LUA'
+local c = Conf("wireplumber.conf")
+c:open()
+local rules = c:get_section_as_json("monitor.alsa.rules", Json.Array {})
+local sink = JsonUtils.match_rules_update_properties(rules, {
+  ["media.class"] = "Audio/Sink",
+  ["node.name"] = "alsa_output.usb-Seeed_Studio_reSpeaker_XVF3800_USB_Audio-00.analog-stereo",
+  ["api.alsa.card.name"] = "reSpeaker XVF3800",
+  ["node.description"] = "reSpeaker XVF3800 USB Audio",
+})
+local sink_desc = JsonUtils.match_rules_update_properties(rules, {
+  ["media.class"] = "Audio/Sink",
+  ["node.name"] = "alsa_output.usb-generic-00.analog-stereo",
+  ["node.description"] = "ReSpeaker 4 Mic Array",
+})
+local src = JsonUtils.match_rules_update_properties(rules, {
+  ["media.class"] = "Audio/Source",
+  ["node.name"] = "alsa_input.usb-Seeed_Studio_reSpeaker_XVF3800_USB_Audio-00.mono-fallback",
+  ["api.alsa.card.name"] = "reSpeaker XVF3800",
+  ["node.description"] = "reSpeaker XVF3800 USB Audio",
+})
+local hdmi = JsonUtils.match_rules_update_properties(rules, {
+  ["media.class"] = "Audio/Sink",
+  ["node.name"] = "alsa_output.platform-107c701400.hdmi.hdmi-stereo",
+  ["api.alsa.card.name"] = "vc4-hdmi-0",
+  ["node.description"] = "Built-in Audio Digital Stereo (HDMI)",
+})
+assert(tonumber(sink["priority.session"]) == 2500 and tonumber(sink["priority.driver"]) == 2500, "XVF3800 sink priority != 2500")
+assert(tonumber(sink_desc["priority.session"]) == 2500 and tonumber(sink_desc["priority.driver"]) == 2500, "ReSpeaker desc sink priority != 2500")
+assert(tonumber(src["priority.session"]) == 3000 and tonumber(src["priority.driver"]) == 3000, "XVF3800 source priority != 3000")
+assert(hdmi["priority.session"] == nil and hdmi["priority.driver"] == nil, "HDMI sink must not be boosted")
+print("[step3] wpexec WirePlumber 0.5 PASS: XVF3800 sink=2500/2500, source=3000/3000, HDMI=nil")
+Core.quit()
+LUA
+  mkdir -p /tmp/wp-xdg
+  chmod 700 /tmp/wp-xdg
+  XDG_RUNTIME_DIR=/tmp/wp-xdg pipewire >/tmp/wp-pw.log 2>&1 &
+  PW_PID=$!
+  stop_pw() {
+    if kill -0 "$PW_PID" 2>/dev/null; then
+      kill "$PW_PID" 2>/dev/null || true
+      wait "$PW_PID" 2>/dev/null || true
+    fi
+  }
+  trap stop_pw EXIT
+  for _ in $(seq 1 30); do
+    [[ -S /tmp/wp-xdg/pipewire-0 ]] && break
+    sleep 0.1
+  done
+  XDG_RUNTIME_DIR=/tmp/wp-xdg wpexec /tmp/check_wp05.lua
+
+  echo "[step3] Đối chứng âm (NC K72): tạm bỏ $WP_CONF -> bước kiểm quy tắc WirePlumber 0.5 PHẢI FAIL..."
+  mv "$WP_CONF" /tmp/51-liva-xvf3800-default.conf.bak
+  wp_nc_rc=0
+  XDG_RUNTIME_DIR=/tmp/wp-xdg wpexec /tmp/check_wp05.lua >/tmp/wp_nc.log 2>&1 || wp_nc_rc=$?
+  mv /tmp/51-liva-xvf3800-default.conf.bak "$WP_CONF"
+  if [[ "$wp_nc_rc" -eq 0 ]]; then
+    echo "[FAIL] NC K72 thất bại: bỏ .conf nhưng wpexec vẫn thoát 0!" >&2
+    exit 1
+  fi
+  echo "[step3] NC K72 PASS: bỏ .conf làm wpexec thoát exit=${wp_nc_rc} (!= 0)."
+  stop_pw
+  trap - EXIT
+else
+  echo "[step3] Kiểm quy tắc WirePlumber 0.4.x (Lua) bằng wpexec thật..."
+  test -f "$WP_LUA"
+  test ! -e "$WP_CONF"
+  {
+    printf '%s\n' 'alsa_monitor = { rules = {} }'
+    cat "$WP_LUA"
+    cat <<'LUA'
+assert(#alsa_monitor.rules == 2, "expected 2 alsa_monitor rules")
+assert(alsa_monitor.rules[1].apply_properties["priority.session"] == 2500, "sink priority != 2500")
+assert(alsa_monitor.rules[1].apply_properties["priority.driver"] == 2500, "sink driver != 2500")
+assert(alsa_monitor.rules[2].apply_properties["priority.session"] == 3000, "source priority != 3000")
+assert(alsa_monitor.rules[2].apply_properties["priority.driver"] == 3000, "source driver != 3000")
+print("[step3] wpexec WirePlumber 0.4 PASS: 2 rules (sink=2500/2500, source=3000/3000)")
+Core.quit()
+LUA
+  } > /tmp/check_wp04.lua
+  mkdir -p /tmp/wp-xdg
+  chmod 700 /tmp/wp-xdg
+  XDG_RUNTIME_DIR=/tmp/wp-xdg pipewire >/tmp/wp-pw.log 2>&1 &
+  PW_PID=$!
+  stop_pw() {
+    if kill -0 "$PW_PID" 2>/dev/null; then
+      kill "$PW_PID" 2>/dev/null || true
+      wait "$PW_PID" 2>/dev/null || true
+    fi
+  }
+  trap stop_pw EXIT
+  for _ in $(seq 1 30); do
+    [[ -S /tmp/wp-xdg/pipewire-0 ]] && break
+    sleep 0.1
+  done
+  XDG_RUNTIME_DIR=/tmp/wp-xdg wpexec /tmp/check_wp04.lua
+  stop_pw
+  trap - EXIT
+fi
+
 echo "[step3] systemd-analyze verify /etc/systemd/system/liva-cup-bridge.service..."
 verify_out="$(systemd-analyze verify /etc/systemd/system/liva-cup-bridge.service 2>&1)" || {
   echo "$verify_out" >&2
@@ -284,11 +401,17 @@ if [[ -n "$verify_out" ]]; then
 fi
 echo "[step3] systemd-analyze verify OK (0 lỗi, 0 cảnh báo trên unit)."
 
-echo "[step3] uninstall.sh lần 1 (mặc định giữ state dir)..."
+# Tạo thêm tệp quy tắc dạng còn lại để xác nhận uninstall.sh gỡ sạch CẢ HAI loại (.lua và .conf).
+install -D -m 0644 /tmp/cup-stage/51-liva-xvf3800-default.lua "$WP_LUA"
+install -D -m 0644 /tmp/cup-stage/51-liva-xvf3800-default.conf "$WP_CONF"
+
+echo "[step3] uninstall.sh lần 1 (mặc định giữ state dir, gỡ cả .lua và .conf)..."
 bash /tmp/cup-stage/uninstall.sh --no-systemctl
 test -d /var/lib/liva-cup-bridge
 test ! -e /usr/local/bin/liva-cup-bridge
 test ! -e /etc/systemd/system/liva-cup-bridge.service
+test ! -e "$WP_LUA"
+test ! -e "$WP_CONF"
 
 echo "[step3] uninstall.sh lần 2 (idempotent)..."
 bash /tmp/cup-stage/uninstall.sh --no-systemctl
@@ -319,6 +442,12 @@ step_4_bridge_serves_cup_html() {
     "$RUNTIME_IMAGE" \
     bash -s <<'INNER'; then
 set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+if ! command -v curl >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends curl >/dev/null
+fi
 
 cp -a /tmp/in/cup /tmp/cup-stage
 bash /tmp/cup-stage/install.sh \
@@ -414,18 +543,19 @@ step_5_selftest_and_shellcheck() {
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-if ! command -v shellcheck >/dev/null 2>&1; then
+if ! command -v shellcheck >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends shellcheck >/dev/null
+  apt-get install -y -qq --no-install-recommends shellcheck curl >/dev/null
 fi
 
 cp -a /tmp/in/cup /tmp/cup-stage
-echo "[step5] Chạy shellcheck trên selftest.sh, collect-logs.sh, update.sh, install.sh, test-in-container.sh và test-sec-a2.sh..."
+echo "[step5] Chạy shellcheck trên selftest.sh, collect-logs.sh, update.sh, install.sh, uninstall.sh, test-in-container.sh và test-sec-a2.sh..."
 shellcheck \
   /tmp/cup-stage/selftest.sh \
   /tmp/cup-stage/collect-logs.sh \
   /tmp/cup-stage/update.sh \
   /tmp/cup-stage/install.sh \
+  /tmp/cup-stage/uninstall.sh \
   /tmp/cup-stage/test-in-container.sh \
   /tmp/cup-stage/test-sec-a2.sh
 echo "[step5] shellcheck OK (0 cảnh báo)."
@@ -496,21 +626,57 @@ else
 fi
 EOF
 
-cat >"$MOCK_BIN/gpiomon" <<'EOF'
+CODENAME_STEP5="$(sed -nE 's/^VERSION_CODENAME="?([^"]+)"?$/\1/p' /etc/os-release | head -n 1)"
+if [[ "$CODENAME_STEP5" == "bookworm" || "$CODENAME_STEP5" == "bullseye" ]]; then
+  cat >"$MOCK_BIN/gpiomon" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "gpiomon (libgpiod) v1.6.3"
+  exit 0
+fi
 has_pull_up=0
+has_falling=0
 for arg in "$@"; do
   if [[ "$arg" == "--bias=pull-up" || "$arg" == "-Bpull-up" ]]; then
     has_pull_up=1
+  elif [[ "$arg" == "-f" || "$arg" == "--falling-edge" ]]; then
+    has_falling=1
   fi
 done
-if [[ "$has_pull_up" -ne 1 ]]; then
-  echo "gpiomon thiếu --bias=pull-up cho nút PBS-11B kéo xuống GND" >&2
+if [[ "$has_pull_up" -ne 1 || "$has_falling" -ne 1 ]]; then
+  echo "gpiomon v1 thiếu --bias=pull-up hoặc -f cho nút PBS-11B" >&2
   exit 2
 fi
 echo "event: FALLING EDGE offset: 17 timestamp: [1.000000000]"
 exit 0
 EOF
+else
+  cat >"$MOCK_BIN/gpiomon" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "gpiomon (libgpiod) v2.2.1"
+  exit 0
+fi
+has_pull_up=0
+has_chip=0
+has_edges=0
+has_num=0
+for arg in "$@"; do
+  case "$arg" in
+    --bias=pull-up) has_pull_up=1 ;;
+    -c|--chip) has_chip=1 ;;
+    --edges=falling) has_edges=1 ;;
+    --num-events=1) has_num=1 ;;
+  esac
+done
+if [[ "$has_pull_up" -ne 1 || "$has_chip" -ne 1 || "$has_edges" -ne 1 || "$has_num" -ne 1 ]]; then
+  echo "gpiomon v2 thiếu cờ libgpiod 2 (-c, --bias=pull-up, --edges=falling, --num-events=1): $*" >&2
+  exit 2
+fi
+echo "1.000000000 falling gpiochip4 17"
+exit 0
+EOF
+fi
 
 cat >"$MOCK_BIN/rpicam-hello" <<'EOF'
 #!/usr/bin/env bash

@@ -57,6 +57,12 @@ use tracing::{info, warn};
 
 /// Tên biến môi trường chứa Bearer token cho bề mặt OpenAI HTTP.
 pub const OPENAI_TOKEN_ENV: &str = "LIVA_OPENAI_TOKEN";
+/// Biến môi trường ngân sách thời gian sinh cho API kiểu OpenAI (ms, mặc định TẮT — K62 / TK E).
+pub const OPENAI_GEN_TIMEOUT_MS_ENV: &str = "LIVA_OPENAI_GEN_TIMEOUT_MS";
+/// Biến môi trường ngân sách thời gian sinh dùng chung nếu chưa đặt biến riêng.
+pub const SHARED_GEN_TIME_BUDGET_MS_ENV: &str = "LIVA_GEN_TIME_BUDGET_MS";
+/// Lý do kết thúc khi lượt sinh dừng do chạm ngân sách thời gian.
+pub const FINISH_REASON_TIME_BUDGET: &str = "time_budget";
 
 /// Độ dài tối thiểu (theo số ký tự) của `LIVA_OPENAI_TOKEN`.
 pub const MIN_TOKEN_LEN: usize = 32;
@@ -379,6 +385,200 @@ fn finish_reason(stop_reason: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Đọc ngân sách thời gian sinh (ms) cho API kiểu OpenAI.
+/// Không đặt / rỗng / `"0"` / giá trị không hợp lệ → `None` (tắt, không cắt).
+fn parse_openai_gen_time_budget_ms(
+    primary: Option<&str>,
+    fallback: Option<&str>,
+) -> Option<std::time::Duration> {
+    let parse_one = |name: &str, raw: Option<&str>| -> Option<std::time::Duration> {
+        let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+        if trimmed == "0" {
+            return None;
+        }
+        match trimmed.parse::<u64>() {
+            Ok(ms) if ms > 0 => Some(std::time::Duration::from_millis(ms)),
+            _ => {
+                warn!(
+                    "OpenAI API: {name}='{trimmed}' không phải số nguyên dương (ms) — giữ tắt ngân sách thời gian"
+                );
+                None
+            }
+        }
+    };
+    if let Some(raw) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_one(OPENAI_GEN_TIMEOUT_MS_ENV, Some(raw));
+    }
+    parse_one(SHARED_GEN_TIME_BUDGET_MS_ENV, fallback)
+}
+
+fn openai_gen_time_budget() -> Option<std::time::Duration> {
+    let primary = std::env::var(OPENAI_GEN_TIMEOUT_MS_ENV).ok();
+    let fallback = std::env::var(SHARED_GEN_TIME_BUDGET_MS_ENV).ok();
+    parse_openai_gen_time_budget_ms(primary.as_deref(), fallback.as_deref())
+}
+
+fn extract_visible_openai_token(raw: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let data = parsed.get("data")?;
+    if data.get("done").and_then(|v| v.as_bool()) == Some(true)
+        || data.get("is_thought").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    let token = data.get("token").and_then(|v| v.as_str())?;
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Gom token cho nhánh non-stream của OpenAI API khi bật ngân sách thời gian.
+/// Hết hạn thì `drop(token_rx)` để đóng kênh riêng của đúng request này (không gọi
+/// `llm::engine::request_cancel()` toàn cục), dừng `CompletionStream` và trả phần đã có.
+async fn collect_non_stream_with_budget(
+    mut token_rx: tokio::sync::mpsc::Receiver<String>,
+    budget: Option<std::time::Duration>,
+) -> (String, usize, bool) {
+    let mut accumulated = String::new();
+    let mut chunks = 0usize;
+    match budget {
+        None => {
+            while let Some(raw) = token_rx.recv().await {
+                if let Some(piece) = extract_visible_openai_token(&raw) {
+                    accumulated.push_str(&piece);
+                    chunks += 1;
+                }
+            }
+            (accumulated, chunks, false)
+        }
+        Some(limit) => {
+            let sleep = tokio::time::sleep(limit);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut sleep => {
+                        drop(token_rx);
+                        return (accumulated, chunks, true);
+                    }
+                    maybe_raw = token_rx.recv() => {
+                        match maybe_raw {
+                            Some(raw) => {
+                                if let Some(piece) = extract_visible_openai_token(&raw) {
+                                    accumulated.push_str(&piece);
+                                    chunks += 1;
+                                }
+                            }
+                            None => return (accumulated, chunks, false),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SsePumpOutcome {
+    Completed,
+    TimedOut,
+    ClientDisconnected,
+}
+
+async fn pump_sse_tokens_with_budget<F>(
+    mut token_rx: tokio::sync::mpsc::Receiver<String>,
+    sse_tx: &tokio::sync::mpsc::Sender<Result<String, std::io::Error>>,
+    budget: Option<std::time::Duration>,
+    khung: &F,
+) -> SsePumpOutcome
+where
+    F: Fn(serde_json::Value, Option<&str>) -> String,
+{
+    // Bộ lọc phải sống QUA CẢ vòng lặp, không dựng lại mỗi mẩu: một tag có
+    // thể bị cắt đôi giữa hai token (`[wa` + `ve]`), và một bộ lọc mới mỗi
+    // mẩu sẽ không bao giờ ghép được hai nửa đó.
+    let mut filter = crate::tts::AvatarSpeechFilter::default();
+
+    let flush_tail = |filter: &mut crate::tts::AvatarSpeechFilter| -> Option<String> {
+        let tail = filter.finish();
+        (!tail.is_empty()).then_some(tail)
+    };
+
+    match budget {
+        None => {
+            while let Some(raw) = token_rx.recv().await {
+                let Some(token) = extract_visible_openai_token(&raw) else {
+                    continue;
+                };
+                let sach = filter.push(&token);
+                if sach.is_empty() {
+                    continue;
+                }
+                if sse_tx
+                    .send(Ok(khung(serde_json::json!({ "content": sach }), None)))
+                    .await
+                    .is_err()
+                {
+                    drop(token_rx);
+                    return SsePumpOutcome::ClientDisconnected;
+                }
+            }
+            if let Some(tail) = flush_tail(&mut filter) {
+                let _ = sse_tx
+                    .send(Ok(khung(serde_json::json!({ "content": tail }), None)))
+                    .await;
+            }
+            SsePumpOutcome::Completed
+        }
+        Some(limit) => {
+            let sleep = tokio::time::sleep(limit);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut sleep => {
+                        // Đóng kênh riêng của đúng request này; không gọi request_cancel() toàn cục.
+                        drop(token_rx);
+                        if let Some(tail) = flush_tail(&mut filter) {
+                            let _ = sse_tx
+                                .send(Ok(khung(serde_json::json!({ "content": tail }), None)))
+                                .await;
+                        }
+                        return SsePumpOutcome::TimedOut;
+                    }
+                    maybe_raw = token_rx.recv() => {
+                        match maybe_raw {
+                            Some(raw) => {
+                                let Some(token) = extract_visible_openai_token(&raw) else {
+                                    continue;
+                                };
+                                let sach = filter.push(&token);
+                                if sach.is_empty() {
+                                    continue;
+                                }
+                                if sse_tx
+                                    .send(Ok(khung(serde_json::json!({ "content": sach }), None)))
+                                    .await
+                                    .is_err()
+                                {
+                                    drop(token_rx);
+                                    return SsePumpOutcome::ClientDisconnected;
+                                }
+                            }
+                            None => {
+                                if let Some(tail) = flush_tail(&mut filter) {
+                                    let _ = sse_tx
+                                        .send(Ok(khung(serde_json::json!({ "content": tail }), None)))
+                                        .await;
+                                }
+                                return SsePumpOutcome::Completed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn list_models() -> Response<Body> {
     json_ok(serde_json::json!({
         "object": "list",
@@ -441,8 +641,11 @@ async fn chat_completions(state: Arc<AppState>, body: serde_json::Value) -> Resp
         payload["max_tokens"] = serde_json::json!(mt);
     }
 
+    let time_budget = openai_gen_time_budget();
     if streaming {
-        stream_completion(state, payload, scope, id, model)
+        stream_completion(state, payload, scope, id, model, time_budget)
+    } else if let Some(budget) = time_budget {
+        non_stream_completion_with_budget(state, payload, scope, id, model, budget).await
     } else {
         match crate::handle_chat_completion_scoped(
             state,
@@ -486,6 +689,91 @@ async fn chat_completions(state: Arc<AppState>, body: serde_json::Value) -> Resp
     }
 }
 
+async fn non_stream_completion_with_budget(
+    state: Arc<AppState>,
+    mut payload: serde_json::Value,
+    scope: agent::graph::ConversationMemoryScope,
+    id: String,
+    model: String,
+    budget: std::time::Duration,
+) -> Response<Body> {
+    payload["stream"] = serde_json::json!(true);
+    let (token_tx, token_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let completion = tokio::spawn(crate::handle_chat_completion_scoped(
+        state,
+        payload,
+        Some(token_tx),
+        Some(req_id),
+        scope,
+        crate::agent::graph::turn_record::OPENAI_ENTRY_PATH,
+    ));
+
+    let (partial, chunks, timed_out) = collect_non_stream_with_budget(token_rx, Some(budget)).await;
+    if timed_out {
+        warn!(
+            "OpenAI non-stream hết ngân sách thời gian sinh ({} ms), trả phần đã có ({} mẩu) với finish_reason={}",
+            budget.as_millis(),
+            chunks,
+            FINISH_REASON_TIME_BUDGET
+        );
+        return json_ok(serde_json::json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": now_unix(),
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": loc_tag_avatar(&partial),
+                },
+                "finish_reason": FINISH_REASON_TIME_BUDGET,
+            }],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": chunks,
+                "total_tokens": chunks,
+            },
+        }));
+    }
+
+    match completion.await {
+        Ok(Ok(result)) => {
+            let finish_reason = finish_reason(&result["stop_reason"]);
+            json_ok(serde_json::json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": now_unix(),
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": loc_tag_avatar(result["text"].as_str().unwrap_or_default()),
+                    },
+                    "finish_reason": finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": result["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                    "completion_tokens": result["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                    "total_tokens": result["usage"]["total_tokens"].as_u64().unwrap_or(0),
+                },
+            }))
+        }
+        Ok(Err(error)) => loi(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &error,
+            "internal_server_error",
+        ),
+        Err(error) => loi(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Tác vụ sinh hỏng: {error}"),
+            "internal_server_error",
+        ),
+    }
+}
+
 /// Biến luồng `IpcResponse` của lõi thành Server-Sent Events kiểu OpenAI.
 fn stream_completion(
     state: Arc<AppState>,
@@ -493,12 +781,13 @@ fn stream_completion(
     scope: agent::graph::ConversationMemoryScope,
     id: String,
     model: String,
+    time_budget: Option<std::time::Duration>,
 ) -> Response<Body> {
     // `loi_tx` mang từng dòng SSE đã định dạng sẵn. Hai kênh chứ không một:
     // lõi nói ngôn ngữ `IpcResponse`, còn dây ra nói SSE — dịch ở giữa để không
     // bên nào phải biết bên kia.
     let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(64);
-    let (token_tx, mut token_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let (token_tx, token_rx) = tokio::sync::mpsc::channel::<String>(64);
 
     let created = now_unix();
     let khung = move |delta: serde_json::Value, finish: Option<&str>| {
@@ -530,31 +819,27 @@ fn stream_completion(
             .send(Ok(khung(serde_json::json!({ "role": "assistant" }), None)))
             .await;
 
-        // Bộ lọc phải sống QUA CẢ vòng lặp, không dựng lại mỗi mẩu: một tag có
-        // thể bị cắt đôi giữa hai token (`[wa` + `ve]`), và một bộ lọc mới mỗi
-        // mẩu sẽ không bao giờ ghép được hai nửa đó.
-        let mut filter = crate::tts::AvatarSpeechFilter::default();
-
-        while let Some(raw) = token_rx.recv().await {
-            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            let Some(token) = parsed["data"]["token"].as_str() else {
-                continue;
-            };
-            let sach = filter.push(token);
-            if sach.is_empty() {
-                continue; // đang giữ lại một tag còn dở
+        match pump_sse_tokens_with_budget(token_rx, &sse_tx, time_budget, &khung).await {
+            SsePumpOutcome::ClientDisconnected => return,
+            SsePumpOutcome::TimedOut => {
+                if let Some(budget) = time_budget {
+                    warn!(
+                        "OpenAI stream hết ngân sách thời gian sinh ({} ms), đóng luồng với finish_reason={}",
+                        budget.as_millis(),
+                        FINISH_REASON_TIME_BUDGET
+                    );
+                }
+                let _ = sse_tx
+                    .send(Ok(khung(
+                        serde_json::json!({}),
+                        Some(FINISH_REASON_TIME_BUDGET),
+                    )))
+                    .await;
+                let _ = sse_tx.send(Ok("data: [DONE]\n\n".to_string())).await;
+                return;
             }
-            if sse_tx
-                .send(Ok(khung(serde_json::json!({ "content": sach }), None)))
-                .await
-                .is_err()
-            {
-                return; // client ngắt giữa chừng
-            }
+            SsePumpOutcome::Completed => {}
         }
-        let _ = filter.finish();
 
         // `token_rx` cạn nghĩa là lượt sinh đã xong HOẶC hỏng. Phải chờ kết quả
         // thật để không đóng luồng bằng "stop" trong khi nó thất bại.
@@ -1156,5 +1441,206 @@ mod tests {
             .await
             .expect("chunked JSON under limit must succeed");
         assert_eq!(val["k"], 42);
+    }
+
+    #[test]
+    fn openai_gen_time_budget_mac_dinh_tat_va_parse_dung() {
+        assert_eq!(parse_openai_gen_time_budget_ms(None, None), None);
+        assert_eq!(parse_openai_gen_time_budget_ms(Some(""), None), None);
+        assert_eq!(
+            parse_openai_gen_time_budget_ms(Some("0"), Some("500")),
+            None
+        );
+        assert_eq!(
+            parse_openai_gen_time_budget_ms(Some("invalid"), Some("500")),
+            None
+        );
+        assert_eq!(
+            parse_openai_gen_time_budget_ms(None, Some("1200")),
+            Some(std::time::Duration::from_millis(1200))
+        );
+        assert_eq!(
+            parse_openai_gen_time_budget_ms(Some("300"), Some("1200")),
+            Some(std::time::Duration::from_millis(300))
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_non_stream_va_sse_budget_tat_khong_cat_va_bat_tra_time_budget() {
+        // 1. Non-stream: tắt ngân sách -> không cắt
+        let (tx_off, rx_off) = tokio::sync::mpsc::channel::<String>(16);
+        tokio::spawn(async move {
+            for piece in ["[happy] Xin ", "chào ", "API!"] {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let _ = tx_off
+                    .send(
+                        serde_json::json!({
+                            "id": "r1",
+                            "status": "ok",
+                            "data": { "token": piece, "done": false, "is_thought": false }
+                        })
+                        .to_string(),
+                    )
+                    .await;
+            }
+        });
+        let (full, chunks, timed_out_off) = collect_non_stream_with_budget(rx_off, None).await;
+        assert!(!timed_out_off);
+        assert_eq!(chunks, 3);
+        assert_eq!(loc_tag_avatar(&full), "Xin chào API!");
+
+        // 2. Non-stream: bật ngân sách 50 ms -> cắt đúng hạn, đóng kênh dừng producer
+        let (tx_on, rx_on) = tokio::sync::mpsc::channel::<String>(16);
+        let producer = tokio::spawn(async move {
+            let _ = tx_on
+                .send(
+                    serde_json::json!({
+                        "id": "r2",
+                        "status": "ok",
+                        "data": { "token": "Đã sinh phần 1", "done": false, "is_thought": false }
+                    })
+                    .to_string(),
+                )
+                .await;
+            for i in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                if tx_on
+                    .send(
+                        serde_json::json!({
+                            "id": "r2",
+                            "status": "ok",
+                            "data": { "token": format!(" mẩu-{i}"), "done": false, "is_thought": false }
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        let (partial, chunks_on, timed_out_on) =
+            collect_non_stream_with_budget(rx_on, Some(std::time::Duration::from_millis(50))).await;
+        assert!(timed_out_on);
+        assert!(chunks_on >= 1 && partial.starts_with("Đã sinh phần 1"));
+        assert!(
+            producer.await.expect("producer join"),
+            "non-stream timeout phải đóng kênh riêng để dừng lượt sinh"
+        );
+
+        // 3. SSE stream: bật ngân sách 50 ms -> trả phần đã có + SsePumpOutcome::TimedOut
+        let (token_tx, token_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(16);
+        let khung = |delta: serde_json::Value, finish: Option<&str>| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "liva-local",
+                    "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+                })
+            )
+        };
+        let sse_producer = tokio::spawn(async move {
+            let _ = token_tx
+                .send(
+                    serde_json::json!({
+                        "id": "r3",
+                        "status": "ok",
+                        "data": { "token": "[wave] Nội dung SSE", "done": false, "is_thought": false }
+                    })
+                    .to_string(),
+                )
+                .await;
+            for i in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                if token_tx
+                    .send(
+                        serde_json::json!({
+                            "id": "r3",
+                            "status": "ok",
+                            "data": { "token": format!(" +{i}"), "done": false, "is_thought": false }
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        let outcome = pump_sse_tokens_with_budget(
+            token_rx,
+            &sse_tx,
+            Some(std::time::Duration::from_millis(50)),
+            &khung,
+        )
+        .await;
+        assert_eq!(outcome, SsePumpOutcome::TimedOut);
+        let _ = sse_tx
+            .send(Ok(khung(
+                serde_json::json!({}),
+                Some(FINISH_REASON_TIME_BUDGET),
+            )))
+            .await;
+        drop(sse_tx);
+
+        let mut sse_frames = String::new();
+        while let Some(Ok(frame)) = sse_rx.recv().await {
+            sse_frames.push_str(&frame);
+        }
+        assert!(sse_frames.contains("Nội dung SSE"));
+        assert!(!sse_frames.contains("[wave]"));
+        assert!(sse_frames.contains("\"finish_reason\":\"time_budget\""));
+        assert!(
+            sse_producer.await.expect("sse producer join"),
+            "SSE timeout phải đóng kênh riêng để dừng lượt sinh"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_timeout_khong_huy_luot_chat_dashboard_khac() {
+        let _cancel_lock = crate::llm::engine::CANCEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let other_ticket = crate::llm::engine::issue_turn_ticket();
+        let (api_tx, api_rx) = tokio::sync::mpsc::channel::<String>(16);
+
+        let api_worker = tokio::task::spawn_blocking(move || {
+            let mut stream = crate::llm::engine::CompletionStream::new(&api_tx);
+            for i in 0..40 {
+                let piece = format!("tok{i} ");
+                let chunk = serde_json::json!({
+                    "id": "api-turn",
+                    "status": "ok",
+                    "data": { "token": piece, "done": false, "is_thought": false }
+                });
+                if !stream.forward(&piece, &chunk) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            false
+        });
+
+        let (_partial, _chunks, timed_out) =
+            collect_non_stream_with_budget(api_rx, Some(std::time::Duration::from_millis(40)))
+                .await;
+        assert!(timed_out);
+        assert!(
+            api_worker.await.expect("api worker join"),
+            "CompletionStream của OpenAI API phải dừng sớm khi hết ngân sách"
+        );
+        assert!(
+            !crate::llm::engine::is_ticket_cancelled(other_ticket),
+            "hết hạn ở OpenAI API không được huỷ vé của lượt sinh khác"
+        );
     }
 }

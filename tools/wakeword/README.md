@@ -68,7 +68,11 @@ npm run test:wake-training     # test của script train
 npm run test:wake-enrollment   # test của bước chuẩn bị enrollment
 ```
 
-`npm run wake:benchmark` hiện **không chạy được**: nó gọi
-`cargo run -p liva-native-core --bin wakeword_benchmark`, nhưng `liva-native-core/Cargo.toml`
-đặt `autobins = false` và không khai báo bin `wakeword_benchmark` (file nguồn
-`liva-native-core/src/bin/wakeword_benchmark.rs` vẫn còn).
+`npm run wake:benchmark` chạy `cargo run -p liva-native-core --bin wakeword_benchmark`
+(bin khai báo trong `liva-native-core/Cargo.toml`). Truyền tham số sau `--`, ví dụ:
+
+```powershell
+npm run wake:benchmark -- --model models/wake_lyra_best_medium.onnx --threshold 0.85 --positive <thư mục positive> --negative <thư mục negative> --report report.json
+```
+
+Mặc định gate là recall ≥ 0,90, FPPH ≤ 1 và negative ≥ 1 giờ; chạy `-- --help` để xem đủ tham số.

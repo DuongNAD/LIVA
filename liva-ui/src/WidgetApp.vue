@@ -182,6 +182,7 @@ interface Message {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  action?: 'open_setup';
   thinking?: string;
   thinkingStartTime?: number;
   thinkingEndTime?: number;
@@ -662,7 +663,13 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
         voice.setPassive();
       }
 
-      const cleanFinalReply = stripAvatarControlTags(data.payload.text);
+      const rawPayload = data.payload as { text: string; action?: string };
+      const isNoModel =
+        rawPayload.action === 'open_setup' || /\bNo model loaded\b/i.test(rawPayload.text ?? '');
+      const msgAction: 'open_setup' | undefined = isNoModel ? 'open_setup' : undefined;
+      const cleanFinalReply = isNoModel
+        ? t('wg_no_model_loaded')
+        : stripAvatarControlTags(rawPayload.text);
       avatarControlStream.reset();
       const finalReply = cleanFinalReply.replace(/\n/g, '<br/>');
 
@@ -701,6 +708,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
       const lastMsg = filteredMsgs[filteredMsgs.length - 1];
       if (lastMsg && lastMsg.role === 'assistant') {
         lastMsg.text = finalReply;
+        lastMsg.action = msgAction;
         if (thinkingText) {
           lastMsg.thinking = thinkingText
             .replace(/<br\s*\/?>/gi, '\n')
@@ -722,6 +730,7 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
             id: generateMsgId(),
             role: 'assistant',
             text: finalReply,
+            action: msgAction,
             thinking: cleanThinking || undefined,
           },
         ];
@@ -919,6 +928,7 @@ const widgetConsentSync = createConsentStateSync();
 const observationRecordingActive = ref(false);
 const observationRevoking = ref(false);
 let consentChangedUnlisten: (() => void) | null = null;
+let globalSensoryCaptureUnlisten: (() => void) | null = null;
 let timerFiredUnlisten: (() => void) | null = null;
 const {
   activeAlerts: timerAlerts,
@@ -1132,19 +1142,26 @@ const scrollToBottom = async () => {
 };
 
 // ═══════════════════════════════════════════════════════
-//  Sensory Capture (Ctrl+Shift+S)
+//  Sensory Capture (Ctrl+Shift+S — local keydown + K49 global shortcut)
 // ═══════════════════════════════════════════════════════
+const triggerSensoryCapture = () => {
+  isSensing.value = true;
+  try {
+    sendMsg('vision:capture');
+  } catch {
+    // ignore
+  }
+  if (sensingTimeout) {
+    clearTimeout(sensingTimeout);
+  }
+  sensingTimeout = setTimeout(() => {
+    isSensing.value = false;
+  }, 30000);
+};
+
 const handleKeydown = async (e: KeyboardEvent) => {
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
-    isSensing.value = true;
-    try {
-      sendMsg('vision:capture');
-    } catch {
-      // ignore
-    }
-    sensingTimeout = setTimeout(() => {
-      isSensing.value = false;
-    }, 30000);
+    triggerSensoryCapture();
   }
 };
 
@@ -1216,6 +1233,21 @@ const openDashboard = () => {
   if (platform) platform.invokeBackend('open_dashboard');
 };
 
+/** K35 (BL-19): mở màn hình tải model (`open_setup`), tự lùi về Dashboard nếu quyền cửa sổ widget từ chối. */
+const openModelSetup = async () => {
+  if (!platform) return;
+  try {
+    await platform.invokeBackend('open_setup');
+  } catch (err) {
+    logger.warn('[WidgetApp]', 'open_setup unavailable from widget, falling back to open_dashboard:', err);
+    try {
+      await platform.invokeBackend('open_dashboard');
+    } catch (dashErr) {
+      logger.warn('[WidgetApp]', 'Failed to open dashboard fallback:', dashErr);
+    }
+  }
+};
+
 // ═══════════════════════════════════════════════════════
 //  Lifecycle
 // ═══════════════════════════════════════════════════════
@@ -1263,6 +1295,26 @@ onMounted(() => {
   if (platform?.platformName === 'tauri') {
     import('@tauri-apps/api/event')
       .then(({ listen }) => {
+        // K49 (BL-26 phần 1): nghe phím tắt toàn cục Ctrl+Shift+S từ vỏ Rust,
+        // gọi đúng cùng hàm triggerSensoryCapture() như phím cục bộ handleKeydown.
+        listen('liva:global-sensory-capture', () => {
+          triggerSensoryCapture();
+        })
+          .then((unlisten) => {
+            if (widgetUnmounted) {
+              Promise.resolve()
+                .then(() => unlisten())
+                .catch((err) => {
+                  logger.warn('[Widget] Failed to unlisten liva:global-sensory-capture:', err);
+                });
+              return;
+            }
+            globalSensoryCaptureUnlisten = unlisten;
+          })
+          .catch((err) => {
+            logger.warn('[Widget] Failed to listen liva:global-sensory-capture:', err);
+          });
+
         listen('consent:changed', (ev: { payload: unknown }) => {
           applyWidgetConsentEvent(ev.payload);
         })
@@ -1313,6 +1365,15 @@ onMounted(() => {
 
 onUnmounted(() => {
   widgetUnmounted = true;
+  if (globalSensoryCaptureUnlisten) {
+    const unlisten = globalSensoryCaptureUnlisten;
+    globalSensoryCaptureUnlisten = null;
+    Promise.resolve()
+      .then(() => unlisten())
+      .catch((err) => {
+        logger.warn('[Widget] Failed to unlisten liva:global-sensory-capture:', err);
+      });
+  }
   if (timerFiredUnlisten) {
     const unlisten = timerFiredUnlisten;
     timerFiredUnlisten = null;
@@ -1574,6 +1635,15 @@ onDeactivated(() => {
               class="w-full"
               @click="handleRichTextClick"
             ></div>
+            <button
+              v-if="msg.action === 'open_setup'"
+              type="button"
+              data-testid="open-setup-btn"
+              class="mt-1.5 self-start px-3 py-1 rounded-full text-xs font-medium bg-purple-600/90 hover:bg-purple-500 text-white transition cursor-pointer"
+              @click="openModelSetup"
+            >
+              {{ t('wg_open_setup_btn') }}
+            </button>
           </div>
         </template>
         <!-- Thinking indicator -->

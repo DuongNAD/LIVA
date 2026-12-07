@@ -11,6 +11,102 @@ const MAX_VOICE_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum decoded mono 16 kHz f32le PCM output size from ffmpeg (64 MiB).
 const MAX_VOICE_PCM_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Biến môi trường ngân sách thời gian sinh cho Telegram (ms, mặc định TẮT — K62 / TK E).
+pub const TELEGRAM_GEN_TIMEOUT_MS_ENV: &str = "LIVA_TELEGRAM_GEN_TIMEOUT_MS";
+/// Biến môi trường ngân sách thời gian sinh dùng chung nếu không đặt biến riêng cho từng kênh.
+pub const SHARED_GEN_TIME_BUDGET_MS_ENV: &str = "LIVA_GEN_TIME_BUDGET_MS";
+
+/// Đọc ngân sách thời gian sinh (ms) từ chuỗi cấu hình.
+/// Không đặt / rỗng / `"0"` / giá trị không hợp lệ → `None` (tắt, không cắt).
+fn parse_gen_time_budget_ms(
+    primary: Option<&str>,
+    fallback: Option<&str>,
+) -> Option<std::time::Duration> {
+    let parse_one = |name: &str, raw: Option<&str>| -> Option<std::time::Duration> {
+        let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+        if trimmed == "0" {
+            return None;
+        }
+        match trimmed.parse::<u64>() {
+            Ok(ms) if ms > 0 => Some(std::time::Duration::from_millis(ms)),
+            _ => {
+                warn!(
+                    "[Telegram] {name}='{trimmed}' không phải số nguyên dương (ms) — giữ tắt ngân sách thời gian"
+                );
+                None
+            }
+        }
+    };
+    if let Some(raw) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_one(TELEGRAM_GEN_TIMEOUT_MS_ENV, Some(raw));
+    }
+    parse_one(SHARED_GEN_TIME_BUDGET_MS_ENV, fallback)
+}
+
+fn telegram_gen_time_budget() -> Option<std::time::Duration> {
+    let primary = std::env::var(TELEGRAM_GEN_TIMEOUT_MS_ENV).ok();
+    let fallback = std::env::var(SHARED_GEN_TIME_BUDGET_MS_ENV).ok();
+    parse_gen_time_budget_ms(primary.as_deref(), fallback.as_deref())
+}
+
+fn extract_visible_stream_token(raw: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let data = parsed.get("data")?;
+    if data.get("done").and_then(|v| v.as_bool()) == Some(true)
+        || data.get("is_thought").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    let token = data.get("token").and_then(|v| v.as_str())?;
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Gom token từ luồng IPC của một lượt sinh Telegram có áp ngân sách thời gian tuỳ chọn.
+///
+/// **Cách ly huỷ (K62):** khi hết hạn chỉ `drop(token_rx)` để đóng kênh riêng của đúng
+/// lượt sinh này — `CompletionStream::forward` nhận `self.tx.is_closed() == true` và dừng
+/// ngay ở token kế tiếp mà **không** gọi `llm::engine::request_cancel()` toàn cục, nên các
+/// lượt sinh khác (ví dụ Dashboard chat) không bao giờ bị huỷ lây.
+async fn collect_stream_with_budget(
+    mut token_rx: tokio::sync::mpsc::Receiver<String>,
+    budget: Option<std::time::Duration>,
+) -> (String, bool) {
+    let mut accumulated = String::new();
+    match budget {
+        None => {
+            while let Some(raw) = token_rx.recv().await {
+                if let Some(piece) = extract_visible_stream_token(&raw) {
+                    accumulated.push_str(&piece);
+                }
+            }
+            (accumulated, false)
+        }
+        Some(limit) => {
+            let sleep = tokio::time::sleep(limit);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut sleep => {
+                        drop(token_rx);
+                        return (accumulated, true);
+                    }
+                    maybe_raw = token_rx.recv() => {
+                        match maybe_raw {
+                            Some(raw) => {
+                                if let Some(piece) = extract_visible_stream_token(&raw) {
+                                    accumulated.push_str(&piece);
+                                }
+                            }
+                            None => return (accumulated, false),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Scrubs Telegram bot tokens from log/error strings (explicit secret and `/bot<id>:<token>` URL segments).
 pub(crate) fn redact_bot_token(input: &str, token: Option<&str>) -> String {
     let scrubbed = match token.filter(|t| !t.is_empty()) {
@@ -815,13 +911,15 @@ async fn route_input_to_agent(
         .send_chat_action(chat_id, teloxide::types::ChatAction::Typing)
         .await;
 
+    let time_budget = telegram_gen_time_budget();
     let payload = serde_json::json!({
         "messages": [{ "role": "user", "content": text }],
-        "stream": false
+        "stream": time_budget.is_some()
     });
 
-    // Không stream: Telegram không hiển thị token dần, gửi một tin trọn vẹn
-    // vẫn là trải nghiệm tốt hơn là spam nhiều tin nhắn nhỏ.
+    // Không stream ra Telegram (gửi trọn một tin vẫn tốt hơn spam nhiều tin nhỏ);
+    // chỉ bật kênh stream nội bộ khi có ngân sách thời gian để dừng riêng lượt này
+    // bằng cách đóng `token_rx` mà không chạm cờ huỷ toàn cục `request_cancel()`.
     let memory_scope = match telegram_memory_scope(&owner_id, &chat_id_str, is_private_chat) {
         Ok(scope) => scope,
         Err(e) => {
@@ -830,29 +928,91 @@ async fn route_input_to_agent(
         }
     };
 
-    let reply = match crate::handle_chat_completion_scoped(
-        Arc::clone(&manager.state),
-        payload,
-        None,
-        None,
-        memory_scope,
-        crate::agent::graph::turn_record::TELEGRAM_ENTRY_PATH,
-    )
-    .await
-    {
-        Ok(v) => v
-            .get("text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        Err(e) => {
-            error!("[Telegram] chat:completion that bai: {}", e);
-            let _ = manager
-                .bot
-                .send_message(chat_id, format!("⚠️ LIVA chưa trả lời được: {}", e))
-                .await;
-            return;
+    let reply = if let Some(budget) = time_budget {
+        let (token_tx, token_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let req_id = format!("tg_gen_{}", uuid::Uuid::new_v4().simple());
+        let completion = tokio::spawn(crate::handle_chat_completion_scoped(
+            Arc::clone(&manager.state),
+            payload,
+            Some(token_tx),
+            Some(req_id),
+            memory_scope,
+            crate::agent::graph::turn_record::TELEGRAM_ENTRY_PATH,
+        ));
+        let (partial, timed_out) = collect_stream_with_budget(token_rx, Some(budget)).await;
+        if timed_out {
+            let trimmed = partial.trim().to_string();
+            warn!(
+                "[Telegram] het ngan sach thoi gian sinh ({} ms) cho chat {}; da dong kenh stream rieng (khong huy toan cuc) va tra phan da co ({} ky tu)",
+                budget.as_millis(),
+                chat_id_str,
+                trimmed.chars().count()
+            );
+            if trimmed.is_empty() {
+                let _ = manager
+                    .bot
+                    .send_message(
+                        chat_id,
+                        format!(
+                            "⏱️ Quá ngân sách thời gian sinh ({} ms) trước khi có nội dung trả lời.",
+                            budget.as_millis()
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            trimmed
+        } else {
+            match completion.await {
+                Ok(Ok(v)) => v
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or(&partial)
+                    .trim()
+                    .to_string(),
+                Ok(Err(e)) => {
+                    error!("[Telegram] chat:completion that bai: {}", e);
+                    let _ = manager
+                        .bot
+                        .send_message(chat_id, format!("⚠️ LIVA chưa trả lời được: {}", e))
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    error!("[Telegram] task chat:completion hong: {}", e);
+                    let _ = manager
+                        .bot
+                        .send_message(chat_id, format!("⚠️ LIVA chưa trả lời được: {}", e))
+                        .await;
+                    return;
+                }
+            }
+        }
+    } else {
+        match crate::handle_chat_completion_scoped(
+            Arc::clone(&manager.state),
+            payload,
+            None,
+            None,
+            memory_scope,
+            crate::agent::graph::turn_record::TELEGRAM_ENTRY_PATH,
+        )
+        .await
+        {
+            Ok(v) => v
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            Err(e) => {
+                error!("[Telegram] chat:completion that bai: {}", e);
+                let _ = manager
+                    .bot
+                    .send_message(chat_id, format!("⚠️ LIVA chưa trả lời được: {}", e))
+                    .await;
+                return;
+            }
         }
     };
 
@@ -1333,5 +1493,194 @@ mod telegram_tests {
             res.is_err(),
             "locked ciphertext must fail closed and never leak raw encrypted string"
         );
+    }
+
+    #[test]
+    fn gen_time_budget_mac_dinh_tat_va_parse_dung() {
+        use super::parse_gen_time_budget_ms;
+        assert_eq!(parse_gen_time_budget_ms(None, None), None);
+        assert_eq!(parse_gen_time_budget_ms(Some(""), Some("")), None);
+        assert_eq!(parse_gen_time_budget_ms(Some("0"), Some("500")), None);
+        assert_eq!(parse_gen_time_budget_ms(Some("abc"), Some("500")), None);
+        assert_eq!(
+            parse_gen_time_budget_ms(None, Some("1500")),
+            Some(std::time::Duration::from_millis(1500))
+        );
+        assert_eq!(
+            parse_gen_time_budget_ms(Some("750"), Some("1500")),
+            Some(std::time::Duration::from_millis(750))
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_budget_tat_khong_cat_va_bat_cat_dung_han() {
+        use super::collect_stream_with_budget;
+        // 1. Tắt ngân sách -> nhận đủ toàn bộ token dù sinh chậm
+        let (tx_off, rx_off) = tokio::sync::mpsc::channel::<String>(16);
+        tokio::spawn(async move {
+            for tok in ["Xin ", "chào ", "Telegram!"] {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let msg = serde_json::json!({
+                    "id": "tg1",
+                    "status": "ok",
+                    "data": { "token": tok, "done": false, "is_thought": false }
+                })
+                .to_string();
+                let _ = tx_off.send(msg).await;
+            }
+        });
+        let (full, timed_out_off) = collect_stream_with_budget(rx_off, None).await;
+        assert!(!timed_out_off, "tắt ngân sách thì không bao giờ cắt");
+        assert_eq!(full, "Xin chào Telegram!");
+
+        // 2. Bật ngân sách 55 ms -> cắt đúng hạn, bỏ qua thought, trả phần đã có và đóng kênh
+        let (tx_on, rx_on) = tokio::sync::mpsc::channel::<String>(16);
+        let producer = tokio::spawn(async move {
+            let mut stopped_by_closed_channel = false;
+            // Gửi một thought chunk (phải bị bỏ qua) và 1 token thật ngay lập tức
+            let _ = tx_on
+                .send(
+                    serde_json::json!({
+                        "id": "tg2",
+                        "status": "ok",
+                        "data": { "token": "secret thought", "done": false, "is_thought": true }
+                    })
+                    .to_string(),
+                )
+                .await;
+            let _ = tx_on
+                .send(
+                    serde_json::json!({
+                        "id": "tg2",
+                        "status": "ok",
+                        "data": { "token": "Phần đầu", "done": false, "is_thought": false }
+                    })
+                    .to_string(),
+                )
+                .await;
+            for idx in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                let msg = serde_json::json!({
+                    "id": "tg2",
+                    "status": "ok",
+                    "data": { "token": format!(" +{idx}"), "done": false, "is_thought": false }
+                })
+                .to_string();
+                if tx_on.send(msg).await.is_err() {
+                    stopped_by_closed_channel = true;
+                    break;
+                }
+            }
+            stopped_by_closed_channel
+        });
+        let (partial, timed_out_on) =
+            collect_stream_with_budget(rx_on, Some(std::time::Duration::from_millis(55))).await;
+        assert!(
+            timed_out_on,
+            "vượt ngân sách 55ms phải dừng và báo timed_out"
+        );
+        assert!(
+            partial.starts_with("Phần đầu") && !partial.contains("secret thought"),
+            "phải giữ phần văn bản hiển thị đã có và không rò thought: got={partial:?}"
+        );
+        assert!(
+            producer.await.expect("producer join"),
+            "kênh stream của lượt Telegram phải đóng để dừng producer"
+        );
+    }
+
+    /// K62 (DONE WHEN): chứng minh khi lượt Telegram hết hạn, chỉ lượt Telegram bị dừng qua
+    /// kênh `CompletionStream` riêng — lượt chat trên Dashboard giữ vé riêng KHÔNG bị huỷ.
+    #[tokio::test]
+    async fn telegram_timeout_khong_huy_luot_chat_dashboard_song_song() {
+        use super::{collect_stream_with_budget, extract_visible_stream_token};
+        let _cancel_lock = crate::llm::engine::CANCEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let dashboard_ticket = crate::llm::engine::issue_turn_ticket();
+        let (tg_tx, tg_rx) = tokio::sync::mpsc::channel::<String>(16);
+        let (dash_tx, mut dash_rx) = tokio::sync::mpsc::channel::<String>(16);
+
+        // Giả lập luồng sinh của lượt Telegram sử dụng CompletionStream thật của lõi.
+        let tg_worker = tokio::task::spawn_blocking(move || {
+            let mut stream = crate::llm::engine::CompletionStream::new(&tg_tx);
+            let mut forwarded = 0usize;
+            for i in 0..40 {
+                let piece = format!("tg{i} ");
+                let chunk = serde_json::json!({
+                    "id": "tg-turn",
+                    "status": "ok",
+                    "data": { "token": piece, "done": false, "is_thought": false }
+                });
+                if !stream.forward(&piece, &chunk) {
+                    return (forwarded, true);
+                }
+                forwarded += 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            (forwarded, false)
+        });
+
+        // Hết hạn lượt Telegram sau 40 ms
+        let (tg_partial, tg_timed_out) =
+            collect_stream_with_budget(tg_rx, Some(std::time::Duration::from_millis(40))).await;
+        assert!(tg_timed_out, "lượt Telegram phải hết hạn");
+        assert!(
+            !tg_partial.is_empty(),
+            "lượt Telegram phải trả lại phần đã sinh trước khi hết hạn"
+        );
+        let (tg_forwarded, tg_stopped) = tg_worker.await.expect("tg worker join");
+        assert!(
+            tg_stopped && tg_forwarded < 40,
+            "CompletionStream của Telegram phải dừng sớm: forwarded={tg_forwarded}"
+        );
+
+        // Kiểm chứng lượt chat Dashboard cấp vé từ trước KHÔNG hề bị huỷ và vẫn chạy trọn vẹn!
+        assert!(
+            !crate::llm::engine::is_ticket_cancelled(dashboard_ticket),
+            "vé của lượt Dashboard KHÔNG ĐƯỢC bị huỷ khi lượt Telegram hết hạn"
+        );
+        let dash_worker = tokio::task::spawn_blocking(move || {
+            let _scope = crate::llm::engine::adopt_turn_ticket(dashboard_ticket);
+            let _guard = crate::llm::engine::GeneratingGuard::enter();
+            assert!(
+                !crate::llm::engine::is_cancel_requested(),
+                "is_cancel_requested() của Dashboard phải vẫn là false"
+            );
+            let mut stream = crate::llm::engine::CompletionStream::new(&dash_tx);
+            for piece in ["Chào ", "Dashboard ", "nguyên vẹn!"] {
+                let chunk = serde_json::json!({
+                    "id": "dash-turn",
+                    "status": "ok",
+                    "data": { "token": piece, "done": false, "is_thought": false }
+                });
+                assert!(
+                    stream.forward(piece, &chunk),
+                    "CompletionStream của Dashboard phải tiếp tục trả true"
+                );
+            }
+            stream.finish(Ok(crate::llm::CompletionOutput {
+                text: "Chào Dashboard nguyên vẹn!".to_string(),
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                stop_reason: crate::llm::StopReason::EndOfTurn,
+                reused_prefix_tokens: 0,
+                prefill_ms: None,
+            }))
+        });
+
+        let mut dash_collected = String::new();
+        while let Some(raw) = dash_rx.recv().await {
+            if let Some(piece) = extract_visible_stream_token(&raw) {
+                dash_collected.push_str(&piece);
+            }
+        }
+        let dash_out = dash_worker
+            .await
+            .expect("dash worker join")
+            .expect("lượt Dashboard phải hoàn tất Ok không bị huỷ");
+        assert_eq!(dash_out.text, "Chào Dashboard nguyên vẹn!");
+        assert_eq!(dash_collected, "Chào Dashboard nguyên vẹn!");
     }
 }

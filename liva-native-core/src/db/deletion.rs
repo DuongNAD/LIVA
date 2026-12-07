@@ -389,7 +389,7 @@ pub fn delete_conversation(
         crate::active_recall::mark_facts_mutated();
     }
     if !dry_run && (l3_edges > 0 || l3_nodes > 0) {
-        crate::db::csr_graph::mark_l3_graph_mutated();
+        crate::db::csr_graph::mark_l3_graph_mutated(conn);
     }
 
     let wal_truncated = if dry_run {
@@ -815,7 +815,7 @@ pub fn delete_subject(
         crate::active_recall::mark_facts_mutated();
     }
     if !dry_run && (counts.l3_edges > 0 || counts.l3_nodes > 0) {
-        crate::db::csr_graph::mark_l3_graph_mutated();
+        crate::db::csr_graph::mark_l3_graph_mutated(conn);
     }
 
     let wal_truncated = if dry_run {

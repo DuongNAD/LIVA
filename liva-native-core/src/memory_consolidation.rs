@@ -31,6 +31,7 @@ pub async fn consume_pending_once(
 ) -> Result<ConsolidationBatchResult, String> {
     let csr_graph = db.csr_graph.clone();
     let csr_graph_generation = db.csr_graph_generation.clone();
+    let csr_db_generation = db.csr_db_generation.clone();
     let crypto = crypto.clone();
     db.writer_actor
         .execute(move |conn| {
@@ -40,7 +41,7 @@ pub async fn consume_pending_once(
             // Re-synchronize In-Memory CsrGraph with newly extracted L3 knowledge triples
             #[allow(clippy::collapsible_if)]
             if result.l3_triples_extracted > 0 {
-                let gen_before = crate::db::csr_graph::l3_graph_generation();
+                let gen_before = csr_db_generation.load(std::sync::atomic::Ordering::Acquire);
                 if let Ok(mut graph) = crate::db::csr_graph::CsrGraph::from_db(conn) {
                     graph.compile_csr();
                     csr_graph.store(Arc::new(graph));

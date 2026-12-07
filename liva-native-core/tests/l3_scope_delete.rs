@@ -518,3 +518,79 @@ fn k51_migration_v17_to_v18_tags_legacy_edges_and_is_idempotent() {
 
     cleanup_db_files(&path);
 }
+
+#[tokio::test]
+async fn k51_per_db_csr_generation_isolates_unrelated_pools_and_invalidates_same_file_db() {
+    // 1. Hai DatabasePool::new_in_memory độc lập: xoá L3 trên pool_b KHÔNG được
+    // làm đổi generation hay kích rebuild_csr_graph() của pool_a đang ghi song song.
+    let pool_a = DatabasePool::new_in_memory().expect("pool_a");
+    let pool_b = DatabasePool::new_in_memory().expect("pool_b");
+    let crypto = EncryptionEngine::new("k51-per-db-isolation-key-32byte!");
+
+    pool_a
+        .insert_l3_triple("AlphaNode", "links", "BetaNode", 0.9)
+        .await
+        .expect("seed pool_a");
+    let gen_a_before = pool_a.writer.get().unwrap();
+    let counter_a =
+        liva_native_core::db::csr_graph::l3_generation_counter_for_conn(&gen_a_before, false);
+    let val_a_before = counter_a.load(std::sync::atomic::Ordering::Acquire);
+    drop(gen_a_before);
+
+    // Gieo và xoá L3 trên pool_b
+    let vec_b = vec![0.11_f32; MEMORY_VECTOR_DIM];
+    {
+        let conn_b = pool_b.writer.get().unwrap();
+        persist_conversation_event_vector(
+            &conn_b,
+            &crypto,
+            "turn_iso_b_1",
+            "User: Minh làm việc tại BetaLab.\nAssistant: Đã nhớ.",
+            &vec_b,
+            "memory_owner:local",
+            "conversation:conv_b_iso",
+        )
+        .unwrap();
+    }
+    consume_pending_once(&pool_b, &crypto, 16).await.unwrap();
+    {
+        let conn_b = pool_b.writer.get().unwrap();
+        let report = db::delete_conversation(&conn_b, "local", "conv_b_iso", false).unwrap();
+        assert!(report.counts.l3_edges > 0, "pool_b phải có cạnh L3 để xoá");
+    }
+
+    assert_eq!(
+        counter_a.load(std::sync::atomic::Ordering::Acquire),
+        val_a_before,
+        "Xoá L3 trên pool_b tuyệt đối không được tăng bộ đếm thế hệ của pool_a"
+    );
+
+    // 2. DB dạng tệp: xoá qua một Connection mở riêng tới CÙNG đường dẫn tệp PHẢI
+    // tự động báo hỏng bộ đệm CsrGraph của DatabasePool đang mở tệp đó.
+    let path = temp_db_path("k51_file_invalidation");
+    cleanup_db_files(&path);
+    {
+        let file_pool = DatabasePool::new(&path).expect("file pool");
+        file_pool
+            .insert_l3_triple("FileOwnerEntity", "lives_in", "DaNang", 0.9)
+            .await
+            .expect("seed file pool");
+        assert!(
+            !file_pool
+                .get_compiled_csr_graph()
+                .find_seed_nodes("FileOwnerEntity", 3)
+                .is_empty()
+        );
+
+        let external_conn = rusqlite::Connection::open(&path).expect("external conn");
+        let report = db::delete_subject(&external_conn, "local", false).unwrap();
+        assert!(report.counts.l3_edges > 0);
+
+        let rebuilt = file_pool.get_compiled_csr_graph();
+        assert!(
+            rebuilt.find_seed_nodes("FileOwnerEntity", 3).is_empty(),
+            "DatabasePool phải tự rebuild CsrGraph sau khi một kết nối khác xoá L3 trên cùng file DB"
+        );
+    }
+    cleanup_db_files(&path);
+}

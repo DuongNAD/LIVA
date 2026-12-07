@@ -7,24 +7,89 @@
 
 use rusqlite::Connection;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Phạm vi chủ sở hữu mặc định cho cạnh L3 nội bộ / dữ liệu trước K51.
 pub const DEFAULT_L3_OWNER_DOMAIN: &str = "memory_owner:local";
 /// Nhãn hội thoại mặc định cho cạnh L3 thêm trực tiếp (không qua consolidation).
 pub const DEFAULT_L3_CATEGORY: &str = "conversation:default";
 
-static L3_GRAPH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static L3_DB_GENERATIONS: OnceLock<RwLock<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+static NEXT_IN_MEMORY_APP_ID: AtomicI32 = AtomicI32::new(1);
 
-/// Thế hệ hiện tại của bảng L3 trên SQLite (tăng mỗi khi có thao tác xoá L3).
-pub fn l3_graph_generation() -> u64 {
-    L3_GRAPH_GENERATION.load(Ordering::Acquire)
+fn l3_db_generations() -> &'static RwLock<HashMap<String, Arc<AtomicU64>>> {
+    L3_DB_GENERATIONS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Đánh dấu đồ thị L3 trên SQLite đã bị xoá/sửa ngoài `DbActor`, buộc các
-/// `DatabasePool` dựng lại ảnh chụp `CsrGraph` trước lần đọc tiếp theo.
-pub fn mark_l3_graph_mutated() -> u64 {
-    L3_GRAPH_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+fn db_identity_key(conn: &Connection) -> Option<String> {
+    if let Some(path) = conn.path() {
+        if !path.is_empty() {
+            let normalized = std::fs::canonicalize(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.to_string());
+            return Some(format!("file:{normalized}"));
+        }
+    }
+    let app_id: i32 = conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .unwrap_or(0);
+    if app_id != 0 {
+        Some(format!("mem:{app_id}"))
+    } else {
+        None
+    }
+}
+
+/// Lấy (hoặc khởi tạo) bộ đếm thế hệ L3 gắn riêng cho đúng DB của `conn`.
+///
+/// Cô lập theo từng DB (đường dẫn file chuẩn hoá hoặc `PRAGMA application_id`
+/// cho `DatabasePool::new_in_memory`) để thao tác xoá trên DB này tuyệt đối
+/// không ép `DatabasePool` của DB khác dựng lại `CsrGraph` song song.
+pub fn l3_generation_counter_for_conn(conn: &Connection, ensure_mem_id: bool) -> Arc<AtomicU64> {
+    let key = match db_identity_key(conn) {
+        Some(k) => k,
+        None if ensure_mem_id => {
+            let app_id = NEXT_IN_MEMORY_APP_ID.fetch_add(1, Ordering::Relaxed);
+            let _ = conn.execute_batch(&format!("PRAGMA application_id = {app_id};"));
+            format!("mem:{app_id}")
+        }
+        None => return Arc::new(AtomicU64::new(0)),
+    };
+    if let Ok(guard) = l3_db_generations().read() {
+        if let Some(counter) = guard.get(&key) {
+            return Arc::clone(counter);
+        }
+    }
+    let mut guard = l3_db_generations()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+    )
+}
+
+/// Đánh dấu đồ thị L3 trên đúng DB của `conn` đã bị xoá/sửa ngoài `DbActor`,
+/// chỉ buộc các `DatabasePool` mở cùng DB đó dựng lại ảnh chụp `CsrGraph`
+/// trước lần đọc tiếp theo.
+pub fn mark_l3_graph_mutated(conn: &Connection) -> u64 {
+    let Some(key) = db_identity_key(conn) else {
+        return 0;
+    };
+    if let Ok(guard) = l3_db_generations().read() {
+        if let Some(counter) = guard.get(&key) {
+            return counter.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+    }
+    let mut guard = l3_db_generations()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let counter = guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+    counter.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Chuẩn hoá chuỗi để so khớp tên thực thể: NFC rồi chữ thường. Chuỗi tiếng Việt gõ

@@ -8,6 +8,7 @@ import { logger } from '../../utils/logger';
 // U20 bước 1 — công tắc đồng ý quan sát thụ động. Đặt ở Cài đặt vì đây là quyết
 // định quyền riêng tư, không phải một tuỳ chọn tính năng.
 import ObservationConsentPanel from './ObservationConsentPanel.vue';
+import PrivacyNoticePanel from '../PrivacyNoticePanel.vue';
 
 // Track pending reset timeout for cleanup
 let resetTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -571,6 +572,9 @@ const cancelReset = () => {
             <p class="warning-text" v-html="t('set_geo_warn')"></p>
         </div>
     </div>
+
+    <!-- K43 / R6-9: Thông báo quyền riêng tư (đường ra mạng, nơi lưu trữ, cách xoá dữ liệu) -->
+    <PrivacyNoticePanel />
 
     <!-- [P5] Danger Zone — Memory Reset -->
     <div class="card danger-section animate-fadeIn">

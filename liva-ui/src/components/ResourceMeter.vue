@@ -30,8 +30,10 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useGateway } from "../composables/useGateway";
+import { useI18n } from "../composables/useI18n";
 
 const gateway = useGateway();
+const { t } = useI18n();
 
 /** Nhịp poll. 2 s đủ nhanh để thấy phản ứng khi mở tải nặng, đủ chậm để bản
  *  thân việc đo không thành một khoản chi phí đáng kể. */
@@ -106,7 +108,7 @@ const hienThi = computed(() => daNhanSo.value || os.value !== undefined);
 <template>
   <div v-if="hienThi" class="resource-meter" :class="{ nhuong: dangNhuong }">
     <span class="o">
-      <span class="nhan">Máy</span><span class="so">{{ may }}</span>
+      <span class="nhan">{{ t('res_meter_machine') }}</span><span class="so">{{ may }}</span>
     </span>
     <span class="o nhan-manh">
       <span class="nhan">Lyra</span><span class="so">{{ liva }}</span>
@@ -114,7 +116,7 @@ const hienThi = computed(() => daNhanSo.value || os.value !== undefined);
     <span class="o">
       <span class="nhan">GPU</span><span class="so">{{ gpu }}</span>
     </span>
-    <span v-if="dangNhuong" class="co-nhuong" title="Governor đang hạ ưu tiên để nhường máy">⏬</span>
+    <span v-if="dangNhuong" class="co-nhuong" :title="t('res_meter_yield_title')">⏬</span>
   </div>
 </template>
 

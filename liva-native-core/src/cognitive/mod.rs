@@ -21,7 +21,7 @@ pub use deterministic_writer::{
     ChannelIntegrity, DeterministicPostTurnWriter, DeterministicReconciliationEngine,
     ExtractedFactCandidate, FactCandidate, FactExtractionRule, MemGhostFilter,
     MemGhostFilterResult, MessageRole, PostTurnProcessingResult, PostTurnWriteResult,
-    ReconciliationAction, ReconciliationOutcome,
+    ProfileMemoryMode, ProfileSignal, ReconciliationAction, ReconciliationOutcome,
 };
 pub use events::{
     EventSensitivity, PerceptionEvent, PerceptionPayload, SessionEvent, SessionEventStream,

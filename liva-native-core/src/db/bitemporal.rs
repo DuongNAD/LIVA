@@ -85,6 +85,10 @@ impl FactScope {
 #[serde(rename_all = "snake_case")]
 pub enum SourceChannel {
     Tauri,
+    /// Tin nhắn riêng (DM) của chủ máy trên Telegram đã qua xác thực allowlist và không phải nhóm/kênh.
+    /// Chỉ được tạo sau bước phân loại bảo mật ở `agent/graph/memory_scope.rs`.
+    TelegramOwnerDm,
+    /// Kênh Telegram chưa tin cậy (nhóm, siêu nhóm, kênh công khai, người lạ hoặc mặc định an toàn).
     Telegram,
     Zalo,
     LocalCli,
@@ -97,6 +101,7 @@ impl SourceChannel {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Tauri => "tauri",
+            Self::TelegramOwnerDm => "telegram_owner_dm",
             Self::Telegram => "telegram",
             Self::Zalo => "zalo",
             Self::LocalCli | Self::Cli => "cli",
@@ -104,6 +109,16 @@ impl SourceChannel {
             Self::WebRss => "web_rss",
         }
     }
+}
+
+/// Tạo khoá định danh ổn định cho một fact active: `<scope>:<subject>:<predicate>`.
+pub fn canonical_fact_key(scope: &str, subject: &str, predicate: &str) -> String {
+    format!("{scope}:{subject}:{predicate}")
+}
+
+/// Tạo khoá lưu trữ lịch sử cho fact đã bị thay thế (tránh va chạm `UNIQUE(key)` khi supersede).
+pub fn superseded_fact_key(old_key: &str, old_fact_id: &str) -> String {
+    format!("{old_key}@superseded:{old_fact_id}")
 }
 
 /// Integrity classification for turn source.
@@ -461,6 +476,65 @@ pub fn ingest_evidence_log(
     Ok((hash.clone(), hash))
 }
 
+/// Độ dài tối đa (theo ký tự Unicode) của đoạn trích bằng chứng trước khi mã hoá lưu vào `evidence_log`.
+const MAX_ENCRYPTED_EVIDENCE_PREVIEW_CHARS: usize = 160;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Ghi bằng chứng đã mã hoá AES-256-GCM (`v2:...`) vào `evidence_log` với khoá băm BLAKE3 có khoá.
+///
+/// - Không lưu plaintext hội thoại vào `nfc_content` hay `content` (bảo vệ bảng append-only có trigger cấm DELETE).
+/// - Vẫn khử trùng lặp theo nội dung NFC bằng `keyed_blake3_hex`.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_evidence_encrypted(
+    conn: &Connection,
+    crypto: &crate::crypto::EncryptionEngine,
+    raw_text: &str,
+    source_type: &str,
+    session_id: Option<&str>,
+    turn_id: Option<&str>,
+    principal: &str,
+    channel: &str,
+    integrity: &str,
+    now_ms: i64,
+) -> SqlResult<String> {
+    let nfc_text: String = raw_text.trim().nfc().collect();
+    if nfc_text.is_empty() {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            "Cannot ingest empty evidence string".into(),
+        ));
+    }
+
+    let hash = crypto.keyed_blake3_hex("evidence_log_v2", &[nfc_text.as_bytes()]);
+    let preview = truncate_chars(&nfc_text, MAX_ENCRYPTED_EVIDENCE_PREVIEW_CHARS);
+    let encrypted_preview = crypto.encrypt(&preview).map_err(|e| {
+        rusqlite::Error::ToSqlConversionFailure(format!("Encrypt evidence failed: {e}").into())
+    })?;
+
+    conn.execute(
+        "INSERT INTO evidence_log (
+            evidence_id, nfc_content, content, source_type, session_id, turn_id,
+            principal, channel, integrity, tombstoned_at, tombstone_reason, created_at
+         ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9)
+         ON CONFLICT(evidence_id) DO NOTHING",
+        params![
+            hash,
+            encrypted_preview,
+            source_type,
+            session_id,
+            turn_id,
+            principal,
+            channel,
+            integrity,
+            now_ms,
+        ],
+    )?;
+
+    Ok(hash)
+}
+
 /// Marks an evidence entry as tombstoned without physical deletion.
 pub fn tombstone_evidence(
     conn: &Connection,
@@ -781,11 +855,16 @@ pub fn list_active_facts(conn: &Connection, scope: Option<&str>) -> SqlResult<Ve
     query_active_facts(conn, scope)
 }
 
-/// Inserts a newly created active fact into the database via reconciliation.
-pub fn insert_active_fact(
+/// Inserts a newly created active fact into the database with explicit `object_value` and `sourceTurnId`.
+///
+/// Dùng cho đường ghi mã hoá: caller truyền `fact.value = "v2:..."`, `fact.object_value = ""`
+/// để không lưu bản rõ trùng lặp trong SQLite, đồng thời gắn `source_turn_id` khớp `events.eventId`
+/// cho `db::delete_conversation` (K46).
+pub fn insert_active_fact_with_options(
     conn: &Connection,
     fact: &BitemporalFact,
     evidence_id: Option<&str>,
+    source_turn_id: Option<&str>,
 ) -> SqlResult<String> {
     let fact_id = if !fact.fact_id.is_empty() {
         fact.fact_id.clone()
@@ -805,6 +884,7 @@ pub fn insert_active_fact(
             .unwrap_or_default()
             .as_millis() as i64
     };
+    let now_str = now_ms.to_string();
 
     let val = if !fact.value.is_empty() {
         &fact.value
@@ -814,15 +894,17 @@ pub fn insert_active_fact(
 
     conn.execute(
         "INSERT INTO facts (
-            fact_id, subject, predicate, value, scope, origin, confidence,
+            fact_id, subject, predicate, value, object_value, scope, origin, confidence,
             importance, sensitivity, valid_from, valid_to, recorded_at, expired_at,
-            superseded_by, reason, category, key, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, NULL, ?12, ?13, ?11, ?11)",
+            superseded_by, reason, category, key, createdAt, updatedAt, source,
+            confidenceScore, sourceTurnId, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, NULL, NULL, NULL, ?13, ?14, ?15, ?15, ?7, ?8, ?16, ?12, ?12)",
         params![
             &fact_id,
             &fact.subject,
             &fact.predicate,
             val,
+            &fact.object_value,
             &fact.scope,
             fact.origin.as_str(),
             fact.confidence,
@@ -832,6 +914,8 @@ pub fn insert_active_fact(
             now_ms,
             &fact.category,
             &fact.key,
+            &now_str,
+            source_turn_id,
         ],
     )?;
 
@@ -846,55 +930,102 @@ pub fn insert_active_fact(
     Ok(fact_id)
 }
 
-/// Atomically supersedes an old fact with a new value inside an explicit SQLite SAVEPOINT transaction.
+/// Inserts a newly created active fact into the database via reconciliation.
+pub fn insert_active_fact(
+    conn: &Connection,
+    fact: &BitemporalFact,
+    evidence_id: Option<&str>,
+) -> SqlResult<String> {
+    insert_active_fact_with_options(conn, fact, evidence_id, None)
+}
+
+/// Thay thế nguyên tử một fact active bằng phiên bản mới trong cùng `SAVEPOINT`,
+/// bảo toàn `key` sạch cho bản ghi mới bằng cách đổi `key` bản ghi cũ sang `<old_key>@superseded:<old_fact_id>`.
 ///
-/// Guaranteed invariants:
-/// 1. Transactional atomicity: if any step fails, the entire supersede operation rolls back cleanly.
-/// 2. If `old_fact_id` does not exist or is already closed, an error is returned before any mutations.
-/// 3. Maintains the singleton invariant: exactly one active fact exists for `(subject, predicate, scope)`.
-/// 4. Lineage: old fact's `superseded_by` points to `new_fact_id`, and `fact_evidence` is linked if provided.
+/// Đường ghi mã hoá truyền `new_value = "v2:..."`, `new_object_value = ""` để không lộ bản rõ ở `object_value`.
 #[allow(clippy::too_many_arguments)]
-pub fn atomic_supersede_fact(
+pub fn atomic_supersede_fact_with_options(
     conn: &Connection,
     old_fact_id: &str,
     new_value: &str,
+    new_object_value: &str,
     origin: FactOrigin,
     confidence: f64,
+    sensitivity: FactSensitivity,
     now_ms: i64,
     reason: Option<&str>,
     evidence_id: Option<&str>,
+    source_turn_id: Option<&str>,
+    preserve_canonical_key: bool,
 ) -> SqlResult<String> {
     let sp_id = uuid::Uuid::new_v4().to_string().replace('-', "");
     let sp_name = format!("sp_supersede_{}", &sp_id[..12]);
     let reason_str = reason.unwrap_or("superseded");
     let new_fact_id = format!("fact_{}_{}", now_ms, &sp_id[..8]);
+    let now_str = now_ms.to_string();
 
     // Begin savepoint (compatible with both autocommit and active outer transactions)
     conn.execute_batch(&format!("SAVEPOINT {sp_name};"))?;
 
     let op_result: SqlResult<String> = (|| {
-        // Step 1: Fetch and verify the existing old fact
-        let old: Option<(String, String, String, Option<String>)> = conn
+        // Step 1: Fetch and verify the existing old fact is still active
+        let old: Option<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        )> = conn
             .query_row(
-                "SELECT subject, predicate, scope, category FROM facts WHERE fact_id = ?1",
+                "SELECT subject, predicate, scope, category, key, valid_to, expired_at \
+                 FROM facts WHERE fact_id = ?1",
                 params![old_fact_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()?;
 
-        let (sub, pred, sc, cat) = match old {
+        let (sub, pred, sc, cat, old_key, old_valid_to, old_expired_at) = match old {
             Some(vals) => vals,
             None => {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
         };
 
-        // Step 2: Close old active fact (valid_to = now_ms, expired_at = now_ms)
+        if old_valid_to.is_some() || old_expired_at.is_some() {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+
+        // Step 2: Close old active fact and rename its `key` to avoid colliding with `idx_facts_key_unique`
+        let archived_old_key = old_key
+            .as_deref()
+            .map(|k| superseded_fact_key(k, old_fact_id));
+        let new_active_key = if preserve_canonical_key {
+            Some(
+                old_key
+                    .clone()
+                    .unwrap_or_else(|| canonical_fact_key(&sc, &sub, &pred)),
+            )
+        } else {
+            old_key.clone()
+        };
+
         let rows_updated = conn.execute(
             "UPDATE facts 
-             SET valid_to = ?1, expired_at = ?1, reason = ?2, updated_at = ?1 
-             WHERE fact_id = ?3",
-            params![now_ms, reason_str, old_fact_id],
+             SET valid_to = ?1, expired_at = ?1, reason = ?2, key = ?3, updatedAt = ?4, updated_at = ?1 
+             WHERE fact_id = ?5",
+            params![now_ms, reason_str, archived_old_key, &now_str, old_fact_id],
         )?;
 
         if rows_updated == 0 {
@@ -904,20 +1035,26 @@ pub fn atomic_supersede_fact(
         // Step 3: Insert new active fact
         conn.execute(
             "INSERT INTO facts (
-                fact_id, subject, predicate, value, scope, origin, confidence,
+                fact_id, subject, predicate, value, object_value, scope, origin, confidence,
                 importance, sensitivity, valid_from, valid_to, recorded_at, expired_at,
-                superseded_by, reason, category, key, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 5, 'private', ?8, NULL, ?8, NULL, NULL, NULL, ?9, NULL, ?8, ?8)",
+                superseded_by, reason, category, key, createdAt, updatedAt, source,
+                confidenceScore, sourceTurnId, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 5, ?9, ?10, NULL, ?10, NULL, NULL, NULL, ?11, ?12, ?13, ?13, ?7, ?8, ?14, ?10, ?10)",
             params![
                 &new_fact_id,
                 sub,
                 pred,
                 new_value,
+                new_object_value,
                 sc,
                 origin.as_str(),
                 confidence,
+                sensitivity.as_str(),
                 now_ms,
                 cat,
+                new_active_key,
+                &now_str,
+                source_turn_id,
             ],
         )?;
 
@@ -951,6 +1088,40 @@ pub fn atomic_supersede_fact(
             Err(err)
         }
     }
+}
+
+/// Atomically supersedes an old fact with a new value inside an explicit SQLite SAVEPOINT transaction.
+///
+/// Guaranteed invariants:
+/// 1. Transactional atomicity: if any step fails, the entire supersede operation rolls back cleanly.
+/// 2. If `old_fact_id` does not exist or is already closed, an error is returned before any mutations.
+/// 3. Maintains the singleton invariant: exactly one active fact exists for `(subject, predicate, scope)`.
+/// 4. Lineage: old fact's `superseded_by` points to `new_fact_id`, and `fact_evidence` is linked if provided.
+#[allow(clippy::too_many_arguments)]
+pub fn atomic_supersede_fact(
+    conn: &Connection,
+    old_fact_id: &str,
+    new_value: &str,
+    origin: FactOrigin,
+    confidence: f64,
+    now_ms: i64,
+    reason: Option<&str>,
+    evidence_id: Option<&str>,
+) -> SqlResult<String> {
+    atomic_supersede_fact_with_options(
+        conn,
+        old_fact_id,
+        new_value,
+        "",
+        origin,
+        confidence,
+        FactSensitivity::Private,
+        now_ms,
+        reason,
+        evidence_id,
+        None,
+        false,
+    )
 }
 
 /// Point-in-Time Query: What did LIVA know at past system transaction time `t_sys`?

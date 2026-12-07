@@ -12,6 +12,55 @@ fn embedded_manifest() -> Result<serde_json::Value, String> {
         .map_err(|error| format!("models-manifest nhúng trong binary không hợp lệ: {error}"))
 }
 
+/// Bản ghi tải được (URL + SHA-256) đọc từ manifest nhúng bất biến trong binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedDownloadSpec {
+    pub url: String,
+    pub sha256: String,
+}
+
+/// Trả về URL và SHA-256 ghim sẵn trong [`EMBEDDED_MANIFEST`] cho một file model tải được.
+///
+/// Fail-closed (K41 / BL-38 / R6-8): từ chối nếu file không tồn tại trong manifest nhúng,
+/// không có `url` tải tự động hợp lệ (ví dụ mục thủ công `url: null`), hoặc thiếu/sai định
+/// dạng `sha256` 64 ký tự hex.
+pub fn embedded_download_spec(relative_path: &str) -> Result<EmbeddedDownloadSpec, String> {
+    let manifest = embedded_manifest()?;
+    let entry = manifest["files"]
+        .as_array()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|file| file["dest"].as_str() == Some(relative_path))
+        })
+        .ok_or_else(|| {
+            format!("file '{relative_path}' không tồn tại trong manifest nhúng (EMBEDDED_MANIFEST)")
+        })?;
+
+    let url = entry["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "file '{relative_path}' không có URL tải tự động hợp lệ trong manifest nhúng (EMBEDDED_MANIFEST)"
+            )
+        })?
+        .to_owned();
+
+    let sha256 = entry["sha256"]
+        .as_str()
+        .filter(|hash| crate::setup::la_hex_sha256(hash))
+        .ok_or_else(|| {
+            format!(
+                "file '{relative_path}' không có SHA-256 hợp lệ trong manifest nhúng (EMBEDDED_MANIFEST)"
+            )
+        })?
+        .to_owned();
+
+    Ok(EmbeddedDownloadSpec { url, sha256 })
+}
+
 /// Return the pinned SHA-256 for any file entry in the embedded manifest.
 ///
 /// Unlike [`embedded_model_hash`], this is not restricted to `llm: true` and
@@ -210,5 +259,25 @@ mod tests {
         assert_eq!(async_ext, sync_ext);
 
         assert_eq!(bg.await.unwrap(), 42);
+    }
+
+    #[test]
+    fn embedded_download_spec_tra_ve_url_va_hash_cho_onnx_hop_le_va_chan_muc_la_hoac_thu_cong() {
+        let vad = embedded_download_spec("models/silero_vad_v6.onnx")
+            .expect("silero_vad_v6.onnx phải có trong EMBEDDED_MANIFEST");
+        assert!(vad.url.starts_with("https://"), "url={}", vad.url);
+        assert!(
+            crate::setup::la_hex_sha256(&vad.sha256),
+            "sha256={}",
+            vad.sha256
+        );
+
+        let err_missing =
+            embedded_download_spec("models/khong_ton_tai_k41.onnx").expect_err("phải từ chối");
+        assert!(err_missing.contains("EMBEDDED_MANIFEST"), "{err_missing}");
+
+        let err_manual = embedded_download_spec("models/wake_lyra_best_medium.onnx")
+            .expect_err("mục url: null không được coi là tải tự động");
+        assert!(err_manual.contains("EMBEDDED_MANIFEST"), "{err_manual}");
     }
 }

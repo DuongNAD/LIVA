@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onActivated, onMounted, onDeactivated } from 'vue';
+import { ref, computed, watch, onActivated, onMounted, onDeactivated, onUnmounted } from 'vue';
 import type { LivaConfig, ProfileMemoryMode } from 'liva-common';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
@@ -75,6 +75,84 @@ const normalizeProfileMode = (raw: unknown): ProfileMemoryMode => {
     return 'auto';
 };
 
+// K49 (BL-26 phần 1): Khởi động cùng Windows (mặc định tắt) & trạng thái phím tắt toàn cục Ctrl+Shift+S
+interface GlobalShortcutStatus {
+    shortcut: string;
+    registered: boolean;
+    error: string | null;
+}
+
+const isTauriDesktop = (): boolean =>
+    typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+const desktopRuntime = ref(isTauriDesktop());
+const autostartEnabled = ref(false);
+const autostartBusy = ref(false);
+const globalShortcutStatus = ref<GlobalShortcutStatus | null>(null);
+let shortcutStatusUnlisten: (() => void) | null = null;
+let settingsUnmounted = false;
+
+const syncDesktopStartupAndHotkey = async () => {
+    desktopRuntime.value = isTauriDesktop();
+    if (!desktopRuntime.value) {
+        autostartEnabled.value = false;
+        globalShortcutStatus.value = null;
+        return;
+    }
+
+    try {
+        const { isEnabled } = await import('@tauri-apps/plugin-autostart');
+        const enabled = await isEnabled();
+        if (!settingsUnmounted) {
+            autostartEnabled.value = Boolean(enabled);
+        }
+    } catch (error) {
+        logger.warn('[SettingsView]', 'Không đọc được trạng thái autostart:', error);
+        if (!settingsUnmounted) {
+            autostartEnabled.value = false;
+        }
+    }
+
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const status = await invoke<GlobalShortcutStatus>('get_global_shortcut_status');
+        if (!settingsUnmounted && status) {
+            globalShortcutStatus.value = status;
+        }
+    } catch (error) {
+        logger.warn('[SettingsView]', 'Không đọc được trạng thái phím tắt toàn cục:', error);
+    }
+};
+
+const onAutostartChange = async (event: Event) => {
+    const input = event.target as HTMLInputElement | null;
+    if (!input || !desktopRuntime.value || autostartBusy.value) return;
+
+    const targetEnabled = input.checked;
+    const prevEnabled = autostartEnabled.value;
+    autostartBusy.value = true;
+    try {
+        const { enable, disable } = await import('@tauri-apps/plugin-autostart');
+        if (targetEnabled) {
+            await enable();
+        } else {
+            await disable();
+        }
+        autostartEnabled.value = targetEnabled;
+        toast.success(
+            t(targetEnabled ? 'set_autostart_enabled_toast' : 'set_autostart_disabled_toast'),
+        );
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Cập nhật autostart thất bại:', detail);
+        autostartEnabled.value = prevEnabled;
+        input.checked = prevEnabled;
+        toast.error(t('set_autostart_err', { error: detail }));
+    } finally {
+        autostartBusy.value = false;
+    }
+};
+
 // [P5] Memory Reset State
 const showResetConfirm = ref(false);
 const isResetting = ref(false);
@@ -111,19 +189,61 @@ const syncConfig = () => {
 
 // ANTI-ZOMBIE RAM (Rule 4.8): Component trong <KeepAlive> phải sync dữ liệu khi quay lại tab
 onMounted(() => {
+    settingsUnmounted = false;
     // If config isn't loaded yet, request it
     if (!gateway.configData.value || Object.keys(gateway.configData.value).length === 0) {
         gateway.sendMsg('get_config');
     } else {
         syncConfig();
     }
+    void syncDesktopStartupAndHotkey();
+
+    if (isTauriDesktop()) {
+        import('@tauri-apps/api/event')
+            .then(({ listen }) =>
+                listen<GlobalShortcutStatus>('liva:global-shortcut-status', (ev) => {
+                    if (!settingsUnmounted && ev.payload) {
+                        globalShortcutStatus.value = ev.payload;
+                    }
+                }),
+            )
+            .then((unlisten) => {
+                if (settingsUnmounted) {
+                    Promise.resolve()
+                        .then(() => unlisten())
+                        .catch((err) => {
+                            logger.warn('[SettingsView] Failed to unlisten shortcut status:', err);
+                        });
+                    return;
+                }
+                shortcutStatusUnlisten = unlisten;
+            })
+            .catch((err) => {
+                logger.warn('[SettingsView] Failed to listen liva:global-shortcut-status:', err);
+            });
+    }
 });
-onActivated(syncConfig);
+onActivated(() => {
+    syncConfig();
+    void syncDesktopStartupAndHotkey();
+});
 onDeactivated(() => {
     // Cancel any pending reset timeout when tab is deactivated
     if (resetTimeout) {
         clearTimeout(resetTimeout);
         resetTimeout = null;
+    }
+});
+onUnmounted(() => {
+    settingsUnmounted = true;
+    if (shortcutStatusUnlisten) {
+        const unlisten = shortcutStatusUnlisten;
+        shortcutStatusUnlisten = null;
+        Promise.resolve()
+            .then(() => unlisten())
+            .catch((err) => {
+                logger.warn('[SettingsView] Failed to unlisten shortcut status:', err);
+            });
     }
 });
 
@@ -279,6 +399,58 @@ const cancelReset = () => {
     </div>
 
     <ObservationConsentPanel />
+
+    <!-- K49 (BL-26 phần 1): Khởi động cùng Windows (mặc định tắt) & Phím tắt toàn cục Ctrl+Shift+S -->
+    <div class="card settings-section animate-fadeIn" data-testid="desktop-startup-hotkey-card">
+        <h2 class="section-subtitle mb-4">{{ t('set_desktop_section') }}</h2>
+
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-1">
+                <label class="toggle-label cursor-pointer" for="autostartEnabled">
+                    <input
+                        type="checkbox"
+                        id="autostartEnabled"
+                        name="autostartEnabled"
+                        data-testid="autostart-toggle"
+                        :checked="autostartEnabled"
+                        :disabled="!desktopRuntime || autostartBusy"
+                        @change="onAutostartChange"
+                        class="form-checkbox h-5 w-5 disabled-opacity"
+                    />
+                    <span class="font-medium">{{ t('set_autostart_label') }}</span>
+                    <span v-if="autostartBusy" class="saving-text">({{ t('set_saving') }})</span>
+                </label>
+                <p class="form-help text-xs ml-8">
+                    {{ desktopRuntime ? t('set_autostart_desc') : t('set_autostart_desktop_only') }}
+                </p>
+            </div>
+
+            <div class="hotkey-status-row" data-testid="global-shortcut-status">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div class="flex items-center gap-2">
+                        <span class="font-medium text-sm">{{ t('set_hotkey_title') }}</span>
+                        <kbd class="hotkey-kbd">{{ globalShortcutStatus?.shortcut ?? 'Ctrl+Shift+S' }}</kbd>
+                    </div>
+                    <span
+                        v-if="globalShortcutStatus?.registered"
+                        class="badge-hotkey-active"
+                        data-testid="global-shortcut-active-badge"
+                    >
+                        {{ t('set_hotkey_active') }}
+                    </span>
+                </div>
+                <p class="form-help text-xs mt-1">{{ t('set_hotkey_desc') }}</p>
+                <p
+                    v-if="globalShortcutStatus && !globalShortcutStatus.registered && globalShortcutStatus.error"
+                    role="alert"
+                    class="warning-text mt-2"
+                    data-testid="global-shortcut-conflict-warning"
+                >
+                    ⚠️ {{ t('set_hotkey_conflict', { error: globalShortcutStatus.error }) }}
+                </p>
+            </div>
+        </div>
+    </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
         <!-- Bản tin Quan tâm (Bên trái — chưa nối lõi, K34 / BL-18) -->
@@ -873,5 +1045,27 @@ const cancelReset = () => {
     25% { content: '.'; }
     50% { content: '..'; }
     75% { content: '...'; }
+}
+.hotkey-status-row {
+    padding-top: var(--space-sm, 8px);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.hotkey-kbd {
+    display: inline-block;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-family: monospace;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.badge-hotkey-active {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(34, 197, 94, 0.15);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    color: #86efac;
 }
 </style>

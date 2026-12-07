@@ -904,7 +904,22 @@ step_7_bridge_health() {
       return 0
     fi
   else
-    health_out="$("$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+    # K25: /var/lib/liva-cup-bridge có quyền 0700 liva:liva nên user thường (vd: pi) không đọc được trực tiếp;
+    # nếu chạy thẳng --health thì bridge im lặng báo cup_identity_present=no / paired=no.
+    # Khi không đọc được $STATE_DIR, thử chuyển sang user dịch vụ qua sudo -n -u; không được thì báo FAIL rõ ràng.
+    if [[ -e "$STATE_DIR" && ! -r "$STATE_DIR" ]]; then
+      if command -v sudo >/dev/null 2>&1 && id -u "$SERVICE_USER" >/dev/null 2>&1 \
+        && sudo -n -u "$SERVICE_USER" true 2>/dev/null; then
+        health_out="$(sudo -n -u "$SERVICE_USER" -- "$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+      else
+        record_step 6 "FAIL" \
+          "Không đủ quyền đọc thư mục trạng thái '${STATE_DIR}' (quyền 0700 ${SERVICE_USER}:${SERVICE_USER}) — dừng để tránh báo sai 'paired: no'." \
+          "Chạy 'sudo -u ${SERVICE_USER} ${BRIDGE_BIN} --health --state-dir ${STATE_DIR}' hoặc cấp sudo NOPASSWD cho user hiện tại rồi thử lại."
+        return 0
+      fi
+    else
+      health_out="$("$BRIDGE_BIN" "${args[@]}" 2>&1)" || health_rc=$?
+    fi
   fi
   printf '%s\n' "$health_out"
 

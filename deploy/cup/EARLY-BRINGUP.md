@@ -137,7 +137,8 @@ git checkout main && git pull --ff-only origin main
 ./deploy/cup/build-arm64.sh /tmp/cup-arm64-out
 file /tmp/cup-arm64-out/liva-cup-bridge
 
-# 2. Build giao diện web liva-ui/dist (chứa cup.html + avatarWorker-*.js) và kiểm dist:
+# 2. Cài phụ thuộc (bắt buộc trên worktree sạch), build liva-ui/dist (cup.html + avatarWorker-*.js) và kiểm dist:
+npm ci
 npm run build -w liva-ui
 node scripts/check-ui-dist.mjs
 
@@ -154,10 +155,14 @@ sudo ~/cup-stage/cup/install.sh \
   --bin ~/cup-stage/liva-cup-bridge \
   --web-dir ~/cup-stage/dist
 
-# Kiểm tra sau cài:
+# Chờ 2 giây để dịch vụ vừa khởi động tạo cup_identity.json và session.token, rồi kiểm tra sau cài:
+sleep 2
 systemctl is-active liva-cup-bridge.service
 systemd-analyze verify /etc/systemd/system/liva-cup-bridge.service
-sudo stat -c '%a %U:%G %n' /var/lib/liva-cup-bridge /var/lib/liva-cup-bridge/session.token
+sudo stat -c '%a %U:%G %n' \
+  /var/lib/liva-cup-bridge \
+  /var/lib/liva-cup-bridge/cup_identity.json \
+  /var/lib/liva-cup-bridge/session.token
 sudo ss -tlnp | grep 9444
 curl -fsS http://127.0.0.1:9444/cup.html | grep -q 'name="liva-cup-token"' && echo "HTML_TOKEN_OK"
 /usr/local/bin/liva-cup-kiosk --dry-run
@@ -169,7 +174,7 @@ curl -fsS http://127.0.0.1:9444/cup.html | grep -q 'name="liva-cup-token"' && ec
 - Trên Pi 5:
   - `systemctl is-active` → **`active`**.
   - `systemd-analyze verify` → exit **`0`**, không có cảnh báo trên `liva-cup-bridge.service`.
-  - `/var/lib/liva-cup-bridge` quyền **`700 liva:liva`**; `session.token` quyền **`600 liva:liva`**.
+  - `/var/lib/liva-cup-bridge` quyền **`700 liva:liva`**; `cup_identity.json` và `session.token` quyền **`600 liva:liva`**.
   - `ss -tlnp | grep 9444` → **chỉ nghe `127.0.0.1:9444`** (tuyệt đối không có `0.0.0.0:9444`).
   - `curl` in **`HTML_TOKEN_OK`**; `liva-cup-kiosk --dry-run` thoát **`0`** (không mở cổng debug).
 
@@ -388,7 +393,7 @@ sudo stat -c '%a %n' /var/tmp/liva-cup-logs-*.tar.gz | tail -n 1
 ```
 
 ### 9B. Thử đường cập nhật từ xa `update.sh` (từ máy build Mac / Linux / Windows Git Bash)
-> **Điều kiện trước khi chạy `update.sh`:** script dùng SSH agent hoặc `--identity ~/.ssh/<key>` (không lưu mật khẩu) và yêu cầu tài khoản `<USER>` trên Pi chạy được `sudo` không hỏi mật khẩu (`NOPASSWD` — mặc định tài khoản đầu tiên của Raspberry Pi OS đã có). Nếu chưa chép khoá SSH công khai lên Pi, chạy trước 1 lần: `ssh-copy-id <USER>@lyra-cup.local`.
+> **Điều kiện trước khi chạy `update.sh`:** script bật `BatchMode=yes` (không hỏi mật khẩu hay xác nhận `yes/no` host key), dùng SSH agent hoặc `--identity ~/.ssh/<key>` và yêu cầu tài khoản `<USER>` trên Pi chạy được `sudo` không hỏi mật khẩu (`NOPASSWD` — mặc định tài khoản đầu tiên của Raspberry Pi OS đã có). Nếu chưa chép khoá SSH công khai lên Pi, chạy trước 1 lần: `ssh-copy-id <USER>@lyra-cup.local`. Nếu chạy từ máy build **khác** máy từng SSH ở Bước 2, chạy thêm `ssh <USER>@lyra-cup.local true` một lần để lưu host key vào `~/.ssh/known_hosts`.
 
 Chạy trên máy build (đẩy lại đúng binary + `liva-ui/dist` vừa build ở Bước 4 để kiểm luồng `scp` → `sha256sum` → sao lưu `.prev` → khởi động lại dịch vụ → kiểm `--health` trong 30 giây):
 ```bash

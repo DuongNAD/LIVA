@@ -191,6 +191,10 @@ const enUS = {
   wg_cua_halted_title: 'Computer control halted — reset in Dashboard',
   wg_cua_stopped: 'Emergency stop triggered: computer control is halted.',
   wg_cua_stop_failed: 'Could not trigger computer control emergency stop.',
+  wg_timer_fired_title: 'Timer finished',
+  wg_alarm_fired_title: 'Alarm',
+  wg_timer_dismiss: 'Dismiss timer alert',
+  wg_timer_cup_synced: 'Synced to Cup',
   wg_stop_mic: 'Stop Recording',
   wg_start_mic: 'Talk to Lyra',
   wg_listening_via_cup: 'Listening via Cup',
@@ -354,6 +358,7 @@ const enUS = {
   pr_hobbies_ph: 'e.g. Tech enthusiast, loves coding, humorous...',
   pr_saved: '✓ Profile updated and AI Context synced!',
   pr_save_err: 'Could not save profile: {error}',
+  pr_voice_lang_err: 'Failed to sync voice language (STT/TTS) with core: {error}',
   
   // Settings View
   set_title: 'System Settings',
@@ -611,6 +616,10 @@ const viVN = {
   wg_cua_halted_title: 'Điều khiển máy tính đang tạm dừng khẩn — mở lại trong Dashboard',
   wg_cua_stopped: 'Đã dừng khẩn điều khiển máy tính.',
   wg_cua_stop_failed: 'Không gửi được lệnh dừng khẩn điều khiển máy tính.',
+  wg_timer_fired_title: 'Hết giờ hẹn',
+  wg_alarm_fired_title: 'Báo thức',
+  wg_timer_dismiss: 'Đóng thông báo hẹn giờ',
+  wg_timer_cup_synced: 'Đã đồng bộ cốc',
   wg_stop_mic: 'Dừng ghi âm',
   wg_start_mic: 'Nói với Lyra',
   wg_listening_via_cup: 'Đang nghe qua cốc',
@@ -772,6 +781,7 @@ const viVN = {
   pr_hobbies_ph: 'Ví dụ: Đam mê công nghệ, thích code, nói chuyện hài hước...',
   pr_saved: '✓ Đã cập nhật hồ sơ cá nhân và đồng bộ AI Context!',
   pr_save_err: 'Không thể lưu hồ sơ: {error}',
+  pr_voice_lang_err: 'Không thể đồng bộ ngôn ngữ nghe/nói (STT/TTS) với lõi: {error}',
   
   // Settings View
   set_title: 'System Settings',

@@ -435,6 +435,19 @@ fn init_schemas(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS timers (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'timer',
+            label TEXT NOT NULL DEFAULT '',
+            fire_at_ms INTEGER NOT NULL,
+            duration_ms INTEGER,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at_ms INTEGER NOT NULL,
+            fired_at_ms INTEGER,
+            cancelled_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_timers_status_fire ON timers(status, fire_at_ms ASC);
+
         CREATE TABLE IF NOT EXISTS consolidation_checkpoints (
             session_id TEXT PRIMARY KEY,
             last_step INTEGER DEFAULT 0,

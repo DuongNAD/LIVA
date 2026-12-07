@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue';
+import { ref, watch, onMounted, nextTick } from 'vue';
 import { useGateway } from '../../composables/useGateway';
 import { useI18n } from '../../composables/useI18n';
+import { useToast } from '../../composables/useToast';
 
 const emit = defineEmits<{
   (e: 'complete'): void;
@@ -11,9 +12,23 @@ const emit = defineEmits<{
 const gateway = useGateway();
 const i18n = useI18n();
 const { t } = i18n;
+const toast = useToast();
 const setPreviewLanguage = (lang: string | null) => {
   if (typeof i18n.setPreviewLanguage === 'function') {
     i18n.setPreviewLanguage(lang);
+  }
+};
+let isInitializingLanguage = false;
+let lastSyncedVoiceLang: string | null = null;
+
+const syncOnboardingVoiceLanguage = async (lang: string): Promise<void> => {
+  if (typeof gateway.setVoiceLanguage !== 'function') return;
+  try {
+    await gateway.setVoiceLanguage(lang);
+    lastSyncedVoiceLang = lang;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    toast.error(t('pr_voice_lang_err', { error: detail }));
   }
 };
 
@@ -41,6 +56,7 @@ function normalizeLocale(raw: string): 'vi-VN' | 'en-US' {
 
 onMounted(() => {
   // Auto-detect language from browser locale (preview only — never persist empty profile)
+  isInitializingLanguage = true;
   if (navigator.language) {
     form.value.language = normalizeLocale(navigator.language);
   }
@@ -49,12 +65,17 @@ onMounted(() => {
   if (form.value.language === 'en-US') {
     form.value.nationality = '';
   }
+  void nextTick(() => {
+    isInitializingLanguage = false;
+  });
 });
 
-// Live-preview: update i18n preview language locally without saving an incomplete profile
+// Live-preview + K47 voice language sync: update UI preview and notify core STT/TTS
 watch(() => form.value.language, (newLang, oldLang) => {
+  if (isInitializingLanguage) return;
   if (newLang && oldLang && newLang !== oldLang) {
     setPreviewLanguage(newLang);
+    void syncOnboardingVoiceLanguage(newLang);
   }
 });
 
@@ -82,11 +103,28 @@ const submitForm = async () => {
   isSubmitting.value = true;
   try {
     await gateway.saveUserProfile({ ...form.value });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    errorMsg.value = t('ob_save_err', { error: detail });
+    isSubmitting.value = false;
+    return;
+  }
+
+  try {
+    if (
+      typeof gateway.setVoiceLanguage === 'function' &&
+      lastSyncedVoiceLang !== form.value.language
+    ) {
+      await gateway.setVoiceLanguage(form.value.language);
+      lastSyncedVoiceLang = form.value.language;
+    }
     setPreviewLanguage(null);
     emit('complete');
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    errorMsg.value = t('ob_save_err', { error: detail });
+    const msg = t('pr_voice_lang_err', { error: detail });
+    errorMsg.value = msg;
+    toast.error(msg);
   } finally {
     isSubmitting.value = false;
   }

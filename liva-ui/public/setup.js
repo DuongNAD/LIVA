@@ -5,19 +5,68 @@ const co = (n) => {
   return (n / 1024).toFixed(0) + ' KB'
 }
 
-const tauri = window.__TAURI__
-const goi = (command, payload = {}) => tauri.core.invoke('native_ipc_call', { command, payload })
+const layTauri = () => window.__TAURI__
+const goi = (command, payload = {}) =>
+  layTauri().core.invoke('native_ipc_call', { command, payload })
+
+const moTaProfile = (id) => {
+  if (id === 'minimal') return 'Tối thiểu (minimal) — đủ chat, nghe, nói tiếng Việt, bộ nhớ & VAD'
+  if (id === 'full') return 'Đầy đủ (full) — thêm nhìn màn hình, giọng VieNeu, STT Parakeet tiếng Việt & tuỳ chọn'
+  return 'Gói ' + id
+}
 
 let dangTai = false
+let profileDangChon = 'minimal'
+
+function veDanhSachProfile(profiles) {
+  const host = $('profile-list')
+  if (!host || !Array.isArray(profiles) || !profiles.length) return
+
+  if (!profiles.some((p) => p.id === profileDangChon)) {
+    profileDangChon = profiles[0].id
+  }
+
+  host.innerHTML = profiles
+    .map((p) => {
+      const chon = p.id === profileDangChon ? ' checked' : ''
+      const khoa = dangTai ? ' disabled' : ''
+      const conThieu = p.missingBytes > 0
+        ? 'cần tải thêm ~' + co(p.missingBytes) + ' (' + p.missingDownloadableFiles + '/' + p.downloadableFiles + ' file)'
+        : 'đã đủ toàn bộ file tải được'
+      const thuCong = p.manualFiles > 0 ? ' · ' + p.manualFiles + ' file tự chuẩn bị' : ''
+      return (
+        '<label class="profile-opt">' +
+        '<input type="radio" name="setup-profile" value="' + p.id + '"' + chon + khoa + ' />' +
+        '<div class="profile-meta">' +
+        '<span class="profile-title">' + moTaProfile(p.id) + '</span>' +
+        '<span class="profile-size">Tổng manifest: ~' + co(p.totalBytes) + ' · ' + conThieu + thuCong + '</span>' +
+        '</div></label>'
+      )
+    })
+    .join('')
+
+  host.querySelectorAll('input[name="setup-profile"]').forEach((input) => {
+    input.addEventListener('change', (ev) => {
+      if (dangTai) return
+      profileDangChon = ev.target.value
+      void veTrangThai()
+    })
+  })
+}
 
 async function veTrangThai() {
   let st
   try {
-    st = await goi('setup:status')
+    st = await goi('setup:status', { profile: profileDangChon })
   } catch (e) {
     $('mota').innerHTML = '<span class="loi">Không đọc được danh sách model: ' + e + '</span>'
     return
   }
+
+  if (st.profile) {
+    profileDangChon = st.profile
+  }
+  veDanhSachProfile(st.profiles)
 
   $('danhsach').innerHTML = st.groups
     .map((g) => {
@@ -35,20 +84,37 @@ async function veTrangThai() {
   const taiDuoc = st.missing.filter((f) => f.downloadable)
   const soByte = taiDuoc.reduce((s, f) => s + f.bytes, 0)
 
+  const canhBaoDia = $('canhbao-dia')
+  const thieuChoDia = Boolean(st.disk && st.disk.enough === false)
+  if (canhBaoDia) {
+    if (thieuChoDia) {
+      canhBaoDia.hidden = false
+      canhBaoDia.textContent =
+        st.disk.warning || 'Không đủ chỗ trống trên ổ đĩa để tải gói mô hình này.'
+    } else {
+      canhBaoDia.hidden = true
+      canhBaoDia.textContent = ''
+    }
+  }
+
   if (!st.missing.length) {
-    $('mota').textContent = 'Đã đủ model. LIVA dùng được ngay.'
+    $('mota').textContent = 'Đã đủ model cho gói ' + profileDangChon + '. LIVA dùng được ngay.'
     $('tai').disabled = true
+    $('tai').textContent = 'Đã đủ model'
     $('bo').textContent = 'Đóng'
   } else if (st.blocking) {
     $('mota').textContent =
       'LIVA còn thiếu model bắt buộc. Ứng dụng vẫn mở để bạn tải lại; các năng lực ghi ở nhóm thiếu chưa dùng được.'
   } else {
-    $('mota').textContent = 'Model bắt buộc đã đủ. Phần còn thiếu chỉ là tính năng tuỳ chọn.'
+    $('mota').textContent =
+      'Model bắt buộc đã đủ. Phần còn thiếu của gói ' + profileDangChon + ' là tính năng tuỳ chọn.'
   }
 
   if (taiDuoc.length && !dangTai) {
-    $('tai').disabled = false
-    $('tai').textContent = 'Tải ' + taiDuoc.length + ' file (~' + co(soByte) + ')'
+    $('tai').disabled = thieuChoDia
+    $('tai').textContent = 'Tải ' + taiDuoc.length + ' file gói ' + profileDangChon + ' (~' + co(soByte) + ')'
+  } else if (!taiDuoc.length && !dangTai) {
+    $('tai').disabled = true
   }
 
   const tuTay = st.missing.filter((f) => !f.downloadable)
@@ -58,20 +124,53 @@ async function veTrangThai() {
 
   try {
     const p = await goi('setup:paths')
+    const freeNote = st.disk && typeof st.disk.resourceFreeBytes === 'number'
+      ? '\nỔ còn trống: ' + co(st.disk.resourceFreeBytes)
+      : ''
     $('duongdan').textContent =
       'Model     : ' + p.resourceRoot + '\n' +
       'Model LLM : ' + p.llmDir + '\n' +
       'Dữ liệu   : ' + p.dataDir + '\n' +
-      'Cấu hình  : ' + p.configFile
+      'Cấu hình  : ' + p.configFile + freeNote
   } catch { /* không quan trọng bằng phần trên */ }
+}
+
+function khoaChonProfile(khoa) {
+  const host = $('profile-list')
+  if (!host) return
+  host.querySelectorAll('input[name="setup-profile"]').forEach((input) => {
+    input.disabled = khoa
+  })
+}
+
+async function huyTai() {
+  const btnHuy = $('huy')
+  if (btnHuy) {
+    btnHuy.disabled = true
+    btnHuy.textContent = 'Đang huỷ…'
+  }
+  try {
+    await goi('setup:fetch', { cancel: true })
+  } catch (e) {
+    $('tiendo').textContent = 'Không gửi được lệnh huỷ: ' + e
+  }
 }
 
 async function tai() {
   dangTai = true
   $('tai').disabled = true
+  khoaChonProfile(true)
+  const btnHuy = $('huy')
+  if (btnHuy) {
+    btnHuy.hidden = false
+    btnHuy.disabled = false
+    btnHuy.textContent = 'Huỷ tải'
+  }
   $('khoitai').hidden = false
-  $('mota').textContent = 'Đang tải. Có thể đóng cửa sổ và làm việc khác — lần sau mở lại sẽ tải tiếp phần dở.'
+  $('mota').textContent =
+    'Đang tải gói ' + profileDangChon + '. Có thể đóng cửa sổ hoặc bấm Huỷ tải — phần đã tải được giữ lại để nối tiếp.'
 
+  const tauri = layTauri()
   const reqId = 'setup-' + Date.now()
   const un = await tauri.event.listen('ipc-stream:' + reqId, (ev) => {
     const d = ev.payload && ev.payload.data
@@ -87,11 +186,13 @@ async function tai() {
   try {
     const kq = await tauri.core.invoke('native_ipc_call_stream', {
       command: 'setup:fetch',
-      payload: {},
+      payload: { profile: profileDangChon },
       reqId,
     })
     $('tiendo').textContent = ''
-    if (kq.failed && kq.failed.length) {
+    if (kq && kq.cancelled) {
+      $('mota').textContent = 'Đã huỷ tải. Phần dở (.dangtai) được giữ lại để lần sau nối tiếp.'
+    } else if (kq && kq.failed && kq.failed.length) {
       $('mota').innerHTML =
         '<span class="loi">' + kq.failed.length +
         ' file tải hỏng. Bấm lại để tải tiếp — phần đã tải được giữ lại.</span>'
@@ -104,15 +205,36 @@ async function tai() {
   } finally {
     un()
     dangTai = false
+    khoaChonProfile(false)
+    if (btnHuy) {
+      btnHuy.hidden = true
+      btnHuy.disabled = false
+      btnHuy.textContent = 'Huỷ tải'
+    }
     $('thanh').value = 100
     await veTrangThai()
   }
 }
 
 $('tai').addEventListener('click', tai)
+if ($('huy')) {
+  $('huy').addEventListener('click', huyTai)
+}
 $('bo').addEventListener('click', () => {
-  tauri.core.invoke('open_dashboard').catch(() => {})
-  window.__TAURI__.window.getCurrentWindow().close()
+  layTauri().core.invoke('open_dashboard').catch(() => {})
+  layTauri().window.getCurrentWindow().close()
 })
 
-veTrangThai()
+window.__LIVA_SETUP__ = {
+  veTrangThai,
+  tai,
+  huyTai,
+  chonProfile: (p) => {
+    profileDangChon = p
+  },
+  getProfile: () => profileDangChon,
+}
+
+if (layTauri()) {
+  void veTrangThai()
+}

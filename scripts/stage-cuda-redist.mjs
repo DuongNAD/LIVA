@@ -16,9 +16,10 @@
 // # Vì sao đích là thư mục cạnh .exe chứ không phải `resources/`
 //
 // Windows DLL loader tìm trong thư mục chứa .exe, **không** tìm trong thư mục
-// con. Ánh xạ `resources` của Tauri với đích là tên file trần sẽ đặt file ngay
-// cạnh .exe — đúng cách `vec0.dll` đang được phát hành, nên đường này đã được
-// chứng minh chạy trên chính sản phẩm này.
+// con. Ánh xạ `resources` của Tauri với đích `"./"` sẽ đặt file ngay cạnh .exe
+// — đúng cách `vc-runtime` (4 DLL VC++ retail) đang được phát hành trong
+// `liva-desktop/src-tauri/tauri.conf.json` (`sqlite-vec` đã liên kết tĩnh vào
+// binary nên bộ cài không còn đóng gói `vec0.dll`).
 //
 // # Dùng
 //

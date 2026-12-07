@@ -2,7 +2,7 @@
 title: "Giao thức IPC Tauri v2 và giao thức stdin/stdout"
 updated: 2026-12-05
 commit: cbd1020
-stale-ok: 5f1730ab
+stale-ok: d2cedb7b
 status: living
 covers:
   - liva-desktop/src-tauri/src/lib.rs
@@ -32,7 +32,7 @@ Chế độ "ghost" của widget không dùng hook chuột hệ thống: một l
 
 ## 2. Mười bốn lệnh Tauri
 
-`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 14 lệnh, cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
+`invoke_handler` trong `liva-desktop/src-tauri/src/lib.rs#run` đăng ký đúng 15 lệnh (thêm `get_global_shortcut_status` chỉ-dashboard ở K49), cũng là danh sách trong app manifest của `liva-desktop/src-tauri/build.rs#main`. Mỗi file capability chỉ cấp một phần cho từng cửa sổ (`liva-desktop/src-tauri/capabilities/*.json`).
 
 | Lệnh | Cửa sổ được cấp (capability) | Kiểm nhãn trong code Rust | Việc làm |
 |---|---|---|---|

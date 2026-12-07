@@ -77,6 +77,7 @@ fn main() {
                 "voice_interrupt",
                 "native_ipc_call",
                 "native_ipc_call_stream",
+                "get_global_shortcut_status",
             ])),
     )
     .expect("failed to build Tauri application manifest")

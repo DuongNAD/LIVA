@@ -48,6 +48,7 @@ tauri-plugin-stronghold = "2"
 tauri-plugin-process = "2"
 tauri-plugin-autostart = "~2.5.1"
 tauri-plugin-global-shortcut = "~2.3.2"
+tauri-plugin-notification = "~2.4.0"
 rust-argon2 = "2.1.0"
 liva-native-core = { path = "../../liva-native-core" }
 rodio = "0.17.3"

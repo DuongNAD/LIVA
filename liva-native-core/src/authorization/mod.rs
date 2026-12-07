@@ -47,6 +47,7 @@ const WIDGET_COMMANDS: &[&str] = &[
     "get_user_profile",
     "get_avatar_models",
     "llm:health_check",
+    "llm:cancel",
     "chat:completion",
     "vision:capture",
     "vision:ask",
@@ -107,6 +108,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "integrations:list",
     "llm:embed",
     "llm:health_check",
+    "llm:cancel",
     "chat:completion",
     "task_plan_chat",
     "get_memory_data",
@@ -368,6 +370,32 @@ mod tests {
         }
         assert!(authorize_command(CommandPrincipal::TauriDashboard, "cup:unknown").is_err());
         assert!(authorize_command(CommandPrincipal::LocalCli, "cup:unknown").is_err());
+    }
+
+    #[test]
+    fn llm_cancel_cho_widget_va_dashboard_cam_telegram_va_setup() {
+        let cmd = "llm:cancel";
+        assert!(
+            is_known_command(cmd),
+            "{cmd} phải nằm trong is_known_command"
+        );
+        for allowed in [
+            CommandPrincipal::TauriWidget,
+            CommandPrincipal::TauriDashboard,
+            CommandPrincipal::LocalCli,
+            CommandPrincipal::Test,
+        ] {
+            assert!(
+                authorize_command(allowed, cmd).is_ok(),
+                "{allowed:?} phải được phép gọi {cmd} (nút dừng K31)"
+            );
+        }
+        for denied in [CommandPrincipal::TauriSetup, CommandPrincipal::Telegram] {
+            assert!(
+                authorize_command(denied, cmd).is_err(),
+                "{denied:?} phải bị từ chối với {cmd}"
+            );
+        }
     }
 
     #[test]

@@ -206,6 +206,8 @@ const enUS = {
   wg_draft_cancel: 'Cancel',
   wg_draft_sent: 'Sent.',
   wg_draft_failed: 'Could not send.',
+  wg_no_model_loaded: '⚠️ No AI model is ready yet (still loading or not installed). Please wait a moment or open the model downloader.',
+  wg_open_setup_btn: 'Open model downloader',
 
   welcome_liva: "Hello! I'm Lyra. The system is ready to serve you!",
   ai_expert_recommended: "This query involves deep complexity. Consider switching to the Expert Model for in-depth reasoning.",
@@ -660,6 +662,8 @@ const viVN = {
   wg_draft_cancel: 'Huỷ',
   wg_draft_sent: 'Đã gửi.',
   wg_draft_failed: 'Không gửi được.',
+  wg_no_model_loaded: '⚠️ Lyra chưa có mô hình AI nào sẵn sàng (đang nạp hoặc chưa tải model). Bạn hãy chờ giây lát hoặc mở màn tải model.',
+  wg_open_setup_btn: 'Mở màn tải model',
 
   welcome_liva: "Xin chào! Mình là Lyra. Hệ thống đã sẵn sàng phục vụ bạn!",
   ai_expert_recommended: "Câu hỏi này có độ phức tạp cao, bạn có thể chuyển sang Expert Model để có kết quả phân tích chuyên sâu nhất.",

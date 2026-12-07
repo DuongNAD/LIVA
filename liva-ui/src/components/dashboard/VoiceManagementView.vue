@@ -427,9 +427,9 @@ onUnmounted(() => {
 
     <div class="card section">
       <div class="section-subtitle">🇻🇳 Giọng VieNeu — tổng hợp ngay trên máy</div>
-      <p class="hint">
-        Giọng tiếng Việt chất lượng cao, chạy hoàn toàn cục bộ. Chậm hơn thời gian thực
-        (~1,75×) nên Piper vẫn là giọng thường trực khi máy đang bận — VieNeu là tầng chất lượng.
+      <p class="hint" data-testid="vieneu-intro-hint">
+        Giọng tiếng Việt chất lượng cao, chạy hoàn toàn cục bộ. Tốn CPU hơn Piper nên Piper
+        vẫn là giọng thường trực khi máy đang bận — VieNeu là tầng chất lượng tuỳ chọn.
       </p>
 
       <div class="actions">
@@ -448,8 +448,8 @@ onUnmounted(() => {
 
       <p v-if="vieneuBusy" class="hint">⏳ Đang xử lý… (lần bật đầu tiên phải nạp ~500 MB trọng số)</p>
       <p v-else-if="vieneuNotice" class="hint" data-testid="vieneu-notice">ℹ️ {{ vieneuNotice }}</p>
-      <p v-if="vieneuVoices.length === 0" class="hint">
-        Chưa đọc được danh mục giọng — có thể thiếu <code>models/vieneu/</code>. Chạy <code>npm run doctor</code> để biết thiếu file nào.
+      <p v-if="vieneuVoices.length === 0" class="hint" data-testid="vieneu-missing-hint">
+        Chưa tìm thấy gói giọng VieNeu trên máy. Hãy tải bổ sung gói giọng nói từ màn hình tải model (hoặc cần bản cài mới có kèm gói VieNeu), rồi bấm "Tải lại danh sách".
       </p>
 
       <div class="profile-grid">

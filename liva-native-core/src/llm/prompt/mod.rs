@@ -1,6 +1,7 @@
 pub mod chat_prompt;
 pub mod dynamic_prompt;
 pub mod persona;
+pub mod profile_block;
 
 pub use dynamic_prompt::{
     DynamicPromptAssembler, PromptAssemblyError, PromptBudget, PromptSlice, SkillDefinition,

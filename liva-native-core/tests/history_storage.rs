@@ -1069,3 +1069,243 @@ fn k59_delete_subject_removes_conversations_and_rekey_rotates_history() {
             .is_empty()
     );
 }
+
+#[test]
+fn k59_delete_conversation_without_events_cascades_f16_facts_and_prefixed_evidence() {
+    let path = temp_db_path("no-embedder-f16-delete");
+    let pool = DatabasePool::new(&path).expect("tạo DB");
+    let crypto = EncryptionEngine::new("k59-no-emb-f16-key-32-bytes-long");
+    let conn = pool.writer.get().unwrap();
+
+    // Kịch bản 1: Chủ local, `state.embedder == None` (0 dòng trong `events`),
+    // nhưng K57 PR 1 (#222) đã ghi `evidence_log.session_id = "conversation:<conv_id>"`
+    // (`channel = "tauri"`) cùng các fact F16 (`explicit`, `inferred`, `user_edited`).
+    let conv_local = "conv-no-emb-local";
+    let turn_local_msg = "turn_no_emb_local_msg";
+    let turn_local_ev_only = "turn_no_emb_local_ev_only";
+    let prefixed_local = format!("conversation:{conv_local}");
+
+    history::append_turn_pair(
+        &conn,
+        &crypto,
+        "local",
+        conv_local,
+        "widget",
+        "Tôi tên Minh, nhớ giúp tôi nhé",
+        "Tôi đã ghi nhớ tên của bạn.",
+        Some(turn_local_msg),
+        Some("gemma-4-E4B.gguf"),
+        Some(30_000),
+    )
+    .unwrap();
+
+    // Xác nhận hoàn toàn không có dòng nào trong `events`.
+    let events_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events_count, 0);
+
+    // Chèn 2 dòng `evidence_log` với `session_id = "conversation:<conv_id>"` giống `memory_scope.rs:205`:
+    // 1 dòng trùng `turn_local_msg`, 1 dòng chỉ có trong `evidence_log` (như khi tắt lưu lịch sử).
+    for (ev_id, turn_id) in [
+        ("ev-no-emb-1", turn_local_msg),
+        ("ev-no-emb-2", turn_local_ev_only),
+    ] {
+        conn.execute(
+            "INSERT INTO evidence_log (
+                 evidence_id, raw_content_nfc, nfc_content, content, blake3_hash,
+                 source_channel, source_type, session_id, turn_id, principal, channel
+             ) VALUES (
+                 ?1, 'chứng cứ không có embedder', 'chứng cứ không có embedder', 'chứng cứ không có embedder', ?2,
+                 'tauri', 'tauri', ?3, ?4, 'owner', 'tauri'
+             )",
+            params![ev_id, format!("hash-{ev_id}"), prefixed_local, turn_id],
+        )
+        .unwrap();
+    }
+
+    // Chèn fact gắn `turn_local_msg` (explicit + user_edited) và `turn_local_ev_only` (inferred).
+    for (fact_id, key, origin, turn_id, ev_id) in [
+        (
+            "fact-noemb-explicit",
+            "personal:user:name",
+            "explicit",
+            turn_local_msg,
+            "ev-no-emb-1",
+        ),
+        (
+            "fact-noemb-inferred",
+            "personal:user:hobby",
+            "inferred",
+            turn_local_ev_only,
+            "ev-no-emb-2",
+        ),
+        (
+            "fact-noemb-user-edited",
+            "personal:user:city",
+            "user_edited",
+            turn_local_msg,
+            "ev-no-emb-1",
+        ),
+    ] {
+        let enc_val = crypto.encrypt("giá trị hồ sơ").unwrap();
+        conn.execute(
+            "INSERT INTO facts (
+                 fact_id, subject, predicate, value, object_value, scope, origin, key, sourceTurnId
+             ) VALUES (?1, 'user', ?2, ?3, ?3, 'personal', ?4, ?2, ?5)",
+            params![fact_id, key, enc_val, origin, turn_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO fact_evidence (fact_id, evidence_id, confidence_weight, extracted_at)
+             VALUES (?1, ?2, 1.0, 30000)",
+            params![fact_id, ev_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO facts_fts (fact_id, subject, predicate, form_nfc, form_folded, form_bigram)
+             VALUES (?1, 'user', ?2, ?2, ?2, ?2)",
+            params![fact_id, key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO facts_locked_backup (key, value, backed_up_at) VALUES (?1, ?2, 30000)",
+            params![key, crypto.encrypt("backup").unwrap()],
+        )
+        .unwrap();
+    }
+
+    // Kịch bản 2: Telegram DM chủ máy (`owner = telegram:777`, `conv = telegram_chat:777`),
+    // cũng 0 dòng trong `events`, `channel = 'telegram_owner_dm'`.
+    let tg_owner = "telegram:777";
+    let tg_conv = "telegram_chat:777";
+    let tg_turn = "turn_tg_dm_no_emb";
+    let tg_prefixed = format!("conversation:{tg_conv}");
+    history::append_turn_pair(
+        &conn,
+        &crypto,
+        tg_owner,
+        tg_conv,
+        "telegram",
+        "Nhớ tôi làm ở Đà Nẵng nhé",
+        "Đã ghi nhớ.",
+        Some(tg_turn),
+        None,
+        Some(31_000),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO evidence_log (
+             evidence_id, raw_content_nfc, nfc_content, content, blake3_hash,
+             source_channel, source_type, session_id, turn_id, principal, channel
+         ) VALUES (
+             'ev-tg-dm-1', 'chứng cứ tg dm', 'chứng cứ tg dm', 'chứng cứ tg dm', 'hash-ev-tg-dm-1',
+             'telegram_owner_dm', 'telegram_owner_dm', ?1, ?2, 'owner', 'telegram_owner_dm'
+         )",
+        params![tg_prefixed, tg_turn],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO facts (
+             fact_id, subject, predicate, value, object_value, scope, origin, key, sourceTurnId
+         ) VALUES ('fact-tg-dm-explicit', 'user', 'work_city', ?1, ?1, 'personal', 'explicit', 'personal:user:work_city', ?2)",
+        params![crypto.encrypt("Đà Nẵng").unwrap(), tg_turn],
+    )
+    .unwrap();
+
+    // Kiểm tra xoá hội thoại local khi 0 `events`: phải xoá 2 fact explicit/inferred,
+    // giữ nguyên `user_edited`, tombstone cả 2 `evidence_log` của local,
+    // và KHÔNG chạm dữ liệu Telegram DM `telegram:777`.
+    let local_preview = db::delete_conversation(&conn, "local", conv_local, true).unwrap();
+    assert_eq!(local_preview.counts.events, 0);
+    assert_eq!(local_preview.counts.conversations, 1);
+    assert_eq!(local_preview.counts.conversation_messages, 2);
+    assert_eq!(local_preview.counts.facts, 2);
+    assert_eq!(local_preview.counts.facts_user_edited_preserved, 1);
+    assert_eq!(local_preview.counts.fact_backups, 2);
+    assert_eq!(local_preview.counts.fact_evidence, 2);
+    assert_eq!(local_preview.counts.facts_fts, 2);
+    assert_eq!(local_preview.counts.evidence_tombstoned, 2);
+
+    let local_del = db::delete_conversation(&conn, "local", conv_local, false).unwrap();
+    assert_eq!(local_del.counts, local_preview.counts);
+
+    let remaining_local_non_edited: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM facts WHERE fact_id IN ('fact-noemb-explicit', 'fact-noemb-inferred')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_local_non_edited, 0);
+
+    let preserved_edited: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM facts WHERE fact_id = 'fact-noemb-user-edited' AND origin = 'user_edited'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved_edited, 1);
+
+    let tombstoned_local_ev: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM evidence_log
+             WHERE evidence_id IN ('ev-no-emb-1', 'ev-no-emb-2')
+               AND tombstoned_at IS NOT NULL
+               AND tombstone_reason = 'conversation_deleted'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tombstoned_local_ev, 2);
+
+    // Người dùng Telegram khác (`telegram:999`) cố xoá `telegram_chat:777` phải KHÔNG chạm được gì.
+    let cross_owner = db::delete_conversation(&conn, "telegram:999", tg_conv, false).unwrap();
+    assert_eq!(cross_owner.counts.facts, 0);
+    assert_eq!(cross_owner.counts.evidence_tombstoned, 0);
+    assert_eq!(cross_owner.counts.conversations, 0);
+
+    // Đúng chủ `telegram:777` xoá `telegram_chat:777` (0 `events`) -> xoá sạch fact + tombstone `ev-tg-dm-1`.
+    let tg_del = db::delete_conversation(&conn, tg_owner, tg_conv, false).unwrap();
+    assert_eq!(tg_del.counts.conversations, 1);
+    assert_eq!(tg_del.counts.conversation_messages, 2);
+    assert_eq!(tg_del.counts.facts, 1);
+    assert_eq!(tg_del.counts.evidence_tombstoned, 1);
+
+    // Kịch bản 3: `delete_subject` non-local khi 0 `events` vẫn tombstone `evidence_log` qua `conversation_messages.source_event_id`.
+    let tg_sub_owner = "telegram:888";
+    let tg_sub_turn = "turn_tg_sub_no_emb";
+    history::append_turn_pair(
+        &conn,
+        &crypto,
+        tg_sub_owner,
+        "telegram_chat:888",
+        "telegram",
+        "Tin nhắn xoá theo chủ thể",
+        "Phản hồi",
+        Some(tg_sub_turn),
+        None,
+        Some(32_000),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO evidence_log (
+             evidence_id, raw_content_nfc, nfc_content, content, blake3_hash,
+             source_channel, source_type, session_id, turn_id, principal, channel
+         ) VALUES (
+             'ev-tg-sub-1', 'chứng cứ tg sub', 'chứng cứ tg sub', 'chứng cứ tg sub', 'hash-ev-tg-sub-1',
+             'telegram_owner_dm', 'telegram_owner_dm', 'conversation:telegram_chat:888', ?1, 'owner', 'telegram_owner_dm'
+         )",
+        [tg_sub_turn],
+    )
+    .unwrap();
+    let tg_sub_del = db::delete_subject(&conn, tg_sub_owner, false).unwrap();
+    assert_eq!(tg_sub_del.counts.conversations, 1);
+    assert_eq!(tg_sub_del.counts.conversation_messages, 2);
+    assert_eq!(tg_sub_del.counts.evidence_tombstoned, 1);
+
+    drop(conn);
+    drop(pool);
+    cleanup_db_files(&path);
+}

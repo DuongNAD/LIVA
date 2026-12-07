@@ -25,7 +25,7 @@ import MemoryViewerTabs from "./memory/MemoryViewerTabs.vue";
 import type { MemoryTab } from "./memory/memoryTypes";
 
 const gateway = useGateway();
-const { currentLang } = useI18n();
+const { currentLang, t } = useI18n();
 
 const activeTab = ref<MemoryTab>("facts");
 
@@ -847,6 +847,9 @@ onDeactivated(() => {
                 :title="fact.locked
                   ? (currentLang === 'vi-VN' ? 'Không thể sửa ký ức đang khóa' : 'Cannot edit a locked memory')
                   : (currentLang === 'vi-VN' ? 'Sửa sự thật này' : 'Edit this fact')"
+                :aria-label="fact.locked
+                  ? (currentLang === 'vi-VN' ? 'Không thể sửa ký ức đang khóa' : 'Cannot edit a locked memory')
+                  : (currentLang === 'vi-VN' ? 'Sửa sự thật này' : 'Edit this fact')"
               >
                 ✏️
               </button>
@@ -855,9 +858,8 @@ onDeactivated(() => {
                 class="btn-delete"
                 :disabled="fact.locked"
                 @click="deleteFact(fact.key)"
-                :title="fact.locked
-                  ? (currentLang === 'vi-VN' ? 'Không thể xóa ký ức đang khóa' : 'Cannot delete a locked memory')
-                  : (currentLang === 'vi-VN' ? 'Xóa sự thật này' : 'Delete this fact')"
+                :title="fact.locked ? t('a11y_fact_locked_delete') : t('a11y_delete_fact')"
+                :aria-label="fact.locked ? t('a11y_fact_locked_delete') : t('a11y_delete_fact')"
               >
                 🗑️
               </button>

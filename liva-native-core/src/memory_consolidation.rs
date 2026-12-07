@@ -21,6 +21,7 @@ struct PendingEvent {
     retry_count: i64,
     domain: String,
     category: String,
+    timestamp: i64,
 }
 
 pub async fn consume_pending_once(
@@ -29,6 +30,8 @@ pub async fn consume_pending_once(
     batch_size: usize,
 ) -> Result<ConsolidationBatchResult, String> {
     let csr_graph = db.csr_graph.clone();
+    let csr_graph_generation = db.csr_graph_generation.clone();
+    let csr_db_generation = db.csr_db_generation.clone();
     let crypto = crypto.clone();
     db.writer_actor
         .execute(move |conn| {
@@ -38,9 +41,11 @@ pub async fn consume_pending_once(
             // Re-synchronize In-Memory CsrGraph with newly extracted L3 knowledge triples
             #[allow(clippy::collapsible_if)]
             if result.l3_triples_extracted > 0 {
+                let gen_before = csr_db_generation.load(std::sync::atomic::Ordering::Acquire);
                 if let Ok(mut graph) = crate::db::csr_graph::CsrGraph::from_db(conn) {
                     graph.compile_csr();
                     csr_graph.store(Arc::new(graph));
+                    csr_graph_generation.store(gen_before, std::sync::atomic::Ordering::Release);
                 }
             }
 
@@ -110,7 +115,7 @@ pub fn process_pending_batch(
     let batch_size = batch_size.clamp(1, MAX_BATCH_SIZE) as i64;
     let events = {
         let mut statement = conn.prepare(
-            "SELECT eventId, retry_count, domain, category FROM events \
+            "SELECT eventId, retry_count, domain, category, timestamp FROM events \
              WHERE consolidation_status = 'pending' \
              ORDER BY timestamp, eventId \
              LIMIT ?1",
@@ -122,6 +127,7 @@ pub fn process_pending_batch(
                     retry_count: row.get(1)?,
                     domain: row.get(2)?,
                     category: row.get(3)?,
+                    timestamp: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -170,12 +176,38 @@ pub fn process_pending_batch(
                             [&triple.object],
                         )?;
 
-                        // 3. Insert Edge (Subject -> Object)
+                        // 3. Insert Edge (Subject -> Object) gắn đúng phạm vi lượt nguồn (K51).
+                        // Dùng WHERE trên ON CONFLICT để phạm vi/chủ khác không bao giờ ghi đè
+                        // quyền sở hữu cạnh đã tồn tại.
+                        let edge_ts = if event.timestamp > 0 {
+                            event.timestamp
+                        } else {
+                            unix_time_millis()
+                        };
                         conn.execute(
-                            "INSERT INTO l3_edges (source, target, relation, weight, obsolete)
-                             VALUES (?1, ?2, ?3, ?4, 0)
-                             ON CONFLICT(source, target, relation) DO UPDATE SET weight = excluded.weight, obsolete = 0",
-                            params![triple.subject, triple.object, triple.relation, triple.weight as f64],
+                            "INSERT INTO l3_edges (
+                                 source, target, relation, weight, obsolete,
+                                 owner_domain, category, source_vec_id, created_at, valid_to
+                             )
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, NULL)
+                             ON CONFLICT(source, target, relation) DO UPDATE SET
+                                 weight = excluded.weight,
+                                 obsolete = 0,
+                                 source_vec_id = excluded.source_vec_id,
+                                 created_at = excluded.created_at,
+                                 valid_to = NULL
+                             WHERE l3_edges.owner_domain = excluded.owner_domain
+                               AND l3_edges.category = excluded.category",
+                            params![
+                                triple.subject,
+                                triple.object,
+                                triple.relation,
+                                triple.weight as f64,
+                                event.domain,
+                                event.category,
+                                event.event_id,
+                                edge_ts,
+                            ],
                         )?;
                         result.l3_triples_extracted += 1;
                     }

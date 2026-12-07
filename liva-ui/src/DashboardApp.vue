@@ -10,6 +10,7 @@ import type { Component } from "vue";
 import type { SystemStatus } from "liva-common";
 import { useGateway } from "./composables/useGateway";
 import { useI18n } from "./composables/useI18n";
+import { attachFontSizeStorageSync, initFontSize } from "./composables/useFontSize";
 import { logger } from "./utils/logger";
 
 const globalError = ref<string | null>(null);
@@ -126,7 +127,11 @@ const needsOnboarding = computed(() => {
   return name.length === 0;
 });
 
+let detachFontSizeSync: (() => void) | null = null;
+
 onMounted(() => {
+  initFontSize();
+  detachFontSizeSync = attachFontSizeStorageSync();
   gateway.init();
   setTimeout(() => {
     profileChecked.value = true;
@@ -137,6 +142,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  detachFontSizeSync?.();
+  detachFontSizeSync = null;
   gateway.destroy();
 });
 </script>

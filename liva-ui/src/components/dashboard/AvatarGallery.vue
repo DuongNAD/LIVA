@@ -286,7 +286,8 @@ onActivated(() => syncFromGateway());
             v-if="!model.isActive && model.filename !== 'default_avatar/tripo_convert_648e4371-4299-44d8-94d8-e6a63e0e07a3.fbx' && model.filename !== 'pio/index.json'"
             class="btn btn-danger btn-sm"
             @click.stop="deleteModel(model)"
-            title="Xóa model"
+            :title="t('a11y_delete_avatar')"
+            :aria-label="t('a11y_delete_avatar')"
           >
             🗑️
           </button>

@@ -4,6 +4,13 @@
 
 :root {
   background-color: transparent !important;
+  --liva-font-scale: 1;
+  --liva-font-size-base: 14px;
+  --liva-root-font-size: 16px;
+}
+
+html {
+  font-size: var(--liva-root-font-size, 16px);
 }
 
 html,
@@ -23,6 +30,7 @@ body,
 
 body {
   font-family: "Segoe UI", "SF Pro Display", system-ui, -apple-system, sans-serif;
+  font-size: var(--liva-font-size-base, 14px);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;

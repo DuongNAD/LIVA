@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from "vue";
+import { translateA11y } from "../composables/a11yLabels";
 
 const props = defineProps<{
   tool: string;
@@ -115,7 +116,7 @@ const formattedPayload = computed(() => {
     <button
       class="tool-panel__close"
       type="button"
-      aria-label="Đóng bảng công cụ"
+      :aria-label="translateA11y('a11y_close_tool_panel')"
       @click="emit('close')"
     >
       ×

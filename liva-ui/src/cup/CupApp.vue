@@ -19,6 +19,7 @@
 import { computed, onMounted, onUnmounted, ref, unref, watch } from 'vue';
 import VRMEngine from '../components/VRMEngine.vue';
 import { setAvatarRimState } from '../composables/useAvatarRimState';
+import { attachFontSizeStorageSync, initFontSize } from '../composables/useFontSize';
 import { calculateClockOffset } from '../composables/useAvatarWorkerBridge';
 import { useFaceTracking, type UseFaceTrackingReturn } from '../composables/useFaceTracking';
 import { useSpeakerPlayback } from '../composables/useSpeakerPlayback';
@@ -799,6 +800,8 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
 
 onMounted(() => {
   isMounted = true;
+  initFontSize();
+  unsubscribers.push(attachFontSizeStorageSync());
   amoledGuard.start();
   if (renderProfileConfig.profile === 'pi' && typeof document !== 'undefined') {
     prevHtmlBg = document.documentElement.style.backgroundColor;

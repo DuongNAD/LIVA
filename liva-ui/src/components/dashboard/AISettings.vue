@@ -258,7 +258,7 @@ onMounted(() => {
           <label class="form-label" for="router-model">Router Model (Light)</label>
           <div class="input-with-btn">
             <input id="router-model" v-model="routerModel" class="input" placeholder="gemma-4..." />
-            <button class="btn btn-secondary" @click="openModelPicker('router')" :title="t('ai_pick_gguf')">📂</button>
+            <button class="btn btn-secondary" @click="openModelPicker('router')" :title="t('ai_pick_gguf')" :aria-label="t('a11y_pick_router_model')">📂</button>
           </div>
           <span class="form-help">{{ t('ai_router_label') }}</span>
         </div>
@@ -267,7 +267,7 @@ onMounted(() => {
           <label class="form-label" for="expert-model">Expert Model (Heavy)</label>
           <div class="input-with-btn">
             <input id="expert-model" v-model="expertModel" class="input" placeholder="(optional)" />
-            <button class="btn btn-secondary" @click="openModelPicker('expert')" :title="t('ai_pick_gguf')">📂</button>
+            <button class="btn btn-secondary" @click="openModelPicker('expert')" :title="t('ai_pick_gguf')" :aria-label="t('a11y_pick_expert_model')">📂</button>
           </div>
           <span class="form-help">{{ t('ai_deep_label') }}</span>
         </div>
@@ -289,6 +289,7 @@ onMounted(() => {
             data-testid="mmproj-picker-btn"
             @click="openModelPicker('mmproj')"
             :title="t('ai_pick_gguf')"
+            :aria-label="t('a11y_pick_mmproj_model')"
           >📂</button>
         </div>
         <span class="form-help" data-testid="mmproj-model-help">{{ t('ai_mmproj_label') }}</span>

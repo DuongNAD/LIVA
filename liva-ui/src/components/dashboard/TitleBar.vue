@@ -75,7 +75,12 @@ watch(isLightMode, (val) => {
     <!-- Window Controls -->
     <div class="titlebar-controls" style="-webkit-app-region: no-drag;">
       <!-- Theme Toggle -->
-      <button class="titlebar-btn" @click="isLightMode = !isLightMode" :title="isLightMode ? t('tb_theme_dark') : t('tb_theme_light')">
+      <button
+        class="titlebar-btn"
+        @click="isLightMode = !isLightMode"
+        :title="isLightMode ? t('tb_theme_dark') : t('tb_theme_light')"
+        :aria-label="isLightMode ? t('tb_theme_dark') : t('tb_theme_light')"
+      >
         <!-- Moon Icon -->
         <svg v-if="isLightMode" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z" />
@@ -86,13 +91,13 @@ watch(isLightMode, (val) => {
         </svg>
       </button>
 
-      <button class="titlebar-btn" @click="minimize" :title="t('tb_min')">
+      <button class="titlebar-btn" @click="minimize" :title="t('tb_min')" :aria-label="t('tb_min')">
         <svg width="12" height="12" viewBox="0 0 12 12"><rect y="5" width="12" height="2" fill="currentColor" rx="1"/></svg>
       </button>
-      <button class="titlebar-btn" @click="maximize" :title="t('tb_max')">
+      <button class="titlebar-btn" @click="maximize" :title="t('tb_max')" :aria-label="t('tb_max')">
         <svg width="12" height="12" viewBox="0 0 12 12"><rect x="1" y="1" width="10" height="10" stroke="currentColor" stroke-width="1.5" fill="none" rx="1.5"/></svg>
       </button>
-      <button class="titlebar-btn titlebar-btn-close" @click="close" :title="t('tb_close')">
+      <button class="titlebar-btn titlebar-btn-close" @click="close" :title="t('tb_close')" :aria-label="t('tb_close')">
         <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
       </button>
     </div>

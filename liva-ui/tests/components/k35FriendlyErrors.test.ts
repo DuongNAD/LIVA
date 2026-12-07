@@ -124,6 +124,7 @@ import CupOnboardingWizard from "../../src/components/dashboard/cup/CupOnboardin
 describe("K35 FRIENDLY-ERRORS (BL-19, BL-20)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    userProfileRef.value = { language: "vi-VN" };
     visionErrorRef.value = "";
     vieneuVoicesRef.value = [];
     listenMock.mockResolvedValue(() => {});

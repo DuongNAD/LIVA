@@ -87,6 +87,11 @@ import {
   isCupFpsHudEnabled,
   type CupFpsSnapshot,
 } from './cupFpsMonitor';
+import {
+  formatRemainingMs,
+  parseCupTimerDetail,
+  type CupTimerBannerState,
+} from '../composables/useTimerNotifications';
 
 interface CupAvatarEngineApi {
   startAudioLipSync?: (analyser: AnalyserNode) => void;
@@ -523,6 +528,10 @@ async function handleMcpUiRequest(request: CupControlMcpUiRequestInbound): Promi
 
 // ── Phần 3 (D27): Đèn báo "đang nghe", tối màn theo PRESENCE & trang thông tin nhỏ ──
 const brainState = ref<BrainState | null>(null);
+const cupTimerOverlay = ref<Exclude<CupTimerBannerState, { mode: 'clear' }> | null>(null);
+const dismissCupTimerOverlay = () => {
+  cupTimerOverlay.value = null;
+};
 const listeningIndicator = computed(() =>
   deriveCupListeningIndicator({
     micMode: effectiveMicMode.value,
@@ -737,10 +746,14 @@ function handleEnvelope(envelope: BodyLinkEnvelope): void {
     }
 
     case 'state': {
-      const { state } = message.data;
+      const { state, detail } = message.data;
       brainState.value = state;
       setAvatarRimState(mapBrainStateToRimState(state));
       engineRef.value?.setThinking?.(state === 'thinking');
+      const parsedTimer = parseCupTimerDetail(detail);
+      if (parsedTimer) {
+        cupTimerOverlay.value = parsedTimer.mode === 'clear' ? null : parsedTimer;
+      }
       if (state === 'interrupted') {
         pendingSpeakerAcks.length = 0;
         speaker.flush();
@@ -1048,6 +1061,33 @@ defineExpose({
         <span class="cup-speaking-detail">Lyra đang trả lời</span>
       </div>
 
+      <!-- K27 (BL-02): Đếm ngược / báo thức trên màn Cốc qua trường `STATE.detail` có sẵn -->
+      <button
+        v-if="cupTimerOverlay"
+        type="button"
+        class="cup-timer-overlay"
+        :class="`cup-timer-overlay--${cupTimerOverlay.mode}`"
+        data-testid="cup-timer-overlay"
+        :data-timer-mode="cupTimerOverlay.mode"
+        :data-timer-id="cupTimerOverlay.id"
+        role="alert"
+        aria-live="assertive"
+        @click="dismissCupTimerOverlay"
+      >
+        <span class="cup-timer-label">
+          {{
+            cupTimerOverlay.mode === 'fired'
+              ? cupTimerOverlay.kind === 'alarm'
+                ? '⏰ Báo thức'
+                : '⏰ Hết giờ'
+              : '⏳ Đếm ngược'
+          }}: {{ cupTimerOverlay.label }}
+        </span>
+        <span v-if="cupTimerOverlay.mode === 'countdown'" class="cup-timer-clock" data-testid="cup-timer-clock">
+          {{ formatRemainingMs(cupTimerOverlay.remainingMs) }}
+        </span>
+      </button>
+
       <!-- Biểu ngữ cảnh báo riêng tư khi camera sắp/đang chụp theo yêu cầu MCP (QD-D21-CUP-MCP) -->
       <div
         v-if="cameraNotice.visible"
@@ -1328,6 +1368,40 @@ defineExpose({
   z-index: 14;
   pointer-events: none;
   white-space: nowrap;
+}
+
+.cup-timer-overlay {
+  position: absolute;
+  top: 112px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(120, 53, 15, 0.92);
+  border: 1px solid rgba(251, 191, 36, 0.9);
+  box-shadow: 0 0 24px rgba(245, 158, 11, 0.55);
+  color: #fef3c7;
+  font-size: 13px;
+  font-weight: 700;
+  z-index: 18;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cup-timer-overlay--countdown {
+  background: rgba(30, 58, 138, 0.9);
+  border-color: rgba(96, 165, 250, 0.9);
+  box-shadow: 0 0 20px rgba(59, 130, 246, 0.45);
+  color: #eff6ff;
+}
+
+.cup-timer-clock {
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  letter-spacing: 0.04em;
 }
 
 .cup-speaking-led {

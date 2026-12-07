@@ -34,6 +34,8 @@ pub mod m3_bitemporal_fts_markdown_integration_tests;
 pub mod m3_sqlite_pragmas_concurrency_challenge;
 #[path = "../m4_concurrency_stress_challenger1.rs"]
 pub mod m4_concurrency_stress_challenger1;
+#[path = "../memory_eval.rs"]
+pub mod memory_eval;
 #[path = "../messaging_outbox_persistence.rs"]
 pub mod messaging_outbox_persistence;
 #[path = "../reports_tests.rs"]

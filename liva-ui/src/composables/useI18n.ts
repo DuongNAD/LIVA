@@ -423,7 +423,24 @@ const enUS = {
   set_close: 'Close',
   set_saving: 'Saving...',
   set_saved: '✓ System settings saved!',
-  set_save_err: 'Could not save settings: {error}'
+  set_save_err: 'Could not save settings: {error}',
+
+  // K48 PR 1 — DashboardApp, CoTAccordion, ResourceMeter, SkeletonLoader, ToastContainer
+  dash_provider_cloud: 'Cloud API',
+  dash_provider_local: 'Local GGUF',
+  dash_error_title: 'Dashboard Error Captured',
+  dash_error_dismiss: 'Dismiss',
+  dash_sync_label: 'Sync',
+  dash_services_ratio: '{online}/{total} services',
+  dash_loading_profile: 'Loading profile data...',
+  dash_gpu_wizard_title: 'Smart GPU Wizard',
+  cot_reasoning_streaming: 'Reasoning Process...',
+  cot_reasoning_done: 'Reasoning Process',
+  cot_tokens: '{count} tokens',
+  res_meter_machine: 'Host',
+  res_meter_yield_title: 'Governor lowered priority to yield host resources',
+  skeleton_loading_aria: 'Loading...',
+  toast_close_aria: 'Close notification'
 };
 
 const viVN = {
@@ -846,7 +863,24 @@ const viVN = {
   set_close: 'Đóng',
   set_saving: 'Đang lưu...',
   set_saved: '✓ Đã lưu cài đặt hệ thống!',
-  set_save_err: 'Không thể lưu cài đặt: {error}'
+  set_save_err: 'Không thể lưu cài đặt: {error}',
+
+  // K48 PR 1 — DashboardApp, CoTAccordion, ResourceMeter, SkeletonLoader, ToastContainer
+  dash_provider_cloud: 'Cloud API',
+  dash_provider_local: 'GGUF cục bộ',
+  dash_error_title: 'Đã bắt lỗi giao diện Dashboard',
+  dash_error_dismiss: 'Đóng',
+  dash_sync_label: 'Đồng bộ',
+  dash_services_ratio: '{online}/{total} dịch vụ',
+  dash_loading_profile: 'Đang tải dữ liệu hồ sơ...',
+  dash_gpu_wizard_title: 'Trợ lý thiết lập GPU thông minh',
+  cot_reasoning_streaming: 'Đang suy luận...',
+  cot_reasoning_done: 'Quá trình suy luận',
+  cot_tokens: '{count} token',
+  res_meter_machine: 'Máy',
+  res_meter_yield_title: 'Governor đang hạ ưu tiên để nhường máy',
+  skeleton_loading_aria: 'Đang tải...',
+  toast_close_aria: 'Đóng thông báo'
 };
 
 const dictionaries: Record<string, Record<string, string>> = {

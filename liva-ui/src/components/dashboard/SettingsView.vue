@@ -13,8 +13,29 @@ import ObservationConsentPanel from './ObservationConsentPanel.vue';
 let resetTimeout: ReturnType<typeof setTimeout> | null = null;
 
 const gateway = useGateway();
-const { t } = useI18n();
+const { t, currentLang } = useI18n();
 const toast = useToast();
+const isOpeningSetup = ref(false);
+const isDesktopTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+const openModelSetup = async () => {
+    if (!isDesktopTauri() || isOpeningSetup.value) return;
+    isOpeningSetup.value = true;
+    try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('open_setup');
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.error('[SettingsView]', 'Không mở được màn tải mô hình', detail);
+        toast.error(
+            currentLang.value === 'vi-VN'
+                ? `Không mở được màn tải mô hình: ${detail}`
+                : `Could not open model downloader: ${detail}`,
+        );
+    } finally {
+        isOpeningSetup.value = false;
+    }
+};
 const isGeoEnabled = ref(false);
 const digestInterestsEnabled = ref(false);
 const digestInterestsHour = ref(7);
@@ -323,6 +344,37 @@ const cancelReset = () => {
                     </div>
                 </div>
             </div>
+        </div>
+    </div>
+
+    <!-- K36 (BL-32): Mở lại màn tải mô hình (chọn profile minimal/full) -->
+    <div class="card settings-section animate-fadeIn" data-testid="model-setup-card">
+        <div class="danger-item">
+            <div class="danger-info">
+                <h2 class="section-subtitle mb-1">
+                    {{ currentLang === 'vi-VN' ? '📦 Gói mô hình AI (Setup)' : '📦 AI Model Packages (Setup)' }}
+                </h2>
+                <p class="text-xs text-gray-400">
+                    {{
+                        currentLang === 'vi-VN'
+                            ? 'Mở lại màn tải mô hình để đổi gói (minimal / full), kiểm tra file còn thiếu hoặc tải bổ sung.'
+                            : 'Reopen the model downloader to switch profiles (minimal / full), check missing files, or download optional packages.'
+                    }}
+                </p>
+            </div>
+            <button
+                id="openSetupBtn"
+                data-testid="open-setup-btn"
+                class="btn-primary"
+                :disabled="isOpeningSetup || !isDesktopTauri()"
+                @click="openModelSetup"
+            >
+                {{
+                    currentLang === 'vi-VN'
+                        ? (isOpeningSetup ? 'Đang mở...' : 'Mở màn tải mô hình')
+                        : (isOpeningSetup ? 'Opening...' : 'Open model downloader')
+                }}
+            </button>
         </div>
     </div>
 

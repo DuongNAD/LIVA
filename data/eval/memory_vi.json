@@ -1,0 +1,1246 @@
+{
+  "schema_version": 1,
+  "language": "vi-VN",
+  "description": "Bộ đo truy hồi bộ nhớ nhiều phiên tiếng Việt theo khuôn LongMemEval (K50 MEMORY-EVAL): 5 nhóm x 12 kịch bản = 60 kịch bản trên 100 lượt hội thoại thuộc 33 phiên.",
+  "owner_id": "local",
+  "turns": [
+    {
+      "vec_id": "s01_t01",
+      "session_id": "conv_2026_09_01",
+      "date": "2026-09-01",
+      "created_at_ms": 1788224400000,
+      "user": "Chào Lyra, mình tên là Minh Đức, hiện đang làm kỹ sư hệ thống tại công ty Sao Bắc ở Hà Nội.",
+      "assistant": "Chào anh Minh Đức, mình đã ghi nhận anh đang công tác ở công ty Sao Bắc tại Hà Nội."
+    },
+    {
+      "vec_id": "s01_t02",
+      "session_id": "conv_2026_09_01",
+      "date": "2026-09-01",
+      "created_at_ms": 1788224520000,
+      "user": "Nhắc giúp mình một điều quan trọng: mình bị dị ứng nặng với tôm hùm và cua biển, ăn vào là nổi mề đay ngay.",
+      "assistant": "Mình nhớ rồi, anh Minh Đức bị dị ứng nặng với tôm hùm và cua biển."
+    },
+    {
+      "vec_id": "s01_t03",
+      "session_id": "conv_2026_09_01",
+      "date": "2026-09-01",
+      "created_at_ms": 1788224640000,
+      "user": "Sáng nào mình cũng uống một ly cà phê đen không đường trước 8 giờ sáng.",
+      "assistant": "Ghi nhận thói quen cà phê đen không đường buổi sáng của anh."
+    },
+    {
+      "vec_id": "s01_t04",
+      "session_id": "conv_2026_09_01",
+      "date": "2026-09-01",
+      "created_at_ms": 1788224760000,
+      "user": "Hôm nay trời Hà Nội mát mẻ quá, khoảng 26 độ nên đạp xe đi làm khá dễ chịu.",
+      "assistant": "Thời tiết đầu thu rất hợp để đạp xe, anh giữ sức khỏe nhé."
+    },
+    {
+      "vec_id": "s02_t01",
+      "session_id": "conv_2026_09_04",
+      "date": "2026-09-04",
+      "created_at_ms": 1788483600000,
+      "user": "Dự án trọng điểm quý này của nhóm mình mang mã ORION-7, làm bộ thu thập cảm biến công nghiệp.",
+      "assistant": "Đã lưu thông tin dự án ORION-7 về bộ thu thập cảm biến công nghiệp."
+    },
+    {
+      "vec_id": "s02_t02",
+      "session_id": "conv_2026_09_04",
+      "date": "2026-09-04",
+      "created_at_ms": 1788483720000,
+      "user": "Trưởng nhóm kỹ thuật phụ trách ORION-7 hiện tại là anh Hoàng Lâm, còn bạn Thảo Vy lo phần kiểm thử phần cứng.",
+      "assistant": "Mình nắm rồi: anh Hoàng Lâm dẫn kỹ thuật và bạn Thảo Vy phụ trách kiểm thử phần cứng cho ORION-7."
+    },
+    {
+      "vec_id": "s02_t03",
+      "session_id": "conv_2026_09_04",
+      "date": "2026-09-04",
+      "created_at_ms": 1788483840000,
+      "user": "Ngân sách mua linh kiện thử nghiệm đợt đầu của ORION-7 là 45 triệu đồng.",
+      "assistant": "Đã ghi nhận ngân sách đợt đầu của ORION-7 là 45 triệu đồng."
+    },
+    {
+      "vec_id": "s02_t04",
+      "session_id": "conv_2026_09_04",
+      "date": "2026-09-04",
+      "created_at_ms": 1788483960000,
+      "user": "Chiều nay mình vừa vá xong lỗi rò bộ nhớ nhỏ trong bộ đệm ring buffer của trình điều khiển UART.",
+      "assistant": "Chúc mừng anh xử lý gọn lỗi rò bộ nhớ trên ring buffer UART."
+    },
+    {
+      "vec_id": "s03_t01",
+      "session_id": "conv_2026_09_07",
+      "date": "2026-09-07",
+      "created_at_ms": 1788742800000,
+      "user": "Mình mới ký hợp đồng thuê căn hộ tầng 8 toà B12-409 khu đô thị Mỹ Đình, giá thuê 11 triệu một tháng.",
+      "assistant": "Chúc mừng anh có chỗ ở mới ở căn B12-409 khu Mỹ Đình với mức thuê 11 triệu mỗi tháng."
+    },
+    {
+      "vec_id": "s03_t02",
+      "session_id": "conv_2026_09_07",
+      "date": "2026-09-07",
+      "created_at_ms": 1788742920000,
+      "user": "Con mèo mướp nhà mình tên là Bơ, nặng khoảng 4,2 kg và rất thích nằm cạnh bộ phát Wi-Fi.",
+      "assistant": "Bé mèo Bơ nghe đáng yêu quá, nhớ đừng để bé đè lên bộ phát nóng nhé."
+    },
+    {
+      "vec_id": "s03_t03",
+      "session_id": "conv_2026_09_07",
+      "date": "2026-09-07",
+      "created_at_ms": 1788743040000,
+      "user": "Bộ phát Wi-Fi mình lắp ở phòng khách là ASUS RT-AX58U, chạy băng tần 5 GHz kênh 149.",
+      "assistant": "Đã lưu model router ASUS RT-AX58U dùng kênh 149 ở phòng khách."
+    },
+    {
+      "vec_id": "s03_t04",
+      "session_id": "conv_2026_09_07",
+      "date": "2026-09-07",
+      "created_at_ms": 1788743160000,
+      "user": "Tối nay mình nấu canh chua cá lóc với rau muống xào tỏi, ăn đơn giản thôi.",
+      "assistant": "Bữa tối đậm vị và thanh mát quá, chúc anh ngon miệng."
+    },
+    {
+      "vec_id": "s04_t01",
+      "session_id": "conv_2026_09_10",
+      "date": "2026-09-10",
+      "created_at_ms": 1789002000000,
+      "user": "Sáng 10/09 mình đi khám răng định kỳ ở phòng khám Nha khoa An Tâm, bác sĩ Phương dặn 6 tháng sau quay lại lấy cao răng.",
+      "assistant": "Mình đã lưu lịch khám răng ngày 10/09 tại Nha khoa An Tâm với bác sĩ Phương."
+    },
+    {
+      "vec_id": "s04_t02",
+      "session_id": "conv_2026_09_10",
+      "date": "2026-09-10",
+      "created_at_ms": 1789002120000,
+      "user": "Chiếc xe máy điện mình đi làm hằng ngày có biển số 29E2-741.85, gửi ở hầm B2.",
+      "assistant": "Đã nhớ biển số xe 29E2-741.85 gửi hầm B2."
+    },
+    {
+      "vec_id": "s04_t03",
+      "session_id": "conv_2026_09_10",
+      "date": "2026-09-10",
+      "created_at_ms": 1789002240000,
+      "user": "Điện thoại chính mình đang dùng là Pixel 8 Pro bản 256 GB màu xanh dương.",
+      "assistant": "Ghi nhận anh đang dùng Pixel 8 Pro 256 GB màu xanh dương."
+    },
+    {
+      "vec_id": "s05_t01",
+      "session_id": "conv_2026_09_14",
+      "date": "2026-09-14",
+      "created_at_ms": 1789347600000,
+      "user": "Ngày 14/09 mình chốt lịch đi công tác Huế từ 18/09 đến 20/09 để bàn giao bo mạch thử nghiệm.",
+      "assistant": "Đã ghi chuyến công tác Huế từ 18/09 tới 20/09."
+    },
+    {
+      "vec_id": "s05_t02",
+      "session_id": "conv_2026_09_14",
+      "date": "2026-09-14",
+      "created_at_ms": 1789347720000,
+      "user": "Vé máy bay khứ hồi Hà Nội - Huế lần này hết 2,8 triệu đồng, còn khách sạn Hương Giang tốn 1,9 triệu đồng.",
+      "assistant": "Mình đã ghi chi phí chuyến Huế: vé 2,8 triệu và khách sạn Hương Giang 1,9 triệu đồng."
+    },
+    {
+      "vec_id": "s05_t03",
+      "session_id": "conv_2026_09_14",
+      "date": "2026-09-14",
+      "created_at_ms": 1789347840000,
+      "user": "Mã thiết bị mẫu mình mang theo vào Huế là VESTA-42, bản mạch Rev 1.3.",
+      "assistant": "Đã lưu mã bo mẫu VESTA-42 Rev 1.3 cho chuyến công tác Huế."
+    },
+    {
+      "vec_id": "s05_t04",
+      "session_id": "conv_2026_09_14",
+      "date": "2026-09-14",
+      "created_at_ms": 1789347960000,
+      "user": "Không biết tối nay ở nhà có nên xem tiếp tập cuối bộ phim tài liệu về núi lửa không nhỉ.",
+      "assistant": "Nếu anh đã xong việc sớm thì xem thư giãn một tập rồi đi ngủ sớm cũng hợp lý."
+    },
+    {
+      "vec_id": "s06_t01",
+      "session_id": "conv_2026_09_18",
+      "date": "2026-09-18",
+      "created_at_ms": 1789693200000,
+      "user": "Mình mới mở máy chủ nội bộ phòng lab ở địa chỉ IP 10.24.8.15, cổng SSH đã đổi sang 2222.",
+      "assistant": "Đã ghi nhận máy chủ lab 10.24.8.15 dùng cổng SSH 2222."
+    },
+    {
+      "vec_id": "s06_t02",
+      "session_id": "conv_2026_09_18",
+      "date": "2026-09-18",
+      "created_at_ms": 1789693320000,
+      "user": "Ổ đĩa sao lưu dự phòng mình đang dùng cho mã nguồn là Samsung T7 dung lượng 1 TB.",
+      "assistant": "Ghi nhận ổ sao lưu Samsung T7 1 TB của anh."
+    },
+    {
+      "vec_id": "s06_t03",
+      "session_id": "conv_2026_09_18",
+      "date": "2026-09-18",
+      "created_at_ms": 1789693440000,
+      "user": "Hợp đồng cung cấp vỏ nhôm CNC với xưởng Cơ khí Trường Thịnh có mã HĐ-2026-419, hạn giao ngày 05/10.",
+      "assistant": "Mình đã lưu hợp đồng HĐ-2026-419 với xưởng Cơ khí Trường Thịnh, hạn giao 05/10."
+    },
+    {
+      "vec_id": "s07_t01",
+      "session_id": "conv_2026_09_21",
+      "date": "2026-09-21",
+      "created_at_ms": 1789952400000,
+      "user": "Mình vừa từ Huế về hôm qua 20/09. Buổi nghiệm thu VESTA-42 tại nhà máy Phú Bài đạt 98% chỉ tiêu nhiệt.",
+      "assistant": "Chúc mừng anh nghiệm thu VESTA-42 ở Phú Bài rất thành công."
+    },
+    {
+      "vec_id": "s07_t02",
+      "session_id": "conv_2026_09_21",
+      "date": "2026-09-21",
+      "created_at_ms": 1789952520000,
+      "user": "Sáng nay 21/09 mình đăng ký học thêm lớp tiếng Nhật N4 vào tối thứ Ba và thứ Năm, từ 19h30 đến 21h00.",
+      "assistant": "Đã lưu lịch học tiếng Nhật N4 vào tối thứ Ba và thứ Năm lúc 19h30-21h00."
+    },
+    {
+      "vec_id": "s07_t03",
+      "session_id": "conv_2026_09_21",
+      "date": "2026-09-21",
+      "created_at_ms": 1789952640000,
+      "user": "Ngôn ngữ lập trình mình yêu thích nhất để viết dịch vụ phụ trợ lúc này là Go vì biên dịch rất nhanh.",
+      "assistant": "Go rất gọn nhẹ và biên dịch nhanh cho các dịch vụ phụ trợ."
+    },
+    {
+      "vec_id": "s07_t04",
+      "session_id": "conv_2026_09_21",
+      "date": "2026-09-21",
+      "created_at_ms": 1789952760000,
+      "user": "Tuần này mình đang cố ngủ trước 23h00 vì tuần trước thức khuya quá mệt.",
+      "assistant": "Giữ nhịp ngủ sớm trước 23h sẽ giúp anh phục hồi năng lượng nhanh hơn."
+    },
+    {
+      "vec_id": "s08_t01",
+      "session_id": "conv_2026_09_25",
+      "date": "2026-09-25",
+      "created_at_ms": 1790298000000,
+      "user": "Ngày 25/09 mình chạy thử 10 km ở công viên Cầu Giấy, tốc độ trung bình đạt pace 6:15 mỗi km.",
+      "assistant": "Kết quả chạy 10 km với pace 6:15 rất ổn định, chúc mừng anh."
+    },
+    {
+      "vec_id": "s08_t02",
+      "session_id": "conv_2026_09_25",
+      "date": "2026-09-25",
+      "created_at_ms": 1790298120000,
+      "user": "Mình đang đọc dở cuốn sách 'Thiết kế ứng dụng hướng dữ liệu' của Martin Kleppmann, tới chương 5 về nhân bản.",
+      "assistant": "Chương 5 về nhân bản dữ liệu rất hay, anh cứ ghi chú lại những chỗ cần đối chiếu với hệ thống thực tế nhé."
+    },
+    {
+      "vec_id": "s08_t03",
+      "session_id": "conv_2026_09_25",
+      "date": "2026-09-25",
+      "created_at_ms": 1790298240000,
+      "user": "Phòng họp cố định hằng tuần của dự án ORION-7 hiện đặt tại phòng Sông Hồng tầng 5 mỗi sáng thứ Hai lúc 9h00.",
+      "assistant": "Đã lưu lịch họp ORION-7 sáng thứ Hai 9h00 tại phòng Sông Hồng tầng 5."
+    },
+    {
+      "vec_id": "s09_t01",
+      "session_id": "conv_2026_09_29",
+      "date": "2026-09-29",
+      "created_at_ms": 1790643600000,
+      "user": "Người hướng dẫn chuyên môn cho mình ở công ty Sao Bắc là chú Quang Hải, chuyên gia về hệ nhúng thời gian thực.",
+      "assistant": "Thật may mắn khi có chú Quang Hải hướng dẫn mảng nhúng thời gian thực."
+    },
+    {
+      "vec_id": "s09_t02",
+      "session_id": "conv_2026_09_29",
+      "date": "2026-09-29",
+      "created_at_ms": 1790643720000,
+      "user": "Quán bún chả mình hay dẫn đồng nghiệp đi ăn trưa nằm ở số 34 phố Duy Tân, cô chủ bán đến 14h là hết.",
+      "assistant": "Đã nhớ quán bún chả số 34 Duy Tân cho các buổi ăn trưa cùng nhóm."
+    },
+    {
+      "vec_id": "s09_t03",
+      "session_id": "conv_2026_09_29",
+      "date": "2026-09-29",
+      "created_at_ms": 1790643840000,
+      "user": "Hôm nay trời mưa rào suốt buổi chiều, đường Phạm Hùng kẹt xe gần 40 phút.",
+      "assistant": "Đi mưa tắc đường khá vất vả, về nhà anh nhớ tắm nước ấm nhé."
+    },
+    {
+      "vec_id": "s10_t01",
+      "session_id": "conv_2026_10_03",
+      "date": "2026-10-03",
+      "created_at_ms": 1790989200000,
+      "user": "Ngày 03/10 mình chốt lịch đi du lịch Đà Lạt cùng gia đình, dự kiến khởi hành ngày 24/10.",
+      "assistant": "Chuyến đi Đà Lạt ngày 24/10 cùng gia đình nghe thật háo hức."
+    },
+    {
+      "vec_id": "s10_t02",
+      "session_id": "conv_2026_10_03",
+      "date": "2026-10-03",
+      "created_at_ms": 1790989320000,
+      "user": "Đợt này mình mua thêm một chiếc đàn guitar acoustic hiệu Yamaha F310 giá 3,6 triệu đồng để tập cuối tuần.",
+      "assistant": "Yamaha F310 rất bền và hợp để tập đệm hát cuối tuần."
+    },
+    {
+      "vec_id": "s10_t03",
+      "session_id": "conv_2026_10_03",
+      "date": "2026-10-03",
+      "created_at_ms": 1790989440000,
+      "user": "Mình xếp lịch tự học guitar vào chiều Chủ nhật từ 15h00 đến 16h30 hằng tuần.",
+      "assistant": "Đã lưu lịch tự tập guitar chiều Chủ nhật lúc 15h00-16h30."
+    },
+    {
+      "vec_id": "s11_t01",
+      "session_id": "conv_2026_10_06",
+      "date": "2026-10-06",
+      "created_at_ms": 1791248400000,
+      "user": "Hôm qua 05/10 xưởng Cơ khí Trường Thịnh đã giao đủ 20 bộ vỏ nhôm theo hợp đồng HĐ-2026-419 đúng hạn.",
+      "assistant": "Tuyệt vời, vậy tiến độ vỏ nhôm cho ORION-7 không bị trễ."
+    },
+    {
+      "vec_id": "s11_t02",
+      "session_id": "conv_2026_10_06",
+      "date": "2026-10-06",
+      "created_at_ms": 1791248520000,
+      "user": "Cập nhật nhân sự ORION-7: anh Hoàng Lâm vừa chuyển sang bộ phận sản phẩm mới, từ 06/10 chị Ngọc Hà chính thức làm trưởng nhóm kỹ thuật ORION-7 thay anh ấy.",
+      "assistant": "Mình đã cập nhật: chị Ngọc Hà hiện là trưởng nhóm kỹ thuật mới của ORION-7."
+    },
+    {
+      "vec_id": "s11_t03",
+      "session_id": "conv_2026_10_06",
+      "date": "2026-10-06",
+      "created_at_ms": 1791248640000,
+      "user": "Đồng thời ban giám đốc duyệt tăng ngân sách linh kiện của ORION-7 từ 45 triệu lên 62 triệu đồng để thêm cảm biến nhiệt chuẩn công nghiệp.",
+      "assistant": "Đã cập nhật ngân sách linh kiện ORION-7 lên 62 triệu đồng."
+    },
+    {
+      "vec_id": "s11_t04",
+      "session_id": "conv_2026_10_06",
+      "date": "2026-10-06",
+      "created_at_ms": 1791248760000,
+      "user": "Sáng nay máy pha cà phê ở văn phòng bị kẹt van nên cả tầng phải xuống quán dưới sảnh mua.",
+      "assistant": "Đổi gió uống cà phê dưới sảnh một hôm cũng vui mà anh."
+    },
+    {
+      "vec_id": "s12_t01",
+      "session_id": "conv_2026_10_10",
+      "date": "2026-10-10",
+      "created_at_ms": 1791594000000,
+      "user": "Hôm nay 10/10 mình đi công tác TP.HCM hai ngày để gặp đối tác phân phối miền Nam.",
+      "assistant": "Chúc anh chuyến công tác TP.HCM ngày 10/10 thuận lợi."
+    },
+    {
+      "vec_id": "s12_t02",
+      "session_id": "conv_2026_10_10",
+      "date": "2026-10-10",
+      "created_at_ms": 1791594120000,
+      "user": "Chi phí chuyến TP.HCM lần này gồm vé máy bay 3,4 triệu đồng và khách sạn quận 3 hết 2,2 triệu đồng.",
+      "assistant": "Đã ghi chi phí chuyến TP.HCM: vé 3,4 triệu và khách sạn 2,2 triệu đồng."
+    },
+    {
+      "vec_id": "s12_t03",
+      "session_id": "conv_2026_10_10",
+      "date": "2026-10-10",
+      "created_at_ms": 1791594240000,
+      "user": "Mình có gặp đối tác tên anh Quốc Bảo ở công ty Nam Việt, họ đặt mã lô thử nghiệm đầu tiên là PX-704.",
+      "assistant": "Đã lưu tên anh Quốc Bảo (công ty Nam Việt) và mã lô thử nghiệm PX-704."
+    },
+    {
+      "vec_id": "s13_t01",
+      "session_id": "conv_2026_10_15",
+      "date": "2026-10-15",
+      "created_at_ms": 1792026000000,
+      "user": "Hôm nay 15/10 mình họp rà soát mốc quý 4 với khách hàng Nam Việt về lô PX-704; chốt hạn bàn giao bản sản xuất vào ngày 20/11.",
+      "assistant": "Đã lưu mốc bàn giao bản sản xuất lô PX-704 là ngày 20/11 sau cuộc họp 15/10."
+    },
+    {
+      "vec_id": "s13_t02",
+      "session_id": "conv_2026_10_15",
+      "date": "2026-10-15",
+      "created_at_ms": 1792026120000,
+      "user": "À, phòng họp hằng tuần của dự án ORION-7 vừa đổi sang phòng Tràng An tầng 9 vì phòng Sông Hồng đang sửa điều hoà.",
+      "assistant": "Đã cập nhật phòng họp ORION-7 sang phòng Tràng An tầng 9."
+    },
+    {
+      "vec_id": "s13_t03",
+      "session_id": "conv_2026_10_15",
+      "date": "2026-10-15",
+      "created_at_ms": 1792026240000,
+      "user": "Chiều nay mình định gọi đồ ăn cho nhóm mừng xong mốc rà soát, nhớ là nhà hàng Hải Sản Biển Đông hay có cua ghẹ nên chắc đổi sang quán đồ nướng Nhật.",
+      "assistant": "Đúng rồi, anh bị dị ứng cua biển nên chọn quán đồ nướng Nhật sẽ an toàn hơn nhiều."
+    },
+    {
+      "vec_id": "s14_t01",
+      "session_id": "conv_2026_10_18",
+      "date": "2026-10-18",
+      "created_at_ms": 1792285200000,
+      "user": "Do mẹ mình bận lịch khám sức khoẻ nên gia đình quyết định dời ngày khởi hành chuyến du lịch Đà Lạt từ 24/10 sang 07/11.",
+      "assistant": "Mình đã cập nhật ngày khởi hành chuyến Đà Lạt của gia đình sang 07/11."
+    },
+    {
+      "vec_id": "s14_t02",
+      "session_id": "conv_2026_10_18",
+      "date": "2026-10-18",
+      "created_at_ms": 1792285320000,
+      "user": "Sáng 18/10 mình vừa đổi điện thoại sang iPhone 16 Pro bản 512 GB màu titan tự nhiên vì máy Pixel cũ bị chai pin.",
+      "assistant": "Đã cập nhật máy chính mới của anh là iPhone 16 Pro 512 GB màu titan tự nhiên."
+    },
+    {
+      "vec_id": "s14_t03",
+      "session_id": "conv_2026_10_18",
+      "date": "2026-10-18",
+      "created_at_ms": 1792285440000,
+      "user": "Chiều nay gió mùa đông bắc tràn về sớm, nhiệt độ giảm xuống còn 20 độ.",
+      "assistant": "Trời trở lạnh đột ngột, anh nhớ mặc thêm áo khoác mỏng khi ra ngoài."
+    },
+    {
+      "vec_id": "s15_t01",
+      "session_id": "conv_2026_10_22",
+      "date": "2026-10-22",
+      "created_at_ms": 1792630800000,
+      "user": "Bác sĩ tiêu hoá mới khuyên mình bỏ hẳn cà phê buổi sáng vì đau dạ dày, nên từ 22/10 mình chuyển sang uống trà gạo lứt rang không đường.",
+      "assistant": "Mình đã cập nhật thói quen sáng của anh sang trà gạo lứt rang không đường, chúc dạ dày anh sớm ổn."
+    },
+    {
+      "vec_id": "s15_t02",
+      "session_id": "conv_2026_10_22",
+      "date": "2026-10-22",
+      "created_at_ms": 1792630920000,
+      "user": "Mình vừa nhận được lời mời làm việc mới ở công ty Thiên Hà số 2 Đà Nẵng, đang cân nhắc kỹ.",
+      "assistant": "Cơ hội mới ở Đà Nẵng rất đáng cân nhắc, anh cứ so sánh kỹ môi trường và lộ trình nhé."
+    },
+    {
+      "vec_id": "s15_t03",
+      "session_id": "conv_2026_10_22",
+      "date": "2026-10-22",
+      "created_at_ms": 1792631040000,
+      "user": "Tháng này tiền điện căn hộ hết 840 nghìn đồng, giảm hơn tháng trước gần 200 nghìn nhờ trời mát.",
+      "assistant": "Trời thu mát nên ít bật điều hoà, tiền điện giảm hẳn."
+    },
+    {
+      "vec_id": "s16_t01",
+      "session_id": "conv_2026_10_26",
+      "date": "2026-10-26",
+      "created_at_ms": 1792976400000,
+      "user": "Hôm nay 26/10 mình chạy giải bán marathon Hồ Tây cự ly 10 km, cải thiện thành tích xuống còn pace 5:35 mỗi km!",
+      "assistant": "Quá ấn tượng! Pace 5:35 cho 10 km là bước tiến lớn so với tháng trước."
+    },
+    {
+      "vec_id": "s16_t02",
+      "session_id": "conv_2026_10_26",
+      "date": "2026-10-26",
+      "created_at_ms": 1792976520000,
+      "user": "Sau 2 tháng làm Rust cho phần firmware và lõi dịch vụ, giờ Rust đã trở thành ngôn ngữ lập trình mình yêu thích nhất thay cho Go.",
+      "assistant": "Đã cập nhật: ngôn ngữ lập trình anh yêu thích nhất hiện nay là Rust."
+    },
+    {
+      "vec_id": "s16_t03",
+      "session_id": "conv_2026_10_26",
+      "date": "2026-10-26",
+      "created_at_ms": 1792976640000,
+      "user": "Mã bản dựng firmware ổn định đầu tiên cho bộ cảm biến là LYRA-309, đã gắn thẻ trên GitLab nội bộ.",
+      "assistant": "Đã lưu mã bản dựng firmware LYRA-309 trên GitLab nội bộ."
+    },
+    {
+      "vec_id": "s17_t01",
+      "session_id": "conv_2026_10_30",
+      "date": "2026-10-30",
+      "created_at_ms": 1793322000000,
+      "user": "Ổ Samsung T7 1 TB bị đầy rồi nên ngày 30/10 mình đã đổi hẳn sang ổ sao lưu Crucial X9 Pro dung lượng 4 TB.",
+      "assistant": "Đã cập nhật ổ sao lưu dự phòng mới của anh là Crucial X9 Pro 4 TB."
+    },
+    {
+      "vec_id": "s17_t02",
+      "session_id": "conv_2026_10_30",
+      "date": "2026-10-30",
+      "created_at_ms": 1793322120000,
+      "user": "Mình cũng nâng cấp laptop cá nhân sang MacBook Air M5 bản 32 GB RAM, mình đặt tên máy trong mạng LAN là M5-AIR-32.",
+      "assistant": "Máy M5-AIR-32 RAM 32 GB chạy các tác vụ biên dịch và mô hình cục bộ rất mượt."
+    },
+    {
+      "vec_id": "s17_t03",
+      "session_id": "conv_2026_10_30",
+      "date": "2026-10-30",
+      "created_at_ms": 1793322240000,
+      "user": "Hôm nay mình dọn lại bàn làm việc, thay dây cáp DisplayPort mới và dán nhãn toàn bộ bộ nguồn.",
+      "assistant": "Bàn làm việc gọn gàng sẽ giúp tập trung hơn nhiều."
+    },
+    {
+      "vec_id": "s18_t01",
+      "session_id": "conv_2026_11_02",
+      "date": "2026-11-02",
+      "created_at_ms": 1793581200000,
+      "user": "Tin lớn nhé Lyra: mình đã chính thức nhận việc tại công ty Công nghệ Khải Minh ở Hà Nội (mảng AI nhúng), bắt đầu đi làm từ ngày 02/11 và đã nghỉ ở Sao Bắc.",
+      "assistant": "Chúc mừng anh Minh Đức bước sang chặng đường mới tại công ty Công nghệ Khải Minh từ ngày 02/11!"
+    },
+    {
+      "vec_id": "s18_t02",
+      "session_id": "conv_2026_11_02",
+      "date": "2026-11-02",
+      "created_at_ms": 1793581320000,
+      "user": "Ở công ty Công nghệ Khải Minh, người hướng dẫn chuyên môn mới của mình là anh Trung Kiên, kiến trúc sư trưởng phần mềm.",
+      "assistant": "Đã cập nhật người hướng dẫn chuyên môn mới của anh là anh Trung Kiên tại Công nghệ Khải Minh."
+    },
+    {
+      "vec_id": "s18_t03",
+      "session_id": "conv_2026_11_02",
+      "date": "2026-11-02",
+      "created_at_ms": 1793581440000,
+      "user": "Dự án đầu tiên mình nhận tại Khải Minh có mã KHOA-88, nghiên cứu trợ lý giọng nói chạy ngoại tuyến trên bo ARM.",
+      "assistant": "Đã lưu dự án mới mã KHOA-88 về trợ lý giọng nói ngoại tuyến trên ARM."
+    },
+    {
+      "vec_id": "s18_t04",
+      "session_id": "conv_2026_11_02",
+      "date": "2026-11-02",
+      "created_at_ms": 1793581560000,
+      "user": "Buổi trưa đầu tiên ở văn phòng mới, đồng nghiệp dẫn đi ăn phở gà ta gần công viên Thống Nhất rất ngon.",
+      "assistant": "Khởi đầu ở công ty mới thật ấm áp và vui vẻ."
+    },
+    {
+      "vec_id": "s19_t01",
+      "session_id": "conv_2026_11_05",
+      "date": "2026-11-05",
+      "created_at_ms": 1793840400000,
+      "user": "Vì công ty Khải Minh ở mạn Cầu Giấy - Tây Hồ nên ngày 05/11 mình chuyển nhà từ Mỹ Đình sang căn hộ tầng 12 toà Sunview Tây Hồ, giá thuê 13,5 triệu một tháng.",
+      "assistant": "Đã cập nhật nơi ở mới của anh tại tầng 12 toà Sunview Tây Hồ với giá thuê 13,5 triệu/tháng."
+    },
+    {
+      "vec_id": "s19_t02",
+      "session_id": "conv_2026_11_05",
+      "date": "2026-11-05",
+      "created_at_ms": 1793840520000,
+      "user": "Bé mèo Bơ sang nhà mới Tây Hồ chạy nhảy suốt buổi, mình phải lắp thêm lưới an toàn ban công hết 1,4 triệu đồng.",
+      "assistant": "Lắp lưới ban công cho bé Bơ rất cần thiết ở tầng cao."
+    },
+    {
+      "vec_id": "s19_t03",
+      "session_id": "conv_2026_11_05",
+      "date": "2026-11-05",
+      "created_at_ms": 1793840640000,
+      "user": "Mình đã đọc xong cuốn 'Thiết kế ứng dụng hướng dữ liệu' hôm 04/11 và bắt đầu đọc cuốn 'Lập trình Rust thực chiến' bản tiếng Việt.",
+      "assistant": "Chúc mừng anh đọc trọn bộ sách của Martin Kleppmann và sang cuốn Lập trình Rust thực chiến."
+    },
+    {
+      "vec_id": "s20_t01",
+      "session_id": "conv_2026_11_09",
+      "date": "2026-11-09",
+      "created_at_ms": 1794186000000,
+      "user": "Cả nhà vừa đi Đà Lạt về tối 09/11, khởi hành đúng sáng 07/11 như đã dời lịch. Thời tiết trên đó se lạnh 16 độ rất thích.",
+      "assistant": "Nghe chuyến đi Đà Lạt 07/11-09/11 của gia đình anh thật tuyệt vời."
+    },
+    {
+      "vec_id": "s20_t02",
+      "session_id": "conv_2026_11_09",
+      "date": "2026-11-09",
+      "created_at_ms": 1794186120000,
+      "user": "Tổng chi phí chuyến Đà Lạt của cả nhà hết 14,5 triệu đồng, trong đó tiền homestay đồi thông là 4,8 triệu.",
+      "assistant": "Đã ghi nhận chi phí chuyến Đà Lạt tổng 14,5 triệu đồng (homestay 4,8 triệu)."
+    },
+    {
+      "vec_id": "s20_t03",
+      "session_id": "conv_2026_11_09",
+      "date": "2026-11-09",
+      "created_at_ms": 1794186240000,
+      "user": "Trên Đà Lạt mình có mua 2 gói trà atiso túi lọc và một cân hồng treo gió làm quà cho nhóm KHOA-88.",
+      "assistant": "Quà đặc sản Đà Lạt mang lên văn phòng mới chắc chắn mọi người rất thích."
+    },
+    {
+      "vec_id": "s21_t01",
+      "session_id": "conv_2026_11_13",
+      "date": "2026-11-13",
+      "created_at_ms": 1794531600000,
+      "user": "Ngày 13/11 mình đi hiến máu nhân đạo tại Viện Huyết học Trung ương, lần thứ 4 rồi, lấy 350 ml và sức khoẻ hoàn toàn ổn.",
+      "assistant": "Nghĩa cử rất đẹp, anh nhớ uống đủ nước và ăn bồi bổ sau hiến máu nhé."
+    },
+    {
+      "vec_id": "s21_t02",
+      "session_id": "conv_2026_11_13",
+      "date": "2026-11-13",
+      "created_at_ms": 1794531720000,
+      "user": "Cùng ngày 13/11, bạn Thảo Vy nhắn báo bộ ORION-7 đã hoàn tất kiểm định EMC ở phòng thí nghiệm cũ.",
+      "assistant": "Tin vui từ nhóm cũ, dự án ORION-7 vậy là đã qua cửa ải EMC."
+    },
+    {
+      "vec_id": "s21_t03",
+      "session_id": "conv_2026_11_13",
+      "date": "2026-11-13",
+      "created_at_ms": 1794531840000,
+      "user": "Tối nay mình thử làm bánh mì nướng bơ tỏi bằng nồi chiên không dầu ở 170 độ trong 6 phút, giòn rụm luôn.",
+      "assistant": "Nghe hấp dẫn quá, công thức 170 độ 6 phút rất dễ nhớ."
+    },
+    {
+      "vec_id": "s22_t01",
+      "session_id": "conv_2026_11_17",
+      "date": "2026-11-17",
+      "created_at_ms": 1794877200000,
+      "user": "Trong dự án KHOA-88, mình phụ trách tối ưu độ trễ STT còn bạn Gia Huy lo phần giao thức truyền âm thanh TLS.",
+      "assistant": "Đã lưu phân công nhóm KHOA-88: anh tối ưu STT và bạn Gia Huy phụ trách giao thức truyền âm thanh TLS."
+    },
+    {
+      "vec_id": "s22_t02",
+      "session_id": "conv_2026_11_17",
+      "date": "2026-11-17",
+      "created_at_ms": 1794877320000,
+      "user": "Mốc trình diễn bản mẫu đầu tiên của KHOA-88 trước hội đồng công ty Khải Minh là ngày 12/12/2026.",
+      "assistant": "Đã lưu mốc trình diễn bản mẫu KHOA-88 vào ngày 12/12/2026."
+    },
+    {
+      "vec_id": "s22_t03",
+      "session_id": "conv_2026_11_17",
+      "date": "2026-11-17",
+      "created_at_ms": 1794877440000,
+      "user": "Chiều nay mình cập nhật bảng tính chi tiêu tháng 11, thấy khoản ăn uống đang bám sát dự toán.",
+      "assistant": "Theo dõi chi tiêu đều đặn giúp kiểm soát ngân sách rất tốt."
+    },
+    {
+      "vec_id": "s23_t01",
+      "session_id": "conv_2026_11_20",
+      "date": "2026-11-20",
+      "created_at_ms": 1795136400000,
+      "user": "Lớp tiếng Nhật N4 mình thi giữa khoá hôm 20/11 đạt 88/100 điểm, cô giáo khen phần nghe tiến bộ rõ.",
+      "assistant": "Chúc mừng anh đạt 88/100 bài thi giữa khoá tiếng Nhật N4!"
+    },
+    {
+      "vec_id": "s23_t02",
+      "session_id": "conv_2026_11_20",
+      "date": "2026-11-20",
+      "created_at_ms": 1795136520000,
+      "user": "Mình đặt lịch đưa mèo Bơ đi tiêm nhắc lại vắc-xin 4 bệnh vào sáng thứ Bảy ngày 28/11 tại phòng khám thú y PetCare Tây Hồ.",
+      "assistant": "Đã lưu lịch tiêm vắc-xin cho bé Bơ sáng 28/11 tại PetCare Tây Hồ."
+    },
+    {
+      "vec_id": "s23_t03",
+      "session_id": "conv_2026_11_20",
+      "date": "2026-11-20",
+      "created_at_ms": 1795136640000,
+      "user": "Hôm nay mình thử dùng trình soạn thảo Zed thay VS Code để viết Rust, thấy khởi động nhanh hơn hẳn.",
+      "assistant": "Zed viết bằng Rust nên phản hồi rất nhanh khi mở dự án lớn."
+    },
+    {
+      "vec_id": "s24_t01",
+      "session_id": "conv_2026_11_24",
+      "date": "2026-11-24",
+      "created_at_ms": 1795482000000,
+      "user": "Mình mua bộ phần cứng Raspberry Pi 5 bản 8 GB RAM kèm bo micro ReSpeaker XVF3800 để thử nghiệm cho KHOA-88, tổng giá 4,1 triệu đồng.",
+      "assistant": "Đã lưu bộ phần cứng thử nghiệm KHOA-88 gồm Raspberry Pi 5 8 GB và ReSpeaker XVF3800 trị giá 4,1 triệu."
+    },
+    {
+      "vec_id": "s24_t02",
+      "session_id": "conv_2026_11_24",
+      "date": "2026-11-24",
+      "created_at_ms": 1795482120000,
+      "user": "Hôm 24/11 mình cũng đăng ký thẻ tập bơi mùa đông ở bể bơi bốn mùa Quan Hoa, gói 3 tháng hết 2,7 triệu, dự định bơi sáng thứ Tư và thứ Bảy.",
+      "assistant": "Đã ghi nhận gói bơi 3 tháng ở bể Quan Hoa và lịch bơi sáng thứ Tư, thứ Bảy."
+    },
+    {
+      "vec_id": "s24_t03",
+      "session_id": "conv_2026_11_24",
+      "date": "2026-11-24",
+      "created_at_ms": 1795482240000,
+      "user": "Sáng nay sương mù dày quá, nhìn từ ban công tầng 12 ra Hồ Tây mờ trắng cả mặt nước.",
+      "assistant": "Mùa đông Hồ Tây hay có sương sớm, khung cảnh rất thơ mộng."
+    },
+    {
+      "vec_id": "s25_t01",
+      "session_id": "conv_2026_11_27",
+      "date": "2026-11-27",
+      "created_at_ms": 1795741200000,
+      "user": "Quán chay ngon gần nhà mới Tây Hồ là quán Hương Sen ở ngõ 12 đường Đặng Thai Mai, mình định cuối tuần mời bố mẹ qua ăn.",
+      "assistant": "Đã lưu quán chay Hương Sen ở ngõ 12 Đặng Thai Mai."
+    },
+    {
+      "vec_id": "s25_t02",
+      "session_id": "conv_2026_11_27",
+      "date": "2026-11-27",
+      "created_at_ms": 1795741320000,
+      "user": "Hôm 27/11 mình có đặt trước đôi giày chạy bộ mới hiệu Asics Novablast 5 cỡ 42 màu trắng xanh để chuẩn bị giải 21 km tháng 1 năm sau.",
+      "assistant": "Đã lưu thông tin đôi Asics Novablast 5 cỡ 42 chuẩn bị cho giải 21 km tháng 1."
+    },
+    {
+      "vec_id": "s25_t03",
+      "session_id": "conv_2026_11_27",
+      "date": "2026-11-27",
+      "created_at_ms": 1795741440000,
+      "user": "Tối nay mình cập nhật lại hệ điều hành macOS và dọn bộ nhớ tạm hơn 15 GB.",
+      "assistant": "Dọn bớt bộ nhớ tạm giúp ổ SSD thoáng và biên dịch nhanh hơn."
+    },
+    {
+      "vec_id": "s26_t01",
+      "session_id": "conv_2026_11_30",
+      "date": "2026-11-30",
+      "created_at_ms": 1796000400000,
+      "user": "Chiều 28/11 mình đã đưa bé Bơ đi tiêm vắc-xin 4 bệnh ở PetCare Tây Hồ xong xuôi, bác sĩ bảo tháng 11 năm sau mới phải tiêm nhắc lại.",
+      "assistant": "Mừng bé Bơ tiêm xong khoẻ mạnh, vậy lịch nhắc lại sẽ vào tháng 11/2027."
+    },
+    {
+      "vec_id": "s26_t02",
+      "session_id": "conv_2026_11_30",
+      "date": "2026-11-30",
+      "created_at_ms": 1796000520000,
+      "user": "Hôm nay 30/11 nhóm KHOA-88 chạy thử được độ trễ từ lúc dừng nói tới lúc phát câu đầu trên Pi 5 xuống còn 780 ms.",
+      "assistant": "Mốc 780 ms trên Pi 5 cho KHOA-88 rất khả quan trước buổi trình diễn 12/12!"
+    },
+    {
+      "vec_id": "s26_t03",
+      "session_id": "conv_2026_11_30",
+      "date": "2026-11-30",
+      "created_at_ms": 1796000640000,
+      "user": "Ngày mai đầu tháng 12 mình nhớ đóng tiền thuê nhà 13,5 triệu cho chủ nhà Tây Hồ trước ngày 5.",
+      "assistant": "Mình nhớ rồi, hạn đóng tiền thuê nhà 13,5 triệu là trước mùng 5 hàng tháng."
+    },
+    {
+      "vec_id": "s26_t04",
+      "session_id": "conv_2026_11_30",
+      "date": "2026-11-30",
+      "created_at_ms": 1796000760000,
+      "user": "Hôm nay có chút nắng hanh cuối tháng 11, phơi quần áo ngoài ban công khô rất nhanh.",
+      "assistant": "Nắng hanh đầu đông vừa dễ chịu vừa tiện dọn dẹp nhà cửa."
+    },
+    {
+      "vec_id": "s27_t01",
+      "session_id": "conv_2026_09_12",
+      "date": "2026-09-12",
+      "created_at_ms": 1789174800000,
+      "user": "Mình mới tải thử bộ công cụ profiling flamegraph để kiểm tra hàm nào ngốn CPU nhất khi phân tích JSON.",
+      "assistant": "Flamegraph rất trực quan để khoanh vùng điểm nóng CPU."
+    },
+    {
+      "vec_id": "s27_t02",
+      "session_id": "conv_2026_09_12",
+      "date": "2026-09-12",
+      "created_at_ms": 1789174920000,
+      "user": "Chiều nay mình đi siêu thị mua thêm gạo ST25, trứng gà ta và hộp yến mạch cho cả tuần.",
+      "assistant": "Chuẩn bị sẵn thực phẩm đầu tuần sẽ tiết kiệm nhiều thời gian nấu nướng."
+    },
+    {
+      "vec_id": "s27_t03",
+      "session_id": "conv_2026_10_08",
+      "date": "2026-10-08",
+      "created_at_ms": 1791421200000,
+      "user": "Sáng nay mạng cáp quang khu vực hơi chập chờn khoảng 10 phút rồi tự ổn định lại.",
+      "assistant": "May là đường truyền tự phục hồi nhanh, không ảnh hưởng cuộc họp."
+    },
+    {
+      "vec_id": "s27_t04",
+      "session_id": "conv_2026_10_08",
+      "date": "2026-10-08",
+      "created_at_ms": 1791421320000,
+      "user": "Mình vừa thay bộ lọc không khí HEPA trong phòng ngủ sau 6 tháng sử dụng.",
+      "assistant": "Thay lõi lọc đúng định kỳ giúp không khí phòng ngủ sạch và ngủ sâu hơn."
+    },
+    {
+      "vec_id": "s27_t05",
+      "session_id": "conv_2026_10_20",
+      "date": "2026-10-20",
+      "created_at_ms": 1792458000000,
+      "user": "Hôm nay mình sửa xong chân đế màn hình bị lỏng ốc bằng bộ tua vít lục giác.",
+      "assistant": "Siết chặt lại ốc chân đế sẽ giữ màn hình cân bằng và an toàn."
+    },
+    {
+      "vec_id": "s27_t06",
+      "session_id": "conv_2026_10_20",
+      "date": "2026-10-20",
+      "created_at_ms": 1792458120000,
+      "user": "Tối nay trời nhiều mây nên không ngắm được mưa sao băng rồi.",
+      "assistant": "Tiếc quá, hẹn dịp trời quang khác vậy anh nhé."
+    },
+    {
+      "vec_id": "s27_t07",
+      "session_id": "conv_2026_11_11",
+      "date": "2026-11-11",
+      "created_at_ms": 1794358800000,
+      "user": "Đợt khuyến mãi 11/11 mình chỉ mua đúng hộp pin sạc AA và mấy cuốn sổ tay kẻ ô, không mua đồ linh tinh.",
+      "assistant": "Mua sắm có kế hoạch vậy rất tiết kiệm và gọn nhà."
+    },
+    {
+      "vec_id": "s27_t08",
+      "session_id": "conv_2026_11_11",
+      "date": "2026-11-11",
+      "created_at_ms": 1794358920000,
+      "user": "Mình đang nghe danh sách nhạc không lời lo-fi lúc viết tài liệu kỹ thuật cho đỡ buồn ngủ.",
+      "assistant": "Nhạc không lời nhịp đều rất dễ giữ mạch tập trung khi viết tài liệu."
+    },
+    {
+      "vec_id": "s27_t09",
+      "session_id": "conv_2026_11_22",
+      "date": "2026-11-22",
+      "created_at_ms": 1795309200000,
+      "user": "Chiều Chủ nhật mình ngồi lau sạch bàn phím cơ và tra lại dầu cho phím cách.",
+      "assistant": "Bàn phím cơ bảo dưỡng xong gõ êm tay hẳn."
+    },
+    {
+      "vec_id": "s27_t10",
+      "session_id": "conv_2026_11_22",
+      "date": "2026-11-22",
+      "created_at_ms": 1795309320000,
+      "user": "Bữa tối mình hấp khoai lang mật với ức gà áp chảo, ăn nhẹ nhàng sau buổi chạy.",
+      "assistant": "Bữa ăn nhiều đạm và tinh bột tốt rất hợp sau khi tập thể thao."
+    },
+    {
+      "vec_id": "s27_t11",
+      "session_id": "conv_2026_11_25",
+      "date": "2026-11-25",
+      "created_at_ms": 1795568400000,
+      "user": "Mình vừa dọn lại hộp thư công việc, lưu trữ hơn 120 email cũ của quý 3.",
+      "assistant": "Hộp thư gọn gàng sẽ đỡ bỏ sót các thông báo quan trọng."
+    },
+    {
+      "vec_id": "s27_t12",
+      "session_id": "conv_2026_11_25",
+      "date": "2026-11-25",
+      "created_at_ms": 1795568520000,
+      "user": "Tối nay gió lạnh thổi mạnh qua khe cửa sổ, lát mình dán thêm gioăng cao su cách âm.",
+      "assistant": "Dán gioăng cửa sổ vừa chắn gió lạnh vừa giảm tiếng ồn đường phố."
+    },
+    {
+      "vec_id": "s27_t13",
+      "session_id": "conv_2026_11_29",
+      "date": "2026-11-29",
+      "created_at_ms": 1795914000000,
+      "user": "Mình vừa cắt tỉa mấy chậu cây trầu bà ngoài ban công và bón thêm phân hữu cơ.",
+      "assistant": "Chăm cây cuối tuần là cách thư giãn mắt rất tốt sau tuần làm việc."
+    },
+    {
+      "vec_id": "s27_t14",
+      "session_id": "conv_2026_11_29",
+      "date": "2026-11-29",
+      "created_at_ms": 1795914120000,
+      "user": "Sáng Chủ nhật mình tự pha ấm trà ô long nóng ngồi đọc tin công nghệ.",
+      "assistant": "Một buổi sáng cuối tuần thật thư thái."
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "IE-01",
+      "group": "trich_thong_tin",
+      "query": "Dự án mã ORION-7 của nhóm mình làm về sản phẩm gì?",
+      "expected_vec_ids": ["s02_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-02",
+      "group": "trich_thong_tin",
+      "query": "Bo mạch thử nghiệm mang vào Huế có mã là gì và phiên bản mạch nào?",
+      "expected_vec_ids": ["s05_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-03",
+      "group": "trich_thong_tin",
+      "query": "Hợp đồng HĐ-2026-419 ký với xưởng nào để làm gì?",
+      "expected_vec_ids": ["s06_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-04",
+      "group": "trich_thong_tin",
+      "query": "Mã lô thử nghiệm PX-704 là do đối tác nào đặt?",
+      "expected_vec_ids": ["s12_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-05",
+      "group": "trich_thong_tin",
+      "query": "Mình bị dị ứng nặng với những loại hải sản nào?",
+      "expected_vec_ids": ["s01_t02"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "IE-06",
+      "group": "trich_thong_tin",
+      "query": "Biển số chiếc xe máy điện mình đi làm hằng ngày là bao nhiêu?",
+      "expected_vec_ids": ["s04_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-07",
+      "group": "trich_thong_tin",
+      "query": "Bộ phát Wi-Fi ở phòng khách hiệu gì và đang chạy kênh nào?",
+      "expected_vec_ids": ["s03_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-08",
+      "group": "trich_thong_tin",
+      "query": "Địa chỉ IP và cổng SSH của máy chủ nội bộ phòng lab là gì?",
+      "expected_vec_ids": ["s06_t01"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "IE-09",
+      "group": "trich_thong_tin",
+      "query": "Con mèo mướp ở nhà mình tên gì và nặng bao nhiêu?",
+      "expected_vec_ids": ["s03_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-10",
+      "group": "trich_thong_tin",
+      "query": "Bản dựng firmware ổn định đầu tiên gắn thẻ trên GitLab có mã là gì?",
+      "expected_vec_ids": ["s16_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-11",
+      "group": "trich_thong_tin",
+      "query": "Laptop MacBook Air M5 của mình được đặt tên gì trong mạng LAN?",
+      "expected_vec_ids": ["s17_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "IE-12",
+      "group": "trich_thong_tin",
+      "query": "Quán chay gần nhà ở Tây Hồ tên là gì và nằm ở địa chỉ nào?",
+      "expected_vec_ids": ["s25_t01"],
+      "has_code_or_proper_noun": true
+    },
+
+    {
+      "id": "MS-01",
+      "group": "da_phien",
+      "query": "Tổng tiền vé máy bay của cả hai chuyến công tác Huế và TP.HCM là bao nhiêu?",
+      "expected_vec_ids": ["s05_t02", "s12_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-02",
+      "group": "da_phien",
+      "query": "Dự án KHOA-88 nghiên cứu về gì, ai phụ trách giao thức TLS và hạn trình diễn ngày nào?",
+      "expected_vec_ids": ["s18_t03", "s22_t01", "s22_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-03",
+      "group": "da_phien",
+      "query": "Lịch học tiếng Nhật N4 và lịch tự tập guitar trong tuần của mình rơi vào những buổi nào?",
+      "expected_vec_ids": ["s07_t02", "s10_t03"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "MS-04",
+      "group": "da_phien",
+      "query": "Đồ ăn nào mình cần tránh khi đi liên hoan nhóm và quán bún chả quen ở Duy Tân nằm ở số mấy?",
+      "expected_vec_ids": ["s01_t02", "s09_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-05",
+      "group": "da_phien",
+      "query": "Bộ phần cứng thử nghiệm cho KHOA-88 gồm những thiết bị gì và gần đây đạt độ trễ bao nhiêu ms?",
+      "expected_vec_ids": ["s24_t01", "s26_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-06",
+      "group": "da_phien",
+      "query": "Đối tác Nam Việt đặt mã lô nào và hạn bàn giao bản sản xuất là ngày mấy?",
+      "expected_vec_ids": ["s12_t03", "s13_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-07",
+      "group": "da_phien",
+      "query": "Tiền thuê nhà mới ở Tây Hồ cao hơn căn Mỹ Đình cũ bao nhiêu mỗi tháng?",
+      "expected_vec_ids": ["s03_t01", "s19_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-08",
+      "group": "da_phien",
+      "query": "Mình đã lắp lưới ban công và đưa mèo Bơ đi tiêm vắc-xin ở Tây Hồ với chi tiết thế nào?",
+      "expected_vec_ids": ["s19_t02", "s26_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-09",
+      "group": "da_phien",
+      "query": "Hợp đồng HĐ-2026-419 đặt vỏ nhôm với xưởng nào và đã giao đủ số lượng chưa?",
+      "expected_vec_ids": ["s06_t03", "s11_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-10",
+      "group": "da_phien",
+      "query": "Lịch tập thể thao hằng tuần của mình gồm bơi ở đâu và đôi giày chạy mới đặt mua hiệu gì?",
+      "expected_vec_ids": ["s24_t02", "s25_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-11",
+      "group": "da_phien",
+      "query": "Quà mình mua ở Đà Lạt mang tặng nhóm KHOA-88 là gì và tổng chi phí chuyến Đà Lạt hết bao nhiêu?",
+      "expected_vec_ids": ["s20_t02", "s20_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "MS-12",
+      "group": "da_phien",
+      "query": "Trong ORION-7, bạn Thảo Vy phụ trách mảng gì và gần nhất báo tin gì về kiểm định?",
+      "expected_vec_ids": ["s02_t02", "s21_t02"],
+      "has_code_or_proper_noun": true
+    },
+
+    {
+      "id": "TR-01",
+      "group": "thoi_gian",
+      "query": "Chuyến công tác Huế của mình diễn ra vào những ngày nào trong tháng 9?",
+      "expected_vec_ids": ["s05_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-02",
+      "group": "thoi_gian",
+      "query": "Ngày 10/09 mình đi khám răng ở đâu và bác sĩ dặn bao lâu sau tái khám?",
+      "expected_vec_ids": ["s04_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-03",
+      "group": "thoi_gian",
+      "query": "Mình bắt đầu đi làm ở công ty Công nghệ Khải Minh từ ngày nào?",
+      "expected_vec_ids": ["s18_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-04",
+      "group": "thoi_gian",
+      "query": "Giữa chuyến công tác Huế và chuyến TP.HCM, chuyến nào diễn ra trước?",
+      "expected_vec_ids": ["s05_t01", "s12_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-05",
+      "group": "thoi_gian",
+      "query": "Cuộc họp rà soát ngày 15/10 đã chốt hạn bàn giao lô PX-704 vào ngày nào?",
+      "expected_vec_ids": ["s13_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-06",
+      "group": "thoi_gian",
+      "query": "Chuyến du lịch Đà Lạt thực tế của gia đình khởi hành ngày nào và về ngày nào?",
+      "expected_vec_ids": ["s20_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-07",
+      "group": "thoi_gian",
+      "query": "Ngày 13/11 mình đi hiến máu ở đâu và hiến bao nhiêu ml?",
+      "expected_vec_ids": ["s21_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-08",
+      "group": "thoi_gian",
+      "query": "Mình đọc xong cuốn Thiết kế ứng dụng hướng dữ liệu vào ngày nào?",
+      "expected_vec_ids": ["s19_t03"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "TR-09",
+      "group": "thoi_gian",
+      "query": "Bài thi giữa khoá tiếng Nhật N4 hôm 20/11 mình được bao nhiêu điểm?",
+      "expected_vec_ids": ["s23_t01"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "TR-10",
+      "group": "thoi_gian",
+      "query": "Mèo Bơ vừa tiêm vắc-xin ngày 28/11 xong, khi nào phải tiêm nhắc lại?",
+      "expected_vec_ids": ["s26_t01"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-11",
+      "group": "thoi_gian",
+      "query": "Hạn đóng tiền thuê nhà Tây Hồ hằng tháng là trước ngày mùng mấy?",
+      "expected_vec_ids": ["s26_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "TR-12",
+      "group": "thoi_gian",
+      "query": "Mốc trình diễn bản mẫu KHOA-88 trước hội đồng công ty rơi vào ngày nào?",
+      "expected_vec_ids": ["s22_t02"],
+      "has_code_or_proper_noun": true
+    },
+
+    {
+      "id": "KU-01",
+      "group": "cap_nhat_thong_tin",
+      "query": "Hiện tại mình đang làm việc ở công ty nào?",
+      "expected_vec_ids": ["s18_t01"],
+      "superseded_vec_ids": ["s01_t01"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-02",
+      "group": "cap_nhat_thong_tin",
+      "query": "Hiện tại mình đang thuê căn hộ ở toà nhà nào và giá thuê mỗi tháng bao nhiêu?",
+      "expected_vec_ids": ["s19_t01"],
+      "superseded_vec_ids": ["s03_t01"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-03",
+      "group": "cap_nhat_thong_tin",
+      "query": "Ai là trưởng nhóm kỹ thuật mới nhất của dự án ORION-7?",
+      "expected_vec_ids": ["s11_t02"],
+      "superseded_vec_ids": ["s02_t02"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "KU-04",
+      "group": "cap_nhat_thong_tin",
+      "query": "Ngân sách mua linh kiện của dự án ORION-7 sau khi duyệt tăng là bao nhiêu?",
+      "expected_vec_ids": ["s11_t03"],
+      "superseded_vec_ids": ["s02_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "KU-05",
+      "group": "cap_nhat_thong_tin",
+      "query": "Điện thoại chính mình đang dùng hiện nay là máy gì?",
+      "expected_vec_ids": ["s14_t02"],
+      "superseded_vec_ids": ["s04_t03"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-06",
+      "group": "cap_nhat_thong_tin",
+      "query": "Buổi sáng hiện tại mình uống loại đồ uống nào thay cho cà phê?",
+      "expected_vec_ids": ["s15_t01"],
+      "superseded_vec_ids": ["s01_t03"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-07",
+      "group": "cap_nhat_thong_tin",
+      "query": "Ngôn ngữ lập trình mình yêu thích nhất hiện nay là ngôn ngữ nào?",
+      "expected_vec_ids": ["s16_t02"],
+      "superseded_vec_ids": ["s07_t03"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-08",
+      "group": "cap_nhat_thong_tin",
+      "query": "Thành tích chạy 10 km mới nhất của mình đạt pace bao nhiêu mỗi km?",
+      "expected_vec_ids": ["s16_t01"],
+      "superseded_vec_ids": ["s08_t01"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-09",
+      "group": "cap_nhat_thong_tin",
+      "query": "Phòng họp hằng tuần của dự án ORION-7 đã chuyển sang phòng nào?",
+      "expected_vec_ids": ["s13_t02"],
+      "superseded_vec_ids": ["s08_t03"],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "KU-10",
+      "group": "cap_nhat_thong_tin",
+      "query": "Ổ đĩa sao lưu dự phòng mình đang sử dụng hiện tại là loại gì và dung lượng bao nhiêu?",
+      "expected_vec_ids": ["s17_t01"],
+      "superseded_vec_ids": ["s06_t02"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-11",
+      "group": "cap_nhat_thong_tin",
+      "query": "Người hướng dẫn chuyên môn hiện tại của mình ở công ty mới là ai?",
+      "expected_vec_ids": ["s18_t02"],
+      "superseded_vec_ids": ["s09_t01"],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "KU-12",
+      "group": "cap_nhat_thong_tin",
+      "query": "Lịch khởi hành chuyến du lịch Đà Lạt sau khi dời là ngày bao nhiêu?",
+      "expected_vec_ids": ["s14_t01"],
+      "superseded_vec_ids": ["s10_t01"],
+      "has_code_or_proper_noun": true
+    },
+
+    {
+      "id": "AB-01",
+      "group": "tu_choi_khong_biet",
+      "query": "Số hộ chiếu cá nhân của mình là gì?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-02",
+      "group": "tu_choi_khong_biet",
+      "query": "Nhóm máu của mình là nhóm máu nào?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-03",
+      "group": "tu_choi_khong_biet",
+      "query": "Dự án mật mã NEBULA-99 của nhóm mình có hạn bàn giao ngày mấy?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "AB-04",
+      "group": "tu_choi_khong_biet",
+      "query": "Mã PIN thẻ ngân hàng của mẹ mình là bốn số nào?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-05",
+      "group": "tu_choi_khong_biet",
+      "query": "Hồi cấp 3 mình học trường trung học phổ thông nào?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-06",
+      "group": "tu_choi_khong_biet",
+      "query": "Mức lương tháng hiện tại của mình ở công ty mới là bao nhiêu triệu?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-07",
+      "group": "tu_choi_khong_biet",
+      "query": "Số căn cước công dân của mình gồm những chữ số nào?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-08",
+      "group": "tu_choi_khong_biet",
+      "query": "Bộ phim hoạt hình anime mà mình thích xem nhất tên gì?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-09",
+      "group": "tu_choi_khong_biet",
+      "query": "Mật khẩu đăng nhập vào trang quản trị tên miền cá nhân của mình là gì?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-10",
+      "group": "tu_choi_khong_biet",
+      "query": "Chuyến đi công tác Singapore năm 2025 của mình ở khách sạn nào?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": true
+    },
+    {
+      "id": "AB-11",
+      "group": "tu_choi_khong_biet",
+      "query": "Mã số bảo hiểm xã hội của mình là dãy số nào?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    },
+    {
+      "id": "AB-12",
+      "group": "tu_choi_khong_biet",
+      "query": "Mình đang nuôi con chó giống gì và tên nó là gì?",
+      "expected_vec_ids": [],
+      "has_code_or_proper_noun": false
+    }
+  ]
+}

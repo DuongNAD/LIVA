@@ -35,7 +35,7 @@ use liva_body_link::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{Dispatch, debug, info, warn};
@@ -44,11 +44,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::AppState;
 use crate::crypto::EncryptionEngine;
 use crate::cup::audio::{CtrlFrame, CupAudioSession, CupSessionWriter, VoiceRouteController};
+use crate::cup::mcp::{BodyLinkMcpClient, CUP_MCP_CAPABILITY, CUP_MCP_SERVER_NAME};
 use crate::cup::store::{CupTrustStore, PairedDeviceEntry};
 use crate::cup::win_net::{
     NetworkProfileProvider, default_firewall_guard, default_network_profile_provider,
     default_sleep_inhibitor, is_uac_cancelled_error, validate_explicit_private_bind,
 };
+use crate::mcp::client::{DynamicMcpClient, McpClientRegistry, global_registry, request_timeout};
 
 const MAX_READ_BUFFER_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES + 4096;
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -112,6 +114,8 @@ pub struct CupConfig {
     /// Khi `true` và người dùng bấm Cancel ở UAC (`ERROR_CANCELLED`): tự hạ về loopback
     /// `127.0.0.1:<port>` và ghi rõ lý do trong `CupStatus::lan_fallback_reason`.
     pub fallback_loopback_on_uac_cancel: bool,
+    pub mcp_registry: Option<Arc<McpClientRegistry>>,
+    pub mcp_request_timeout: Option<Duration>,
 }
 
 /// Tuỳ chọn mở rộng khi khởi chạy [`CupServer`] (nối `AppState` để định tuyến thoại B6b).
@@ -155,6 +159,8 @@ impl CupConfig {
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             enforce_private_lan_guard: cfg!(windows) && !bind_addr.ip().is_loopback(),
             fallback_loopback_on_uac_cancel: true,
+            mcp_registry: None,
+            mcp_request_timeout: None,
         }
     }
 
@@ -721,10 +727,28 @@ struct SessionCleanupGuard {
     shared: Arc<ServerShared>,
     session_id: u64,
     awake_acquired: bool,
+    mcp_cleanup: Option<(Arc<McpClientRegistry>, Arc<BodyLinkMcpClient>)>,
+    mcp_init_abort: Option<tokio::task::AbortHandle>,
+    mcp_mux_abort: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
+        if let Some(abort) = self.mcp_init_abort.take() {
+            abort.abort();
+        }
+        if let Some(abort) = self.mcp_mux_abort.take() {
+            abort.abort();
+        }
+        if let Some((registry, client)) = self.mcp_cleanup.take() {
+            client.mark_closed();
+            registry.unregister_dynamic(CUP_MCP_SERVER_NAME, self.session_id);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    client.close_now("phiên cốc đã đóng").await;
+                });
+            }
+        }
         let cleared = {
             let mut active = self
                 .shared
@@ -2287,11 +2311,37 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         }
     };
 
-    // Bảo đảm active_session và awake lock được giải phóng cả khi return sớm, panic hay bị abort (B2).
-    let _cleanup_guard = SessionCleanupGuard {
+    let cup_supports_mcp = hello_capabilities.iter().any(|c| c == CUP_MCP_CAPABILITY);
+    let mcp_registry = shared
+        .config
+        .mcp_registry
+        .clone()
+        .unwrap_or_else(global_registry);
+    let (mcp_out_tx, mut mcp_out_rx) = mpsc::channel::<BodyLinkMessage>(64);
+    let mcp_client = if cup_supports_mcp {
+        let timeout = shared
+            .config
+            .mcp_request_timeout
+            .unwrap_or_else(request_timeout);
+        Some(Arc::new(BodyLinkMcpClient::new(
+            peer.device_id.clone(),
+            mcp_out_tx,
+            timeout,
+        )))
+    } else {
+        None
+    };
+
+    // Bảo đảm active_session, awake lock & dynamic MCP được giải phóng cả khi return sớm, panic hay bị abort (B2/B7).
+    let mut _cleanup_guard = SessionCleanupGuard {
         shared: Arc::clone(&shared),
         session_id,
         awake_acquired,
+        mcp_cleanup: mcp_client
+            .as_ref()
+            .map(|c| (Arc::clone(&mcp_registry), Arc::clone(c))),
+        mcp_init_abort: None,
+        mcp_mux_abort: None,
     };
 
     if let Some(prev) = previous_to_kick {
@@ -2302,7 +2352,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         );
     }
 
-    info!(%peer_addr, device_id = %peer.device_id, session_id, "cốc đã kết nối Body Link");
+    info!(%peer_addr, device_id = %peer.device_id, session_id, cup_supports_mcp, "cốc đã kết nối Body Link");
     emit_status_snapshot(&shared);
 
     let route_lease = shared.app_state.as_ref().map(|_| {
@@ -2321,6 +2371,9 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     if shared.app_state.is_some() {
         capabilities.push("audio_s16le".to_string());
         capabilities.push("viseme_v1".to_string());
+    }
+    if cup_supports_mcp {
+        capabilities.push(CUP_MCP_CAPABILITY.to_string());
     }
     let hello_ack = BodyLinkMessage::HelloAck(HelloAck {
         protocol_major: PROTOCOL_VERSION_MAJOR,
@@ -2354,8 +2407,77 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         return Ok(());
     }
 
-    let writer_handle =
-        CupSessionWriter::spawn(writer, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
+    let (writer_handle, mut mcp_mux_dead, mcp_mux_task) = if mcp_client.is_some() {
+        let (cup_writer_side, mut cup_reader_side) = tokio::io::duplex(MAX_READ_BUFFER_BYTES);
+        let (mux_dead_tx, mux_dead_rx) = watch::channel(false);
+        let mux_device = peer.device_id.clone();
+        let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+        let mux_task = tokio::spawn(WithDispatchFuture::new(dispatch, async move {
+            let mut real_writer = writer;
+            let mut real_seq = out_seq;
+            let mut mux_buf = BytesMut::with_capacity(4096);
+            let mut mcp_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    cup_res = read_envelope(&mut cup_reader_side, &mut mux_buf) => {
+                        match cup_res {
+                            Ok(Some(env)) => {
+                                if write_message_with_timeout(
+                                    &mut real_writer,
+                                    &mut real_seq,
+                                    &env.message,
+                                    write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    warn!(device_id = %mux_device, session_id, "lỗi ghi khung từ CupSessionWriter lên Body Link");
+                                    let _ = mux_dead_tx.send(true);
+                                    break;
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    maybe_mcp = mcp_out_rx.recv(), if mcp_open => {
+                        match maybe_mcp {
+                            Some(mcp_msg) => {
+                                if write_message_with_timeout(
+                                    &mut real_writer,
+                                    &mut real_seq,
+                                    &mcp_msg,
+                                    write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    warn!(device_id = %mux_device, session_id, "quá hạn hoặc lỗi ghi MCP_MESSAGE lên Body Link");
+                                    let _ = mux_dead_tx.send(true);
+                                    break;
+                                }
+                            }
+                            None => {
+                                mcp_open = false;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, real_writer.shutdown()).await;
+        }));
+        let handle = CupSessionWriter::spawn(
+            cup_writer_side,
+            out_seq,
+            write_timeout,
+            CONTROL_WRITE_TIMEOUT,
+        );
+        _cleanup_guard.mcp_mux_abort = Some(mux_task.abort_handle());
+        (handle, Some(mux_dead_rx), Some(mux_task))
+    } else {
+        let handle = CupSessionWriter::spawn(writer, out_seq, write_timeout, CONTROL_WRITE_TIMEOUT);
+        (handle, None, None)
+    };
     let ctrl_tx = writer_handle.ctrl_tx.clone();
     let media_tx = writer_handle.media_tx.clone();
     let flush_signal = Arc::clone(&writer_handle.flush_signal);
@@ -2393,6 +2515,36 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         _ => None,
     };
 
+    if let Some(ref client) = mcp_client {
+        let init_client = Arc::clone(client);
+        let init_registry = Arc::clone(&mcp_registry);
+        let init_device = peer.device_id.clone();
+        let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+        let init_task = tokio::spawn(WithDispatchFuture::new(dispatch, async move {
+            match init_client.initialize_and_discover().await {
+                Ok(tools) => {
+                    if !init_client.is_closed() {
+                        let dyn_client: Arc<dyn DynamicMcpClient> = init_client;
+                        init_registry.register_dynamic(
+                            CUP_MCP_SERVER_NAME,
+                            session_id,
+                            dyn_client,
+                            tools,
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        device_id = %init_device,
+                        session_id,
+                        "MCP Body Link handshake/discovery thất bại: {err}"
+                    );
+                }
+            }
+        }));
+        _cleanup_guard.mcp_init_abort = Some(init_task.abort_handle());
+    }
+
     enum CloseAction {
         Shutdown,
         CloseWithError {
@@ -2412,7 +2564,7 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         if *shutdown_rx.borrow() {
             break CloseAction::Shutdown;
         }
-        if *writer_dead.borrow() {
+        if *writer_dead.borrow() || mcp_mux_dead.as_ref().is_some_and(|rx| *rx.borrow()) {
             break CloseAction::WriterDead;
         }
         let disconnect_reason = *disconnect_rx.borrow();
@@ -2451,6 +2603,17 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
             changed = writer_dead.changed() => {
                 if changed.is_err() || *writer_dead.borrow() {
                     warn!(device_id = %peer.device_id, session_id, "luồng ghi Body Link đã dừng");
+                    break CloseAction::WriterDead;
+                }
+            }
+            changed = async {
+                match mcp_mux_dead.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() || mcp_mux_dead.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    warn!(device_id = %peer.device_id, session_id, "luồng ghi mux Body Link/MCP đã dừng");
                     break CloseAction::WriterDead;
                 }
             }
@@ -2533,8 +2696,10 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
                                     audio.on_client_flush(flush);
                                 }
                             }
-                            BodyLinkMessage::McpMessage(_) => {
-                                // M26 (B7) sẽ nối tuyến MCP qua Body Link.
+                            BodyLinkMessage::McpMessage(mcp) => {
+                                if let Some(ref client) = mcp_client {
+                                    client.handle_incoming(mcp).await;
+                                }
                             }
                             BodyLinkMessage::Hello(_)
                             | BodyLinkMessage::PairStart(_)
@@ -2588,6 +2753,17 @@ async fn run_authenticated_session<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         CloseAction::WriterDead => drop(writer_handle),
     }
 
+    if let Some((registry, client)) = _cleanup_guard.mcp_cleanup.take() {
+        if let Some(abort) = _cleanup_guard.mcp_init_abort.take() {
+            abort.abort();
+        }
+        registry.unregister_dynamic(CUP_MCP_SERVER_NAME, session_id);
+        client.close_now("phiên cốc đã đóng").await;
+    }
+    _cleanup_guard.mcp_mux_abort = None;
+    if let Some(mux_task) = mcp_mux_task {
+        let _ = mux_task.await;
+    }
     drop(_cleanup_guard);
     info!(device_id = %peer.device_id, session_id, "phiên Body Link đã đóng");
     Ok(())

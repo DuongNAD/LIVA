@@ -15,6 +15,7 @@
 pub mod audio;
 #[cfg(feature = "test-voice-hooks")]
 mod e2e_hooks;
+pub mod mcp;
 pub mod server;
 pub mod store;
 pub mod win_net;

@@ -14,6 +14,24 @@ import { defineComponent, h, nextTick, ref } from "vue";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+// Mock Node url to prevent JSDOM crash on Windows for root-relative URLs (matching DashboardApp.test.ts)
+vi.mock("url", async (importOriginal) => {
+  const original = await importOriginal<typeof import("url")>();
+  return {
+    ...original,
+    fileURLToPath: (url: string | URL) => {
+      try {
+        return original.fileURLToPath(url);
+      } catch {
+        return "C:\\dummy_path";
+      }
+    },
+  };
+});
+
+// Mock absolute asset path imported by DashboardApp.vue / TitleBar.vue
+vi.mock("/liva-logo.png", () => ({ default: "liva-logo.png" }));
+
 const userProfileRef = ref<{ name?: string; language?: string } | null>({
   name: "LyraUser",
   language: "vi-VN",

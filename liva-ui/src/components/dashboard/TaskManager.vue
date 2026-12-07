@@ -384,7 +384,12 @@ onUnmounted(() => {
             <p class="plan-subtitle">{{ tasks.find((t: TaskRow) => t.id === activePlanId)?.title || '' }}</p>
           </div>
         </div>
-        <button class="btn btn-ghost btn-sm" @click="closePlanning" title="Đóng">✕</button>
+        <button
+          class="btn btn-ghost btn-sm"
+          @click="closePlanning"
+          :title="t('a11y_close_planning')"
+          :aria-label="t('a11y_close_planning')"
+        >✕</button>
       </div>
       
       <div class="plan-chat" ref="chatContainerRef">
@@ -415,7 +420,13 @@ onUnmounted(() => {
           :disabled="planLoading"
           autofocus
         />
-        <button class="btn btn-primary plan-send" @click="sendPlanMessage" :disabled="!planInput.trim() || planLoading">
+        <button
+          class="btn btn-primary plan-send"
+          @click="sendPlanMessage"
+          :disabled="!planInput.trim() || planLoading"
+          :title="t('a11y_send_plan_msg')"
+          :aria-label="t('a11y_send_plan_msg')"
+        >
           ➤
         </button>
       </div>
@@ -459,7 +470,12 @@ onUnmounted(() => {
               <button v-if="normalizeStatus(task.status) !== 'done'" class="btn btn-accent btn-sm" @click="startPlanning(task)">{{ t('tm_btn_plan') }}</button>
               <button v-if="normalizeStatus(task.status) === 'pending'" class="btn btn-primary btn-sm" @click="executeTask(task)">{{ t('tm_btn_exec') }}</button>
               <button v-if="normalizeStatus(task.status) === 'in-progress'" class="btn btn-secondary btn-sm animate-pulse" @click="completeTask(task)">{{ t('tm_btn_done') }}</button>
-              <button class="btn btn-ghost btn-sm" @click="deleteTask(task.id)">🗑️</button>
+              <button
+                class="btn btn-ghost btn-sm"
+                @click="deleteTask(task.id)"
+                :title="t('a11y_delete_task')"
+                :aria-label="t('a11y_delete_task')"
+              >🗑️</button>
             </div>
           </div>
           <div v-if="editingDueTaskId === task.id" class="due-editor" data-testid="task-due-editor">

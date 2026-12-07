@@ -7,6 +7,82 @@ const PROJECTION_WORKER_ID: &str = "event-projection-v1";
 const DEFAULT_BATCH_SIZE: usize = 25;
 const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Danh sách quan hệ đơn trị trong đồ thị tri thức L3 (`K55 / L3-SUPERSEDE`).
+///
+/// Với các quan hệ này, một chủ thể tại một thời điểm chỉ có một đích đang hiệu lực
+/// trong cùng phạm vi sở hữu (`works_at`, `located_in`, `capital_of`). Khi trích được
+/// đích mới khác đích cũ, cạnh cũ được đánh dấu `obsolete = 1` và ghi `valid_to` thay vì
+/// để nhiều cạnh cùng tồn tại song song.
+///
+/// Các quan hệ đa trị (`friend_of`, `likes`, `created`, `operates`, `is_a`, `part_of`,
+/// `links_to`) KHÔNG thuộc danh sách này và luôn giữ nhiều đích song song.
+pub const SINGLE_VALUED_RELATIONS: &[&str] = &["works_at", "located_in", "capital_of"];
+
+/// Kiểm tra quan hệ L3 có phải quan hệ đơn trị cần đánh dấu cũ (`obsolete = 1`) khi cập nhật hay không.
+pub fn is_single_valued_relation(relation: &str) -> bool {
+    SINGLE_VALUED_RELATIONS.contains(&relation)
+}
+
+/// Nhóm/kênh Telegram có chat ID âm (`conversation:telegram_chat:-...`) bị khoá theo từng
+/// phòng (audience-scoped): supersede chỉ diễn ra trong cùng `(owner_domain, category)`,
+/// không bao giờ chạm vào DM riêng hoặc nhóm khác.
+fn is_audience_scoped_category(category: &str) -> bool {
+    category
+        .strip_prefix("conversation:telegram_chat:")
+        .is_some_and(|chat_id| chat_id.trim().starts_with('-'))
+}
+
+/// Đánh dấu `obsolete = 1` và `valid_to = edge_ts` cho các cạnh đơn trị đang hiệu lực
+/// của cùng `(source, relation)` nhưng khác `target`, tôn trọng ranh giới `owner_domain`
+/// và phạm vi nhóm (`conversation:telegram_chat:-...`).
+fn supersede_single_valued_edges(
+    conn: &Connection,
+    source: &str,
+    relation: &str,
+    new_target: &str,
+    owner_domain: &str,
+    category: &str,
+    edge_ts: i64,
+) -> Result<usize, rusqlite::Error> {
+    if !is_single_valued_relation(relation) {
+        return Ok(0);
+    }
+    if is_audience_scoped_category(category) {
+        conn.execute(
+            "UPDATE l3_edges
+             SET obsolete = 1, valid_to = ?1
+             WHERE source = ?2
+               AND relation = ?3
+               AND owner_domain = ?4
+               AND category = ?5
+               AND target != ?6
+               AND obsolete = 0
+               AND valid_to IS NULL",
+            params![
+                edge_ts,
+                source,
+                relation,
+                owner_domain,
+                category,
+                new_target
+            ],
+        )
+    } else {
+        conn.execute(
+            "UPDATE l3_edges
+             SET obsolete = 1, valid_to = ?1
+             WHERE source = ?2
+               AND relation = ?3
+               AND owner_domain = ?4
+               AND category NOT LIKE 'conversation:telegram_chat:-%'
+               AND target != ?5
+               AND obsolete = 0
+               AND valid_to IS NULL",
+            params![edge_ts, source, relation, owner_domain, new_target],
+        )
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ConsolidationBatchResult {
     pub processed: usize,
@@ -14,6 +90,7 @@ pub struct ConsolidationBatchResult {
     pub retried: usize,
     pub dead_lettered: usize,
     pub l3_triples_extracted: usize,
+    pub l3_edges_superseded: usize,
 }
 
 struct PendingEvent {
@@ -38,9 +115,9 @@ pub async fn consume_pending_once(
             let result = process_pending_batch(conn, &crypto, PROJECTION_WORKER_ID, batch_size)
                 .map_err(|error| format!("event projection consumer loi: {error}"))?;
 
-            // Re-synchronize In-Memory CsrGraph with newly extracted L3 knowledge triples
+            // Re-synchronize In-Memory CsrGraph with newly extracted or superseded L3 triples
             #[allow(clippy::collapsible_if)]
-            if result.l3_triples_extracted > 0 {
+            if result.l3_triples_extracted > 0 || result.l3_edges_superseded > 0 {
                 let gen_before = csr_db_generation.load(std::sync::atomic::Ordering::Acquire);
                 if let Ok(mut graph) = crate::db::csr_graph::CsrGraph::from_db(conn) {
                     graph.compile_csr();
@@ -87,6 +164,7 @@ pub async fn run_projection_consumer(
                     retried = result.retried,
                     dead_lettered = result.dead_lettered,
                     l3_triples = result.l3_triples_extracted,
+                    l3_superseded = result.l3_edges_superseded,
                     "event projection batch completed"
                 );
             }
@@ -176,14 +254,28 @@ pub fn process_pending_batch(
                             [&triple.object],
                         )?;
 
-                        // 3. Insert Edge (Subject -> Object) gắn đúng phạm vi lượt nguồn (K51).
-                        // Dùng WHERE trên ON CONFLICT để phạm vi/chủ khác không bao giờ ghi đè
-                        // quyền sở hữu cạnh đã tồn tại.
+                        // 3. Với quan hệ đơn trị (K55), đánh dấu obsolete = 1 + valid_to cho cạnh
+                        // cũ khác đích trong cùng phạm vi sở hữu trước khi ghi/kích hoạt lại cạnh mới.
                         let edge_ts = if event.timestamp > 0 {
                             event.timestamp
                         } else {
                             unix_time_millis()
                         };
+                        let superseded = supersede_single_valued_edges(
+                            conn,
+                            &triple.subject,
+                            &triple.relation,
+                            &triple.object,
+                            &event.domain,
+                            &event.category,
+                            edge_ts,
+                        )?;
+                        result.l3_edges_superseded += superseded;
+
+                        // 4. Insert Edge (Subject -> Object) gắn đúng phạm vi lượt nguồn (K51).
+                        // Dùng WHERE trên ON CONFLICT để chủ khác hoặc ranh giới nhóm/DM Telegram
+                        // không bao giờ ghi đè quyền sở hữu cạnh đã tồn tại, đồng thời vẫn cho phép
+                        // cùng một chủ kích hoạt lại giá trị cũ xuyên hội thoại (A -> B -> A).
                         conn.execute(
                             "INSERT INTO l3_edges (
                                  source, target, relation, weight, obsolete,
@@ -193,11 +285,18 @@ pub fn process_pending_batch(
                              ON CONFLICT(source, target, relation) DO UPDATE SET
                                  weight = excluded.weight,
                                  obsolete = 0,
+                                 category = excluded.category,
                                  source_vec_id = excluded.source_vec_id,
                                  created_at = excluded.created_at,
                                  valid_to = NULL
                              WHERE l3_edges.owner_domain = excluded.owner_domain
-                               AND l3_edges.category = excluded.category",
+                               AND (
+                                   l3_edges.category = excluded.category
+                                   OR (
+                                       l3_edges.category NOT LIKE 'conversation:telegram_chat:-%'
+                                       AND excluded.category NOT LIKE 'conversation:telegram_chat:-%'
+                                   )
+                               )",
                             params![
                                 triple.subject,
                                 triple.object,

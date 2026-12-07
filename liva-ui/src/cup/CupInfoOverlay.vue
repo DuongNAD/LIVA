@@ -7,6 +7,7 @@
  * hiển thị mã ghép đôi hay token phiên.
  */
 import type { CupInfoSnapshot } from './cupInfoPanel';
+import { translateA11y } from '../composables/a11yLabels';
 
 defineProps<{
   info: CupInfoSnapshot;
@@ -23,7 +24,7 @@ const emit = defineEmits<{
     data-testid="cup-info-overlay"
     role="dialog"
     aria-modal="true"
-    aria-label="Thông tin Cốc Lyra"
+    :aria-label="translateA11y('a11y_cup_info_dialog')"
     @click.self="emit('close')"
   >
     <section class="cup-info-card" data-testid="cup-info-card">
@@ -36,7 +37,7 @@ const emit = defineEmits<{
           type="button"
           class="cup-info-close"
           data-testid="cup-info-close"
-          aria-label="Đóng trang thông tin"
+          :aria-label="translateA11y('a11y_cup_info_close')"
           @click="emit('close')"
         >
           ✕

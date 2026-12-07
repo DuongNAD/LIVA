@@ -13,6 +13,7 @@ pub mod guards;
 pub mod input;
 pub mod kill_switch;
 pub mod mock;
+pub mod overlay;
 pub mod perception;
 pub mod router;
 pub mod security;
@@ -36,6 +37,7 @@ pub use guards::*;
 pub use input::*;
 pub use kill_switch::*;
 pub use mock::MockCuaDriver;
+pub use overlay::*;
 pub use perception::*;
 pub use router::*;
 pub use security::*;
@@ -51,6 +53,7 @@ pub struct CuaEngine {
     pub security_governor: Arc<SecurityGovernor>,
     pub kill_switch: Arc<KillSwitchController>,
     pub audit_recorder: Arc<CuaAuditRecorder>,
+    pub show_me_overlay: Arc<ShowMeOverlayController>,
     action_counter: Arc<AtomicU64>,
     driver: Arc<dyn CuaDriverTrait>,
     start_time: Instant,
@@ -65,6 +68,7 @@ impl CuaEngine {
     /// Gracefully shut down the CUA engine: aborts running actions, releases synthetic
     /// keys/buttons, and stops the background Esc polling thread.
     pub fn shutdown(&self) {
+        let _ = self.show_me_overlay.dismiss();
         let _ = self.trigger_emergency_halt();
         self.kill_switch.stop_poller();
     }
@@ -116,10 +120,42 @@ impl CuaEngine {
             security_governor: governor,
             kill_switch,
             audit_recorder,
+            show_me_overlay: Arc::new(ShowMeOverlayController::new()),
             action_counter: Arc::new(AtomicU64::new(0)),
             driver,
             start_time: Instant::now(),
         }
+    }
+
+    /// Replaces the Show-Me-How overlay controller (used by tests injecting headless mode).
+    pub fn with_show_me_overlay(mut self, overlay: Arc<ShowMeOverlayController>) -> Self {
+        self.show_me_overlay = overlay;
+        self
+    }
+
+    /// Returns a reference to the click-through Show-Me-How overlay controller.
+    pub fn show_me_overlay(&self) -> &Arc<ShowMeOverlayController> {
+        &self.show_me_overlay
+    }
+
+    /// Validates that a target window is eligible for strictly read-only Show-Me-How UIA
+    /// lookup and click-through highlighting. Rejects LIVA's own windows, protected OS/vault
+    /// windows, minimized windows, and off-screen/hidden windows fail-closed without ever
+    /// sending mouse/keyboard input or changing focus.
+    pub fn validate_show_me_target(&self, target: &CuaWindowInfo) -> Result<(), CuaError> {
+        if target.hwnd == 0 {
+            return Err(CuaError::WindowNotFound(0));
+        }
+        crate::security::ensure_hwnd_not_self_owned(target.hwnd)?;
+        self.security_governor.evaluate_self_window_target(target)?;
+        self.security_governor.evaluate_protected_denylist(target)?;
+        if target.is_minimized || target.bounds.is_minimized_sentinel() {
+            return Err(CuaError::WindowMinimized(target.hwnd));
+        }
+        if !target.is_on_screen {
+            return Err(CuaError::WindowHidden(target.hwnd));
+        }
+        Ok(())
     }
 
     /// Returns a reference to the active SecurityGovernor.
@@ -623,6 +659,7 @@ impl CuaEngine {
 
     /// Instantly trigger emergency halt (< 15ms SLA).
     pub fn trigger_emergency_halt(&self) -> Result<(), CuaError> {
+        let _ = self.show_me_overlay.dismiss();
         self.kill_switch.trigger_halt(HaltReason::ManualTrigger {
             detail: "Emergency halt triggered via CuaEngine".into(),
         })

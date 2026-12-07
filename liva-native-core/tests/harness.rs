@@ -36,3 +36,6 @@ pub mod cup_server;
 
 #[path = "suites/cup_win_net_tests.rs"]
 pub mod cup_win_net_tests;
+
+#[path = "suites/timer_tests.rs"]
+pub mod timer_tests;

@@ -54,6 +54,7 @@ const WIDGET_COMMANDS: &[&str] = &[
     "voice:stt_start",
     "voice:stt_chunk",
     "voice:stt_stop",
+    "voice:get_settings",
     "voice:tts_speak",
     "voice:tts_stop",
     "message:draft",
@@ -154,6 +155,8 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "voice:set_vieneu_voice",
     "voice:enroll_vieneu_voice",
     "voice:delete_vieneu_voice",
+    "voice:get_settings",
+    "voice:set_settings",
     "voice:tts_speak",
     "voice:tts_stop",
     "mcp:list_tools",
@@ -447,6 +450,47 @@ mod tests {
                     "{denied:?} phải bị từ chối với {cmd}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn k88_phan_quyen_voice_get_va_set_settings_an_ninh() {
+        // voice:get_settings — chỉ đọc: mở cho Widget, Dashboard, LocalCli; chặn Setup & Telegram
+        assert!(is_known_command("voice:get_settings"));
+        for allowed in [
+            CommandPrincipal::TauriWidget,
+            CommandPrincipal::TauriDashboard,
+            CommandPrincipal::LocalCli,
+        ] {
+            assert!(
+                authorize_command(allowed, "voice:get_settings").is_ok(),
+                "{allowed:?} phải được phép gọi voice:get_settings"
+            );
+        }
+        for denied in [CommandPrincipal::TauriSetup, CommandPrincipal::Telegram] {
+            assert!(
+                authorize_command(denied, "voice:get_settings").is_err(),
+                "{denied:?} phải bị từ chối với voice:get_settings"
+            );
+        }
+
+        // voice:set_settings — ghi cấu hình bền: CHỈ Dashboard & LocalCli; chặn Widget, Setup, Telegram
+        assert!(is_known_command("voice:set_settings"));
+        for allowed in [CommandPrincipal::TauriDashboard, CommandPrincipal::LocalCli] {
+            assert!(
+                authorize_command(allowed, "voice:set_settings").is_ok(),
+                "{allowed:?} phải được phép gọi voice:set_settings"
+            );
+        }
+        for denied in [
+            CommandPrincipal::TauriWidget,
+            CommandPrincipal::TauriSetup,
+            CommandPrincipal::Telegram,
+        ] {
+            assert!(
+                authorize_command(denied, "voice:set_settings").is_err(),
+                "{denied:?} phải bị từ chối với voice:set_settings (ranh giới an ninh K88)"
+            );
         }
     }
 }

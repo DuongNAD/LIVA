@@ -1,5 +1,5 @@
 use rodio::{Sink, buffer::SamplesBuffer};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -7,6 +7,9 @@ pub struct TtsAudioPlayer {
     sink: Option<Arc<Sink>>,
     stop_id: Arc<AtomicUsize>,
     lock: Arc<Mutex<()>>,
+    /// Âm lượng mục tiêu `[0.0, 1.0]` lưu dạng `f32::to_bits()` để chia sẻ giữa
+    /// `state.tts_player` và `tts_manager.player` mà không lệch khi `stop()` fade-out.
+    volume: Arc<AtomicU32>,
 }
 
 /// Lấy khoá, phục hồi được cả khi mutex đã bị poison.
@@ -31,7 +34,32 @@ impl TtsAudioPlayer {
             sink,
             stop_id: Arc::new(AtomicUsize::new(0)),
             lock: Arc::new(Mutex::new(())),
+            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         }
+    }
+
+    /// Âm lượng hiện tại (`0.0..=1.0`).
+    pub fn volume(&self) -> f32 {
+        let v = f32::from_bits(self.volume.load(Ordering::SeqCst));
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Đặt âm lượng bền vững (`0.0..=1.0`); bỏ qua `NaN`/non-finite và áp ngay lên `rodio::Sink` nếu có.
+    pub fn set_volume(&self, volume: f32) -> f32 {
+        if !volume.is_finite() {
+            return self.volume();
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        self.volume.store(clamped.to_bits(), Ordering::SeqCst);
+        if let Some(ref sink) = self.sink {
+            let _guard = guard(&self.lock);
+            sink.set_volume(clamped);
+        }
+        clamped
     }
 
     /// Play at the Kokoro-native 24 kHz (kept for existing callers).
@@ -42,10 +70,25 @@ impl TtsAudioPlayer {
     /// Play mono f32 samples at an explicit sample rate (Piper voices are
     /// 22.05 kHz, Kokoro is 24 kHz — rodio resamples per source).
     pub fn play_with_rate(&self, samples: Vec<f32>, sample_rate: u32) -> usize {
+        self.play_with_rate_and_volume(samples, sample_rate, None)
+    }
+
+    /// Giống [`Self::play_with_rate`] nhưng cho phép ghi đè âm lượng riêng cho lượt phát
+    /// (phục vụ nút "Nghe thử" trên Dashboard mà không ghi đè âm lượng bền vững).
+    pub fn play_with_rate_and_volume(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        volume_override: Option<f32>,
+    ) -> usize {
         let _guard = guard(&self.lock);
         let val = self.stop_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let effective = volume_override
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or_else(|| self.volume());
         if let Some(ref sink) = self.sink {
-            sink.set_volume(1.0);
+            sink.set_volume(effective);
             let source = SamplesBuffer::new(1, sample_rate, samples);
             sink.append(source);
         }
@@ -61,16 +104,32 @@ impl TtsAudioPlayer {
             let sink_clone = Arc::clone(sink);
             let stop_id_clone = Arc::clone(&self.stop_id);
             let lock_clone = Arc::clone(&self.lock);
+            let volume_clone = Arc::clone(&self.volume);
+            let read_configured = move || {
+                let v = f32::from_bits(volume_clone.load(Ordering::SeqCst));
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
 
             tokio::spawn(async move {
-                {
+                let start_vol = {
                     let _guard = guard(&lock_clone);
                     if sink_clone.empty() {
                         sink_clone.stop();
-                        sink_clone.set_volume(1.0);
+                        sink_clone.set_volume(read_configured());
                         return;
                     }
-                }
+                    // Bắt đầu fade-out từ âm lượng thật đang phát (tránh nấc tiếng khi nghe thử override).
+                    let cur = sink_clone.volume();
+                    if cur.is_finite() {
+                        cur.clamp(0.0, 1.0)
+                    } else {
+                        read_configured()
+                    }
+                };
 
                 // 5ms fade-out to prevent clicks/pops
                 for i in (0..=20).rev() {
@@ -79,7 +138,7 @@ impl TtsAudioPlayer {
                         if stop_id_clone.load(Ordering::SeqCst) != active_id {
                             return;
                         }
-                        sink_clone.set_volume(i as f32 / 20.0);
+                        sink_clone.set_volume(start_vol * (i as f32 / 20.0));
                     }
                     tokio::time::sleep(std::time::Duration::from_micros(250)).await;
                 }
@@ -88,7 +147,7 @@ impl TtsAudioPlayer {
                     let _guard = guard(&lock_clone);
                     if stop_id_clone.load(Ordering::SeqCst) == active_id {
                         sink_clone.stop();
-                        sink_clone.set_volume(1.0);
+                        sink_clone.set_volume(read_configured());
                     }
                 }
             });
@@ -173,5 +232,24 @@ mod tests {
         let id1 = player.get_stop_id();
         assert_eq!(id1, id0 + 1);
         assert_eq!(new_id, id1);
+    }
+
+    #[test]
+    fn k88_volume_clamp_bo_qua_nan_va_chia_se_giua_ban_clone() {
+        let player_a = TtsAudioPlayer::new(None);
+        let player_b = player_a.clone();
+        assert!((player_a.volume() - 1.0).abs() < 1e-6);
+
+        assert!((player_a.set_volume(0.35) - 0.35).abs() < 1e-6);
+        assert!((player_b.volume() - 0.35).abs() < 1e-6);
+
+        // Clamp biên [0.0, 1.0] và bỏ qua NaN / Infinity
+        assert!((player_a.set_volume(-0.5) - 0.0).abs() < 1e-6);
+        assert!((player_b.volume() - 0.0).abs() < 1e-6);
+        assert!((player_a.set_volume(2.5) - 1.0).abs() < 1e-6);
+        assert!((player_a.set_volume(0.45) - 0.45).abs() < 1e-6);
+        assert!((player_a.set_volume(f32::NAN) - 0.45).abs() < 1e-6);
+        assert!((player_a.set_volume(f32::INFINITY) - 0.45).abs() < 1e-6);
+        assert!((player_b.volume() - 0.45).abs() < 1e-6);
     }
 }

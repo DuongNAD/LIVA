@@ -332,9 +332,13 @@ pub fn build_app_state() -> Result<Boot, BootError> {
 
     let stt_manager = stt::SttManager::new(&stt_model_dir);
     let shared_sink = sink.map(Arc::new);
-    let tts_player = tts::audio::TtsAudioPlayer::new(shared_sink.clone());
-    let tts_manager = match tts::TtsManager::from_bin(&tts_model_path, &tts_voice_path, shared_sink)
-    {
+    let tts_player = tts::audio::TtsAudioPlayer::new(shared_sink);
+    tts_player.set_volume(tts::configured_tts_volume().0);
+    let tts_manager = match tts::TtsManager::from_bin_with_player(
+        &tts_model_path,
+        &tts_voice_path,
+        tts_player.clone(),
+    ) {
         Ok(m) => Some(m),
         Err(e) => {
             error!("Không khởi tạo được TtsManager: {e}. Lệnh TTS sẽ báo lỗi.");

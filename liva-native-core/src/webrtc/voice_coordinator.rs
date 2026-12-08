@@ -301,6 +301,31 @@ impl VoiceCoordinator {
         });
     }
 
+    /// Cập nhật nóng ngưỡng tin cậy của classifier đánh thức trên `WakeGate` đang chạy (K88 / N61).
+    pub fn set_wake_threshold(&self, threshold: f32) -> Result<f32, String> {
+        let mut gate = self
+            .wake_gate
+            .lock()
+            .map_err(|_| "WakeGate lock poisoned".to_string())?;
+        gate.set_model_threshold(threshold)
+    }
+
+    /// Ảnh chụp trạng thái thực tế của `WakeGate` (chế độ, có dùng ONNX classifier không, ngưỡng hiện tại).
+    pub fn wake_status_snapshot(&self) -> serde_json::Value {
+        match self.wake_gate.lock() {
+            Ok(gate) => serde_json::json!({
+                "wakeMode": gate.mode_str(),
+                "wakeUsesModel": gate.uses_model(),
+                "wakeModelThreshold": gate.model_threshold(),
+            }),
+            Err(_) => serde_json::json!({
+                "wakeMode": crate::wake::configured_wake_mode_str(),
+                "wakeUsesModel": false,
+                "wakeModelThreshold": crate::wake::configured_wake_threshold().0,
+            }),
+        }
+    }
+
     /// Helper to dispatch event to subscriber.
     fn emit_event(&self, event: VoiceIpcEvent) {
         if let Ok(guard) = self.event_sink.read() {
@@ -1342,5 +1367,44 @@ mod tests {
                 "{mode:?} phải giữ short-circuit không chạy STT khi classifier đã khớp"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn k88_doi_nong_nguong_wake_tac_dong_ngay_len_probe() {
+        let gate = Arc::new(Mutex::new(crate::wake::WakeGate::for_mode_for_test(
+            crate::wake::WakeMode::TrainedModel,
+            0.60,
+        )));
+
+        // Cùng điểm 0.70: ở ngưỡng 0.60 -> khớp classifier
+        let r1 = VoiceCoordinator::evaluate_wake_probe_with(
+            &gate,
+            |_| {},
+            1,
+            vec![0.01f32; 16_000],
+            |_g, _a| Some(("wake_fake".to_string(), 0.70)),
+            |_a| async { None },
+        )
+        .await
+        .expect("probe 1");
+        assert!(r1.matched, "0.70 > 0.60 phải matched=true");
+        assert_eq!(r1.tier, "classifier");
+
+        // Đổi nóng ngưỡng lên 0.80 (không khởi tạo lại VoiceCoordinator) -> 0.70 bị từ chối
+        gate.lock()
+            .unwrap()
+            .set_model_threshold(0.80)
+            .expect("đổi ngưỡng nóng lên 0.80");
+        let r2 = VoiceCoordinator::evaluate_wake_probe_with(
+            &gate,
+            |_| {},
+            2,
+            vec![0.01f32; 16_000],
+            |_g, _a| Some(("wake_fake".to_string(), 0.70)),
+            |_a| async { None },
+        )
+        .await
+        .expect("probe 2");
+        assert!(!r2.matched, "0.70 <= 0.80 phải matched=false");
     }
 }

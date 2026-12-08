@@ -106,6 +106,18 @@ pub struct PiperVoice {
     noise_w: f32,
 }
 
+/// Tính `length_scale` hiệu lực cho Piper VITS theo tốc độ đọc (`0.75..=1.50`):
+/// tốc độ tăng (`1.25×`) làm `length_scale` giảm (`1 / 1.25 = 0.80`) mà giữ nguyên cao độ.
+pub fn effective_length_scale(base_length_scale: f32, speed: f32) -> f32 {
+    let clamped_speed = super::clamp_tts_speed(speed);
+    let safe_base = if base_length_scale.is_finite() && base_length_scale > 0.0 {
+        base_length_scale
+    } else {
+        1.0
+    };
+    safe_base / clamped_speed
+}
+
 impl PiperVoice {
     /// Load a voice from `<name>.onnx`; expects `<name>.onnx.json` beside it.
     pub fn load<P: AsRef<Path>>(onnx_path: P) -> Result<Self, String> {
@@ -177,6 +189,15 @@ impl PiperVoice {
     /// viseme (VC-8); Piper là backend duy nhất nắm chính xác chuỗi này vì nó tự
     /// phonemize qua espeak voice của mình.
     pub fn synthesize(&mut self, text: &str) -> Result<(Vec<f32>, String), String> {
+        self.synthesize_with_speed(text, super::DEFAULT_TTS_SPEED)
+    }
+
+    /// Giống [`Self::synthesize`] nhưng điều chỉnh `length_scale` theo tốc độ `speed` (`0.75..=1.50`).
+    pub fn synthesize_with_speed(
+        &mut self,
+        text: &str,
+        speed: f32,
+    ) -> Result<(Vec<f32>, String), String> {
         let ipa = espeak_ipa(&self.espeak_voice, text)?;
         let cleaned = lang_switch_re().replace_all(&ipa, " ");
         let flat = cleaned.replace(['\r', '\n'], " ");
@@ -186,6 +207,7 @@ impl PiperVoice {
             return Err(format!("no phonemes mapped for text: {:?}", text));
         }
 
+        let length_scale = effective_length_scale(self.length_scale, speed);
         let seq_len = ids.len();
         let inputs = ort::inputs![
             "input" => Value::from_array((vec![1, seq_len], ids)).map_err(|e| e.to_string())?,
@@ -193,7 +215,7 @@ impl PiperVoice {
                 .map_err(|e| e.to_string())?,
             "scales" => Value::from_array((
                 vec![3],
-                vec![self.noise_scale, self.length_scale, self.noise_w],
+                vec![self.noise_scale, length_scale, self.noise_w],
             ))
             .map_err(|e| e.to_string())?,
         ];
@@ -235,6 +257,16 @@ mod tests {
             e.contains("sample_rate"),
             "va phai neu ro TRUONG nao sai: {e}"
         );
+    }
+
+    #[test]
+    fn k88_piper_effective_length_scale_theo_toc_do() {
+        assert!((effective_length_scale(1.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((effective_length_scale(1.0, 1.25) - 0.80).abs() < 1e-6);
+        assert!((effective_length_scale(1.0, 0.80) - 1.25).abs() < 1e-6);
+        // Kẹp tốc độ ngoài dải [0.75, 1.50]
+        assert!((effective_length_scale(1.0, 5.0) - (1.0 / 1.50)).abs() < 1e-6);
+        assert!((effective_length_scale(1.0, 0.1) - (1.0 / 0.75)).abs() < 1e-6);
     }
 
     #[test]

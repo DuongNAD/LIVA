@@ -1656,6 +1656,45 @@ fn spawn_timer_notification_forwarder(handle: tauri::AppHandle) -> tokio::task::
     )
 }
 
+/// Đồng bộ trạng thái `WakeGate` giữa `VoiceCoordinator` (nếu đã khởi tạo) với hai lệnh
+/// `voice:get_settings` và `voice:set_settings` (K88 / N61 — lưu ý #1 của K70).
+fn sync_post_ipc_voice_settings(
+    command: &str,
+    res: &mut serde_json::Value,
+    coordinator: Option<&VoiceCoordinator>,
+) {
+    let Some(coord) = coordinator else {
+        return;
+    };
+    if command == "voice:set_settings" {
+        let env_locked = res
+            .pointer("/envLocked/wakeModelThreshold")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !env_locked {
+            if let Some(threshold) = res
+                .get("wakeModelThreshold")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+            {
+                if let Err(err) = coord.set_wake_threshold(threshold) {
+                    tracing::warn!(
+                        "Không áp nóng được wakeModelThreshold lên VoiceCoordinator: {err}"
+                    );
+                }
+            }
+        }
+    }
+    if matches!(command, "voice:get_settings" | "voice:set_settings") {
+        let snapshot = coord.wake_status_snapshot();
+        if let (Some(res_obj), Some(snap_obj)) = (res.as_object_mut(), snapshot.as_object()) {
+            for (k, v) in snap_obj {
+                res_obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn native_ipc_call(
     window: tauri::Window,
@@ -1668,7 +1707,15 @@ async fn native_ipc_call(
         return dispatch_voice_ack_playing(window.label(), &payload, &coordinator_state).await;
     }
     let principal = authorize_and_confirm_tauri_ipc(&window, &command).await?;
-    let res = handle_command_as(principal, state.0.clone(), &command, payload, None, None).await?;
+    let mut res =
+        handle_command_as(principal, state.0.clone(), &command, payload, None, None).await?;
+    if matches!(
+        command.as_str(),
+        "voice:get_settings" | "voice:set_settings"
+    ) {
+        let coord = coordinator_state.0.lock().await.clone();
+        sync_post_ipc_voice_settings(&command, &mut res, coord.as_deref());
+    }
     emit_post_ipc_consent_update(window.app_handle(), &command, &res);
     Ok(res)
 }
@@ -3294,6 +3341,93 @@ mod k64_timer_notify_tests {
         assert!(
             setup_slice.contains("services.push(timer_fwd);"),
             "timer_fwd phải được đăng ký vào services để dừng sạch khi Thoát từ tray"
+        );
+    }
+}
+
+#[cfg(test)]
+mod k88_voice_settings_sync_tests {
+    use super::sync_post_ipc_voice_settings;
+    use liva_native_core::crypto::EncryptionEngine;
+    use liva_native_core::{db, stt, tts, AppState, VoiceCoordinator};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn minimal_state() -> Arc<AppState> {
+        let db = db::DatabasePool::new_in_memory().expect("in-memory database");
+        let stt_manager = stt::SttManager::new("non-existent-model");
+        let mock_capturer = Arc::new(liva_native_core::vision::capture::MockScreenCapturer::new(
+            16,
+            16,
+            liva_native_core::vision::capture::PixelFormat::Rgba,
+        ));
+
+        Arc::new(AppState {
+            db,
+            crypto: EncryptionEngine::new("00000000000000000000000000000000"),
+            stt: tokio::sync::Mutex::new(stt_manager),
+            tts: tokio::sync::Mutex::new(None),
+            tts_player: tts::audio::TtsAudioPlayer::new(None),
+            llm: AppState::mock_llm(),
+            vad: tokio::sync::Mutex::new(None),
+            denoiser: tokio::sync::Mutex::new(None),
+            turn_shadow: tokio::sync::Mutex::new(None),
+            aec: tokio::sync::Mutex::new(None),
+            mcp_server: Arc::new(liva_native_core::mcp::server::NativeMcpServer::new(
+                "test_vault",
+            )),
+            embedder: AppState::empty_embedder(),
+            vision: tokio::sync::Mutex::new(liva_native_core::vision::VisionManager::new(
+                mock_capturer,
+                liva_native_core::vision::VisionConfig::default(),
+            )),
+            active_recall: Arc::new(liva_native_core::active_recall::ActiveRecallManager::new()),
+            cua: AppState::mock_cua(),
+        })
+    }
+
+    #[tokio::test]
+    async fn k88_sync_post_ipc_cap_nhat_nong_wake_va_ton_trong_env_lock() {
+        let coord = VoiceCoordinator::new(minimal_state(), "k88-sync-test".to_string()).await;
+
+        // 1. Khi coordinator None -> không làm biến đổi kết quả.
+        let mut raw = json!({ "wakeModelThreshold": 0.62 });
+        sync_post_ipc_voice_settings("voice:get_settings", &mut raw, None);
+        assert_eq!(raw, json!({ "wakeModelThreshold": 0.62 }));
+
+        // 2. voice:set_settings không bị envLocked -> áp nóng lên coordinator + trả snapshot khớp.
+        let mut set_res = json!({
+            "success": true,
+            "wakeModelThreshold": 0.74,
+            "envLocked": { "wakeModelThreshold": false }
+        });
+        sync_post_ipc_voice_settings("voice:set_settings", &mut set_res, Some(&coord));
+        let applied = set_res["wakeModelThreshold"]
+            .as_f64()
+            .expect("wakeModelThreshold f64");
+        assert!(
+            (applied - 0.74).abs() < 1e-4,
+            "voice:set_settings phải cập nhật nóng ngưỡng wake lên 0.74, nhận {applied}"
+        );
+        assert!(set_res.get("wakeMode").and_then(|v| v.as_str()).is_some());
+        assert!(set_res
+            .get("wakeUsesModel")
+            .and_then(|v| v.as_bool())
+            .is_some());
+
+        // 3. voice:set_settings khi envLocked=true -> KHÔNG được ghi đè ngưỡng đang chạy.
+        let mut locked_res = json!({
+            "success": true,
+            "wakeModelThreshold": 0.42,
+            "envLocked": { "wakeModelThreshold": true }
+        });
+        sync_post_ipc_voice_settings("voice:set_settings", &mut locked_res, Some(&coord));
+        let after_locked = locked_res["wakeModelThreshold"]
+            .as_f64()
+            .expect("wakeModelThreshold f64");
+        assert!(
+            (after_locked - 0.74).abs() < 1e-4,
+            "envLocked=true không được thay đổi ngưỡng runtime (phải giữ 0.74, nhận {after_locked})"
         );
     }
 }

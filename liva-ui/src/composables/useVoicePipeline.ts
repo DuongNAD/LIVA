@@ -1,6 +1,15 @@
 import { ref, shallowRef, triggerRef, watch, type Ref, onUnmounted } from 'vue';
 import { logger } from '../utils/logger';
 import { serializeVoiceFrame, OP_MIC_IN, OP_WAKE_PROBE } from '../utils/voiceFrame';
+import {
+  WAKE_FLOOR_STORAGE_KEY,
+  clampWakeSpeechFloor,
+  normalizeInputDeviceId,
+  readStoredInputDeviceId,
+  readStoredWakeSpeechFloor,
+  writeStoredInputDeviceId,
+  writeStoredWakeSpeechFloor,
+} from './useVoiceAudioSettings';
 
 export function wakeConfidencePercent(score: unknown): string {
   if (typeof score !== 'number' || !Number.isFinite(score)) return '0.0%';
@@ -56,8 +65,14 @@ export interface UseVoicePipelineReturn {
   wakeWordThreshold: Ref<number>;
   /** Kết quả xác minh gần nhất để diagnostics không im lặng khi core từ chối. */
   wakeProbeFeedback: Ref<WakeProbeFeedback>;
+  /** ID micro đầu vào đã chọn (`''` = mặc định hệ thống, K88 / N61). */
+  selectedInputDeviceId: Ref<string>;
+  /** Thông báo rơi về micro mặc định khi micro đã chọn không còn khả dụng. */
+  inputDeviceFallbackNotice: Ref<string>;
+  /** Đổi micro đầu vào cho đường thoại desktop (giữ bất biến D22 khi `voiceRoute === 'cup'`). */
+  setInputDevice: (deviceId: string | null, persist?: boolean) => Promise<void>;
   diagnosticsPanelRef: Ref<HTMLElement | null>;
-  setWakeWordThreshold: (threshold: number) => void;
+  setWakeWordThreshold: (threshold: number, persist?: boolean) => void;
   /** Loa bắt đầu phát TTS — ngưng nạp mic cho bộ wake-word (chống tự nghe). */
   muteWakeWord: () => void;
   /** Loa dứt — mở lại sau đuôi vọng và xoá cửa sổ trượt đang lẫn tiếng loa. */
@@ -92,10 +107,9 @@ let detectedCallback: (() => void) | null = null;
  * thì gần như không câu nói nào vượt nổi, tức bản vá này sẽ im lặng không bao
  * giờ đánh thức trên đúng những máy đã từng chỉnh núm đó.
  */
-const WAKE_FLOOR_STORAGE_KEY = 'liva_wake_speech_floor';
-const savedFloorVal =
-  typeof localStorage !== 'undefined' ? localStorage.getItem(WAKE_FLOOR_STORAGE_KEY) : null;
-const wakeWordThreshold = ref(savedFloorVal ? parseFloat(savedFloorVal) : 0.015);
+const wakeWordThreshold = ref(readStoredWakeSpeechFloor());
+const selectedInputDeviceId = ref(readStoredInputDeviceId());
+const inputDeviceFallbackNotice = ref('');
 
 // ═══════════════════════════════════════════════════════
 //  Chống tự nghe (self-wake)
@@ -231,7 +245,12 @@ function initWorker(): Promise<boolean> {
         const saved =
           typeof localStorage !== 'undefined' ? localStorage.getItem(WAKE_FLOOR_STORAGE_KEY) : null;
         const initConfig = saved
-          ? { speechFloor: parseFloat(saved), onsetFrames: 4, hangoverFrames: 16, prerollFrames: 16 }
+          ? {
+              speechFloor: clampWakeSpeechFloor(saved),
+              onsetFrames: 4,
+              hangoverFrames: 16,
+              prerollFrames: 16,
+            }
           : { onsetFrames: 4, hangoverFrames: 16, prerollFrames: 16 };
         wakeWordWorker?.postMessage({ type: 'init', data: { config: initConfig } });
       } else if (type === 'ready') {
@@ -242,7 +261,7 @@ function initWorker(): Promise<boolean> {
         sendWakeProbe(new Float32Array(event.data.audio));
       } else if (type === 'thresholdChanged') {
         if (event.data.threshold !== undefined) {
-          wakeWordThreshold.value = event.data.threshold;
+          wakeWordThreshold.value = clampWakeSpeechFloor(event.data.threshold);
         }
       }
     };
@@ -694,19 +713,58 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
         return;
       }
 
+      const requestedDeviceId = normalizeInputDeviceId(selectedInputDeviceId.value);
+      const baseAudioConstraints: MediaTrackConstraints = {
+        channelCount: 1,
+        sampleRate: { ideal: 16000 },
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
       try {
+        const audioConstraints: MediaTrackConstraints = requestedDeviceId
+          ? { ...baseAudioConstraints, deviceId: { exact: requestedDeviceId } }
+          : baseAudioConstraints;
         mediaStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            sampleRate: { ideal: 16000 },
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: audioConstraints,
         });
+        inputDeviceFallbackNotice.value = '';
       } catch (err: unknown) {
-        micFailure = classifyMicError(err);
-        throw err; // catch ngoài lo phần dọn tài nguyên, ở một chỗ duy nhất
+        const errName = (err as { name?: string } | null)?.name ?? '';
+        const shouldFallbackToDefault =
+          requestedDeviceId !== '' &&
+          (errName === 'OverconstrainedError' || errName === 'NotFoundError');
+        if (shouldFallbackToDefault) {
+          logger.warn(
+            '[VoicePipeline]',
+            `Selected input device '${requestedDeviceId}' unavailable (${errName}); falling back to OS default microphone`
+          );
+          try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+              audio: baseAudioConstraints,
+            });
+            inputDeviceFallbackNotice.value =
+              'Micro đã chọn không còn khả dụng; đã tự động chuyển về micro mặc định của hệ thống.';
+            try {
+              const devices = await navigator.mediaDevices.enumerateDevices?.();
+              const stillPresent = Array.isArray(devices)
+                ? devices.some((d) => d.kind === 'audioinput' && d.deviceId === requestedDeviceId)
+                : false;
+              if (!stillPresent) {
+                selectedInputDeviceId.value = '';
+                writeStoredInputDeviceId('');
+              }
+            } catch {
+              // Giữ nguyên lựa chọn nếu không đọc được danh sách thiết bị.
+            }
+          } catch (fallbackErr: unknown) {
+            micFailure = classifyMicError(fallbackErr);
+            throw fallbackErr;
+          }
+        } else {
+          micFailure = classifyMicError(err);
+          throw err; // catch ngoài lo phần dọn tài nguyên, ở một chỗ duy nhất
+        }
       }
 
       if (generation !== lifecycleGeneration || isCupRoute()) {
@@ -1107,13 +1165,40 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     }
   }
 
-  /** Đặt sàn RMS của bộ cắt câu (xem `WAKE_FLOOR_STORAGE_KEY`). */
-  function setWakeWordThreshold(newThreshold: number) {
-    wakeWordThreshold.value = newThreshold;
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(WAKE_FLOOR_STORAGE_KEY, newThreshold.toString());
+  /**
+   * Đổi micro đầu vào cho đường thoại desktop (K88 / N61).
+   * Bất biến D22: khi Cốc đang giữ tuyến thoại (`voiceRoute === 'cup'`), chỉ lưu lựa chọn
+   * và TUYỆT ĐỐI không tự khởi động lại `getUserMedia` trên máy tính.
+   */
+  async function setInputDevice(deviceId: string | null, persist = true): Promise<void> {
+    const normalized = normalizeInputDeviceId(deviceId);
+    const changed = normalized !== selectedInputDeviceId.value;
+    selectedInputDeviceId.value = normalized;
+    if (persist) {
+      writeStoredInputDeviceId(normalized);
     }
-    sendToWorker('setThreshold', { threshold: newThreshold });
+    if (!changed || voiceRoute.value !== 'desktop') {
+      return;
+    }
+    const wasRunning = state.value !== 'OFF' || startInFlight !== null;
+    if (!wasRunning) {
+      return;
+    }
+    const savedSocket = wsRef ?? lastSocketRef;
+    await stopPipelineInternal(false);
+    if (voiceRoute.value === 'desktop') {
+      await startPipeline(savedSocket ?? undefined);
+    }
+  }
+
+  /** Đặt sàn RMS của bộ cắt câu (clamp an toàn [0.004, 0.08]). */
+  function setWakeWordThreshold(newThreshold: number, persist = true) {
+    const clamped = clampWakeSpeechFloor(newThreshold);
+    wakeWordThreshold.value = clamped;
+    if (persist) {
+      writeStoredWakeSpeechFloor(clamped);
+    }
+    sendToWorker('setThreshold', { threshold: clamped });
   }
 
   async function interrupt(): Promise<void> {
@@ -1145,6 +1230,9 @@ export function useVoicePipeline(options: UseVoicePipelineOptions = {}): UseVoic
     keepAlive,
     wakeWordThreshold,
     wakeProbeFeedback,
+    selectedInputDeviceId,
+    inputDeviceFallbackNotice,
+    setInputDevice,
     diagnosticsPanelRef,
     setWakeWordThreshold,
     muteWakeWord,

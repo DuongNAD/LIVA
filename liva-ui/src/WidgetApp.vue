@@ -60,6 +60,10 @@ import { StreamBatcher } from './utils/streamBatcher';
 import { calculateClockOffset } from './composables/useAvatarWorkerBridge';
 import { deriveAvatarRimState, setAvatarRimState } from './composables/useAvatarRimState';
 import { attachFontSizeStorageSync, initFontSize } from './composables/useFontSize';
+import {
+  attachVoiceAudioSettingsSync,
+  readStoredTtsVolume,
+} from './composables/useVoiceAudioSettings';
 
 const platform = inject<IPlatformAdapter>('platform');
 
@@ -369,7 +373,8 @@ const forceTriggerWakeWord = async () => {
 const speaker = useSpeakerPlayback({
   channel: '[Widget]',
   preRollBufferSec: 0.08,
-  useMasterGain: true, // required for audio_ducking volume control
+  useMasterGain: true, // required for audio_ducking & user TTS volume control
+  initialVolume: readStoredTtsVolume(),
   enableAnalyser: true, // analyser nằm TRONG chuỗi ra, để dẫn khẩu hình
   // VC-8: mỗi chunk PCM được xếp lịch là mốc neo timeline viseme vào đồng hồ
   // AudioContext — đúng thời điểm audio thật bắt đầu, không phải lúc nhận frame.
@@ -500,6 +505,14 @@ const handleGatewayMessage = async (data: GatewayMessage) => {
     if (data.event === 'config_data' || data.event === 'config_updated') {
       const conf = data.payload || data;
       applyWidgetConfig(conf, data.event);
+      const ttsVol = (conf as { tts?: { volume?: unknown } })?.tts?.volume;
+      if (typeof ttsVol === 'number' && Number.isFinite(ttsVol)) {
+        speaker.setUserVolume(ttsVol);
+      }
+      const wakeFloor = (conf as { voice?: { wakeSpeechFloor?: unknown } })?.voice?.wakeSpeechFloor;
+      if (typeof wakeFloor === 'number' && Number.isFinite(wakeFloor)) {
+        voice.setWakeWordThreshold?.(wakeFloor, false);
+      }
     } else if (data.event === 'user_profile' || data.event === 'profile_updated_success') {
       // Sync user profile (language, tone, etc.) to shared Gateway state
       // so useI18n reactive computed picks up the language change instantly
@@ -1253,10 +1266,28 @@ const openModelSetup = async () => {
 //  Lifecycle
 // ═══════════════════════════════════════════════════════
 let detachFontSizeSync: (() => void) | null = null;
+let detachVoiceSettingsSync: (() => void) | null = null;
 
 onMounted(() => {
   initFontSize();
   detachFontSizeSync = attachFontSizeStorageSync();
+  detachVoiceSettingsSync = attachVoiceAudioSettingsSync({
+    onInputDeviceChange: (deviceId) => {
+      void Promise.resolve(voice.setInputDevice?.(deviceId, false)).catch((err: unknown) => {
+        logger.warn(
+          '[Widget]',
+          'Failed to apply synced input device:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    },
+    onTtsVolumeChange: (volume) => {
+      speaker.setUserVolume(volume);
+    },
+    onWakeSpeechFloorChange: (floor) => {
+      voice.setWakeWordThreshold?.(floor, false);
+    },
+  });
   globalThis.addEventListener('keydown', handleKeydown);
 
   // Initialize theme properly on mount so the first click doesn't bug out
@@ -1372,6 +1403,8 @@ onUnmounted(() => {
   widgetUnmounted = true;
   detachFontSizeSync?.();
   detachFontSizeSync = null;
+  detachVoiceSettingsSync?.();
+  detachVoiceSettingsSync = null;
   if (globalSensoryCaptureUnlisten) {
     const unlisten = globalSensoryCaptureUnlisten;
     globalSensoryCaptureUnlisten = null;

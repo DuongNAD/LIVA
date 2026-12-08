@@ -13,6 +13,7 @@
 
 use super::{DEFAULT_MAX_TEXT_CHARS, RawUiSnapshot, SanitizedObservation, UiElementNode};
 use crate::cognitive::redaction::SecretScrubber;
+use serde::{Deserialize, Serialize};
 
 /// Tiến trình mặc định bị cấm thu thập tuyệt đối (chữ thường, tên tệp cơ sở).
 pub const DEFAULT_BLOCKED_PROCESSES: &[&str] = &[
@@ -89,6 +90,49 @@ pub enum BlockReason {
     SensitiveWindowTitle(String),
 }
 
+impl BlockReason {
+    /// Mã phân loại an toàn để ghi log / trả lỗi — KHÔNG bao giờ chứa tên tiến trình hay tiêu đề cửa sổ.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SelfProcess => "self_process",
+            Self::UnknownProcess => "unknown_process",
+            Self::SensitiveProcess(_) => "sensitive_process",
+            Self::SensitiveWindowTitle(_) => "sensitive_window_title",
+        }
+    }
+}
+
+/// Lý do một node UIA bị loại ở lớp 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensitiveNodeReason {
+    Password,
+    Offscreen,
+    SensitiveKeyword,
+}
+
+/// Thống kê an toàn (chỉ đếm số lượng và độ dài, không chứa nội dung) sau khi chạy đủ 4 lớp lọc.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyFilterStats {
+    pub total_nodes: usize,
+    pub filtered_nodes: usize,
+    pub password_nodes_skipped: usize,
+    pub offscreen_nodes_skipped: usize,
+    pub sensitive_keyword_nodes_skipped: usize,
+    pub redacted_items: usize,
+    pub output_chars: usize,
+    pub truncated: bool,
+}
+
+/// Kết quả chi tiết kèm thống kê lọc của một lượt chạy đủ 4 lớp quyền riêng tư.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailedPolicyDecision {
+    Blocked(BlockReason),
+    Allowed {
+        observation: SanitizedObservation,
+        stats: PolicyFilterStats,
+    },
+}
+
 /// Kết quả đánh giá một snapshot UI qua đủ các lớp quyền riêng tư.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
@@ -158,16 +202,28 @@ fn contains_ascii_word(haystack_lower: &str, word_lower: &str) -> bool {
     false
 }
 
-/// Kiểm tra một node UIA có bị loại ở lớp 2 hay không (`is_password`, `is_offscreen`, hoặc nhãn nhạy cảm).
-pub fn is_sensitive_node(node: &UiElementNode) -> bool {
-    if node.is_password || node.is_offscreen {
-        return true;
+/// Phân loại lý do một node UIA bị loại ở lớp 2 (`is_password`, `is_offscreen`, hoặc nhãn nhạy cảm).
+pub fn classify_sensitive_node(node: &UiElementNode) -> Option<SensitiveNodeReason> {
+    if node.is_password {
+        return Some(SensitiveNodeReason::Password);
+    }
+    if node.is_offscreen {
+        return Some(SensitiveNodeReason::Offscreen);
     }
     let name_lower = node.name.to_lowercase();
     let auto_lower = node.automation_id.to_lowercase();
-    SENSITIVE_NODE_KEYWORDS
+    if SENSITIVE_NODE_KEYWORDS
         .iter()
         .any(|kw| contains_keyword_ci(&name_lower, kw) || contains_keyword_ci(&auto_lower, kw))
+    {
+        return Some(SensitiveNodeReason::SensitiveKeyword);
+    }
+    None
+}
+
+/// Kiểm tra một node UIA có bị loại ở lớp 2 hay không (`is_password`, `is_offscreen`, hoặc nhãn nhạy cảm).
+pub fn is_sensitive_node(node: &UiElementNode) -> bool {
+    classify_sensitive_node(node).is_some()
 }
 
 impl PrivacyPolicy {
@@ -211,8 +267,13 @@ impl PrivacyPolicy {
         Ok(proc_base)
     }
 
-    /// Chạy trọn vẹn lớp 1 → lớp 2 → lớp 3 (`SecretScrubber`) → lớp 4 (cắt trần & BLAKE3).
-    pub fn evaluate_and_sanitize(&self, snapshot: &RawUiSnapshot, self_pid: u32) -> PolicyDecision {
+    /// Chạy trọn vẹn lớp 1 → lớp 2 → lớp 3 (`SecretScrubber`) → lớp 4 (cắt trần & BLAKE3)
+    /// kèm thống kê số mục bị lọc/tẩy (không chứa nội dung thô để ghi log an toàn).
+    pub fn evaluate_and_sanitize_with_stats(
+        &self,
+        snapshot: &RawUiSnapshot,
+        self_pid: u32,
+    ) -> DetailedPolicyDecision {
         let proc_base = match self.check_window_allowed(
             snapshot.pid,
             &snapshot.process_name,
@@ -220,20 +281,36 @@ impl PrivacyPolicy {
             self_pid,
         ) {
             Ok(p) => p,
-            Err(reason) => return PolicyDecision::Blocked(reason),
+            Err(reason) => return DetailedPolicyDecision::Blocked(reason),
         };
 
-        let scrubbed_title = truncate_chars(
-            SecretScrubber::scrub(snapshot.window_title.trim()).trim(),
-            256,
-        );
+        let mut stats = PolicyFilterStats {
+            total_nodes: snapshot.nodes.len(),
+            ..PolicyFilterStats::default()
+        };
+
+        let raw_title_trimmed = snapshot.window_title.trim();
+        let scrubbed_title_raw = SecretScrubber::scrub(raw_title_trimmed);
+        if scrubbed_title_raw != raw_title_trimmed {
+            stats.redacted_items += 1;
+        }
+        let scrubbed_title = truncate_chars(scrubbed_title_raw.trim(), 256);
 
         let mut parts: Vec<String> = Vec::new();
         let mut total_chars = 0usize;
         let max_chars = self.max_chars.max(64);
+        let mut truncated = false;
 
         for node in &snapshot.nodes {
-            if is_sensitive_node(node) {
+            if let Some(reason) = classify_sensitive_node(node) {
+                stats.filtered_nodes += 1;
+                match reason {
+                    SensitiveNodeReason::Password => stats.password_nodes_skipped += 1,
+                    SensitiveNodeReason::Offscreen => stats.offscreen_nodes_skipped += 1,
+                    SensitiveNodeReason::SensitiveKeyword => {
+                        stats.sensitive_keyword_nodes_skipped += 1;
+                    }
+                }
                 continue;
             }
             for candidate in [Some(node.name.as_str()), node.value.as_deref()]
@@ -245,6 +322,9 @@ impl PrivacyPolicy {
                     continue;
                 }
                 let clean = SecretScrubber::scrub(trimmed);
+                if clean != trimmed {
+                    stats.redacted_items += 1;
+                }
                 let clean_trimmed = clean.trim();
                 if clean_trimmed.is_empty() {
                     continue;
@@ -254,26 +334,53 @@ impl PrivacyPolicy {
                 }
                 let remaining = max_chars.saturating_sub(total_chars);
                 if remaining == 0 {
+                    truncated = true;
                     break;
+                }
+                let clean_len = clean_trimmed.chars().count();
+                if clean_len > remaining {
+                    truncated = true;
                 }
                 let chunk = truncate_chars(clean_trimmed, remaining);
                 total_chars += chunk.chars().count() + 1;
                 parts.push(chunk);
             }
             if total_chars >= max_chars {
+                if total_chars > max_chars {
+                    truncated = true;
+                }
                 break;
             }
         }
 
-        let ui_text = truncate_chars(&parts.join("\n"), max_chars);
+        let joined = parts.join("\n");
+        if joined.chars().count() > max_chars {
+            truncated = true;
+        }
+        let ui_text = truncate_chars(&joined, max_chars);
+        stats.output_chars = ui_text.chars().count();
+        stats.truncated = truncated;
         let content_hash = compute_content_hash(&proc_base, &scrubbed_title, &ui_text);
 
-        PolicyDecision::Allowed(SanitizedObservation {
-            process_name: proc_base,
-            window_title: scrubbed_title,
-            ui_text,
-            content_hash,
-        })
+        DetailedPolicyDecision::Allowed {
+            observation: SanitizedObservation {
+                process_name: proc_base,
+                window_title: scrubbed_title,
+                ui_text,
+                content_hash,
+            },
+            stats,
+        }
+    }
+
+    /// Chạy trọn vẹn lớp 1 → lớp 2 → lớp 3 (`SecretScrubber`) → lớp 4 (cắt trần & BLAKE3).
+    pub fn evaluate_and_sanitize(&self, snapshot: &RawUiSnapshot, self_pid: u32) -> PolicyDecision {
+        match self.evaluate_and_sanitize_with_stats(snapshot, self_pid) {
+            DetailedPolicyDecision::Blocked(reason) => PolicyDecision::Blocked(reason),
+            DetailedPolicyDecision::Allowed { observation, .. } => {
+                PolicyDecision::Allowed(observation)
+            }
+        }
     }
 }
 

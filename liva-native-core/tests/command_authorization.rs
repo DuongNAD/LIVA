@@ -225,6 +225,8 @@ fn dashboard_duoc_toan_quyen_cua() {
         "cua:get_status",
         "cua:query_audit_logs",
         "cua:inspect_ui_tree",
+        "cua:show_me",
+        "cua:read_window_text",
         "cua:execute_som_action",
         "cua:run_profile",
         "cua:list_devices",
@@ -240,6 +242,8 @@ fn widget_chi_duoc_doc_va_dung_khan_cap_cua() {
         "cua:emergency_stop",
         "cua:get_status",
         "cua:inspect_ui_tree",
+        "cua:show_me",
+        "cua:read_window_text",
         "cua:list_devices",
     ] {
         duoc(CommandPrincipal::TauriWidget, cmd);
@@ -269,6 +273,8 @@ fn setup_va_telegram_bi_chan_toan_bo_cua() {
         "cua:get_status",
         "cua:query_audit_logs",
         "cua:inspect_ui_tree",
+        "cua:show_me",
+        "cua:read_window_text",
         "cua:execute_som_action",
         "cua:run_profile",
         "cua:list_devices",

@@ -24,6 +24,8 @@ pub mod cua_m4_thread_leak_challenge;
 pub mod eval_normalizer_adversarial_challenge;
 #[path = "../integration_tests.rs"]
 pub mod integration_tests;
+#[path = "../k91_read_window_text_tests.rs"]
+pub mod k91_read_window_text_tests;
 #[path = "../liva_eval_tests.rs"]
 pub mod liva_eval_tests;
 #[path = "../log_privacy_tests.rs"]

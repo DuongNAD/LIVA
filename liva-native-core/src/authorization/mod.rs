@@ -66,15 +66,18 @@ const WIDGET_COMMANDS: &[&str] = &[
     // granting consent remains strictly Dashboard-only)
     "consent:get",
     "consent:revoke",
-    // CUA Subsystem (Read-Only Inspection, Click-Through Show-Me-How & One-Way Emergency Halt Only)
+    // CUA Subsystem (Read-Only Inspection, Click-Through Show-Me-How, On-Demand Window Text Read & One-Way Emergency Halt Only)
     // K63: `cua:show_me` nằm ở WIDGET_COMMANDS và DASHBOARD_COMMANDS (từ chối TauriSetup & Telegram)
     // vì chỉ đọc cây UIA (đã lọc trường mật khẩu & chặn cửa sổ LIVA/denylist) rồi vẽ khung click-xuyên-qua
     // tự tắt, tuyệt đối không tổng hợp chuột/phím hay đổi focus — cùng mức rủi ro với `cua:inspect_ui_tree`.
+    // K91: `cua:read_window_text` chỉ đọc văn bản cửa sổ khi người dùng gọi trực tiếp, đi qua đủ 4 lớp
+    // `visual_memory/policy.rs`, không lưu DB, không tự chạy nền, từ chối TauriSetup, Telegram và MCP ngoài.
     "cua:list_windows",
     "cua:emergency_stop",
     "cua:get_status",
     "cua:inspect_ui_tree",
     "cua:show_me",
+    "cua:read_window_text",
     "cua:list_devices",
 ];
 
@@ -174,6 +177,7 @@ const DASHBOARD_COMMANDS: &[&str] = &[
     "cua:query_audit_logs",
     "cua:inspect_ui_tree",
     "cua:show_me",
+    "cua:read_window_text",
     "cua:execute_som_action",
     "cua:run_profile",
     "cua:list_devices",
@@ -287,6 +291,7 @@ mod tests {
             "cua:get_status",
             "cua:inspect_ui_tree",
             "cua:show_me",
+            "cua:read_window_text",
             "cua:list_devices",
             "cua:emergency_stop",
         ] {
@@ -320,6 +325,7 @@ mod tests {
             "cua:query_audit_logs",
             "cua:inspect_ui_tree",
             "cua:show_me",
+            "cua:read_window_text",
             "cua:execute_som_action",
             "cua:run_profile",
             "cua:list_devices",
@@ -354,6 +360,28 @@ mod tests {
         assert!(
             authorize_command(CommandPrincipal::Telegram, "cua:show_me").is_err(),
             "Telegram (kênh từ xa) phải bị từ chối cua:show_me"
+        );
+    }
+
+    #[test]
+    fn k91_cua_read_window_text_chi_mo_cho_widget_va_dashboard_tu_choi_setup_va_telegram() {
+        let cmd = "cua:read_window_text";
+        assert!(is_known_command(cmd));
+        assert!(
+            authorize_command(CommandPrincipal::TauriWidget, cmd).is_ok(),
+            "TauriWidget phải gọi được cua:read_window_text khi người dùng yêu cầu trực tiếp"
+        );
+        assert!(
+            authorize_command(CommandPrincipal::TauriDashboard, cmd).is_ok(),
+            "TauriDashboard phải gọi được cua:read_window_text"
+        );
+        assert!(
+            authorize_command(CommandPrincipal::TauriSetup, cmd).is_err(),
+            "TauriSetup phải bị từ chối cua:read_window_text"
+        );
+        assert!(
+            authorize_command(CommandPrincipal::Telegram, cmd).is_err(),
+            "Telegram (kênh từ xa) phải bị từ chối cua:read_window_text"
         );
     }
 

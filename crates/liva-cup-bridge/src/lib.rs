@@ -12,6 +12,7 @@ pub mod health;
 pub mod local_ws;
 pub mod mcp;
 pub mod mute;
+pub mod offline_command;
 pub mod protocol;
 pub mod static_files;
 pub mod store;

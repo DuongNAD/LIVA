@@ -56,6 +56,58 @@ const vieneuEnabled = ref(false);
 /** Câu lõi trả về mô tả nó đã làm gì thật (đổi ngay / đã nạp / chỉ ghi cấu hình). */
 const vieneuNotice = ref('');
 
+/**
+ * Ảnh chụp cài đặt thoại trả về từ `voice:get_settings` / `voice:set_settings` (K88 / N61).
+ */
+export interface VoiceAudioSettingsSnapshot {
+  speechRate: number;
+  volume: number;
+  inputDeviceId: string;
+  wakeSpeechFloor: number;
+  wakeModelThreshold: number;
+  wakeMode: string;
+  wakeUsesModel: boolean;
+  envLocked: {
+    speechRate: boolean;
+    volume: boolean;
+    wakeModelThreshold: boolean;
+  };
+  speechRateBackends: string[];
+}
+
+const voiceAudioSettings = ref<VoiceAudioSettingsSnapshot | null>(null);
+
+const applyVoiceAudioSettingsPayload = (payload: unknown) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  const data = payload as Partial<VoiceAudioSettingsSnapshot> & {
+    envLocked?: Partial<VoiceAudioSettingsSnapshot['envLocked']>;
+  };
+  if (typeof data.speechRate !== 'number' || typeof data.volume !== 'number') return;
+  voiceAudioSettings.value = {
+    speechRate: data.speechRate,
+    volume: data.volume,
+    inputDeviceId: typeof data.inputDeviceId === 'string' ? data.inputDeviceId : '',
+    wakeSpeechFloor:
+      typeof data.wakeSpeechFloor === 'number' && Number.isFinite(data.wakeSpeechFloor)
+        ? data.wakeSpeechFloor
+        : 0.015,
+    wakeModelThreshold:
+      typeof data.wakeModelThreshold === 'number' && Number.isFinite(data.wakeModelThreshold)
+        ? data.wakeModelThreshold
+        : 0.58,
+    wakeMode: typeof data.wakeMode === 'string' ? data.wakeMode : 'asr_prefix',
+    wakeUsesModel: Boolean(data.wakeUsesModel),
+    envLocked: {
+      speechRate: Boolean(data.envLocked?.speechRate),
+      volume: Boolean(data.envLocked?.volume),
+      wakeModelThreshold: Boolean(data.envLocked?.wakeModelThreshold),
+    },
+    speechRateBackends: Array.isArray(data.speechRateBackends)
+      ? data.speechRateBackends.map(String)
+      : ['piper', 'kokoro', 'vieneu'],
+  };
+};
+
 export type { ObservationConsentState };
 
 /**
@@ -369,6 +421,10 @@ const mapTauriResponse = (
     case 'voice:list_vieneu_voices':
     case 'voice:set_vieneu_voice':
       applyVieneuPayload(res);
+      break;
+    case 'voice:get_settings':
+    case 'voice:set_settings':
+      applyVoiceAudioSettingsPayload(res);
       break;
     case 'consent:get':
     case 'consent:grant':
@@ -986,6 +1042,7 @@ export function useGateway() {
     vieneuCurrent,
     vieneuEnabled,
     vieneuNotice,
+    voiceAudioSettings,
     observationConsent,
     systemStatus,
     preflightReport,
@@ -1017,6 +1074,7 @@ export function useGateway() {
     previewProfileBlock,
     lastSyncedVoiceLanguage,
     sendMsg,
+    sendMsgAsync,
     cancelLlm,
     emergencyStopCua,
     getRawWs,

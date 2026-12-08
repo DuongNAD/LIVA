@@ -4,9 +4,24 @@
 //! **nguyên văn** — không sửa hành vi nào, để hồi quy (nếu có) quy được về việc
 //! dời chứ không phải việc sửa.
 
-use crate::{AppState, config_file_path, tts, update_config_file_at};
+use crate::{AppState, config_file_path, tts, update_config_file_at, wake};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
+
+pub const MIN_WAKE_SPEECH_FLOOR: f32 = 0.004;
+pub const MAX_WAKE_SPEECH_FLOOR: f32 = 0.08;
+pub const DEFAULT_WAKE_SPEECH_FLOOR: f32 = 0.015;
+const MAX_INPUT_DEVICE_ID_LEN: usize = 256;
+
+pub fn validate_wake_speech_floor(floor: f32) -> Result<f32, String> {
+    if !floor.is_finite() || !(MIN_WAKE_SPEECH_FLOOR..=MAX_WAKE_SPEECH_FLOOR).contains(&floor) {
+        return Err(format!(
+            "Sàn tiếng nói đánh thức phải nằm trong khoảng {MIN_WAKE_SPEECH_FLOOR:.3}..={MAX_WAKE_SPEECH_FLOOR:.3} (nhận {floor})"
+        ));
+    }
+    Ok(floor)
+}
 
 /// `verb` là phần sau `voice:` — `"stt_chunk"`, `"tts_speak"`, …
 pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<Value, String> {
@@ -22,10 +37,197 @@ pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<
         "set_vieneu_voice" => set_vieneu_voice(state, payload).await,
         "enroll_vieneu_voice" => enroll_vieneu_voice(state, payload).await,
         "delete_vieneu_voice" => delete_vieneu_voice(state, payload).await,
+        "get_settings" => get_settings(state).await,
+        "set_settings" => set_settings(state, payload).await,
         "tts_speak" => tts_speak(state, payload).await,
         "tts_stop" => tts_stop(state).await,
         _ => Err(format!("Unknown command: voice:{verb}")),
     }
+}
+
+fn read_voice_settings_from_file(cfg_path: &Path) -> Value {
+    let raw_cfg = std::fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    let tts_sec = raw_cfg.get("tts").cloned().unwrap_or(Value::Null);
+    let voice_sec = raw_cfg.get("voice").cloned().unwrap_or(Value::Null);
+
+    let env_speed = std::env::var("LIVA_TTS_SPEED").ok();
+    let (speech_rate, speed_env_locked) =
+        tts::resolve_tts_speed_from(env_speed.as_deref(), &tts_sec);
+
+    let env_vol = std::env::var("LIVA_TTS_VOLUME").ok();
+    let (volume, volume_env_locked) = tts::resolve_tts_volume_from(env_vol.as_deref(), &tts_sec);
+
+    let env_wake = std::env::var("LIVA_WAKE_THRESHOLD").ok();
+    let cfg_wake = voice_sec
+        .get("wakeModelThreshold")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
+    let (wake_model_threshold, wake_env_locked) =
+        wake::resolve_wake_threshold_from(env_wake.as_deref(), cfg_wake);
+
+    let wake_speech_floor = voice_sec
+        .get("wakeSpeechFloor")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|&v| validate_wake_speech_floor(v).is_ok())
+        .unwrap_or(DEFAULT_WAKE_SPEECH_FLOOR);
+
+    let input_device_id = voice_sec
+        .get("inputDeviceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() <= MAX_INPUT_DEVICE_ID_LEN)
+        .unwrap_or("")
+        .to_string();
+
+    let wake_mode = wake::configured_wake_mode_str();
+    let wake_uses_model = matches!(wake_mode, "trained_model" | "hybrid");
+
+    json!({
+        "speechRate": speech_rate,
+        "volume": volume,
+        "inputDeviceId": input_device_id,
+        "wakeSpeechFloor": wake_speech_floor,
+        "wakeModelThreshold": wake_model_threshold,
+        "wakeMode": wake_mode,
+        "wakeUsesModel": wake_uses_model,
+        "envLocked": {
+            "speechRate": speed_env_locked,
+            "volume": volume_env_locked,
+            "wakeModelThreshold": wake_env_locked,
+        },
+        "speechRateBackends": ["piper", "kokoro", "vieneu"],
+    })
+}
+
+async fn get_settings(state: Arc<AppState>) -> Result<Value, String> {
+    get_settings_at(state, config_file_path()).await
+}
+
+async fn get_settings_at(
+    _state: Arc<AppState>,
+    cfg_path: std::path::PathBuf,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || read_voice_settings_from_file(&cfg_path))
+        .await
+        .map_err(|e| format!("Voice settings reader task failed: {e}"))
+}
+
+async fn set_settings(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
+    set_settings_at(state, payload, config_file_path()).await
+}
+
+async fn set_settings_at(
+    state: Arc<AppState>,
+    payload: Value,
+    cfg_path: std::path::PathBuf,
+) -> Result<Value, String> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| "Payload voice:set_settings phải là một JSON object".to_string())?;
+
+    let mut tts_patch = serde_json::Map::new();
+    let mut voice_patch = serde_json::Map::new();
+
+    let mut new_speed: Option<f32> = None;
+    if let Some(raw) = obj.get("speechRate") {
+        let v = raw
+            .as_f64()
+            .ok_or_else(|| "Trường 'speechRate' phải là số thực".to_string())?
+            as f32;
+        let valid = tts::validate_tts_speed(v)?;
+        tts_patch.insert("speechRate".to_string(), json!(valid));
+        new_speed = Some(valid);
+    }
+
+    let mut new_volume: Option<f32> = None;
+    if let Some(raw) = obj.get("volume") {
+        let v = raw
+            .as_f64()
+            .ok_or_else(|| "Trường 'volume' phải là số thực".to_string())? as f32;
+        let valid = tts::validate_tts_volume(v)?;
+        tts_patch.insert("volume".to_string(), json!(valid));
+        new_volume = Some(valid);
+    }
+
+    if let Some(raw) = obj.get("wakeSpeechFloor") {
+        let v = raw
+            .as_f64()
+            .ok_or_else(|| "Trường 'wakeSpeechFloor' phải là số thực".to_string())?
+            as f32;
+        let valid = validate_wake_speech_floor(v)?;
+        voice_patch.insert("wakeSpeechFloor".to_string(), json!(valid));
+    }
+
+    if let Some(raw) = obj.get("wakeModelThreshold") {
+        let v = raw
+            .as_f64()
+            .ok_or_else(|| "Trường 'wakeModelThreshold' phải là số thực".to_string())?
+            as f32;
+        let valid = wake::validate_wake_threshold(v)?;
+        voice_patch.insert("wakeModelThreshold".to_string(), json!(valid));
+    }
+
+    if let Some(raw) = obj.get("inputDeviceId") {
+        let s = raw
+            .as_str()
+            .ok_or_else(|| "Trường 'inputDeviceId' phải là chuỗi".to_string())?
+            .trim();
+        if s.len() > MAX_INPUT_DEVICE_ID_LEN {
+            return Err(format!(
+                "Trường 'inputDeviceId' quá dài (tối đa {MAX_INPUT_DEVICE_ID_LEN} ký tự)"
+            ));
+        }
+        voice_patch.insert("inputDeviceId".to_string(), json!(s));
+    }
+
+    if tts_patch.is_empty() && voice_patch.is_empty() {
+        return Err("Cần ít nhất một trường cài đặt thoại hợp lệ để cập nhật".to_string());
+    }
+
+    let mut root_patch = serde_json::Map::new();
+    if !tts_patch.is_empty() {
+        root_patch.insert("tts".to_string(), Value::Object(tts_patch));
+    }
+    if !voice_patch.is_empty() {
+        root_patch.insert("voice".to_string(), Value::Object(voice_patch));
+    }
+    let patch_value = Value::Object(root_patch);
+    let write_path = cfg_path.clone();
+    tokio::task::spawn_blocking(move || update_config_file_at(&write_path, &patch_value))
+        .await
+        .map_err(|e| format!("Config writer task failed: {e}"))??;
+
+    // Áp nóng vào runtime nếu không bị biến môi trường khoá.
+    let (_, speed_env_locked) = tts::configured_tts_speed();
+    if let Some(speed) = new_speed
+        && !speed_env_locked
+    {
+        let mut guard = state.tts.lock().await;
+        if let Some(ref mut mgr) = *guard {
+            let _ = mgr.set_speech_rate(speed);
+        }
+    }
+
+    let (_, volume_env_locked) = tts::configured_tts_volume();
+    if let Some(vol) = new_volume
+        && !volume_env_locked
+    {
+        state.tts_player.set_volume(vol);
+        let guard = state.tts.lock().await;
+        if let Some(ref mgr) = *guard {
+            mgr.player.set_volume(vol);
+        }
+    }
+
+    let mut out = get_settings_at(state, cfg_path).await?;
+    if let Some(map) = out.as_object_mut() {
+        map.insert("success".to_string(), json!(true));
+    }
+    Ok(out)
 }
 
 async fn stt_chunk(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
@@ -368,6 +570,28 @@ async fn tts_speak(state: Arc<AppState>, payload: Value) -> Result<Value, String
 
     let flush = payload["flush"].as_bool().unwrap_or(false);
 
+    // Xác thực `speed` và `volume` tuỳ chọn TRƯỚC khi chạm vào engine TTS (K88 / N61).
+    let speed_override = match payload.get("speed") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let v = raw
+                .as_f64()
+                .ok_or_else(|| "Trường 'speed' phải là số thực".to_string())?
+                as f32;
+            Some(tts::validate_tts_speed(v)?)
+        }
+    };
+    let volume_override = match payload.get("volume") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let v = raw
+                .as_f64()
+                .ok_or_else(|| "Trường 'volume' phải là số thực".to_string())?
+                as f32;
+            Some(tts::validate_tts_volume(v)?)
+        }
+    };
+
     // Push text to chunker with brief lock, then release lock between chunk syntheses
     let (chunks, initial_stop_id) = {
         let mut tts = state.tts.lock().await;
@@ -395,7 +619,7 @@ async fn tts_speak(state: Arc<AppState>, payload: Value) -> Result<Value, String
                 break;
             }
             tts_mgr
-                .synthesis_plan(&chunk)
+                .synthesis_plan_with_speed(&chunk, speed_override)
                 .map(|p| (p, tts_mgr.player.clone()))
         };
 
@@ -415,7 +639,11 @@ async fn tts_speak(state: Arc<AppState>, payload: Value) -> Result<Value, String
                     sample_rate = outcome.sample_rate,
                     "TTS clause synthesized"
                 );
-                current_stop_id = player.play_with_rate(outcome.samples, outcome.sample_rate);
+                current_stop_id = player.play_with_rate_and_volume(
+                    outcome.samples,
+                    outcome.sample_rate,
+                    volume_override,
+                );
             } else {
                 break;
             }
@@ -429,7 +657,7 @@ async fn tts_speak(state: Arc<AppState>, payload: Value) -> Result<Value, String
                 if tts_mgr.player.get_stop_id() == current_stop_id {
                     tts_mgr.chunker.flush().and_then(|rem| {
                         tts_mgr
-                            .synthesis_plan(&rem)
+                            .synthesis_plan_with_speed(&rem, speed_override)
                             .map(|p| (p, tts_mgr.player.clone()))
                     })
                 } else {
@@ -450,7 +678,11 @@ async fn tts_speak(state: Arc<AppState>, payload: Value) -> Result<Value, String
             .map_err(|e| format!("TTS fallback task panicked: {}", e))??;
 
             if player.get_stop_id() == current_stop_id {
-                player.play_with_rate(outcome.samples, outcome.sample_rate);
+                player.play_with_rate_and_volume(
+                    outcome.samples,
+                    outcome.sample_rate,
+                    volume_override,
+                );
             }
         }
     }
@@ -771,5 +1003,93 @@ mod tests {
             .expect_err("tts_speak with tts=None must return clean error");
             assert_eq!(err, "TTS engine not initialized");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k88_voice_settings_roundtrip_validate_va_tts_speak_chan_gia_tri_sai() {
+        let state = test_state();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("liva-config.json");
+
+        // 1. Đọc mặc định khi chưa có file config
+        let init = get_settings_at(Arc::clone(&state), cfg_path.clone())
+            .await
+            .expect("get_settings mặc định");
+        assert!((init["speechRate"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!((init["volume"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!((init["wakeSpeechFloor"].as_f64().unwrap() - 0.015).abs() < 1e-5);
+        assert!((init["wakeModelThreshold"].as_f64().unwrap() - 0.58).abs() < 1e-5);
+        assert_eq!(init["inputDeviceId"], "");
+
+        // 2. Ghi đầy đủ các trường hợp lệ và xác minh cập nhật nóng + lưu bền
+        let updated = set_settings_at(
+            Arc::clone(&state),
+            json!({
+                "speechRate": 1.25,
+                "volume": 0.45,
+                "wakeSpeechFloor": 0.025,
+                "wakeModelThreshold": 0.72,
+                "inputDeviceId": "usb-mic-1"
+            }),
+            cfg_path.clone(),
+        )
+        .await
+        .expect("set_settings hợp lệ");
+        assert_eq!(updated["success"], true);
+        assert!((updated["speechRate"].as_f64().unwrap() - 1.25).abs() < 1e-5);
+        assert!((updated["volume"].as_f64().unwrap() - 0.45).abs() < 1e-5);
+        assert!((updated["wakeSpeechFloor"].as_f64().unwrap() - 0.025).abs() < 1e-5);
+        assert!((updated["wakeModelThreshold"].as_f64().unwrap() - 0.72).abs() < 1e-5);
+        assert_eq!(updated["inputDeviceId"], "usb-mic-1");
+        assert!((state.tts_player.volume() - 0.45).abs() < 1e-5);
+
+        // Đọc lại từ file trên đĩa phải khớp hoàn toàn
+        let reloaded = get_settings_at(Arc::clone(&state), cfg_path.clone())
+            .await
+            .expect("get_settings sau ghi");
+        assert!((reloaded["speechRate"].as_f64().unwrap() - 1.25).abs() < 1e-5);
+        assert!((reloaded["volume"].as_f64().unwrap() - 0.45).abs() < 1e-5);
+        assert!((reloaded["wakeModelThreshold"].as_f64().unwrap() - 0.72).abs() < 1e-5);
+        assert_eq!(reloaded["inputDeviceId"], "usb-mic-1");
+
+        // 3. Từ chối giá trị ngoài dải hoặc sai kiểu trước khi ghi đĩa
+        for bad in [
+            json!({}),
+            json!({ "speechRate": 5.0 }),
+            json!({ "speechRate": 0.2 }),
+            json!({ "volume": -0.1 }),
+            json!({ "volume": 1.5 }),
+            json!({ "wakeSpeechFloor": 0.001 }),
+            json!({ "wakeSpeechFloor": 0.5 }),
+            json!({ "wakeModelThreshold": 0.1 }),
+            json!({ "wakeModelThreshold": 0.99 }),
+            json!({ "inputDeviceId": 123 }),
+        ] {
+            assert!(
+                set_settings_at(Arc::clone(&state), bad.clone(), cfg_path.clone())
+                    .await
+                    .is_err(),
+                "payload sai phải bị từ chối: {bad}"
+            );
+        }
+
+        // 4. `voice:tts_speak` phải từ chối speed/volume sai TRƯỚC khi chạm engine TTS
+        let err_spd = handle(
+            Arc::clone(&state),
+            "tts_speak",
+            json!({ "text": "Xin chào", "speed": 5.0 }),
+        )
+        .await
+        .expect_err("speed=5.0 phải bị chặn trước khi chạm engine");
+        assert!(err_spd.contains("Tốc độ"), "lỗi bất ngờ: {err_spd}");
+
+        let err_vol = handle(
+            Arc::clone(&state),
+            "tts_speak",
+            json!({ "text": "Xin chào", "volume": -0.2 }),
+        )
+        .await
+        .expect_err("volume=-0.2 phải bị chặn trước khi chạm engine");
+        assert!(err_vol.contains("Âm lượng"), "lỗi bất ngờ: {err_vol}");
     }
 }

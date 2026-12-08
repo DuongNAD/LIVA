@@ -65,7 +65,63 @@ pub struct WakeGate {
 /// Artifact v3 personalized với 24 human positive và 20 negative audio clips;
 /// hash được pin trong `data/models-manifest.json` và kiểm tra trước khi ORT nạp model.
 const DEFAULT_PROBE_MODEL: &str = "wake_liva_en_v3.onnx";
-const DEFAULT_WAKE_THRESHOLD: f32 = 0.58;
+pub const MIN_WAKE_THRESHOLD: f32 = 0.30;
+pub const MAX_WAKE_THRESHOLD: f32 = 0.95;
+pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.58;
+
+/// Xác thực ngưỡng tin cậy của classifier đánh thức trong `[0.30, 0.95]`.
+pub fn validate_wake_threshold(threshold: f32) -> Result<f32, String> {
+    if !threshold.is_finite() || !(MIN_WAKE_THRESHOLD..=MAX_WAKE_THRESHOLD).contains(&threshold) {
+        return Err(format!(
+            "Ngưỡng mô hình từ đánh thức phải nằm trong khoảng {MIN_WAKE_THRESHOLD:.2}..={MAX_WAKE_THRESHOLD:.2} (nhận {threshold})"
+        ));
+    }
+    Ok(threshold)
+}
+
+/// Đọc `/voice/wakeModelThreshold` từ file cấu hình (trả `None` nếu thiếu hoặc ngoài dải hợp lệ).
+pub fn wake_threshold_from_config_at(path: &Path) -> Option<f32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.pointer("/voice/wakeModelThreshold")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| validate_wake_threshold(v).is_ok())
+}
+
+/// Thứ tự ưu tiên ngưỡng classifier: `LIVA_WAKE_THRESHOLD` > `liva-config.json` > `DEFAULT_WAKE_THRESHOLD`.
+/// Trả `(ngưỡng hiệu lực, có bị biến môi trường khoá không)`.
+pub fn resolve_wake_threshold_from(env_val: Option<&str>, config_val: Option<f32>) -> (f32, bool) {
+    if let Some(raw) = env_val
+        && let Ok(parsed) = raw.trim().parse::<f32>()
+        && validate_wake_threshold(parsed).is_ok()
+    {
+        return (parsed, true);
+    }
+    let from_cfg = config_val
+        .filter(|&v| validate_wake_threshold(v).is_ok())
+        .unwrap_or(DEFAULT_WAKE_THRESHOLD);
+    (from_cfg, false)
+}
+
+pub fn configured_wake_threshold() -> (f32, bool) {
+    let env = std::env::var("LIVA_WAKE_THRESHOLD").ok();
+    let cfg = wake_threshold_from_config_at(&crate::config_file_path());
+    resolve_wake_threshold_from(env.as_deref(), cfg)
+}
+
+pub fn configured_wake_mode_str() -> &'static str {
+    match std::env::var("LIVA_WAKE_MODE")
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "asr_prefix" | "asr" | "on" => "asr_prefix",
+        "trained_model" | "trained" | "model" => "trained_model",
+        "hybrid" | "both" => "hybrid",
+        _ => "off",
+    }
+}
 
 /// Classifier tuỳ chọn (opt-in qua `LIVA_WAKE_MODEL_PATHS`; người dùng phải tự đặt
 /// `LIVA_WAKE_THRESHOLD=0.85`, mã không tự đổi ngưỡng từ mặc định 0,58):
@@ -246,16 +302,33 @@ impl WakeGate {
         }
     }
 
-    /// Ngưỡng confidence của classifier (`LIVA_WAKE_THRESHOLD`, mặc định 0,58; đặt tay 0,85 khi opt-in `wake_lyra_best_medium.onnx`).
+    /// Ngưỡng confidence của classifier (`LIVA_WAKE_THRESHOLD` > `liva-config.json` > mặc định 0,58).
     pub fn model_threshold(&self) -> f32 {
         self.model_threshold
     }
 
+    /// Cập nhật nóng ngưỡng confidence của cả `WakeGate` lẫn `TrainedWakeDetector` đang nạp.
+    pub fn set_model_threshold(&mut self, threshold: f32) -> Result<f32, String> {
+        let valid = validate_wake_threshold(threshold)?;
+        if let Some(ref mut detector) = self.trained_detector {
+            detector.set_threshold(valid)?;
+        }
+        self.model_threshold = valid;
+        Ok(valid)
+    }
+
+    /// Tên chuỗi chế độ đánh thức hiện tại để trả trạng thái trung thực lên UI.
+    pub fn mode_str(&self) -> &'static str {
+        match self.mode {
+            WakeMode::Off => "off",
+            WakeMode::AsrPrefix => "asr_prefix",
+            WakeMode::TrainedModel => "trained_model",
+            WakeMode::Hybrid => "hybrid",
+        }
+    }
+
     fn model_threshold_from_env() -> f32 {
-        std::env::var("LIVA_WAKE_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_WAKE_THRESHOLD)
+        configured_wake_threshold().0
     }
 
     /// Nạp classifier theo `LIVA_WAKE_MODEL_PATHS`; để trống thì thử
@@ -1056,5 +1129,43 @@ mod tests {
 
         assert_eq!(verified, model.canonicalize().unwrap());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn k88_wake_threshold_validate_uu_tien_va_set_model_threshold() {
+        assert!(validate_wake_threshold(0.30).is_ok());
+        assert!(validate_wake_threshold(0.58).is_ok());
+        assert!(validate_wake_threshold(0.95).is_ok());
+        for bad in [0.0, 0.29, 0.96, -0.5, f32::NAN, f32::INFINITY] {
+            assert!(
+                validate_wake_threshold(bad).is_err(),
+                "threshold={bad} phải bị từ chối"
+            );
+        }
+
+        // Thứ tự ưu tiên: env > config > mặc định 0.58
+        assert_eq!(
+            resolve_wake_threshold_from(Some("0.85"), Some(0.42)),
+            (0.85, true)
+        );
+        assert_eq!(resolve_wake_threshold_from(None, Some(0.42)), (0.42, false));
+        assert_eq!(
+            resolve_wake_threshold_from(None, None),
+            (DEFAULT_WAKE_THRESHOLD, false)
+        );
+
+        // Đọc config từ đĩa
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("liva-config.json");
+        fs::write(&cfg, r#"{"voice":{"wakeModelThreshold":0.74}}"#).unwrap();
+        assert_eq!(wake_threshold_from_config_at(&cfg), Some(0.74));
+
+        // Cập nhật nóng trên WakeGate
+        let mut gate = WakeGate::for_mode_for_test(WakeMode::Hybrid, 0.58);
+        assert_eq!(gate.mode_str(), "hybrid");
+        assert_eq!(gate.set_model_threshold(0.80).unwrap(), 0.80);
+        assert!((gate.model_threshold() - 0.80).abs() < 1e-6);
+        assert!(gate.set_model_threshold(0.10).is_err());
+        assert!((gate.model_threshold() - 0.80).abs() < 1e-6);
     }
 }

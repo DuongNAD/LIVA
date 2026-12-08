@@ -292,6 +292,18 @@ impl TrainedWakeDetector {
         })
     }
 
+    /// Ngưỡng tin cậy hiện tại của classifier đánh thức.
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    /// Cập nhật nóng ngưỡng tin cậy classifier (`0.30..=0.95`, từ chối `NaN`/ngoài dải).
+    pub fn set_threshold(&mut self, threshold: f32) -> Result<f32, String> {
+        let valid = crate::wake::validate_wake_threshold(threshold)?;
+        self.threshold = valid;
+        Ok(valid)
+    }
+
     /// Push new 16kHz mono f32 samples ([-1.0, 1.0]). Returns
     /// `Some((name, score))` the moment any loaded classifier crosses
     /// `threshold` on a periodic check (not necessarily every call — see

@@ -4,6 +4,12 @@
 //! structured JSON serialization, and machine-readable error mapping.
 
 use crate::AppState;
+use crate::visual_memory::DEFAULT_MAX_TEXT_CHARS;
+use crate::visual_memory::policy::{DetailedPolicyDecision, PrivacyPolicy};
+use crate::visual_memory::uia_win::{
+    CapturedWindowText, OnDemandUiaOptions, WindowReadError, WindowTargetMetadata,
+    read_window_metadata, walk_window_uia_text,
+};
 use liva_cua::audit::{AuditQueryFilter, CuaAuditStore, SecurityVerdict};
 use liva_cua::execution::{ExecutionProfile, ProfileAction, ProfilePlan};
 use liva_cua::overlay::{
@@ -11,6 +17,7 @@ use liva_cua::overlay::{
     clamp_overlay_padding_px,
 };
 use liva_cua::perception::types::UiRole;
+use liva_cua::security::SELF_LIVA_PROCESS_DENYLIST;
 use liva_cua::types::{
     CuaAction, CuaDeliveryMode, CuaError, CuaWindowInfo, MouseButton, PermissionMode,
     WindowStateVerdict,
@@ -58,6 +65,7 @@ pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<
         "query_audit_logs" => query_audit_logs(state, payload).await,
         "inspect_ui_tree" => inspect_ui_tree(state, payload).await,
         "show_me" => show_me(state, payload).await,
+        "read_window_text" => read_window_text(state, payload).await,
         "execute_som_action" => execute_som_action(state, payload).await,
         "run_profile" => run_profile(state, payload).await,
         "list_devices" => list_devices(state, payload).await,
@@ -820,6 +828,298 @@ where
             "elapsed_ms": report.elapsed_ms,
             "truncated": report.truncated,
         }
+    }))
+}
+
+/// Trần ký tự tối thiểu / tối đa cho lệnh chỉ-đọc `cua:read_window_text` (K91 / N78).
+pub const MIN_READ_WINDOW_TEXT_CHARS: usize = 64;
+pub const MAX_READ_WINDOW_TEXT_CHARS: usize = 8_192;
+
+fn map_window_blocked_error(reason_code: &'static str) -> String {
+    json!({
+        "error": {
+            "code": "window_blocked",
+            "reason": reason_code,
+            "message": "Target window is blocked by LIVA 4-layer privacy policy",
+            "subsystem": "cua"
+        }
+    })
+    .to_string()
+}
+
+fn map_window_read_error(err: WindowReadError) -> String {
+    match err {
+        WindowReadError::NoWindow => json!({
+            "error": {
+                "code": "no_foreground_window",
+                "message": "No active foreground window available to read",
+                "subsystem": "cua"
+            }
+        })
+        .to_string(),
+        WindowReadError::WindowNotFound(hwnd) => json!({
+            "error": {
+                "code": "window_not_found",
+                "message": format!("Target window handle {hwnd} was not found"),
+                "subsystem": "cua"
+            }
+        })
+        .to_string(),
+        WindowReadError::WindowMinimizedOrHidden(hwnd) => json!({
+            "error": {
+                "code": "window_not_visible",
+                "message": format!("Target window handle {hwnd} is minimized or hidden"),
+                "subsystem": "cua"
+            }
+        })
+        .to_string(),
+        WindowReadError::Blocked { reason_code } => map_window_blocked_error(reason_code),
+        WindowReadError::Platform(msg) => json!({
+            "error": {
+                "code": "uia_unavailable",
+                "message": msg,
+                "subsystem": "cua"
+            }
+        })
+        .to_string(),
+    }
+}
+
+fn build_read_window_policy(payload: &Value) -> PrivacyPolicy {
+    let max_chars = payload
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(MIN_READ_WINDOW_TEXT_CHARS, MAX_READ_WINDOW_TEXT_CHARS))
+        .unwrap_or(DEFAULT_MAX_TEXT_CHARS);
+
+    let mut excluded_apps: Vec<String> = SELF_LIVA_PROCESS_DENYLIST
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(arr) = payload.get("excluded_apps").and_then(Value::as_array) {
+        for item in arr.iter().filter_map(Value::as_str) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                excluded_apps.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut excluded_title_keywords: Vec<String> = Vec::new();
+    if let Some(arr) = payload
+        .get("excluded_title_keywords")
+        .and_then(Value::as_array)
+    {
+        for item in arr.iter().filter_map(Value::as_str) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                excluded_title_keywords.push(trimmed.to_string());
+            }
+        }
+    }
+
+    PrivacyPolicy {
+        excluded_apps,
+        excluded_title_keywords,
+        max_chars,
+    }
+}
+
+/// K91 (N78, an ninh): Lệnh chỉ-đọc `cua:read_window_text`.
+///
+/// Đọc văn bản của cửa sổ đang ở trước (hoặc cửa sổ chỉ định qua `hwnd` / `window`) theo lời gọi
+/// trực tiếp của người dùng, đi qua trọn vẹn 4 lớp quyền riêng tư của `visual_memory/policy.rs`:
+/// - Lớp 1 chặn cửa sổ nhạy cảm / nâng quyền / tiến trình LIVA **TRƯỚC** khi gọi UIA;
+/// - Lớp 2 bỏ ô mật khẩu, phần ngoài màn hình và nhãn nhạy cảm;
+/// - Lớp 3 tẩy bí mật & PII bằng `SecretScrubber`;
+/// - Lớp 4 chuẩn hoá tên tiến trình, cắt trần `max_chars` và băm BLAKE3.
+///
+/// Không có vòng nền, không lưu SQLite, không sửa cờ đồng ý U20, và log chỉ ghi độ dài + số mục lọc.
+async fn read_window_text(state: Arc<AppState>, payload: Value) -> Result<Value, String> {
+    let cua = Arc::clone(&state.cua);
+    let self_pid = std::process::id();
+
+    read_window_text_with_provider(
+        &cua,
+        payload,
+        self_pid,
+        |hwnd_opt, hint_opt| async move {
+            tokio::task::spawn_blocking(move || {
+                if let Some(hwnd) = hwnd_opt {
+                    read_window_metadata(Some(hwnd))
+                } else if let Some(hint) = hint_opt {
+                    let (title_hints, class_hints) = show_me_window_hints(&hint);
+                    let matched = find_open_window(&title_hints, &class_hints)
+                        .map_err(|e| WindowReadError::Platform(e.to_string()))?
+                        .ok_or(WindowReadError::NoWindow)?;
+                    read_window_metadata(Some(matched.hwnd))
+                } else {
+                    read_window_metadata(None)
+                }
+            })
+            .await
+            .map_err(|e| WindowReadError::Platform(format!("window metadata lookup failed: {e}")))?
+        },
+        move |meta, policy| async move {
+            let options = OnDemandUiaOptions {
+                max_text_chars: policy.max_chars,
+                ..OnDemandUiaOptions::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                walk_window_uia_text(&meta, &policy, self_pid, &options)
+            })
+            .await
+            .map_err(|e| WindowReadError::Platform(format!("UIA walk task failed: {e}")))?
+        },
+    )
+    .await
+}
+
+/// Đường thực thi cốt lõi có thể tiêm provider giả cho kiểm thử tích hợp đa nền tảng (K91).
+pub async fn read_window_text_with_provider<R, RFut, U, UFut>(
+    cua: &liva_cua::CuaEngine,
+    payload: Value,
+    self_pid: u32,
+    resolve_window_meta: R,
+    read_uia_snapshot: U,
+) -> Result<Value, String>
+where
+    R: FnOnce(Option<u64>, Option<String>) -> RFut,
+    RFut: std::future::Future<Output = Result<WindowTargetMetadata, WindowReadError>>,
+    U: FnOnce(WindowTargetMetadata, PrivacyPolicy) -> UFut,
+    UFut: std::future::Future<Output = Result<CapturedWindowText, WindowReadError>>,
+{
+    if cua.kill_switch.is_halted() {
+        return Err(map_cua_error(CuaError::EmergencyHalted));
+    }
+
+    let target_hwnd = payload
+        .get("target_hwnd")
+        .or_else(|| payload.get("hwnd"))
+        .and_then(Value::as_u64)
+        .filter(|&h| h != 0);
+
+    let window_hint = payload
+        .get("window")
+        .or_else(|| payload.get("app"))
+        .or_else(|| payload.get("window_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if target_hwnd.is_some() && window_hint.is_some() {
+        return Err(map_invalid_param(
+            "Provide either 'hwnd'/'target_hwnd' or 'window'/'app', not both",
+        ));
+    }
+
+    let policy = build_read_window_policy(&payload);
+
+    // Bước 1: chỉ đọc siêu dữ liệu cửa sổ (chưa gọi UIA).
+    let meta = resolve_window_meta(target_hwnd, window_hint)
+        .await
+        .map_err(map_window_read_error)?;
+
+    // Bước 2: hàng rào lớp 1 TRƯỚC khi gọi UIA — cửa sổ nhạy cảm có đúng 0 lượt gọi UIA.
+    if meta.elevated_or_inaccessible {
+        tracing::info!(
+            target: "liva_cua::read_window_text",
+            blocked = true,
+            reason_code = "elevated_or_inaccessible",
+            "cua:read_window_text blocked before UIA"
+        );
+        return Err(map_window_blocked_error("elevated_or_inaccessible"));
+    }
+    if let Err(reason) =
+        policy.check_window_allowed(meta.pid, &meta.process_name, &meta.window_title, self_pid)
+    {
+        let code = reason.code();
+        tracing::info!(
+            target: "liva_cua::read_window_text",
+            blocked = true,
+            reason_code = code,
+            "cua:read_window_text blocked before UIA"
+        );
+        return Err(map_window_blocked_error(code));
+    }
+
+    // Bước 3: chỉ duyệt UIA sau khi đã qua lớp 1.
+    let captured = read_uia_snapshot(meta.clone(), policy.clone())
+        .await
+        .map_err(map_window_read_error)?;
+
+    // Bước 4: đi qua trọn vẹn 4 lớp trong `visual_memory/policy.rs` (không sao chép logic).
+    let (observation, policy_stats) =
+        match policy.evaluate_and_sanitize_with_stats(&captured.snapshot, self_pid) {
+            DetailedPolicyDecision::Blocked(reason) => {
+                let code = reason.code();
+                tracing::info!(
+                    target: "liva_cua::read_window_text",
+                    blocked = true,
+                    reason_code = code,
+                    "cua:read_window_text blocked by privacy policy"
+                );
+                return Err(map_window_blocked_error(code));
+            }
+            DetailedPolicyDecision::Allowed { observation, stats } => (observation, stats),
+        };
+
+    let password_nodes_skipped = captured
+        .uia_stats
+        .skipped_password_nodes
+        .saturating_add(policy_stats.password_nodes_skipped);
+    let offscreen_nodes_skipped = captured
+        .uia_stats
+        .skipped_offscreen_nodes
+        .saturating_add(policy_stats.offscreen_nodes_skipped);
+    let sensitive_keyword_nodes_skipped = captured
+        .uia_stats
+        .skipped_sensitive_keyword_nodes
+        .saturating_add(policy_stats.sensitive_keyword_nodes_skipped);
+    let filtered_items = password_nodes_skipped
+        .saturating_add(offscreen_nodes_skipped)
+        .saturating_add(sensitive_keyword_nodes_skipped);
+    let total_nodes = policy_stats.total_nodes.saturating_add(
+        captured
+            .uia_stats
+            .skipped_password_nodes
+            .saturating_add(captured.uia_stats.skipped_offscreen_nodes)
+            .saturating_add(captured.uia_stats.skipped_sensitive_keyword_nodes),
+    );
+    let truncated = policy_stats.truncated || captured.uia_stats.truncated_by_budget;
+
+    // Quy tắc bảo mật log K91: chỉ ghi độ dài chữ và số mục bị lọc/tẩy, tuyệt đối không ghi nội dung.
+    tracing::info!(
+        target: "liva_cua::read_window_text",
+        text_chars = policy_stats.output_chars,
+        filtered_items = filtered_items,
+        redacted_items = policy_stats.redacted_items,
+        truncated = truncated,
+        "cua:read_window_text completed"
+    );
+
+    Ok(json!({
+        "window": {
+            "hwnd": captured.hwnd,
+            "pid": captured.snapshot.pid,
+            "process_name": observation.process_name,
+            "title": observation.window_title,
+        },
+        "text": observation.ui_text,
+        "content_hash": observation.content_hash,
+        "stats": {
+            "text_chars": policy_stats.output_chars,
+            "total_nodes": total_nodes,
+            "visited_nodes": captured.uia_stats.visited_nodes,
+            "filtered_items": filtered_items,
+            "password_nodes_skipped": password_nodes_skipped,
+            "offscreen_nodes_skipped": offscreen_nodes_skipped,
+            "sensitive_keyword_nodes_skipped": sensitive_keyword_nodes_skipped,
+            "redacted_items": policy_stats.redacted_items,
+            "truncated": truncated,
+        },
+        "persisted": false,
     }))
 }
 

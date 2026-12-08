@@ -10,6 +10,13 @@
  */
 
 import { logger } from '../utils/logger';
+import {
+  CupFpsWindowRecorder,
+  formatCupFpsWindowLogLine,
+  parseCupFpsWindowSeconds,
+  type CupFpsWindowListener,
+  type CupFpsWindowSnapshot,
+} from './cupFpsWindow';
 
 export interface CupFpsSample {
   readonly currentFps: number;
@@ -113,16 +120,46 @@ export function formatCupFpsHudLine(snapshot: CupFpsSnapshot | null): string {
   );
 }
 
-/** Bộ gom số liệu trượt 60 giây cho `FPS_METRICS` từ worker. */
+/** Bộ gom số liệu trượt 60 giây cho `FPS_METRICS` từ worker (+ tuỳ chọn cửa sổ đo K74 `?fpswin=`). */
 export class CupFpsMonitor {
   private readonly windowSize: number;
   private readonly samples: CupFpsSample[] = [];
   private readonly listeners = new Set<CupFpsListener>();
+  private readonly windowListeners = new Set<CupFpsWindowListener>();
   private latestSnapshot: CupFpsSnapshot | null = null;
+  private windowRecorder: CupFpsWindowRecorder | null = null;
   private totalCount = 0;
 
   constructor(windowSize: number = CUP_FPS_WINDOW_SIZE) {
     this.windowSize = Math.max(1, Math.floor(windowSize));
+  }
+
+  configureWindow(durationSec: number | null): CupFpsWindowSnapshot | null {
+    if (durationSec === null || !Number.isFinite(durationSec) || durationSec < 1) {
+      this.windowRecorder = null;
+      for (const listener of this.windowListeners) {
+        listener(null);
+      }
+      return null;
+    }
+    this.windowRecorder = new CupFpsWindowRecorder(durationSec);
+    const snap = this.windowRecorder.getSnapshot();
+    for (const listener of this.windowListeners) {
+      listener(snap);
+    }
+    return snap;
+  }
+
+  getWindowSnapshot(): CupFpsWindowSnapshot | null {
+    return this.windowRecorder ? this.windowRecorder.getSnapshot() : null;
+  }
+
+  subscribeWindow(listener: CupFpsWindowListener): () => void {
+    this.windowListeners.add(listener);
+    listener(this.getWindowSnapshot());
+    return () => {
+      this.windowListeners.delete(listener);
+    };
   }
 
   recordSample(sample: CupFpsSample): CupFpsSnapshot {
@@ -156,6 +193,12 @@ export class CupFpsMonitor {
     for (const listener of this.listeners) {
       listener(snap);
     }
+    if (this.windowRecorder) {
+      const winSnap = this.windowRecorder.recordSample(sample);
+      for (const listener of this.windowListeners) {
+        listener(winSnap);
+      }
+    }
     return snap;
   }
 
@@ -175,7 +218,11 @@ export class CupFpsMonitor {
     this.samples.length = 0;
     this.totalCount = 0;
     this.latestSnapshot = null;
+    this.windowRecorder = null;
     for (const listener of this.listeners) {
+      listener(null);
+    }
+    for (const listener of this.windowListeners) {
       listener(null);
     }
   }
@@ -192,12 +239,14 @@ type WorkerConstructorLike = new (scriptURL: string | URL, options?: WorkerOptio
 interface GlobalWithCupFps {
   Worker?: WorkerConstructorLike;
   __LIVA_CUP_FPS__?: CupFpsSnapshot | null;
+  __LIVA_CUP_FPS_WINDOW__?: CupFpsWindowSnapshot | null;
 }
 
 let installedUninstall: (() => void) | null = null;
 
 /**
  * Cài bộ nghe thụ động thông điệp `FPS_METRICS` của Web Worker **CHỈ khi `?fps=1` được bật**.
+ * Khi kèm `&fpswin=<giây>` (ví dụ `?fps=1&fpswin=600`), tự cấu hình bộ ghi cửa sổ thời gian K74.
  * Khi tắt (mặc định): trả `null` ngay lập tức, không bọc `globalThis.Worker` và không tạo chi phí chạy nền.
  * Khi bật: trả hàm `uninstall()` để gỡ bọc sạch sẽ (chủ yếu dùng trong unit test).
  */
@@ -206,6 +255,7 @@ export function installCupFpsMonitorIfEnabled(options?: {
   target?: GlobalWithCupFps;
   monitor?: CupFpsMonitor;
   log?: (line: string) => void;
+  now?: () => number;
 }): (() => void) | null {
   if (!isCupFpsHudEnabled(options?.search)) {
     return null;
@@ -214,9 +264,15 @@ export function installCupFpsMonitorIfEnabled(options?: {
   const target: GlobalWithCupFps = options?.target ?? (globalThis as unknown as GlobalWithCupFps);
   const monitor = options?.monitor ?? singletonMonitor;
   const logFn = options?.log ?? ((line: string) => logger.info('[CupFPS]', line));
+  const nowFn = options?.now ?? (() => Date.now());
 
   if (!options?.target && installedUninstall) {
     return installedUninstall;
+  }
+
+  const windowSec = parseCupFpsWindowSeconds(options?.search);
+  if (windowSec !== null) {
+    target.__LIVA_CUP_FPS_WINDOW__ = monitor.configureWindow(windowSec);
   }
 
   const OriginalWorker = target.Worker;
@@ -225,10 +281,18 @@ export function installCupFpsMonitorIfEnabled(options?: {
   const attachMessageTap = (worker: Worker) => {
     if (typeof worker.addEventListener !== 'function') return;
     worker.addEventListener('message', (ev: MessageEvent) => {
-      const sample = parseWorkerFpsMetricsMessage(ev?.data);
+      const sample = parseWorkerFpsMetricsMessage(ev?.data, nowFn());
       if (!sample) return;
+      const wasCompleted = monitor.getWindowSnapshot()?.status === 'completed';
       const snap = monitor.recordSample(sample);
       target.__LIVA_CUP_FPS__ = snap;
+      const winSnap = monitor.getWindowSnapshot();
+      if (winSnap) {
+        target.__LIVA_CUP_FPS_WINDOW__ = winSnap;
+        if (!wasCompleted && winSnap.status === 'completed') {
+          logFn(`[CupFPS] ${formatCupFpsWindowLogLine(winSnap)}`);
+        }
+      }
       if (snap.sampleCount === 1 || snap.sampleCount % CUP_FPS_LOG_EVERY_N_SAMPLES === 0) {
         logFn(
           `[CupFPS] #${snap.sampleCount} ${formatCupFpsHudLine(snap)} (min=${Math.round(snap.minFps)} FPS, p95_draw=${snap.p95RenderMs.toFixed(1)}ms)`,
@@ -252,6 +316,8 @@ export function installCupFpsMonitorIfEnabled(options?: {
       target.Worker = OriginalWorker;
     }
     delete target.__LIVA_CUP_FPS__;
+    delete target.__LIVA_CUP_FPS_WINDOW__;
+    monitor.configureWindow(null);
     if (!options?.target && installedUninstall === uninstall) {
       installedUninstall = null;
     }

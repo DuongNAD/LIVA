@@ -342,6 +342,8 @@ pub struct Progress {
     /// Byte đã tải của TOÀN bộ lượt, để vẽ thanh tổng.
     pub overall_downloaded: u64,
     pub overall_total: u64,
+    /// Byte thực sự tải qua mạng trong phiên hiện tại (không tính phần có sẵn từ `.dangtai`).
+    pub session_downloaded: u64,
 }
 
 /// Kết quả một lượt tải.
@@ -362,7 +364,7 @@ async fn tai_mot_file(
     dich: &Path,
     sha256: &str,
     so_lan: u32,
-    mut bao_tien_do: impl FnMut(u64, u64),
+    mut bao_tien_do: impl FnMut(u64, u64, u64),
 ) -> Result<u64, String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
@@ -422,8 +424,16 @@ async fn tai_mot_file(
 
             // 206 = máy chủ chấp nhận Range ⇒ ghi tiếp. 200 = không ⇒ làm lại từ đầu.
             let tiep_tuc = res.status().as_u16() == 206 && da_co > 0;
-            let con_lai = res.content_length().unwrap_or(0);
-            let tong = if tiep_tuc { da_co + con_lai } else { con_lai };
+            let tong = res
+                .content_length()
+                .map(|con_lai| {
+                    if tiep_tuc {
+                        da_co.saturating_add(con_lai)
+                    } else {
+                        con_lai
+                    }
+                })
+                .unwrap_or(0);
 
             // Băm TOÀN BỘ file, kể cả phần đã tải từ lần trước — nếu không, một
             // lượt tải nối tiếp sẽ chỉ băm phần đuôi và cổng hash mất tác dụng
@@ -447,8 +457,9 @@ async fn tai_mot_file(
             while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
                 h.update(&chunk);
                 f.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                da_ghi += chunk.len() as u64;
-                bao_tien_do(da_ghi, tong);
+                let chunk_bytes = chunk.len() as u64;
+                da_ghi += chunk_bytes;
+                bao_tien_do(da_ghi, tong, chunk_bytes);
             }
             f.flush().await.map_err(|e| e.to_string())?;
             drop(f);
@@ -620,6 +631,7 @@ async fn fetch_missing_with_trust_resolver(
 
     let overall_total: u64 = can_tai.iter().map(|f| f.bytes).sum();
     let mut overall_done: u64 = 0;
+    let mut session_downloaded: u64 = 0;
     let mut downloaded = 0usize;
     let mut failed = Vec::new();
 
@@ -655,15 +667,17 @@ async fn fetch_missing_with_trust_resolver(
             &dich,
             &trusted.sha256,
             3,
-            |da, tong| {
+            |da, tong, chunk_bytes| {
+                session_downloaded = session_downloaded.saturating_add(chunk_bytes);
                 bao_tien_do(Progress {
                     index: i + 1,
                     total_files: tong_file,
                     dest: dest.clone(),
                     downloaded: da,
                     total: tong,
-                    overall_downloaded: da_xong_truoc + da,
+                    overall_downloaded: da_xong_truoc.saturating_add(da),
                     overall_total,
+                    session_downloaded,
                 });
             },
         )

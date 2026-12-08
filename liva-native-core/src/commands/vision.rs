@@ -17,12 +17,23 @@ pub async fn handle(state: Arc<AppState>, verb: &str, payload: Value) -> Result<
         "get_changed_regions" => get_changed_regions(state).await,
         "set_config" => set_config(state, payload).await,
         "ask" => ask(state, payload).await,
-        "governor_status" => Ok(json!({
-            "is_active": state.visual_governor().is_active(),
-            "is_dormant": state.visual_governor().is_dormant(),
-            "should_unload": state.visual_governor().should_unload_vlm(),
-            "active_count": state.visual_governor().active_count(),
-        })),
+        "governor_status" => {
+            let gov = state.visual_governor();
+            let should_unload = gov.should_unload_vlm();
+            let unload_outcome = if should_unload {
+                state.llm.unload_vlm_projector_guarded(&gov).await
+            } else {
+                crate::llm::VlmUnloadOutcome::SkippedByGovernor
+            };
+            Ok(json!({
+                "is_active": gov.is_active(),
+                "is_dormant": gov.is_dormant(),
+                "should_unload": should_unload,
+                "active_count": gov.active_count(),
+                "projector_loaded": state.llm.is_vlm_projector_loaded(),
+                "unloaded_now": unload_outcome == crate::llm::VlmUnloadOutcome::Unloaded,
+            }))
+        }
         _ => Err(format!("Unknown command: vision:{verb}")),
     }
 }

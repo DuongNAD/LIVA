@@ -5,6 +5,67 @@ const co = (n) => {
   return (n / 1024).toFixed(0) + ' KB'
 }
 
+const coTocDo = (bytesPerSec) => {
+  if (typeof bytesPerSec !== 'number' || !Number.isFinite(bytesPerSec) || bytesPerSec < 0) {
+    return null
+  }
+  if (bytesPerSec === 0) return '0 KB/s'
+  if (bytesPerSec >= 1024 ** 3) return (bytesPerSec / 1024 ** 3).toFixed(2) + ' GB/s'
+  if (bytesPerSec >= 1024 ** 2) return (bytesPerSec / 1024 ** 2).toFixed(1) + ' MB/s'
+  if (bytesPerSec >= 1024) return (bytesPerSec / 1024).toFixed(0) + ' KB/s'
+  return Math.round(bytesPerSec) + ' B/s'
+}
+
+const dinhDangEta = (etaSeconds) => {
+  if (typeof etaSeconds !== 'number' || !Number.isFinite(etaSeconds) || etaSeconds < 0) {
+    return null
+  }
+  const tongGiay = Math.round(etaSeconds)
+  if (tongGiay < 60) return tongGiay + ' giây'
+  if (tongGiay < 3600) {
+    const phut = Math.floor(tongGiay / 60)
+    const giay = tongGiay % 60
+    return giay > 0 ? phut + ' phút ' + giay + ' giây' : phut + ' phút'
+  }
+  const gio = Math.floor(tongGiay / 3600)
+  const phut = Math.floor((tongGiay % 3600) / 60)
+  return phut > 0 ? gio + ' giờ ' + phut + ' phút' : gio + ' giờ'
+}
+
+const chuoiTocDoVaEta = (p) => {
+  const coTruongTocDo =
+    typeof p.speed_bytes_per_sec === 'number' && Number.isFinite(p.speed_bytes_per_sec)
+  const coTruongEta = Object.prototype.hasOwnProperty.call(p, 'eta_seconds')
+  if (!coTruongTocDo && !coTruongEta) return ''
+
+  const phan = []
+  const tocDoText = coTruongTocDo ? coTocDo(p.speed_bytes_per_sec) : null
+  if (tocDoText) phan.push('Tốc độ: ' + tocDoText)
+
+  const etaText = dinhDangEta(p.eta_seconds)
+  if (etaText) {
+    phan.push('Còn lại: ~' + etaText)
+  } else {
+    const khongRoTong = !(p.overall_total > 0)
+    const dungYen = coTruongTocDo && p.speed_bytes_per_sec === 0
+    phan.push(
+      khongRoTong
+        ? 'Còn lại: chưa rõ tổng dung lượng'
+        : dungYen
+          ? 'Còn lại: đang tính…'
+          : 'Còn lại: --'
+    )
+  }
+  return phan.join(' · ')
+}
+
+function capNhatDongTocDo(chuoi) {
+  const dongTocDo = $('tiendo-tocdo')
+  if (!dongTocDo) return
+  dongTocDo.textContent = chuoi
+  dongTocDo.hidden = !chuoi
+}
+
 const layTauri = () => window.__TAURI__
 const goi = (command, payload = {}) =>
   layTauri().core.invoke('native_ipc_call', { command, payload })
@@ -167,6 +228,7 @@ async function tai() {
     btnHuy.textContent = 'Huỷ tải'
   }
   $('khoitai').hidden = false
+  capNhatDongTocDo('')
   $('mota').textContent =
     'Đang tải gói ' + profileDangChon + '. Có thể đóng cửa sổ hoặc bấm Huỷ tải — phần đã tải được giữ lại để nối tiếp.'
 
@@ -178,9 +240,11 @@ async function tai() {
     const p = d.progress
     const pt = p.overall_total ? (p.overall_downloaded / p.overall_total) * 100 : 0
     $('thanh').value = pt
+    const tongStr = p.overall_total > 0 ? ' / ' + co(p.overall_total) : ''
     $('tiendo').textContent =
       '[' + p.index + '/' + p.total_files + '] ' + p.dest +
-      ' — ' + co(p.overall_downloaded) + ' / ' + co(p.overall_total)
+      ' — ' + co(p.overall_downloaded) + tongStr
+    capNhatDongTocDo(chuoiTocDoVaEta(p))
   })
 
   try {
@@ -190,6 +254,7 @@ async function tai() {
       reqId,
     })
     $('tiendo').textContent = ''
+    capNhatDongTocDo('')
     if (kq && kq.cancelled) {
       $('mota').textContent = 'Đã huỷ tải. Phần dở (.dangtai) được giữ lại để lần sau nối tiếp.'
     } else if (kq && kq.failed && kq.failed.length) {
@@ -205,6 +270,7 @@ async function tai() {
   } finally {
     un()
     dangTai = false
+    capNhatDongTocDo('')
     khoaChonProfile(false)
     if (btnHuy) {
       btnHuy.hidden = true
@@ -229,6 +295,9 @@ window.__LIVA_SETUP__ = {
   veTrangThai,
   tai,
   huyTai,
+  coTocDo,
+  dinhDangEta,
+  chuoiTocDoVaEta,
   chonProfile: (p) => {
     profileDangChon = p
   },

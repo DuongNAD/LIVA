@@ -12,10 +12,189 @@
 use crate::{AppState, setup};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+/// Cửa sổ mặc định để tính tốc độ tải trung bình trượt (5 giây).
+pub const DEFAULT_SPEED_WINDOW: Duration = Duration::from_secs(5);
+/// Khoảng gom mẫu nhỏ nhất để giữ kích thước `VecDeque` bị chặn dù mạng rất nhanh.
+const MIN_SPEED_BUCKET_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Chỉ số tốc độ và thời gian còn lại tính từ tiến độ tải.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ProgressRateMetrics {
+    /// Tốc độ tải trung bình trượt (byte/giây); `0` khi chưa đủ mẫu hoặc đang đứng yên.
+    pub speed_bytes_per_sec: u64,
+    /// Thời gian còn lại ước tính (giây); `None` khi tốc độ = 0 hoặc chưa biết tổng dung lượng.
+    pub eta_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpeedSample {
+    at: Duration,
+    session_bytes: u64,
+}
+
+/// Bộ ước tính tốc độ trung bình trượt và ETA theo đồng hồ bơm từ ngoài (`Duration`),
+/// giúp unit test chạy tất định bằng đồng hồ giả và không bị nhảy vọt khi nối tiếp `.dangtai`.
+#[derive(Debug, Clone)]
+pub struct ProgressRateMeter {
+    window: Duration,
+    samples: VecDeque<SpeedSample>,
+}
+
+impl Default for ProgressRateMeter {
+    fn default() -> Self {
+        Self::new(DEFAULT_SPEED_WINDOW)
+    }
+}
+
+impl ProgressRateMeter {
+    pub fn new(window: Duration) -> Self {
+        let safe_window = if window.is_zero() {
+            DEFAULT_SPEED_WINDOW
+        } else {
+            window
+        };
+        Self {
+            window: safe_window,
+            samples: VecDeque::new(),
+        }
+    }
+
+    /// Ghi nhận một mẫu tiến độ tại thời điểm `now` (đơn điệu từ lúc bắt đầu phiên tải).
+    ///
+    /// - `session_downloaded`: byte thực sự nhận qua mạng trong phiên (KHÔNG gồm `.dangtai` có sẵn).
+    /// - `overall_downloaded`: tổng byte đã hoàn tất (ĐÃ gồm `.dangtai` có sẵn), dùng để tính phần còn lại.
+    /// - `overall_total`: tổng dung lượng lượt tải (`0` nghĩa là chưa biết tổng → `eta_seconds = None`).
+    pub fn sample_at(
+        &mut self,
+        now: Duration,
+        session_downloaded: u64,
+        overall_downloaded: u64,
+        overall_total: u64,
+    ) -> ProgressRateMetrics {
+        let clamped_now = self.samples.back().map_or(now, |last| now.max(last.at));
+        let clamped_session = self.samples.back().map_or(session_downloaded, |last| {
+            session_downloaded.max(last.session_bytes)
+        });
+
+        let sample = SpeedSample {
+            at: clamped_now,
+            session_bytes: clamped_session,
+        };
+
+        let replace_last = match self.samples.back() {
+            Some(last) if clamped_now == last.at => true,
+            Some(_) if self.samples.len() >= 2 => {
+                let prev_at = self.samples[self.samples.len() - 2].at;
+                clamped_now.saturating_sub(prev_at) < MIN_SPEED_BUCKET_INTERVAL
+            }
+            _ => false,
+        };
+        if replace_last {
+            if let Some(last) = self.samples.back_mut() {
+                *last = sample;
+            }
+        } else {
+            self.samples.push_back(sample);
+        }
+
+        let cutoff = clamped_now.saturating_sub(self.window);
+        // Luôn giữ lại mẫu ngay tại hoặc sát trước biên cửa sổ khi có thể để
+        // tình huống đứng yên (stall) vẫn đo được Δbytes = 0 trên khoảng Δt > 0.
+        while self.samples.len() > 2 && self.samples[1].at <= cutoff {
+            self.samples.pop_front();
+        }
+
+        let (Some(oldest), Some(latest)) = (self.samples.front(), self.samples.back()) else {
+            return ProgressRateMetrics {
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+            };
+        };
+
+        let dt = latest.at.saturating_sub(oldest.at);
+        let dt_secs = dt.as_secs_f64();
+        let delta_bytes = latest.session_bytes.saturating_sub(oldest.session_bytes);
+
+        if dt.is_zero() || dt_secs <= 0.0 || delta_bytes == 0 {
+            return ProgressRateMetrics {
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+            };
+        }
+
+        let speed_f64 = (delta_bytes as f64) / dt_secs;
+        let speed_bytes_per_sec = if speed_f64.is_finite() && speed_f64 >= 0.5 {
+            speed_f64.round() as u64
+        } else {
+            0
+        };
+
+        if speed_bytes_per_sec == 0 {
+            return ProgressRateMetrics {
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+            };
+        }
+
+        let eta_seconds = if overall_total == 0 {
+            None
+        } else {
+            let remaining = overall_total.saturating_sub(overall_downloaded);
+            if remaining == 0 {
+                Some(0)
+            } else {
+                let eta_f64 = (remaining as f64 / speed_f64).ceil();
+                if eta_f64.is_finite() && eta_f64 >= 0.0 {
+                    Some(eta_f64.min(u64::MAX as f64) as u64)
+                } else {
+                    None
+                }
+            }
+        };
+
+        ProgressRateMetrics {
+            speed_bytes_per_sec,
+            eta_seconds,
+        }
+    }
+
+    /// Tiện ích nhận trực tiếp `setup::Progress` tại thời điểm `now`.
+    pub fn record_progress_at(
+        &mut self,
+        now: Duration,
+        progress: &setup::Progress,
+    ) -> ProgressRateMetrics {
+        self.sample_at(
+            now,
+            progress.session_downloaded,
+            progress.overall_downloaded,
+            progress.overall_total,
+        )
+    }
+}
+
+/// Gắn `speed_bytes_per_sec` và `eta_seconds` vào JSON tiến độ gửi qua `ipc-stream`.
+pub fn build_progress_payload(
+    progress: &setup::Progress,
+    metrics: ProgressRateMetrics,
+) -> Result<Value, String> {
+    let mut val = serde_json::to_value(progress).map_err(|e| e.to_string())?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "speed_bytes_per_sec".to_string(),
+            json!(metrics.speed_bytes_per_sec),
+        );
+        obj.insert("eta_seconds".to_string(), json!(metrics.eta_seconds));
+    }
+    Ok(val)
+}
 
 static SETUP_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 static SETUP_CANCEL_NOTIFY: std::sync::LazyLock<Notify> = std::sync::LazyLock::new(Notify::new);
@@ -427,8 +606,10 @@ pub async fn handle(
             // Tiến độ đi qua `try_send`: KHÔNG chờ, nên vòng tải không bao giờ
             // bị người nhận chậm làm nghẽn. Rơi mất một khung tiến độ là vô hại;
             // khung cuối cùng của mỗi file luôn tới vì có mốc thời gian ép gửi.
-            let mut lan_cuoi = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let bat_dau = Instant::now();
+            let mut lan_cuoi = bat_dau - Duration::from_secs(1);
             let mut file_cuoi = String::new();
+            let mut meter = ProgressRateMeter::default();
             let gui = |v: Value| {
                 if let (Some(tx), Some(id)) = (tx.as_ref(), req_id.as_ref()) {
                     let khung = json!({ "id": id, "status": "ok", "data": v });
@@ -446,11 +627,14 @@ pub async fn handle(
                 &res_root,
                 force,
                 |p: setup::Progress| {
+                    let metrics = meter.record_progress_at(bat_dau.elapsed(), &p);
                     let doi_file = p.dest != file_cuoi;
-                    if doi_file || lan_cuoi.elapsed() >= std::time::Duration::from_millis(300) {
-                        lan_cuoi = std::time::Instant::now();
+                    let hoan_tat_file = p.total > 0 && p.downloaded >= p.total;
+                    if doi_file || hoan_tat_file || lan_cuoi.elapsed() >= Duration::from_millis(300)
+                    {
+                        lan_cuoi = Instant::now();
                         file_cuoi = p.dest.clone();
-                        if let Ok(v) = serde_json::to_value(&p) {
+                        if let Ok(v) = build_progress_payload(&p, metrics) {
                             gui(json!({ "progress": v, "done": false }));
                         }
                     }
@@ -838,5 +1022,414 @@ mod tests {
             !res_root.join("models/parakeet_vi.onnx").exists(),
             "file #2 chưa được đổi tên hoàn tất vì đã dừng sau file #1"
         );
+    }
+
+    #[test]
+    fn k86_toc_do_trung_binh_truot_va_eta_voi_dong_ho_gia() {
+        let mb: u64 = 1024 * 1024;
+        let total = 100 * mb;
+        let mut meter = ProgressRateMeter::new(Duration::from_secs(5));
+
+        // 0s..5s: tải đều 10 MB/s
+        let m0 = meter.sample_at(Duration::from_secs(0), 0, 0, total);
+        assert_eq!(m0.speed_bytes_per_sec, 0);
+        assert_eq!(m0.eta_seconds, None);
+
+        for sec in 1..=5 {
+            let bytes = sec * 10 * mb;
+            let m = meter.sample_at(Duration::from_secs(sec), bytes, bytes, total);
+            assert_eq!(m.speed_bytes_per_sec, 10 * mb, "giây {sec}");
+            let expected_eta = (total - bytes) / (10 * mb);
+            assert_eq!(m.eta_seconds, Some(expected_eta), "ETA giây {sec}");
+        }
+
+        // 5s..10s: tốc độ tụt xuống 2 MB/s — cửa sổ trượt 5s phải quên hẳn giai đoạn 10 MB/s cũ
+        for step in 1..=5 {
+            let t = 5 + step;
+            let bytes = 50 * mb + step * 2 * mb;
+            let m = meter.sample_at(Duration::from_secs(t), bytes, bytes, total);
+            if step == 5 {
+                // Tại t=10s, cửa sổ là [5s..10s]: (60MB - 50MB) / 5s = 2 MB/s (KHÔNG phải TB tổng 6 MB/s)
+                assert_eq!(m.speed_bytes_per_sec, 2 * mb);
+                // Còn 40 MB ở 2 MB/s -> đúng 20 giây
+                assert_eq!(m.eta_seconds, Some(20));
+            } else {
+                assert!(
+                    m.speed_bytes_per_sec < 10 * mb && m.speed_bytes_per_sec > 2 * mb,
+                    "tốc độ tại t={t}s phải giảm dần theo cửa sổ trượt: {}",
+                    m.speed_bytes_per_sec
+                );
+            }
+        }
+
+        // Khi tải chạm tổng dung lượng: ETA phải là Some(0) thay vì âm/tràn
+        let m_done = meter.sample_at(Duration::from_secs(11), total, total, total);
+        assert!(m_done.speed_bytes_per_sec > 0);
+        assert_eq!(m_done.eta_seconds, Some(0));
+    }
+
+    #[test]
+    fn k86_toc_do_khong_khi_moi_bat_dau_hoac_dung_yen() {
+        let mb: u64 = 1024 * 1024;
+        let total = 50 * mb;
+        let mut meter = ProgressRateMeter::new(Duration::from_secs(5));
+
+        // Mẫu đầu tiên (dt = 0) -> speed = 0, ETA = None (không chia cho 0)
+        let first = meter.sample_at(Duration::from_millis(100), 64 * 1024, 64 * 1024, total);
+        assert_eq!(first.speed_bytes_per_sec, 0);
+        assert_eq!(first.eta_seconds, None);
+
+        // Hai mẫu cùng dấu thời gian -> dt = 0 -> speed = 0, ETA = None
+        let same_t = meter.sample_at(Duration::from_millis(100), 128 * 1024, 128 * 1024, total);
+        assert_eq!(same_t.speed_bytes_per_sec, 0);
+        assert_eq!(same_t.eta_seconds, None);
+
+        // Tải được 10 MB ở t=1s
+        let active = meter.sample_at(Duration::from_secs(1), 10 * mb, 10 * mb, total);
+        assert!(active.speed_bytes_per_sec > 0);
+        assert!(active.eta_seconds.is_some());
+
+        // Đứng yên quá toàn bộ cửa sổ 5s (t=7s, không thêm byte nào) -> speed = 0, ETA = None
+        let stalled = meter.sample_at(Duration::from_secs(7), 10 * mb, 10 * mb, total);
+        assert_eq!(stalled.speed_bytes_per_sec, 0);
+        assert_eq!(stalled.eta_seconds, None);
+    }
+
+    #[test]
+    fn k86_chua_biet_tong_dung_luong_tra_eta_none() {
+        let kb: u64 = 1024;
+        let mut meter = ProgressRateMeter::new(Duration::from_secs(5));
+
+        let m0 = meter.sample_at(Duration::from_secs(0), 100 * kb, 100 * kb, 0);
+        assert_eq!(m0.speed_bytes_per_sec, 0);
+        assert_eq!(m0.eta_seconds, None);
+
+        // Đã đo được 500 KB/s nhưng overall_total = 0 -> vẫn có speed, ETA bắt buộc None
+        let m1 = meter.sample_at(Duration::from_secs(2), 1100 * kb, 1100 * kb, 0);
+        assert_eq!(m1.speed_bytes_per_sec, 500 * kb);
+        assert_eq!(m1.eta_seconds, None);
+    }
+
+    #[test]
+    fn k86_tai_noi_tiep_dangtai_khong_nhay_vot_toc_do_dong_ho_gia() {
+        let mb: u64 = 1024 * 1024;
+        let total = 1000 * mb;
+        let da_co_dangtai = 600 * mb;
+        let mut meter = ProgressRateMeter::new(Duration::from_secs(5));
+
+        // Nối tiếp file 1 GB đã có sẵn 600 MB trong `.dangtai`.
+        // Chunk đầu tiên qua mạng mới tải 1 MB -> overall = 601 MB, session = 1 MB.
+        let m0 = meter.sample_at(Duration::from_secs(0), mb, da_co_dangtai + mb, total);
+        assert_eq!(m0.speed_bytes_per_sec, 0);
+        assert_eq!(m0.eta_seconds, None);
+
+        // Sau 2 giây, tải thêm 20 MB qua mạng -> speed phải là 10 MB/s (KHÔNG bị cộng 600 MB `.dangtai`).
+        // Phần còn lại = 1000 - (600 + 21) = 379 MB -> ETA = ceil(379 / 10) = 38 giây.
+        let m1 = meter.sample_at(
+            Duration::from_secs(2),
+            21 * mb,
+            da_co_dangtai + 21 * mb,
+            total,
+        );
+        assert_eq!(m1.speed_bytes_per_sec, 10 * mb);
+        assert_eq!(m1.eta_seconds, Some(38));
+
+        // Sang file thứ 2 cũng có sẵn 200 MB `.dangtai`: overall nhảy vọt +200 MB + 10 MB,
+        // nhưng session chỉ tăng +10 MB trong 1 giây -> tốc độ vẫn đúng 10 MB/s,
+        // còn ETA giảm ngay theo phần thực sự còn lại (1000 - 831 = 169 MB -> 17 giây).
+        let m2 = meter.sample_at(
+            Duration::from_secs(3),
+            31 * mb,
+            da_co_dangtai + 21 * mb + 200 * mb + 10 * mb,
+            total,
+        );
+        assert_eq!(m2.speed_bytes_per_sec, 10 * mb);
+        assert_eq!(m2.eta_seconds, Some(17));
+    }
+
+    #[tokio::test]
+    async fn k86_tai_noi_tiep_dangtai_loopback_http_206() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // File 1 tải mới 16 KB, file 2 (100 KB) đã có sẵn 60 KB trong `.dangtai`.
+        // Nhờ có file 1 đứng trước, khi sang file 2 `overall_downloaded` nhảy vọt +60 KB
+        // còn `session_downloaded` chỉ tăng đúng phần tải thật qua HTTP 206.
+        let file1_body: Vec<u8> = vec![0x33u8; 16 * 1024];
+        let mut h1 = Sha256::new();
+        h1.update(&file1_body);
+        let sha1 = hex::encode(h1.finalize());
+
+        let full_body: Vec<u8> = (0..(100 * 1024)).map(|i| (i % 251) as u8).collect();
+        let resumed_prefix = 60 * 1024usize;
+        let remaining_tail = full_body[resumed_prefix..].to_vec();
+
+        let mut h2 = Sha256::new();
+        h2.update(&full_body);
+        let sha_full = hex::encode(h2.finalize());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let f1_srv = file1_body.clone();
+        let tail_for_srv = remaining_tail.clone();
+        let total_len = full_body.len();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("/file1.onnx") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        f1_srv.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    for chunk in f1_srv.chunks(8 * 1024) {
+                        let _ = sock.write_all(chunk).await;
+                        let _ = sock.flush().await;
+                    }
+                } else {
+                    assert!(
+                        req.contains(&format!("bytes={resumed_prefix}-")),
+                        "phải gửi header Range nối tiếp từ .dangtai, nhận: {req}"
+                    );
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {resumed_prefix}-{}/{total_len}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total_len - 1,
+                        tail_for_srv.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    for chunk in tail_for_srv.chunks(8 * 1024) {
+                        let _ = sock.write_all(chunk).await;
+                        let _ = sock.flush().await;
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let llm_dir = tmp.path().join("llm");
+        let res_root = tmp.path().join("res");
+        let partial_path = res_root.join("models/resume_test.onnx.dangtai");
+        std::fs::create_dir_all(partial_path.parent().unwrap()).expect("mkdir");
+        std::fs::write(&partial_path, &full_body[..resumed_prefix]).expect("ghi .dangtai");
+
+        let mut groups = std::collections::HashMap::new();
+        groups.insert(
+            "vad".to_string(),
+            setup::Group {
+                name: "VAD".to_string(),
+                required: true,
+                broken: String::new(),
+                note: String::new(),
+            },
+        );
+        let url1 = format!("http://{addr}/file1.onnx");
+        let url2 = format!("http://{addr}/resume_test.onnx");
+        let manifest = setup::Manifest {
+            groups,
+            files: vec![
+                setup::ModelFile {
+                    group: "vad".to_string(),
+                    profile: "minimal".to_string(),
+                    llm: false,
+                    dest: "models/file1.onnx".to_string(),
+                    url: Some(url1.clone()),
+                    bytes: file1_body.len() as u64,
+                    exact_size: true,
+                    manual: None,
+                    sha256: Some(sha1.clone()),
+                },
+                setup::ModelFile {
+                    group: "vad".to_string(),
+                    profile: "minimal".to_string(),
+                    llm: false,
+                    dest: "models/resume_test.onnx".to_string(),
+                    url: Some(url2.clone()),
+                    bytes: total_len as u64,
+                    exact_size: true,
+                    manual: None,
+                    sha256: Some(sha_full.clone()),
+                },
+            ],
+        };
+
+        let mut events = Vec::new();
+        let summary = setup::fetch_missing_for_test_with_trust(
+            &manifest,
+            "minimal",
+            &llm_dir,
+            &res_root,
+            false,
+            move |dest| match dest {
+                "models/file1.onnx" => Ok(crate::artifact_trust::EmbeddedDownloadSpec {
+                    url: url1.clone(),
+                    sha256: sha1.clone(),
+                }),
+                "models/resume_test.onnx" => Ok(crate::artifact_trust::EmbeddedDownloadSpec {
+                    url: url2.clone(),
+                    sha256: sha_full.clone(),
+                }),
+                other => Err(format!("dest lạ: {other}")),
+            },
+            |p| events.push(p),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(summary.downloaded, 2);
+        assert!(summary.failed.is_empty(), "lỗi tải: {:?}", summary.failed);
+        assert!(events.len() >= 2);
+
+        let expected_overall_total = (file1_body.len() + total_len) as u64;
+        let expected_session_total = (file1_body.len() + remaining_tail.len()) as u64;
+        let last = events.last().unwrap();
+        assert_eq!(last.overall_downloaded, expected_overall_total);
+        assert_eq!(last.session_downloaded, expected_session_total);
+
+        // Chạy toàn bộ chuỗi sự kiện qua đồng hồ giả: mỗi sự kiện cách nhau đúng 1 giây.
+        // Vì tổng byte thật qua mạng là 56 KB (16 KB + 40 KB) trong (N-1) giây,
+        // nếu dùng nhầm `overall_downloaded` thì nhảy vọt +60 KB `.dangtai` sẽ đội tốc độ lên quá mức thật.
+        let mut meter = ProgressRateMeter::new(Duration::from_secs(60));
+        let mut last_metrics = None;
+        for (idx, p) in events.iter().enumerate() {
+            last_metrics = Some(meter.record_progress_at(Duration::from_secs(idx as u64), p));
+        }
+        let m = last_metrics.unwrap();
+        let total_secs = (events.len() - 1) as u64;
+        let expected_max_speed = expected_session_total / total_secs + 1;
+        assert!(
+            m.speed_bytes_per_sec <= expected_max_speed,
+            "tốc độ bị đội do tính nhầm phần .dangtai: đo {} B/s > tối đa {} B/s",
+            m.speed_bytes_per_sec,
+            expected_max_speed
+        );
+        assert_eq!(m.eta_seconds, Some(0));
+    }
+
+    #[tokio::test]
+    async fn k86_khong_co_content_length_loopback_tra_total_0_va_eta_none() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = vec![0x5Au8; 32 * 1024];
+        let mut h = Sha256::new();
+        h.update(&body);
+        let sha = hex::encode(h.finalize());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let body_srv = body.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // Cố ý không gửi Content-Length (Connection: close)
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await;
+            for chunk in body_srv.chunks(8 * 1024) {
+                let _ = sock.write_all(chunk).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let llm_dir = tmp.path().join("llm");
+        let res_root = tmp.path().join("res");
+        let mut groups = std::collections::HashMap::new();
+        groups.insert(
+            "vad".to_string(),
+            setup::Group {
+                name: "VAD".to_string(),
+                required: true,
+                broken: String::new(),
+                note: String::new(),
+            },
+        );
+        let url = format!("http://{addr}/unknown_len.bin");
+        let manifest = setup::Manifest {
+            groups,
+            files: vec![setup::ModelFile {
+                group: "vad".to_string(),
+                profile: "minimal".to_string(),
+                llm: false,
+                dest: "models/unknown_len.bin".to_string(),
+                url: Some(url.clone()),
+                bytes: 0,
+                exact_size: false,
+                manual: None,
+                sha256: Some(sha.clone()),
+            }],
+        };
+
+        let mut events = Vec::new();
+        let summary = setup::fetch_missing_for_test_with_trust(
+            &manifest,
+            "minimal",
+            &llm_dir,
+            &res_root,
+            false,
+            move |_| {
+                Ok(crate::artifact_trust::EmbeddedDownloadSpec {
+                    url: url.clone(),
+                    sha256: sha.clone(),
+                })
+            },
+            |p| events.push(p),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(summary.downloaded, 1);
+        assert!(!events.is_empty());
+        let mut meter = ProgressRateMeter::new(Duration::from_secs(5));
+        for (idx, p) in events.iter().enumerate() {
+            assert_eq!(p.total, 0, "thiếu Content-Length thì total phải là 0");
+            assert_eq!(p.overall_total, 0);
+            let m = meter.record_progress_at(Duration::from_secs(idx as u64), p);
+            assert_eq!(m.eta_seconds, None, "chưa biết tổng thì ETA phải là None");
+            if idx > 0 {
+                assert!(m.speed_bytes_per_sec > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn k86_build_progress_payload_day_du_truong_cho_ui() {
+        let p = setup::Progress {
+            index: 1,
+            total_files: 3,
+            dest: "models/silero_vad_v6.onnx".to_string(),
+            downloaded: 512 * 1024,
+            total: 2 * 1024 * 1024,
+            overall_downloaded: 512 * 1024,
+            overall_total: 2 * 1024 * 1024,
+            session_downloaded: 512 * 1024,
+        };
+        let payload = build_progress_payload(
+            &p,
+            ProgressRateMetrics {
+                speed_bytes_per_sec: 1024 * 1024,
+                eta_seconds: Some(2),
+            },
+        )
+        .expect("serialize progress");
+
+        assert_eq!(payload["index"], 1);
+        assert_eq!(payload["overall_downloaded"], 512 * 1024);
+        assert_eq!(payload["session_downloaded"], 512 * 1024);
+        assert_eq!(payload["speed_bytes_per_sec"], 1024 * 1024);
+        assert_eq!(payload["eta_seconds"], 2);
     }
 }

@@ -73,7 +73,7 @@ pub use scoped_tool_registry::{
     ScopedToolRegistry, Tool, ToolContent, ToolError, ToolExecError, ToolExecPolicy,
     ToolExecutionContext, ToolScope, ToolScopeKind, async_trait,
 };
-pub use service::{LlmService, SharedRouter};
+pub use service::{LlmService, SharedRouter, VlmUnloadOutcome, reclaim_vlm_slot_if_idle};
 pub use sidecar::{
     FallbackAction, KvPrecision, LlamaHttpClient, LlamaSidecarClient, LlamaSidecarSupervisor,
     SidecarConfig, SidecarError, SidecarSlot, SlotActionResponse, SlotId, VramGovernor,

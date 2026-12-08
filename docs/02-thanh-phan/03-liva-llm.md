@@ -68,7 +68,7 @@ Hai hàm đầu ủy quyền cho `crates/liva-llm/src/actor.rs#LlmActorHandle::g
 ## 4. Cách `liva-native-core` dùng crate này
 
 - `build_app_state` tạo kênh 128 phần tử, dựng `LlmActor::new(rx).with_streaming_backend(backend)` với backend khoá engine llama.cpp dùng chung, `tokio::spawn` vòng lặp, rồi gói handle vào `LlmService` (`liva-native-core/src/boot.rs#build_app_state`).
-- `LlmService` `Deref` sang `LlmActorHandle`, nhưng các lệnh cần model lấy thẳng engine qua `liva-native-core/src/llm/service.rs#LlmService::require_router` rồi gọi `liva-native-core/src/llm/engine.rs#LlamaRouterManager::generate_completion`.
+- `LlmService` `Deref` sang `LlmActorHandle`, nhưng các lệnh cần model lấy thẳng engine qua `liva-native-core/src/llm/service.rs#LlmService::require_router` rồi gọi `liva-native-core/src/llm/engine.rs#LlamaRouterManager::generate_completion`. Từ K87 (N74), `LlmService` còn cung cấp `liva-native-core/src/llm/service.rs#LlmService::unload_vlm_projector_guarded` để giải phóng thật `MtmdContext` (`mmproj`) khỏi RAM/VRAM ngoài mutex router khi `VisualGovernor` hết cooldown mà giữ nguyên `mmproj_path` cho lượt `vision:ask` kế tiếp.
 - Ở HEAD không có call-site `generate_text*` nào trong `liva-native-core/src` hay `liva-desktop/src-tauri/src` (tìm bằng grep ngày 28/11/2026). Nơi duy nhất gọi là hai lệnh đo của `crates/liva-tools/src/main.rs`, với `Priority::Normal` và actor **không backend**, tức chỉ đo chi phí điều phối trên câu trả lời giả.
 
 Hệ quả: vai trò dự kiến của từng mức (High cho lệnh ngắt, Normal cho lượt hội thoại, Low cho việc nền) chưa được hiện thực ở đâu. **[THIẾU]** — cần chuyển `chat:completion`, đường thoại và các tác vụ nền sang gửi qua handle với mức ưu tiên tương ứng.

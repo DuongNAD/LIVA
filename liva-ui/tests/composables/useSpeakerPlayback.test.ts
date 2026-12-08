@@ -32,6 +32,7 @@ describe("useSpeakerPlayback", () => {
     context: unknown;
     gain: {
       value: number;
+      cancelScheduledValues: ReturnType<typeof vi.fn>;
       setTargetAtTime: ReturnType<typeof vi.fn>;
       setValueAtTime: ReturnType<typeof vi.fn>;
       linearRampToValueAtTime: ReturnType<typeof vi.fn>;
@@ -73,6 +74,7 @@ describe("useSpeakerPlayback", () => {
         context: this,
         gain: {
           value: 1,
+          cancelScheduledValues: vi.fn(),
           setTargetAtTime: vi.fn(),
           setValueAtTime: vi.fn(),
           linearRampToValueAtTime: vi.fn(),
@@ -441,6 +443,60 @@ describe("useSpeakerPlayback", () => {
 
     await speaker.enqueueSpeakerPayload(pcmChunk(), { seqId: 6 });
     expect(sources).toHaveLength(2);
+  });
+
+  it("K88: áp initialVolume ngay lúc tạo masterGain để tránh giật 1.0 ở chunk đầu", async () => {
+    const speaker = useSpeakerPlayback({ useMasterGain: true, initialVolume: 0.4 });
+
+    await speaker.enqueueSpeakerPayload(pcmChunk());
+
+    expect(gains).toHaveLength(1);
+    expect(gains[0].gain.value).toBeCloseTo(0.4, 6);
+    expect(speaker.getUserVolume()).toBeCloseTo(0.4, 6);
+  });
+
+  it("K88: tách userVolume khỏi audio_ducking — nhả ducking trả đúng userVolume thay vì 1.0", async () => {
+    const speaker = useSpeakerPlayback({ useMasterGain: true });
+    await speaker.enqueueSpeakerPayload(pcmChunk());
+    const gain = gains[0].gain;
+
+    speaker.setUserVolume(0.4);
+    expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.4, 0, 0.05);
+
+    // Barge-in ducking 50%: hiệu lực = 0.4 * 0.5 = 0.2
+    speaker.setMasterVolume(0.5);
+    expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.2, 0, 0.05);
+
+    // Nhả ducking về 1.0: hiệu lực phải quay về 0.4, KHÔNG vọt lên 1.0
+    speaker.setMasterVolume(1.0);
+    expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.4, 0, 0.05);
+  });
+
+  it("K88: stop() và flush() gọi cancelScheduledValues rồi khôi phục userVolume, không reset 1.0", async () => {
+    vi.useFakeTimers();
+    try {
+      const speaker = useSpeakerPlayback({ useMasterGain: true, initialVolume: 0.4 });
+      await speaker.enqueueSpeakerPayload(pcmChunk());
+      const gain = gains[0].gain;
+
+      speaker.flush();
+      expect(gain.linearRampToValueAtTime).toHaveBeenCalledWith(0, 0.015);
+
+      vi.advanceTimersByTime(16);
+      expect(gain.cancelScheduledValues).toHaveBeenCalledTimes(1);
+      expect(gain.setValueAtTime).toHaveBeenLastCalledWith(0.4, 0);
+      expect(gain.cancelScheduledValues.mock.invocationCallOrder[0]).toBeLessThan(
+        gain.setValueAtTime.mock.invocationCallOrder[
+          gain.setValueAtTime.mock.invocationCallOrder.length - 1
+        ]
+      );
+
+      // stop() khi không có source nào đang chạy cũng giữ nguyên 0.4
+      speaker.stop();
+      expect(gain.value).toBeCloseTo(0.4, 6);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

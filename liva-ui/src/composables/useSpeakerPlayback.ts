@@ -28,8 +28,10 @@ export interface EnqueueSpeakerMeta {
 export interface UseSpeakerPlaybackOptions {
   /** Logger channel, e.g. '[App]' or '[Widget]'. */
   channel?: string;
-  /** Route playback through a master GainNode (required for audio ducking). */
+  /** Route playback through a master GainNode (required for audio ducking and user volume). */
   useMasterGain?: boolean;
+  /** Initial user-configured TTS volume in [0, 1] (default 1.0). */
+  initialVolume?: number;
   /**
    * Pre-roll jitter buffer duration in seconds (default 0.040s = 40ms calibrated for local streaming).
    * Delays the start of the very first chunk in a playback run slightly
@@ -69,8 +71,12 @@ export interface UseSpeakerPlaybackReturn {
   /** Lazily create the shared AudioContext (does not resume it). */
   ensureContext: () => AudioContext;
   getContext: () => AudioContext | null;
-  /** Smoothed master volume for audio ducking. No-op until the master gain exists. */
+  /** Smoothed ducking factor in [0, 1] (multiplied with userVolume). No-op until master gain exists. */
   setMasterVolume: (volume: number) => void;
+  /** User-configured TTS volume in [0, 1] (independent of audio_ducking and stop/flush). */
+  setUserVolume: (volume: number) => void;
+  /** Current user-configured TTS volume in [0, 1]. */
+  getUserVolume: () => number;
   /** OP_SPEAKER_OUT payload → PCM only; malformed binary payloads are dropped. */
   enqueueSpeakerPayload: (payload: Uint8Array, meta?: EnqueueSpeakerMeta) => Promise<void>;
   /** JSON audio path: compressed bytes (MP3) → decodeAudioData → schedule. */
@@ -108,6 +114,13 @@ const DEFAULT_PRE_ROLL_BUFFER_SEC = 0.04;
 /** Default grace period: 350ms to absorb inter-clause LLM generation pauses */
 const DEFAULT_GRACE_TIMEOUT_MS = 350;
 
+function clampGain(value: number): number {
+  if (!Number.isFinite(value)) return 1.0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
 export function useSpeakerPlayback(
   options: UseSpeakerPlaybackOptions = {}
 ): UseSpeakerPlaybackReturn {
@@ -118,6 +131,11 @@ export function useSpeakerPlayback(
   let audioCtx: AudioContext | null = null;
   let masterGain: GainNode | null = null;
   let analyser: AnalyserNode | null = null;
+  /** Âm lượng người dùng cấu hình [0, 1], tách biệt hoàn toàn với hệ số ducking (K88 / N61). */
+  let userVolume = clampGain(options.initialVolume ?? 1.0);
+  /** Hệ số hạ âm lượng tạm khi barge-in (`audio_ducking`), độc lập với `userVolume`. */
+  let duckVolume = 1.0;
+  const effectiveGain = (): number => clampGain(userVolume * duckVolume);
   /** Gapless scheduling cursor: earliest time the next chunk may start. */
   let nextStartTime = 0;
   let activeSources: AudioBufferSourceNode[] = [];
@@ -138,11 +156,13 @@ export function useSpeakerPlayback(
     return audioCtx;
   }
 
-  /** Tail of the output chain: the ducking gain when enabled, else the speakers. */
+  /** Tail of the output chain: the ducking/volume gain when enabled, else the speakers. */
   function sinkNode(ctx: AudioContext): AudioNode {
     if (options.useMasterGain) {
       if (!masterGain) {
         masterGain = ctx.createGain();
+        // Áp ngay âm lượng hiệu lực ngay lúc dựng node để tránh giật tiếng 1.0 ở chunk đầu.
+        masterGain.gain.value = effectiveGain();
         masterGain.connect(ctx.destination);
       }
       return masterGain;
@@ -371,14 +391,18 @@ export function useSpeakerPlayback(
       const currentCtx = audioCtx;
       setTimeout(() => {
         if (currentGain) {
+          const restored = effectiveGain();
           try {
+            if (currentCtx && typeof currentGain.gain.cancelScheduledValues === "function") {
+              currentGain.gain.cancelScheduledValues(currentCtx.currentTime);
+            }
             if (typeof currentGain.gain.setValueAtTime === "function" && currentCtx) {
-              currentGain.gain.setValueAtTime(1.0, currentCtx.currentTime);
+              currentGain.gain.setValueAtTime(restored, currentCtx.currentTime);
             } else {
-              currentGain.gain.value = 1.0;
+              currentGain.gain.value = restored;
             }
           } catch {
-            currentGain.gain.value = 1.0;
+            currentGain.gain.value = restored;
           }
         }
       }, 16);
@@ -390,7 +414,7 @@ export function useSpeakerPlayback(
           // Source may already have ended or may not have reached its scheduled start.
         }
       }
-      if (masterGain) masterGain.gain.value = 1.0;
+      if (masterGain) masterGain.gain.value = effectiveGain();
     }
 
     nextStartTime = audioCtx ? audioCtx.currentTime : 0;
@@ -410,10 +434,24 @@ export function useSpeakerPlayback(
     blocked = false;
   }
 
-  function setMasterVolume(volume: number): void {
-    if (masterGain) {
-      masterGain.gain.setTargetAtTime(volume, masterGain.context.currentTime, 0.05);
+  function applyGainTarget(): void {
+    if (!masterGain) return;
+    const target = effectiveGain();
+    if (typeof masterGain.gain.setTargetAtTime === "function") {
+      masterGain.gain.setTargetAtTime(target, masterGain.context.currentTime, 0.05);
+    } else {
+      masterGain.gain.value = target;
     }
+  }
+
+  function setMasterVolume(volume: number): void {
+    duckVolume = clampGain(volume);
+    applyGainTarget();
+  }
+
+  function setUserVolume(volume: number): void {
+    userVolume = clampGain(volume);
+    applyGainTarget();
   }
 
   function close(): void {
@@ -434,6 +472,8 @@ export function useSpeakerPlayback(
     ensureContext,
     getContext: () => audioCtx,
     setMasterVolume,
+    setUserVolume,
+    getUserVolume: () => userVolume,
     enqueueSpeakerPayload,
     enqueueEncodedAudio,
     flush,

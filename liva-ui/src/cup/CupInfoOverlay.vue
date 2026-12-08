@@ -7,7 +7,7 @@
  * hiển thị mã ghép đôi hay token phiên.
  */
 import type { CupInfoSnapshot } from './cupInfoPanel';
-import { translateA11y } from '../composables/a11yLabels';
+import { useI18n } from './cupI18n';
 
 defineProps<{
   info: CupInfoSnapshot;
@@ -16,6 +16,8 @@ defineProps<{
 const emit = defineEmits<{
   close: [];
 }>();
+
+const { t } = useI18n();
 </script>
 
 <template>
@@ -24,20 +26,20 @@ const emit = defineEmits<{
     data-testid="cup-info-overlay"
     role="dialog"
     aria-modal="true"
-    :aria-label="translateA11y('a11y_cup_info_dialog')"
+    :aria-label="t('a11y_cup_info_dialog')"
     @click.self="emit('close')"
   >
     <section class="cup-info-card" data-testid="cup-info-card">
       <header class="cup-info-header">
         <div class="cup-info-title-group">
-          <span class="cup-info-eyebrow">LYRA IN A CUP</span>
-          <h2 class="cup-info-title">Thông tin thiết bị</h2>
+          <span class="cup-info-eyebrow">{{ t('cup_info_eyebrow') }}</span>
+          <h2 class="cup-info-title">{{ t('cup_info_title') }}</h2>
         </div>
         <button
           type="button"
           class="cup-info-close"
           data-testid="cup-info-close"
-          :aria-label="translateA11y('a11y_cup_info_close')"
+          :aria-label="t('a11y_cup_info_close')"
           @click="emit('close')"
         >
           ✕
@@ -46,21 +48,21 @@ const emit = defineEmits<{
 
       <dl class="cup-info-list">
         <div class="cup-info-row">
-          <dt class="cup-info-label">IP máy chủ LIVA</dt>
+          <dt class="cup-info-label">{{ t('cup_info_server_ip') }}</dt>
           <dd class="cup-info-value cup-info-mono" data-testid="cup-info-server-ip">
             {{ info.serverEndpoint }}
           </dd>
         </div>
 
         <div class="cup-info-row">
-          <dt class="cup-info-label">Địa chỉ Cốc</dt>
+          <dt class="cup-info-label">{{ t('cup_info_cup_address') }}</dt>
           <dd class="cup-info-value cup-info-mono" data-testid="cup-info-cup-address">
             {{ info.cupAddress }}
           </dd>
         </div>
 
         <div class="cup-info-row">
-          <dt class="cup-info-label">Ghép đôi</dt>
+          <dt class="cup-info-label">{{ t('cup_info_pairing') }}</dt>
           <dd class="cup-info-value" data-testid="cup-info-pairing">
             <span class="cup-info-badge" :class="info.paired ? 'cup-info-badge--ok' : 'cup-info-badge--warn'">
               {{ info.pairingLabel }}
@@ -69,21 +71,21 @@ const emit = defineEmits<{
         </div>
 
         <div class="cup-info-row">
-          <dt class="cup-info-label">Kết nối</dt>
+          <dt class="cup-info-label">{{ t('cup_info_connection') }}</dt>
           <dd class="cup-info-value" data-testid="cup-info-connection">
             {{ info.connectionLabel }}
           </dd>
         </div>
 
         <div v-if="info.serverFingerprintShort" class="cup-info-row">
-          <dt class="cup-info-label">Vân tay máy chủ</dt>
+          <dt class="cup-info-label">{{ t('cup_info_fingerprint') }}</dt>
           <dd class="cup-info-value cup-info-mono" data-testid="cup-info-fingerprint">
             {{ info.serverFingerprintShort }}
           </dd>
         </div>
 
         <div class="cup-info-row">
-          <dt class="cup-info-label">Phiên bản</dt>
+          <dt class="cup-info-label">{{ t('cup_info_version') }}</dt>
           <dd class="cup-info-value cup-info-mono" data-testid="cup-info-version">
             v{{ info.appVersion }} · {{ info.protocolVersion }}
           </dd>
@@ -91,7 +93,7 @@ const emit = defineEmits<{
       </dl>
 
       <p class="cup-info-hint" data-testid="cup-info-hint">
-        Vuốt xuống từ mép trên, chạm 3 lần thanh trên hoặc nhấn phím I / F1 để bật tắt · Esc để đóng
+        {{ t('cup_info_hint') }}
       </p>
     </section>
   </div>

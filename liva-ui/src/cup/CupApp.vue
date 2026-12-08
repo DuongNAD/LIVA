@@ -89,6 +89,12 @@ import {
   type CupFpsSnapshot,
 } from './cupFpsMonitor';
 import {
+  formatCupFpsWindowProgressLine,
+  formatCupFpsWindowSummaryLines,
+  parseCupFpsWindowSeconds,
+  type CupFpsWindowSnapshot,
+} from './cupFpsWindow';
+import {
   formatRemainingMs,
   parseCupTimerDetail,
   type CupTimerBannerState,
@@ -138,6 +144,8 @@ const props = defineProps<{
   amoledStaticFadeIdleMs?: number;
   /** Bật/tắt dòng đo FPS góc màn hình (`?fps=1`, mặc định tắt — đọc `FPS_METRICS` thật từ worker). */
   fpsHud?: boolean;
+  /** Cửa sổ đo FPS theo giây (`?fps=1&fpswin=600`, mặc định tắt — chốt bảng tổng kết cho K74). */
+  fpsWindowSec?: number | null;
 }>();
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -149,10 +157,33 @@ const renderProfileConfig: AvatarRenderProfileConfig = resolveCupRenderProfile({
   profileProp: props.renderProfile,
 });
 const fpsHudEnabled = props.fpsHud !== undefined ? props.fpsHud : isCupFpsHudEnabled();
+const resolvedFpsWindowSec =
+  props.fpsWindowSec !== undefined
+    ? props.fpsWindowSec !== null && Number.isFinite(props.fpsWindowSec) && props.fpsWindowSec >= 1
+      ? Math.floor(props.fpsWindowSec)
+      : null
+    : parseCupFpsWindowSeconds();
+if (fpsHudEnabled && resolvedFpsWindowSec !== null) {
+  const existingWin = getCupFpsMonitor().getWindowSnapshot();
+  if (!existingWin || existingWin.durationSec !== resolvedFpsWindowSec) {
+    getCupFpsMonitor().configureWindow(resolvedFpsWindowSec);
+  }
+}
 const fpsSnapshot = ref<CupFpsSnapshot | null>(
   fpsHudEnabled ? getCupFpsMonitor().getSnapshot() : null,
 );
+const fpsWindowSnapshot = ref<CupFpsWindowSnapshot | null>(
+  fpsHudEnabled ? getCupFpsMonitor().getWindowSnapshot() : null,
+);
 const fpsHudText = computed(() => formatCupFpsHudLine(fpsSnapshot.value));
+const fpsWindowProgressText = computed(() =>
+  fpsWindowSnapshot.value ? formatCupFpsWindowProgressLine(fpsWindowSnapshot.value) : '',
+);
+const fpsWindowSummaryLines = computed(() =>
+  fpsWindowSnapshot.value?.status === 'completed'
+    ? formatCupFpsWindowSummaryLines(fpsWindowSnapshot.value)
+    : [],
+);
 const modelConfig = ref({
   filename: 'models/vrm/Liva.vrm',
   path: 'models/vrm/Liva.vrm',
@@ -821,6 +852,9 @@ onMounted(() => {
       getCupFpsMonitor().subscribe((snap) => {
         fpsSnapshot.value = snap;
       }),
+      getCupFpsMonitor().subscribeWindow((winSnap) => {
+        fpsWindowSnapshot.value = winSnap;
+      }),
     );
   }
   unsubscribers.push(
@@ -941,6 +975,7 @@ defineExpose({
   renderProfile: renderProfileConfig,
   fpsHudEnabled,
   fpsSnapshot,
+  fpsWindowSnapshot,
 });
 </script>
 
@@ -1006,15 +1041,35 @@ defineExpose({
         </span>
       </header>
 
-      <!-- Dòng số liệu FPS góc màn hình (chỉ hiện khi bật ?fps=1; đọc FPS_METRICS thật từ avatarWorker, M47) -->
+      <!-- Dòng số liệu FPS góc màn hình (chỉ hiện khi bật ?fps=1; kèm ?fpswin=600 hiện bảng tổng kết K74) -->
       <div
         v-if="fpsHudEnabled"
         class="cup-fps-hud"
+        :class="{ 'cup-fps-hud--summary': fpsWindowSnapshot?.status === 'completed' }"
         data-testid="cup-fps-hud"
         role="status"
         aria-live="off"
       >
-        {{ fpsHudText }}
+        <template v-if="fpsWindowSnapshot?.status === 'completed'">
+          <div class="cup-fps-summary" data-testid="cup-fps-window-summary">
+            <div
+              v-for="(line, idx) in fpsWindowSummaryLines"
+              :key="idx"
+              :class="idx === 0 ? 'cup-fps-summary-title' : 'cup-fps-summary-row'"
+            >
+              {{ line }}
+            </div>
+          </div>
+        </template>
+        <template v-else-if="fpsWindowSnapshot">
+          <div>{{ fpsHudText }}</div>
+          <div class="cup-fps-window-progress" data-testid="cup-fps-window-progress">
+            {{ fpsWindowProgressText }}
+          </div>
+        </template>
+        <template v-else>
+          {{ fpsHudText }}
+        </template>
       </div>
 
       <!-- Biểu ngữ cảnh báo rõ ràng khi mic đang tắt (nút phần cứng trên đế hoặc khoá mic cục bộ, M34) -->
@@ -1269,6 +1324,31 @@ defineExpose({
   pointer-events: none;
   user-select: none;
   white-space: nowrap;
+}
+
+.cup-fps-hud--summary {
+  padding: 10px 14px;
+  background: rgba(0, 0, 0, 0.92);
+  border: 2px solid rgba(52, 211, 153, 0.85);
+  color: #f8fafc;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.cup-fps-window-progress {
+  margin-top: 2px;
+  color: #93c5fd;
+  font-size: 11px;
+}
+
+.cup-fps-summary-title {
+  color: #6ee7b7;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.cup-fps-summary-row {
+  color: #f8fafc;
 }
 
 .cup-listening-banner {

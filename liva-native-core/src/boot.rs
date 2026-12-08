@@ -709,6 +709,34 @@ pub fn spawn_background_services(
         }));
     }
 
+    // 6b. K87 (N74): Giải phóng thật projector thị giác (`mmproj` / `MtmdContext`)
+    //     khỏi RAM và VRAM khi `VisualGovernor::should_unload_vlm()` chuyển sang `true`
+    //     (hết cửa sổ cooldown mặc định 15s). Lượt `vision:ask` kế tiếp tự nạp lại
+    //     sạch từ `mmproj_path` đã giữ nguyên.
+    {
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            let interval_secs = std::env::var("LIVA_VLM_IDLE_CHECK_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s >= 1)
+                .unwrap_or(5);
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            interval.tick().await; // Bỏ nhịp đầu lúc boot
+
+            loop {
+                interval.tick().await;
+                if check_vlm_idle_unload(&state).await == llm::VlmUnloadOutcome::Unloaded {
+                    tracing::info!(
+                        "[Maintenance] Đã giải phóng projector thị giác (mmproj) khỏi RAM/VRAM sau thời gian rảnh (check={}s)",
+                        interval_secs
+                    );
+                }
+            }
+        }));
+    }
+
     // 7. Bot Telegram khi có token.
     //
     //    Cũng chỉ có ở gateway trước đây: đặt `TELEGRAM_BOT_TOKEN` rồi mở app
@@ -842,6 +870,13 @@ pub fn check_voice_idle_unload(
         stt_unloaded,
         approx_reclaimed_bytes,
     }
+}
+
+/// Kiểm tra không chặn và giải phóng projector thị giác (`mmproj` / `MtmdContext`)
+/// nếu `VisualGovernor::should_unload_vlm()` trả `true` (K87 / N74).
+pub async fn check_vlm_idle_unload(state: &AppState) -> llm::VlmUnloadOutcome {
+    let gov = state.visual_governor();
+    state.llm.unload_vlm_projector_guarded(&gov).await
 }
 
 /// Huỷ mọi dịch vụ nền và đợi chúng dừng hẳn.
@@ -1030,5 +1065,19 @@ mod tests {
         // STT was busy, so it must not be unloaded
         assert!(!report.stt_unloaded);
         drop(stt_guard);
+
+        // K87: check_vlm_idle_unload phải hoàn trả ngay (không treo) với mock_llm
+        let vlm_outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            check_vlm_idle_unload(&state),
+        )
+        .await
+        .expect("check_vlm_idle_unload must return immediately");
+        assert!(matches!(
+            vlm_outcome,
+            llm::VlmUnloadOutcome::NoRouter
+                | llm::VlmUnloadOutcome::AlreadyUnloaded
+                | llm::VlmUnloadOutcome::SkippedByGovernor
+        ));
     }
 }

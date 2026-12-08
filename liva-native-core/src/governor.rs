@@ -108,7 +108,12 @@ pub struct VisualGovernor {
 
 impl Default for VisualGovernor {
     fn default() -> Self {
-        Self::new(Duration::from_secs(15))
+        let cooldown_secs = std::env::var("LIVA_VLM_COOLDOWN_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s >= 1)
+            .unwrap_or(15);
+        Self::new(Duration::from_secs(cooldown_secs))
     }
 }
 

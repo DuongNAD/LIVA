@@ -11,7 +11,7 @@
 //! - Giới hạn cứng mỗi lần duyệt: `MAX_UIA_DEPTH = 6`, `MAX_UIA_NODES = 128` node giữ lại,
 //!   **và** `MAX_VISITED_UIA_NODES = 256` tổng số node đã thăm (kể cả node không tên/offscreen).
 
-use super::policy::{PrivacyPolicy, SensitiveNodeReason};
+use super::policy::PrivacyPolicy;
 use super::{DEFAULT_MAX_TEXT_CHARS, RawUiSnapshot, UiSnapshotProvider};
 use std::time::{Duration, Instant};
 
@@ -828,12 +828,20 @@ fn walk_window_uia_text_win(
             };
 
             // Kiểm nhãn nhạy cảm lớp 2 TRƯỚC khi truy vấn TextPattern/ValuePattern qua COM.
+            // Nếu node cha là vùng mật khẩu/nhãn nhạy cảm (vd. Group "Mã OTP"/"Mật khẩu"),
+            // bỏ luôn cả cây con để ô nhập liệu bên trong không bị đọc nhầm.
             if let Some(reason) = super::policy::classify_sensitive_node(&candidate) {
                 match reason {
-                    SensitiveNodeReason::Password => uia_stats.skipped_password_nodes += 1,
-                    SensitiveNodeReason::Offscreen => uia_stats.skipped_offscreen_nodes += 1,
-                    SensitiveNodeReason::SensitiveKeyword => {
+                    super::policy::SensitiveNodeReason::Password => {
+                        uia_stats.skipped_password_nodes += 1;
+                        continue;
+                    }
+                    super::policy::SensitiveNodeReason::Offscreen => {
+                        uia_stats.skipped_offscreen_nodes += 1;
+                    }
+                    super::policy::SensitiveNodeReason::SensitiveKeyword => {
                         uia_stats.skipped_sensitive_keyword_nodes += 1;
+                        continue;
                     }
                 }
             } else {

@@ -60,7 +60,11 @@ declare module "three" {
     setClearColor: (color: number, alpha?: number) => void;
     setPixelRatio: (ratio: number) => void;
     setSize: (width: number, height: number) => void;
+    toneMapping: ToneMapping;
   }
+
+  export type ToneMapping = number;
+  export const NoToneMapping: 0;
 
   export class Clock {
     getDelta: () => number;
@@ -104,15 +108,20 @@ declare module "three" {
     update: (delta: number) => void;
   }
 
-  export class AmbientLight extends Object3D {
+  export class Light extends Object3D {
+    intensity: number;
+    color: { getHex: () => number };
+  }
+
+  export class AmbientLight extends Light {
     constructor(color: number, intensity?: number);
   }
 
-  export class HemisphereLight extends Object3D {
+  export class HemisphereLight extends Light {
     constructor(skyColor: number, groundColor: number, intensity?: number);
   }
 
-  export class DirectionalLight extends Object3D {
+  export class DirectionalLight extends Light {
     constructor(color: number, intensity?: number);
   }
 

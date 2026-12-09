@@ -45,6 +45,14 @@ import {
   DEFAULT_AVATAR_RENDER_PROFILE,
   type AvatarRenderProfileConfig,
 } from '../cup/cupRenderProfile';
+import {
+  AVATAR_TONE_MAPPING,
+  addAvatarLights,
+  lightRigForModel,
+  setAvatarLightRig,
+  type AvatarLightRig,
+  type AvatarLights,
+} from '../utils/avatarLighting';
 
 // ═══════════════════════════════════════════
 //  OpenSimplex 2D Noise (inline, zero-dep)
@@ -444,7 +452,14 @@ export function use3DModel(
   let fbxModel: THREE.Group | null = null;
   let mixer: THREE.AnimationMixer | null = null;
   let debugProbe: THREE.Mesh | null = null;
-  let lightsInitialized = false;
+  let avatarLights: AvatarLights | null = null;
+  // VRM/MToon dùng bộ `toon`, FBX/PBR giữ bộ đèn cũ — chọn lại mỗi lần nạp model (xem avatarLighting.ts).
+  let avatarLightRig: AvatarLightRig = 'toon';
+
+  function applyLightRig(rig: AvatarLightRig) {
+    avatarLightRig = rig;
+    if (avatarLights) setAvatarLightRig(avatarLights, rig);
+  }
 
   // Blink state
   let blinkTimer = 0;
@@ -524,6 +539,7 @@ export function use3DModel(
     (renderer as unknown as Record<string, unknown>).outputColorSpace = (
       THREE as unknown as { SRGBColorSpace: string }
     ).SRGBColorSpace;
+    renderer.toneMapping = AVATAR_TONE_MAPPING;
     logger.info('[use3DModel]', 'Renderer created', {
       width,
       height,
@@ -554,29 +570,9 @@ export function use3DModel(
     camera.lookAt(0, 1.0, 0);
     camera.updateProjectionMatrix();
 
-    // Lighting — Enhanced for BOTH MToon (VRM) and PBR (FBX)
-    if (!lightsInitialized) {
-      const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
-      scene.add(ambientLight);
-
-      const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
-      scene.add(hemiLight);
-
-      const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
-      dirLight.position.set(1, 1.5, 1);
-      scene.add(dirLight);
-
-      // Subtle fill light from below (prevents dark underside on FBX PBR)
-      const fillLight = new THREE.DirectionalLight(0x8888ff, 0.4);
-      fillLight.position.set(-1, -0.5, 0.5);
-      scene.add(fillLight);
-
-      // Subtle rim light from rear-top pointing toward camera (silhouettes avatar against desktop)
-      const rimLight = new THREE.DirectionalLight(0xffffff, 0.6);
-      rimLight.position.set(0, 2.5, -2.0);
-      scene.add(rimLight);
-
-      lightsInitialized = true;
+    // Hai bộ đèn: `toon` cho MToon (VRM), `pbr` (bộ cũ) cho FBX — xem avatarLighting.ts.
+    if (!avatarLights) {
+      avatarLights = addAvatarLights(scene, avatarLightRig);
     }
 
     if (activeProfile.contactShadow) {
@@ -857,6 +853,7 @@ export function use3DModel(
           // thế do chính thư viện chỉ định cho một hàm đã deprecated, nên
           // không làm gì mới là lựa chọn tệ hơn.
           VRMUtils.rotateVRM0(loadedVRM);
+          applyLightRig(lightRigForModel(gltf.scene));
 
           if (loadedVRM.lookAt) {
             loadedVRM.lookAt.target = undefined;
@@ -940,6 +937,7 @@ export function use3DModel(
             avatarRoot.add(fbx);
             fbxModel = fbx;
             currentModelFormat.value = 'fbx';
+            applyLightRig('pbr');
             applyScreenPosition();
             logger.info('[use3DModel]', 'FBX model added to scene', {
               path,

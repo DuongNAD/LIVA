@@ -40,6 +40,14 @@ import {
 } from '../utils/contactShadow';
 import { useAvatarRimState, type AvatarRimState } from '../composables/useAvatarRimState';
 import {
+  AVATAR_TONE_MAPPING,
+  addAvatarLights,
+  lightRigForModel,
+  setAvatarLightRig,
+  type AvatarLightRig,
+  type AvatarLights,
+} from '../utils/avatarLighting';
+import {
   useAvatarLocomotion,
   type LocomotionSnapshot,
 } from '../composables/useAvatarLocomotion';
@@ -330,7 +338,9 @@ let groundedAnkleOffsetY: number | null = null;
 let shadowTrackedVrm: VRM | null = null;
 const shadowLeftFootPos = new THREE.Vector3();
 const shadowRightFootPos = new THREE.Vector3();
-let lightsInitialized = false;
+let avatarLights: AvatarLights | null = null;
+// Worker chỉ nạp VRM; bộ đèn được chọn lại theo vật liệu thật mỗi lần nạp model (xem avatarLighting.ts).
+let avatarLightRig: AvatarLightRig = 'toon';
 
 function createRadialShadowTexture(): THREE.Texture {
   if (typeof OffscreenCanvas !== 'undefined') {
@@ -431,21 +441,13 @@ function updateContactShadow() {
 }
 
 function ensureLighting() {
-  if (lightsInitialized) return;
-  const ambient = new THREE.AmbientLight(0xffffff, 0.5);
-  scene.add(ambient);
-  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
-  scene.add(hemi);
-  const dir = new THREE.DirectionalLight(0xffffff, 1.2);
-  dir.position.set(1, 1.5, 1);
-  scene.add(dir);
-  const fill = new THREE.DirectionalLight(0x8888ff, 0.4);
-  fill.position.set(-1, -0.5, 0.5);
-  scene.add(fill);
-  const rim = new THREE.DirectionalLight(0xffffff, 0.6);
-  rim.position.set(0, 2.5, -2.0);
-  scene.add(rim);
-  lightsInitialized = true;
+  if (avatarLights) return;
+  avatarLights = addAvatarLights(scene, avatarLightRig);
+}
+
+function applyLightRigForModel(root: THREE.Object3D) {
+  avatarLightRig = lightRigForModel(root);
+  if (avatarLights) setAvatarLightRig(avatarLights, avatarLightRig);
 }
 
 // Projection math
@@ -1138,6 +1140,7 @@ async function loadVRMModel(modelPath: string): Promise<void> {
         VRMUtils.removeUnnecessaryVertices(gltf.scene);
         VRMUtils.combineSkeletons(gltf.scene);
         VRMUtils.rotateVRM0(loadedVRM);
+        applyLightRigForModel(gltf.scene);
 
         if (loadedVRM.lookAt) {
           loadedVRM.lookAt.target = undefined;
@@ -1274,6 +1277,7 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         (renderer as unknown as Record<string, unknown>).outputColorSpace = (
           THREE as unknown as { SRGBColorSpace: string }
         ).SRGBColorSpace;
+        renderer.toneMapping = AVATAR_TONE_MAPPING;
 
         camera.aspect = viewportWidth / viewportHeight;
         camera.position.set(0, 1.05, 5.8);

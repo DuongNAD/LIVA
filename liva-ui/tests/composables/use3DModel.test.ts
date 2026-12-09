@@ -659,6 +659,50 @@ describe('use3DModel', () => {
       model.dispose();
     });
 
+    it('VRM có vật liệu MToon bật bộ đèn toon (trắng, tổng π); nạp FBX thì quay về bộ đèn cũ', async () => {
+      const vrmScene = new THREE.Object3D();
+      const mtoonLike = new THREE.MeshBasicMaterial();
+      (mtoonLike as unknown as { isMToonMaterial: boolean }).isMToonMaterial = true;
+      vrmScene.add(new THREE.Mesh(new THREE.BufferGeometry(), mtoonLike));
+      mockLoadGLTF.mockImplementation((_url, onLoad) => {
+        onLoad({
+          userData: {
+            vrm: {
+              scene: vrmScene,
+              update: vi.fn(),
+              expressionManager: { setValue: vi.fn(), getValue: vi.fn(), update: vi.fn() },
+              lookAt: { applier: { lookAt: vi.fn(), applyYawPitch: vi.fn() } },
+            },
+          },
+          scene: vrmScene,
+        });
+      });
+      mockLoadFBX.mockImplementation((_url, onLoad) => {
+        onLoad(new THREE.Group());
+      });
+
+      const model = use3DModel();
+      model.initRenderer(document.createElement('canvas'), 800, 600);
+      const visibleLights = () =>
+        model.scene.children.filter(
+          (child): child is THREE.Light => child instanceof THREE.Light && child.visible
+        );
+
+      await model.loadModel('models/avatar.vrm');
+      const toon = visibleLights();
+      expect(toon.map((l) => l.type).sort()).toEqual(['AmbientLight', 'DirectionalLight']);
+      expect(toon.every((l) => l.color.getHex() === 0xffffff)).toBe(true);
+      expect(toon.reduce((sum, l) => sum + l.intensity, 0)).toBeCloseTo(Math.PI, 5);
+
+      await model.loadModel('models/avatar.fbx');
+      const pbr = visibleLights();
+      expect(pbr).toHaveLength(5);
+      expect(pbr.some((l) => l.color.getHex() === 0x8888ff)).toBe(true);
+      expect(pbr.some((l) => l instanceof THREE.HemisphereLight)).toBe(true);
+
+      model.dispose();
+    });
+
     it('thực thi đúng quy trình 6 bước: motionWeight = 0 chỉ có idle breathing, motionWeight = 1 kết hợp additively', async () => {
       const scene = new THREE.Object3D();
       const bones = new Map<string, THREE.Object3D>();

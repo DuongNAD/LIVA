@@ -37,15 +37,15 @@ describe('cupRenderProfile — phân tích tham số & cấu hình hồ sơ (D44
     expect(parseCupRenderProfileName(undefined)).toBe('default');
   });
 
-  it('hồ sơ pi áp đúng toàn bộ trần (scale 0.75, 30 FPS, tắt antialias/contactShadow/boundsPolling/blur, 1 bước vật lý)', () => {
+  it('hồ sơ pi áp đúng toàn bộ trần (scale 1.0, 30 FPS, bật antialias, tắt contactShadow/boundsPolling/blur, 1 bước vật lý)', () => {
     const pi = getAvatarRenderProfile('pi');
     expect(pi).toEqual(PI_AVATAR_RENDER_PROFILE);
     expect(pi.profile).toBe('pi');
     expect(pi.maxRenderScale).toBe(CUP_PI_MAX_RENDER_SCALE);
-    expect(pi.maxRenderScale).toBe(0.75);
+    expect(pi.maxRenderScale).toBe(1);
     expect(pi.maxFps).toBe(CUP_PI_MAX_FPS);
     expect(pi.maxFps).toBe(30);
-    expect(pi.antialias).toBe(false);
+    expect(pi.antialias).toBe(true);
     expect(pi.contactShadow).toBe(false);
     expect(pi.maxPhysicsSubsteps).toBe(1);
     expect(pi.boundsPolling).toBe(false);
@@ -153,27 +153,30 @@ describe('useAvatarWorkerBridge — áp hồ sơ pi và giữ nguyên mặc đ�
     vi.restoreAllMocks();
   });
 
-  it('getRenderPixelRatio kẹp về 0.75 cho màn 1080×2400 khi có maxRenderScale và giữ nguyên mặc định desktop khi bỏ trống', () => {
+  it('getRenderPixelRatio: hồ sơ pi không vẽ to hơn màn (trần 1.0); trên màn 1080×2400 trần chung MAX_RENDER_PIXELS vẫn quyết định', () => {
     const desktopExpected = Math.sqrt(MAX_RENDER_PIXELS / (1080 * 2400));
     expect(getRenderPixelRatio(1080, 2400, 1)).toBeCloseTo(desktopExpected, 6);
     expect(getRenderPixelRatio(1080, 2400, 1, null)).toBeCloseTo(desktopExpected, 6);
-    expect(getRenderPixelRatio(1080, 2400, 1, PI_AVATAR_RENDER_PROFILE.maxRenderScale)).toBe(0.75);
-    expect(getRenderPixelRatio(1080, 2400, 2, PI_AVATAR_RENDER_PROFILE.maxRenderScale)).toBe(0.75);
+    expect(getRenderPixelRatio(1080, 2400, 1, PI_AVATAR_RENDER_PROFILE.maxRenderScale)).toBeCloseTo(desktopExpected, 6);
+    expect(getRenderPixelRatio(1080, 2400, 2, PI_AVATAR_RENDER_PROFILE.maxRenderScale)).toBeCloseTo(desktopExpected, 6);
+    // Màn nhỏ DPR 2: hồ sơ mặc định vẽ gấp đôi, hồ sơ pi kẹp về đúng độ phân giải màn.
+    expect(getRenderPixelRatio(800, 600, 2)).toBe(2);
+    expect(getRenderPixelRatio(800, 600, 2, PI_AVATAR_RENDER_PROFILE.maxRenderScale)).toBe(1);
   });
 
-  it('truyền renderProfile và dpr=0.75 vào INIT/RESIZE ở hồ sơ pi, không thay đổi gói INIT của desktop', () => {
+  it('truyền renderProfile và dpr đã kẹp vào INIT/RESIZE ở hồ sơ pi, không thay đổi gói INIT của desktop', () => {
     const canvas = document.createElement('canvas');
 
     const piBridge = useAvatarWorkerBridge({ renderProfile: PI_AVATAR_RENDER_PROFILE });
     expect(piBridge.initBridge(canvas, 1080, 2400)).toBe(true);
     const piInit = postedMessages.find((m) => m.type === 'INIT');
     expect(piInit).toBeDefined();
-    expect(piInit?.dpr).toBe(0.75);
+    expect(piInit?.dpr).toBeCloseTo(Math.sqrt(MAX_RENDER_PIXELS / (1080 * 2400)), 6);
     expect(piInit?.renderProfile).toEqual(PI_AVATAR_RENDER_PROFILE);
 
     piBridge.resize(1080, 2400, 1);
     const piResize = postedMessages.find((m) => m.type === 'RESIZE');
-    expect(piResize?.dpr).toBe(0.75);
+    expect(piResize?.dpr).toBeCloseTo(Math.sqrt(MAX_RENDER_PIXELS / (1080 * 2400)), 6);
     piBridge.dispose();
 
     // Hồ sơ mặc định desktop: không đính kèm renderProfile, giữ đúng dpr theo MAX_RENDER_PIXELS

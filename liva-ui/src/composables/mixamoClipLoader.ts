@@ -13,8 +13,16 @@ import {
 import type { AvatarClipState, ControlledBone } from "./useAvatarAnimation";
 import { isVrmaPath, loadVrmaClip } from "./vrmaClipLoader";
 
+/**
+ * Bộ clip nạp mặc định cho cả cốc lẫn desktop.
+ *
+ * Không có `idle`: trạng thái đứng yên dùng tư thế công thức `poseIdle()` trong
+ * `useAvatarAnimation.ts` (hai chân khép, tay buông, thở nhẹ). Clip Mixamo `idle.fbx` cũ là
+ * dáng đứng chung, hai chân dạng ngang vai. Chủ dự án xem cả hai trên Pi 5 thật ngày 09/12/2026
+ * và chọn tư thế công thức, áp cho cả desktop (`test_runs/lead_PI_K74_0912.md`).
+ * Muốn nạp lại một clip đứng yên thì truyền `paths` có khoá `idle` cho `loadMixamoAnimationSet`.
+ */
 export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>> = {
-  idle: "/animations/mixamo/idle.fbx",
   walk: "/animations/mixamo/walk.fbx",
   run: "/animations/mixamo/run.fbx",
   jump: "/animations/mixamo/jump.fbx",

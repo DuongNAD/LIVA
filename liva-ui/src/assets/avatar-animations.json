@@ -75,7 +75,7 @@
     "id": 101,
     "key": "idle",
     "kind": "state",
-    "clip": "/animations/mixamo/idle.fbx",
+    "clip": null,
     "layer": "full_body",
     "loop": true,
     "durationMs": 0,

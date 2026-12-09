@@ -59,9 +59,19 @@ describe("loadMixamoClip", () => {
 
     const result = await loadMixamoAnimationSet({} as never, DEFAULT_MIXAMO_CLIP_PATHS, fakeLoader);
 
-    expect(result.clips.idle?.name).toBe("/animations/mixamo/idle.fbx");
+    expect(result.clips.walk?.name).toBe("/animations/mixamo/walk.fbx");
     expect(result.clips.run).toBeUndefined();
     expect(result.failures.run).toBe("missing run");
-    expect(fakeLoader).toHaveBeenCalledTimes(6);
+    expect(fakeLoader).toHaveBeenCalledTimes(5);
+  });
+
+  it("does not load an idle clip by default, so standing still uses the procedural poseIdle()", async () => {
+    const fakeLoader = vi.fn(async (path: string) => ({ name: path, duration: 1, tracks: {} }));
+
+    expect(DEFAULT_MIXAMO_CLIP_PATHS.idle).toBeUndefined();
+    const result = await loadMixamoAnimationSet({} as never, DEFAULT_MIXAMO_CLIP_PATHS, fakeLoader);
+
+    expect(result.clips.idle).toBeUndefined();
+    expect(fakeLoader.mock.calls.map((call) => call[0])).not.toContain("/animations/mixamo/idle.fbx");
   });
 });

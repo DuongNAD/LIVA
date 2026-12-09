@@ -113,7 +113,7 @@ interface CupAvatarEngineApi {
   resetVisemes?: () => void;
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   /** Cho phép tiêm transport trong test (mặc định tạo WebSocketCupTransport tới 127.0.0.1:9444/ws). */
   transport?: CupTransport;
   /** Token phiên tuỳ chọn khi nhúng trong test (ưu tiên `<meta name="liva-cup-token">` khi chạy thật). */
@@ -146,7 +146,11 @@ const props = defineProps<{
   fpsHud?: boolean;
   /** Cửa sổ đo FPS theo giây (`?fps=1&fpswin=600`, mặc định tắt — chốt bảng tổng kết cho K74). */
   fpsWindowSec?: number | null;
-}>();
+}>(), {
+  // Vue tự ép prop boolean vắng mặt thành `false`. Để `undefined` thì khi `cup-main.ts` mount không
+  // truyền prop, cờ `?fps=1` trên URL mới bật được dòng FPS (đo trên Pi 5 thật 09/12/2026, K74).
+  fpsHud: undefined,
+});
 
 const LOOPBACK_PREVIEW_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 

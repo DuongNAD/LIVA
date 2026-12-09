@@ -1414,7 +1414,7 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 
-  it('D44: hồ sơ pi kẹp ≤ 30 FPS ngay cả khi đang nói, tắt antialias/boundsPolling và giới hạn 1 bước vật lý; mặc định desktop giữ nguyên', async () => {
+  it('D44: hồ sơ pi kẹp ≤ 30 FPS ngay cả khi đang nói, bật antialias, tắt boundsPolling và giới hạn 1 bước vật lý; mặc định desktop giữ nguyên', async () => {
     const { PI_AVATAR_RENDER_PROFILE } = await import('../../cup/cupRenderProfile');
 
     await dispatchWorkerMessage({
@@ -1427,7 +1427,7 @@ describe('avatarWorker.ts', () => {
       renderProfile: PI_AVATAR_RENDER_PROFILE,
     });
 
-    expect(lastWebGLRendererParams?.antialias).toBe(false);
+    expect(lastWebGLRendererParams?.antialias).toBe(true);
     expect(mockRendererSetPixelRatio).toHaveBeenCalledWith(0.75);
 
     // Kích hoạt trạng thái đang nói (lip-sync + AUDIO_RMS) → isAvatarIdle = false

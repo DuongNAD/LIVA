@@ -1,6 +1,6 @@
 ---
 title: "Hướng dẫn người dùng Cốc Lyra"
-updated: 2026-12-06
+updated: 2026-12-09
 commit: 9310d97b
 status: living
 covers:
@@ -150,7 +150,7 @@ Bộ điều khiển độ sáng (`liva-ui/src/cup/cupScreenDimmer.ts#CupScreenD
 Chỉ cần chạm màn hình, bấm phím, bật nghe hoặc Lyra đang trả lời (`speaking`), màn hình lập tức trở về mức sáng `bright` (`100%`) (`liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DIM_START_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DEFAULT_AWAY_DEEP_DIM_MS`, `liva-ui/src/cup/cupScreenDimmer.ts#DIM_LEVEL_BRIGHTNESS`).
 
 - **Chống lưu ảnh AMOLED (`liva-ui/src/cup/cupAmoledGuard.ts#CupAmoledGuardController`):** Để chống lưu ảnh (burn-in) trên màn hình AMOLED DFR1262, trang Cốc tự dịch toàn khung theo vòng tròn nhỏ bán kính `3 px` (kẹp trần `4 px`) mỗi `3 phút`, làm mờ thanh trạng thái/nút tĩnh sau `5 phút` không tương tác (sáng lại ngay khi chạm hoặc đổi trạng thái), và giữ nền đen thật `#000000` ở hồ sơ `?profile=pi`.
-- **Hồ sơ hiển thị nhẹ cho Raspberry Pi 5 (`liva-ui/src/cup/cupRenderProfile.ts#PI_AVATAR_RENDER_PROFILE`):** Script `kiosk-autostart.sh` mặc định mở `cup.html?profile=pi` với trần tỉ lệ điểm ảnh `0,75`, trần `30 FPS`, tắt WebGL MSAA, bóng tiếp xúc dưới chân, quét hộp bao click-through và `backdrop-filter: blur` nhằm giữ nhiệt độ/FPS ổn định trên Pi 5 mà không làm đổi cấu hình desktop (`liva-ui/src/cup/cupRenderProfile.ts#DEFAULT_AVATAR_RENDER_PROFILE`).
+- **Hồ sơ hiển thị nhẹ cho Raspberry Pi 5 (`liva-ui/src/cup/cupRenderProfile.ts#PI_AVATAR_RENDER_PROFILE`):** Script `kiosk-autostart.sh` mặc định mở `cup.html?profile=pi` với trần tỉ lệ điểm ảnh `1,0` (không vẽ to hơn màn), trần `30 FPS`, bật WebGL MSAA (bản đầu đặt `0,75` và tắt MSAA, đo trên Pi 5 thật thấy hình mờ và răng cưa nên đổi), tắt bóng tiếp xúc dưới chân, quét hộp bao click-through và `backdrop-filter: blur` nhằm giữ nhiệt độ/FPS ổn định trên Pi 5 mà không làm đổi cấu hình desktop (`liva-ui/src/cup/cupRenderProfile.ts#DEFAULT_AVATAR_RENDER_PROFILE`).
 
 ### 3.5 Vòng đèn LED phần cứng (WLED trên ESP32)
 

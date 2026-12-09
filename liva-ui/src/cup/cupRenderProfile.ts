@@ -5,12 +5,11 @@
  * Hồ sơ `pi` (`?profile=pi` hoặc `<meta name="liva-cup-profile" content="pi">`) áp các trần
  * tiết kiệm GPU/CPU mà KHÔNG làm đổi hành vi hồ sơ mặc định của desktop:
  * - Trần tỉ lệ điểm ảnh (`maxRenderScale = 0.75` → 810×1800 thay vì 966×2147, giảm ~29.7% pixel);
- * - Trần 30 FPS (`maxFps = 30`, cả lúc đang nói/khẩu hình lẫn vòng đọc FFT RMS).
- *   Lưu ý trên màn DFR1262 50 Hz (20 ms mỗi lần làm tươi): `computeMinFrameIntervalMs(30) = 33 ms`
- *   nên khung chỉ vẽ được cách một lần làm tươi (40 ms), cho ra thực tế **25 FPS ổn định**
- *   (ngưỡng nghiệm thu: **≥ 24 FPS ổn định**, p95 thời gian khung ≤ ~42 ms).
- *   **Không** hạ `CUP_PI_MAX_FPS` xuống 25: khoảng 40 ms sát nhịp 20 ms×2 của màn 50 Hz,
- *   dao động vsync nhỏ sẽ làm rớt khung xuống 16,7 FPS (60 ms);
+ * - Trần 60 FPS (`maxFps = 60`, cả lúc đứng yên, đang nói/khẩu hình lẫn vòng đọc FFT RMS).
+ *   Trên màn DFR1262 50 Hz (20 ms mỗi lần làm tươi), `computeMinFrameIntervalMs(60) = 16 ms`
+ *   nên lần làm tươi nào cũng được vẽ: tối đa **50 FPS**. Đo trên Pi 5 ngày 09/12/2026 (HDMI đặt
+ *   50 Hz, Lyra nói liên tục 3 phút): p50 46, p10 43, thấp nhất 40 FPS; nhiệt độ 38–41 °C và
+ *   quạt 0 vòng/phút, y như lúc trần 30 (khi đó chỉ được 25 FPS, vì 33 ms buộc vẽ cách một nhịp);
  * - Tắt WebGL MSAA (`antialias = false`);
  * - Tắt bóng tiếp xúc dưới chân (`contactShadow = false`, vốn vô hình trên nền #000000 của Cốc);
  * - Giới hạn bước phụ vật lý spring-bone (`maxPhysicsSubsteps = 1`);
@@ -23,12 +22,13 @@ export type CupRenderProfileName = 'default' | 'pi';
 export const CUP_RENDER_PROFILE_META_NAME = 'liva-cup-profile';
 export const CUP_PI_MAX_RENDER_SCALE = 0.75;
 /**
- * Trần FPS cho hồ sơ `pi` (giữ ở `30` → khoảng tối thiểu `33 ms`).
- * Trên màn 50 Hz (20 ms/nhịp), khung chỉ vẽ được cách một nhịp nên thực tế đạt tối đa 25 FPS
- * (ngưỡng đạt: ≥ 24 FPS ổn định, p95 thời gian khung ≤ ~42 ms).
- * KHÔNG đổi sang `25`: khoảng 40 ms sát nhịp 20 ms×2, dao động thời gian nhỏ sẽ gây rơi khung.
+ * Trần FPS cho hồ sơ `pi` (`60` → khoảng tối thiểu `16 ms`).
+ * Trên màn 50 Hz (20 ms/nhịp) mọi nhịp đều được vẽ, tối đa 50 FPS; trên màn 60 Hz là 60 FPS.
+ * Đừng đặt `30`: 33 ms buộc vẽ cách một nhịp, màn 50 Hz chỉ còn 25 FPS (trần cũ trước 09/12/2026).
+ * Đừng đặt `25` hay `50`: khoảng 40 ms hoặc 20 ms sát đúng bội của nhịp 20 ms, dao động vsync nhỏ
+ * làm rớt khung không đều.
  */
-export const CUP_PI_MAX_FPS = 30;
+export const CUP_PI_MAX_FPS = 60;
 
 export interface AvatarRenderProfileConfig {
   readonly profile: CupRenderProfileName;
@@ -147,7 +147,7 @@ export function resolveCupRenderProfile(
  * Làm tròn xuống (`Math.floor`) khớp `ECO_FRAME_INTERVAL_MS = 33` cho 30 FPS:
  * - Trên màn 60/120 Hz tránh dao động vsync nhẹ làm rớt xuống 20/24 FPS.
  * - Trên màn 50 Hz (DFR1262, 20 ms/nhịp), 33 ms chỉ cho vẽ cách một nhịp (40 ms = 25 FPS);
- *   giữ nguyên `CUP_PI_MAX_FPS = 30` thay vì 25 (40 ms) để không bị rơi khung do jitter.
+ *   vì vậy hồ sơ `pi` dùng `CUP_PI_MAX_FPS = 60` (16 ms), vẽ được mọi nhịp.
  * Trả `0` khi không đặt trần (`null`, `<= 0` hoặc không hữu hạn).
  */
 export function computeMinFrameIntervalMs(maxFps: number | null | undefined): number {

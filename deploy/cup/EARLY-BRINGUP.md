@@ -300,10 +300,11 @@ Bước này chạy **đầy đủ 100% như bản chính thức** (vì chỉ c�
 ## Bước 7. Kiểm GPU (`chrome://gpu`) & đo FPS sơ bộ bằng `?fps=1` (cách đo M47)
 
 > **ĐỌC KỸ — khác biệt tần số màn hình `60 Hz` vs `50 Hz`:**
-> - Hồ sơ `?profile=pi` đặt trần **`CUP_PI_MAX_FPS = 30`** (`33 ms`/khung).
-> - Trên **màn hình HDMI thường `60 Hz`** (`16,67 ms`/nhịp): trình duyệt vẽ cách một nhịp (`33,3 ms`) nên trần `30 FPS` cho ra **đủ `30 FPS`** (`p95 ≈ 33–35 ms`).
-> - Trên **màn cốc DFR1262 `50 Hz`** (`20 ms`/nhịp): trình duyệt vẽ cách một nhịp (`40 ms`) nên cùng trần `30 FPS` đó chỉ cho ra **`25 FPS`** (ngưỡng đạt thực tế trên màn cốc là **`≥ 24 FPS` ổn định, `p95 ≤ ~42 ms`**).
-> - Đồng thời màn HDMI thường xoay dọc là `1080×1920` (ít hơn `1080×2400` khoảng 20% số điểm ảnh). Do đó **kết quả FPS ở bước này là số sơ bộ**; bắt buộc ghi rõ tần số (`Hz`) của màn hình đang đo và đo chốt lại khi màn DFR1262 về! *(Giữ nguyên `CUP_PI_MAX_FPS = 30`, không hạ xuống `25`.)*
+> - Hồ sơ `?profile=pi` đặt trần **`CUP_PI_MAX_FPS = 60`** (`16 ms`/khung). Từ 09/12/2026; trước đó là `30` (`33 ms`).
+> - Trên **màn hình HDMI thường `60 Hz`** (`16,67 ms`/nhịp): khung tối thiểu `16 ms` ngắn hơn một nhịp nên trình duyệt vẽ mọi nhịp, tối đa **`60 FPS`** *(tính theo lý thuyết, chưa đo với trần `60`)*.
+> - Trên **màn `50 Hz`** (`20 ms`/nhịp, như màn cốc DFR1262): vẽ mọi nhịp, tối đa **`50 FPS`**. Đo ngày 09/12/2026 trên màn HDMI đặt `50 Hz`, Lyra nói liên tục 3 phút: p50 `46`, p10 `43`, thấp nhất `40 FPS`; nhiệt `38,4–41,1 °C`, quạt `0 rpm`, `throttled=0x0`. Trần cũ `30` chỉ vẽ cách nhịp (`40 ms`) nên ra **`25 FPS`**.
+> - Ngưỡng đạt tối thiểu vẫn là **`≥ 24 FPS` ổn định, `p95 ≤ ~42 ms`**.
+> - Đồng thời màn HDMI thường xoay dọc là `1080×1920` (ít hơn `1080×2400` khoảng 20% số điểm ảnh). Do đó **kết quả FPS ở bước này là số sơ bộ**; bắt buộc ghi rõ tần số (`Hz`) của màn hình đang đo và đo chốt lại khi màn DFR1262 về! *(Giữ `CUP_PI_MAX_FPS = 60`; không đặt `25` hay `50`, vì khung tối thiểu `40 ms`/`20 ms` trùng đúng bội số nhịp `20 ms`, dao động nhỏ là rơi khung.)*
 
 ### 7A. Kiểm tra tăng tốc phần cứng VideoCore VII (`chrome://gpu`)
 Chạy qua SSH trên Pi 5 (mở cửa sổ kiểm tra trên màn hình HDMI):
@@ -348,8 +349,8 @@ Sau đó mở Chrome/Edge trên Windows vào `chrome://inspect` → bấm **insp
 ### Kết quả đúng
 - `chrome://gpu`: `WebGL` = **`Hardware accelerated`**, `WebGL2` = **`Hardware accelerated`**, backend **`ANGLE`**.
 - Góc màn hình `cup.html?profile=pi&fps=1` hiện dòng HUD: `currentFps`, `p95` ms/khung, `vẽ` ms, `dc` (draw calls):
-  - Trên **màn `60 Hz`**: đạt **`~29–30 FPS`** ổn định, `p95 ≤ ~36 ms` *(sơ bộ — báo hiệu tốt cho mục tiêu `≥ 24 FPS` trên màn cốc `50 Hz`)*.
-  - Trên **màn `50 Hz`**: đạt **`~24–25 FPS`** ổn định, `p95 ≤ ~42 ms`.
+  - Trên **màn `60 Hz`**: tối đa **`60 FPS`** *(sơ bộ, chưa đo với trần `60`)*.
+  - Trên **màn `50 Hz`**: tối đa **`50 FPS`**; đo 09/12/2026 lúc nói: p50 `46`, p10 `43`, thấp nhất `40 FPS`. Tối thiểu phải đạt `≥ 24 FPS` ổn định, `p95 ≤ ~42 ms`.
   - Nếu ngay trên màn `1080×1920` đã tụt dưới `24 FPS`, đối chiếu lần lượt bảng thử A/B **(a)–(e)** trong [BRINGUP-CHECKLIST.md](./BRINGUP-CHECKLIST.md) (mỗi lượt chỉ đổi 1 biến).
 
 ### Ô ghi số
@@ -432,7 +433,7 @@ Mỗi dòng dưới đây ánh xạ trực tiếp về số bước trong **[BRI
 | 4 | Build `arm64` từ `main` mới nhất, cài `install.sh`, xác minh `liva-cup-bridge.service`, `127.0.0.1:9444`, quyền `700/600` | **Làm xong ngay** | — *(chạy lại `liva-cup-check-audio` khi XVF3800 về)* | **Bước 2** (Cài đặt `install.sh`) | `[ ]` |
 | 5 | `liva-cup-selftest` cho màn hình dọc, nhiệt/nguồn (`0x0`) và `--health` | **Làm xong ngay** (với `--display-transform 90 --skip-audio --skip-button --skip-led`) | **Màn DFR1262** (`180°`), **Mic XVF3800 + Loa `4 Ω 3 W`**, **Nút GPIO17**, **ESP32 WLED** (chạy lại không cờ `--skip-*`) | **Bước 3** (Tự kiểm phần cứng 7 bước) | `[ ]` |
 | 6 | Ghép đôi SPAKE2 (PIN 6 số) với Windows (`LIVA_CUP_ENABLE`, `LIVA_CUP_BIND=lan:9443`, Firewall Private) | **Làm xong ngay** (giữ bền `paired_server.json` cho về sau) | — | **Bước 4** (Ghép đôi SPAKE2) | `[ ]` |
-| 7 | Kiểm GPU (`chrome://gpu` = `Hardware accelerated` + `ANGLE`) & đo FPS thật qua `?fps=1` | **Làm sơ bộ** *(màn `60 Hz` → `30 FPS`, ghi rõ `Hz`)* | **Màn cốc DFR1262** (`50 Hz` → `25 FPS`, chốt `≥ 24 FPS` & `p95 ≤ 42 ms`; thử A/B nếu cần) | **Bước 5b, 5c, 5d** (GPU, `?fps=1`, DevTools SSH) | `[ ]` |
+| 7 | Kiểm GPU (`chrome://gpu` = `Hardware accelerated` + `ANGLE`) & đo FPS thật qua `?fps=1` | **Làm sơ bộ** *(màn `60 Hz` → tối đa `60 FPS`, ghi rõ `Hz`)* | **Màn cốc DFR1262** (`50 Hz` → tối đa `50 FPS`, chốt tối thiểu `≥ 24 FPS` & `p95 ≤ 42 ms`; thử A/B nếu cần) | **Bước 5b, 5c, 5d** (GPU, `?fps=1`, DevTools SSH) | `[ ]` |
 | 8 | Nói thử tiếng Việt, khớp khẩu hình viseme, loa `4 Ω 3 W` & nói chen (`barge-in`) + `liva-cup-check-audio` | **Chờ phần cứng** | **Mic ReSpeaker XVF3800 USB** + **Loa `4 Ω 3 W`** (cắm cổng JST PH 2,0 mm trên XVF3800) | **Bước 2** (`check-audio`), **Bước 3** (bước 2 selftest), **Bước 5a** (Thoại & barge-in) | `[ ]` |
 | 9 | Đấu nút tắt mic vật lý trên đế cốc (`GPIO17`, `mute-button.conf`) | **Chờ phần cứng** | **Nút nhấn nhả PBS-11B** + vỏ/đế cốc | **Bước 3** (bước 3 selftest) & `RUNBOOK.md` §6b | `[ ]` |
 | 10 | Nạp WLED, ghim IPv4 tĩnh ESP32, `wled.conf` + kiểm 3 màu vòng LED (`ABL 500 mA`) | **Chờ phần cứng** | **ESP32 LOLIN32 Lite** + **vòng `20 × WS2812B`** | **Bước 3** (bước 4 selftest) & `RUNBOOK.md` §6 | `[ ]` |

@@ -37,20 +37,20 @@ describe('cupRenderProfile — phân tích tham số & cấu hình hồ sơ (D44
     expect(parseCupRenderProfileName(undefined)).toBe('default');
   });
 
-  it('hồ sơ pi áp đúng toàn bộ trần (scale 0.75, 30 FPS, tắt antialias/contactShadow/boundsPolling/blur, 1 bước vật lý)', () => {
+  it('hồ sơ pi áp đúng toàn bộ trần (scale 0.75, 60 FPS, tắt antialias/contactShadow/boundsPolling/blur, 1 bước vật lý)', () => {
     const pi = getAvatarRenderProfile('pi');
     expect(pi).toEqual(PI_AVATAR_RENDER_PROFILE);
     expect(pi.profile).toBe('pi');
     expect(pi.maxRenderScale).toBe(CUP_PI_MAX_RENDER_SCALE);
     expect(pi.maxRenderScale).toBe(0.75);
     expect(pi.maxFps).toBe(CUP_PI_MAX_FPS);
-    expect(pi.maxFps).toBe(30);
+    expect(pi.maxFps).toBe(60);
     expect(pi.antialias).toBe(false);
     expect(pi.contactShadow).toBe(false);
     expect(pi.maxPhysicsSubsteps).toBe(1);
     expect(pi.boundsPolling).toBe(false);
     expect(pi.disableBackdropBlur).toBe(true);
-    expect(computeMinFrameIntervalMs(pi.maxFps)).toBe(33);
+    expect(computeMinFrameIntervalMs(pi.maxFps)).toBe(16);
   });
 
   it('hồ sơ mặc định desktop giữ nguyên mọi thiết lập cũ (không ép trần FPS/scale, giữ antialias/contactShadow/2 substeps)', () => {
@@ -187,7 +187,7 @@ describe('useAvatarWorkerBridge — áp hồ sơ pi và giữ nguyên mặc đ�
     desktopBridge.dispose();
   });
 
-  it('tiết lưu vòng AUDIO_RMS về ≤ 30 Hz khi ở hồ sơ pi và giữ nguyên mọi khung ở mặc định desktop', () => {
+  it('tiết lưu vòng AUDIO_RMS về ≤ 60 Hz khi ở hồ sơ pi và giữ nguyên mọi khung ở mặc định desktop', () => {
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
       rafQueue.push(cb);
       return rafQueue.length;
@@ -217,8 +217,9 @@ describe('useAvatarWorkerBridge — áp hồ sơ pi và giữ nguyên mặc đ�
       cb?.(baseNow + step * 10);
     }
     const piRmsCount = postedMessages.filter((m) => m.type === 'AUDIO_RMS').length;
-    expect(piRmsCount).toBeGreaterThanOrEqual(20);
-    expect(piRmsCount).toBeLessThanOrEqual(31);
+    // Trần 60 FPS → khoảng tối thiểu 16 ms: rAF 10 ms chỉ được phát cách một khung (~50 Hz).
+    expect(piRmsCount).toBeGreaterThanOrEqual(45);
+    expect(piRmsCount).toBeLessThanOrEqual(61);
     piBridge.dispose();
 
     // Mặc định desktop: 100 khung rAF → phát đủ mọi khung (không bị kẹp 30 Hz)

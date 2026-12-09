@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AvatarWorkerInbound, AvatarWorkerOutbound } from '../avatarWorker';
+import { DANGLE_EXPRESSION_WEIGHTS } from '../../utils/avatarDangle';
 
 interface MockExpressionManager {
   values: Record<string, number>;
@@ -485,7 +486,7 @@ describe('avatarWorker.ts', () => {
     });
 
     await dispatchWorkerMessage({ type: 'SET_DANGLE', active: true, velocityX: 120 });
-    expect(latestVrm?.expressionManager.values.surprised).toBe(0.85);
+    expect(latestVrm?.expressionManager.values.surprised).toBe(DANGLE_EXPRESSION_WEIGHTS.surprised);
     mockAnimApi.getState.mockReturnValue('dangle');
     await dispatchWorkerMessage({ type: 'SET_DANGLE', active: false });
     expect(latestVrm?.expressionManager.values.surprised).toBe(0);
@@ -1048,6 +1049,60 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 
+  it('hồ sơ có trần FPS riêng (pi của cốc) không bị nhịp tiết kiệm 33 ms lúc đứng yên; desktop vẫn bị', async () => {
+    const { PI_AVATAR_RENDER_PROFILE } = await import('../../cup/cupRenderProfile');
+    const stepFrame = (dtMs: number) => {
+      const cb = rafQueue.shift();
+      if (cb) {
+        nowMs += dtMs;
+        cb(nowMs);
+      }
+    };
+    const makeIdle = () => {
+      mockAnimApi.getState.mockReturnValue('idle');
+      mockAnimApi.getMotionWeight.mockReturnValue(0);
+      mockAnimApi.getThinkingWeight.mockReturnValue(0);
+      mockAnimApi.isUpperBodyDrivenByClip.mockReturnValue(false);
+      mockDeltaQueue = [0.02];
+    };
+
+    // Cốc (pi, maxFps 60): màn 50 Hz làm tươi mỗi 20 ms, đứng yên vẫn vẽ mọi nhịp
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 1080,
+      height: 2400,
+      dpr: 0.75,
+      modelPath: '/models/lyra.vrm',
+      renderProfile: PI_AVATAR_RENDER_PROFILE,
+    });
+    makeIdle();
+    stepFrame(50);
+    const piBase = mockRendererRender.mock.calls.length;
+    for (let i = 0; i < 5; i++) stepFrame(20);
+    expect(mockRendererRender.mock.calls.length).toBe(piBase + 5);
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+
+    // Desktop (maxFps null): đứng yên vẫn bóp về ~30 FPS, nhịp 20 ms bị bỏ cách một
+    rafQueue = [];
+    await dispatchWorkerMessage({
+      type: 'INIT',
+      canvas: {} as OffscreenCanvas,
+      width: 400,
+      height: 700,
+      dpr: 1,
+      modelPath: '/models/lyra.vrm',
+    });
+    makeIdle();
+    stepFrame(50);
+    const desktopBase = mockRendererRender.mock.calls.length;
+    stepFrame(20);
+    expect(mockRendererRender.mock.calls.length).toBe(desktopBase);
+    stepFrame(20);
+    expect(mockRendererRender.mock.calls.length).toBe(desktopBase + 1);
+    await dispatchWorkerMessage({ type: 'DISPOSE' });
+  });
+
   it('giữ 60fps (isAvatarIdle = false) khi faceTrackingActive = true hoặc thinkingWeight > 0.01 (Điểm 12)', async () => {
     await dispatchWorkerMessage({
       type: 'INIT',
@@ -1414,7 +1469,7 @@ describe('avatarWorker.ts', () => {
     await dispatchWorkerMessage({ type: 'DISPOSE' });
   });
 
-  it('D44: hồ sơ pi kẹp ≤ 30 FPS ngay cả khi đang nói, tắt antialias/boundsPolling và giới hạn 1 bước vật lý; mặc định desktop giữ nguyên', async () => {
+  it('D44: hồ sơ pi kẹp ≤ 60 FPS ngay cả khi đang nói, tắt antialias/boundsPolling và giới hạn 1 bước vật lý; mặc định desktop giữ nguyên', async () => {
     const { PI_AVATAR_RENDER_PROFILE } = await import('../../cup/cupRenderProfile');
 
     await dispatchWorkerMessage({
@@ -1455,8 +1510,9 @@ describe('avatarWorker.ts', () => {
       stepFrame(1 / 120, 1000 / 120);
     }
     const piRendersIn1Sec = mockRendererRender.mock.calls.length - rendersBefore;
-    expect(piRendersIn1Sec).toBeGreaterThanOrEqual(25);
-    expect(piRendersIn1Sec).toBeLessThanOrEqual(30);
+    // rAF 120 Hz, khoảng tối thiểu 16 ms → vẽ cách một khung, ~60 lần trong 1 giây
+    expect(piRendersIn1Sec).toBeGreaterThanOrEqual(55);
+    expect(piRendersIn1Sec).toBeLessThanOrEqual(60);
 
     // boundsPolling = false → không phát BOUNDS_UPDATED suốt toàn bộ vòng đời pi
     const piBoundsMsgs = mockPostMessage.mock.calls

@@ -60,6 +60,8 @@ describe("loadMixamoClip", () => {
     const result = await loadMixamoAnimationSet({} as never, DEFAULT_MIXAMO_CLIP_PATHS, fakeLoader);
 
     expect(result.clips.idle?.name).toBe("/animations/mixamo/idle.fbx");
+    // Vẫy tay dùng clip VRMA (Mixamo wave.fbx đưa tay ngang trước mặt sau retarget)
+    expect(result.clips.wave?.name).toBe("/animations/vrma/wave.vrma");
     expect(result.clips.run).toBeUndefined();
     expect(result.failures.run).toBe("missing run");
     expect(fakeLoader).toHaveBeenCalledTimes(6);

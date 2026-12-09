@@ -320,24 +320,35 @@ function poseJump(): Pose {
   };
 }
 
+/**
+ * Dáng bị nhấc gáy lên (kéo avatar bằng chuột hoặc chạm).
+ *
+ * Avatar thường được nhìn từ chính diện, nên dáng này phải đọc được từ phía trước:
+ * - hai gối khép, cẳng chân đung đưa so le;
+ * - tay buông gần sát người (z ±1,12, so với ±1,22 lúc đứng yên), hơi đưa ra trước.
+ *
+ * Bản cũ co gối ra trước (nhìn chính diện không thấy) và dang tay khoảng 37° dưới phương
+ * ngang, nên trông như một ngôi sao cứng đơ. Chủ dự án xem trên Pi 5 ngày 09/12/2026 và
+ * yêu cầu làm lại (`test_runs/lead_PI_K74_0912.md` trên hub, mục 8).
+ */
 function poseDangle(t: number): Pose {
-  const legFlutter = Math.sin(t * 3.6) * 0.08;
-  const legFlutterAlt = Math.sin(t * 3.6 + Math.PI) * 0.08;
-  const armWiggle = Math.sin(t * 4.2) * 0.06;
-  const bodySway = Math.sin(t * 1.8) * 0.03;
+  const legFlutter = Math.sin(t * 3.2) * 0.1;
+  const legFlutterAlt = Math.sin(t * 3.2 + Math.PI) * 0.1;
+  const armSwing = Math.sin(t * 2.4) * 0.05;
+  const bodySway = Math.sin(t * 1.8) * 0.025;
 
   return {
-    hips: [-0.2, 0, bodySway],
-    leftUpperLeg: [-0.42 + legFlutter, 0, 0.04],
-    rightUpperLeg: [-0.42 + legFlutterAlt, 0, -0.04],
-    leftLowerLeg: [0.78 + legFlutter * 0.5, 0, 0],
-    rightLowerLeg: [0.78 + legFlutterAlt * 0.5, 0, 0],
-    leftFoot: [-0.38, 0, 0],
-    rightFoot: [-0.38, 0, 0],
-    leftUpperArm: [-0.38 + armWiggle, 0, -0.65],
-    rightUpperArm: [-0.38 - armWiggle, 0, 0.65],
-    leftLowerArm: [-0.48, 0, -0.42],
-    rightLowerArm: [-0.48, 0, 0.42],
+    hips: [-0.06, 0, bodySway],
+    leftUpperLeg: [-0.16 + legFlutter * 0.4, 0, -0.05],
+    rightUpperLeg: [-0.16 + legFlutterAlt * 0.4, 0, 0.05],
+    leftLowerLeg: [0.32 + legFlutter, 0, 0],
+    rightLowerLeg: [0.32 + legFlutterAlt, 0, 0],
+    leftFoot: [-0.35, 0, 0],
+    rightFoot: [-0.35, 0, 0],
+    leftUpperArm: [-0.22 + armSwing, 0, -1.12],
+    rightUpperArm: [-0.22 - armSwing, 0, 1.12],
+    leftLowerArm: [-0.45, 0, -0.12],
+    rightLowerArm: [-0.45, 0, 0.12],
   };
 }
 

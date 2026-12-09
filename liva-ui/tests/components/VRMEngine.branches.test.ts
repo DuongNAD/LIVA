@@ -370,4 +370,55 @@ describe("VRMEngine.vue — D30 branch coverage (paths, camera, drag/fling, resi
     expect(disconnectSpy).toHaveBeenCalled();
     expect(bridgeMocks.dispose).toHaveBeenCalled();
   });
+
+  it("releaseTo='home' (Cốc): thả ra thì đi bộ về lại screenPos, bấm đúp không né ra góc", async () => {
+    const wrapper = mount(VRMEngine, {
+      props: {
+        modelConfig: { filename: "Lyra.vrm" },
+        screenPos: { x: 0.5, y: 0.96 },
+        avatarScale: 0.72,
+        releaseTo: "home",
+      },
+    });
+    await flushPromises();
+
+    const exposed = (
+      wrapper.vm.$ as unknown as {
+        exposed: { locomotionSnapshot: () => { x: number; y: number; state: string } };
+      }
+    ).exposed;
+    const frameLoop = bridgeMocks.setFrameUpdate.mock.calls.at(-1)?.[0] as
+      | ((dt: number) => void)
+      | undefined;
+    expect(typeof frameLoop).toBe("function");
+    const step = () => {
+      for (let i = 0; i < 240; i++) frameLoop?.(0.05);
+    };
+
+    const hitEl = wrapper.find(".vrm-hit-target").exists()
+      ? wrapper.get(".vrm-hit-target").element
+      : wrapper.get("canvas").element;
+
+    // Kéo nhanh sang trái tới sát mép rồi thả: bản desktop sẽ ném về góc trái (0.08)
+    dispatchPointer(hitEl, "pointerdown", { button: 0, clientX: 500, clientY: 300 });
+    vi.advanceTimersByTime(16);
+    dispatchPointer(window, "pointermove", { button: 0, clientX: 20, clientY: 300 });
+    expect(bridgeMocks.setDangleState).toHaveBeenCalledWith(true, expect.any(Number));
+    expect(exposed.locomotionSnapshot().x).toBeLessThan(0.1);
+    dispatchPointer(window, "pointerup", { button: 0, clientX: 20, clientY: 300 });
+    expect(bridgeMocks.setDangleState).toHaveBeenLastCalledWith(false, 0);
+    expect(bridgeMocks.playGesture).toHaveBeenCalledWith("nod");
+
+    step();
+    expect(exposed.locomotionSnapshot().x).toBeCloseTo(0.5, 2);
+
+    // Bấm đúp: chỉ là một lần tương tác, vẫn đứng giữa
+    bridgeMocks.triggerMotion.mockClear();
+    await wrapper.get("canvas").trigger("dblclick");
+    expect(bridgeMocks.triggerMotion).toHaveBeenCalledTimes(1);
+    step();
+    expect(exposed.locomotionSnapshot().x).toBeCloseTo(0.5, 2);
+
+    wrapper.unmount();
+  });
 });

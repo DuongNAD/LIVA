@@ -135,7 +135,7 @@
     "id": 201,
     "key": "wave",
     "kind": "action",
-    "clip": "/animations/mixamo/wave.fbx",
+    "clip": "/animations/vrma/wave.vrma",
     "layer": "upper_body",
     "loop": false,
     "durationMs": 1600,

@@ -867,20 +867,33 @@ describe("useAvatarAnimation", () => {
       expect(maxY).toBeCloseTo(0, 3); // Đỉnh nhịp chạm lại rest Y
     });
 
-    it("áp tư thế xách gáy (dangle) co chân và quắp tay khi nhấc bổng", () => {
+    it("áp tư thế xách gáy (dangle) đọc được từ chính diện: gối khép, cẳng chân đung đưa, tay buông sát người", () => {
       const anim = useAvatarAnimation();
       const { vrm, nodes } = makeVRM();
 
       anim.setState("dangle");
       advance(anim, vrm, 0.5);
 
-      const leftUpperLeg = nodes.get("leftUpperLeg")!.rotation.x;
+      const leftUpperLeg = nodes.get("leftUpperLeg")!.rotation;
+      const rightUpperLeg = nodes.get("rightUpperLeg")!.rotation;
       const leftLowerLeg = nodes.get("leftLowerLeg")!.rotation.x;
+      const leftUpperArm = nodes.get("leftUpperArm")!.rotation.z;
+      const rightUpperArm = nodes.get("rightUpperArm")!.rotation.z;
       const leftLowerArm = nodes.get("leftLowerArm")!.rotation.x;
 
-      expect(leftUpperLeg).toBeLessThan(-0.2); // Đùi co về trước
-      expect(leftLowerLeg).toBeGreaterThan(0.5); // Gối gập tự nhiên
-      expect(leftLowerArm).toBeLessThan(-0.2); // Tay quắp trước ngực
+      // Đùi chỉ hơi đưa ra trước, không co gối lên (nhìn chính diện không thấy được)
+      expect(leftUpperLeg.x).toBeLessThan(0);
+      expect(leftUpperLeg.x).toBeGreaterThan(-0.25);
+      // Hai gối khép
+      expect(Math.abs(leftUpperLeg.z)).toBeLessThanOrEqual(0.1);
+      expect(Math.abs(rightUpperLeg.z)).toBeLessThanOrEqual(0.1);
+      // Cẳng chân buông ra sau
+      expect(leftLowerLeg).toBeGreaterThan(0.15);
+      // Tay buông gần sát người (lúc đứng là ∓1,22), không dang ngang như ngôi sao (bản cũ ∓0,65)
+      expect(leftUpperArm).toBeLessThan(-0.95);
+      expect(rightUpperArm).toBeGreaterThan(0.95);
+      // Cẳng tay hơi đưa ra trước
+      expect(leftLowerArm).toBeLessThan(-0.3);
     });
   });
 

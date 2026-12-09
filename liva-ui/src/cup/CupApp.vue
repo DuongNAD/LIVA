@@ -1019,6 +1019,7 @@ defineExpose({
           :screen-pos="{ x: 0.5, y: 0.96 }"
           :avatar-scale="0.72"
           :render-profile="renderProfileConfig"
+          release-to="home"
         />
       </div>
 

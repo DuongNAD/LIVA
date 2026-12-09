@@ -33,6 +33,8 @@ import {
 import { TimelineQueue } from '../utils/phonemeLipSync';
 import type { VisemeCue } from '../utils/speakerFrame';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { applyDangleExpressions, computeDangleBank } from '../utils/avatarDangle';
+import { anchorFaceHairToHead } from '../utils/vrmHairAnchor';
 import {
   BASE_SHADOW_OPACITY,
   RADIAL_SHADOW_STOPS,
@@ -964,11 +966,14 @@ function renderLoop(now: number) {
     (typeof animation.getThinkingWeight !== 'function' || animation.getThinkingWeight() <= 0.01) &&
     facingCurrent === facingTarget;
 
+  // Hồ sơ có trần FPS riêng (vd. `pi` của cốc) thì trần đó là nhịp mong muốn cả lúc đứng yên,
+  // nên bỏ nhịp tiết kiệm 33 ms; desktop (maxFps = null) giữ như cũ.
+  const idleEcoApplies = isAvatarIdle && activeRenderProfile.maxFps == null;
   const baseThrottleInterval = isEcoMode
     ? ECO_FRAME_INTERVAL_MS
     : !isWindowVisible
       ? 66
-      : isAvatarIdle
+      : idleEcoApplies
         ? ECO_FRAME_INTERVAL_MS
         : 0;
   const profileFrameInterval = computeMinFrameIntervalMs(activeRenderProfile.maxFps);
@@ -999,7 +1004,7 @@ function renderLoop(now: number) {
 
   // Dynamic turn banking & pendulum dangle
   if (dangleActive) {
-    const targetBank = Math.max(-0.35, Math.min(0.35, -dangleVelocityX * 0.0006));
+    const targetBank = computeDangleBank(dangleVelocityX);
     avatarRoot.rotation.z = lerp(avatarRoot.rotation.z, targetBank, 1 - Math.pow(0.005, delta));
   } else if (facingCurrent !== facingTarget) {
     const turnFactor = 1 - Math.pow(0.005, delta);
@@ -1146,6 +1151,8 @@ async function loadVRMModel(modelPath: string): Promise<void> {
         avatarRoot.add(loadedVRM.scene);
         vrm = loadedVRM;
         applyScreenPosition();
+        // Tóc mái và các lọn trước mặt tính spring theo đầu, để không bị hất qua mắt khi bị kéo (xem vrmHairAnchor.ts).
+        anchorFaceHairToHead(loadedVRM);
 
         workerScope.postMessage({ type: 'READY', format: 'vrm', hasClips: false });
         workerScope.postMessage({
@@ -1491,21 +1498,13 @@ workerScope.onmessage = async (e: MessageEvent<AvatarWorkerInbound>) => {
         }
         animation.setMotionWeight(1);
         animation.setState('dangle');
-        if (vrm?.expressionManager) {
-          vrm.expressionManager.setValue('surprised', 0.85);
-          vrm.expressionManager.setValue('oh', 0.4);
-          vrm.expressionManager.setValue('aa', 0.15);
-        }
+        applyDangleExpressions(vrm?.expressionManager, true);
       } else {
         if (animation.getState() === 'dangle') {
           animation.setState('idle');
           animation.setMotionWeight(0);
         }
-        if (vrm?.expressionManager) {
-          vrm.expressionManager.setValue('surprised', 0);
-          vrm.expressionManager.setValue('oh', 0);
-          vrm.expressionManager.setValue('aa', 0);
-        }
+        applyDangleExpressions(vrm?.expressionManager, false);
       }
       break;
     }

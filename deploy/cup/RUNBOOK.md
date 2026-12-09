@@ -473,7 +473,7 @@ Trước khi nghiệm thu vỏ & phần mềm GĐ0, đo thực nghiệm khi Chro
 | Hạng mục đo | Tiêu chí **Đúng** | Dấu hiệu **Sai** & cách xử lý |
 |---|---|---|
 | `chrome://gpu` WebGL/WebGL2 | `Hardware accelerated` | `Software only` / `SwiftShader` → kiểm flag `--ozone-platform=wayland`, thử `LIVA_CUP_USE_ANGLE=gles` hoặc cập nhật hệ điều hành Pi OS Trixie mới nhất |
-| FPS VRM `1080×2400 @ 50 Hz` | Ổn định mượt (≥ `24–30 FPS`, không khựng lúc nói/viseme) | `< 20 FPS` → kiểm DPR của canvas (đặt `renderer.setPixelRatio(1)`) |
+| FPS VRM `1080×2400 @ 50 Hz` | Ổn định mượt (tối thiểu `≥ 24 FPS`; trần `60` trên màn `50 Hz` cho tối đa `50 FPS`; không khựng lúc nói/viseme) | `< 20 FPS` → kiểm DPR của canvas (đặt `renderer.setPixelRatio(1)`) |
 | Nhiệt SoC (`measure_temp`) | `< 75,0°C` suốt 30 phút | `≥ 80°C` → kiểm tra miếng tản nhiệt & quạt Active Cooler, khe thoát gió đế cốc |
 | Xung ARM (`measure_clock arm`) | Giữ ổn định `~2400000000` khi tải, `thr=0x0` | Tụt xuống `1500000000` hoặc `thr != 0x0` → quá nhiệt hoặc sụt áp nguồn 27 W |
 | RAM trống (`mem_avail`) & RSS bridge | `mem_avail ≥ 3000 MiB`; `liva-cup-bridge` RSS `< 100 MiB`, không tăng dần (no leak) | `dmesg` có `Out of memory` / RSS bridge tăng tuyến tính → thu log `journalctl` & `free -m` để điều tra |

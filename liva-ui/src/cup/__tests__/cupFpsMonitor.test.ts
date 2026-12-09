@@ -43,9 +43,11 @@ describe('M47 PI-PERF-CHECKLIST — cupFpsMonitor & ngưỡng 50 Hz', () => {
     getCupFpsMonitor().reset();
   });
 
-  it('giữ nguyên CUP_PI_MAX_FPS = 30 (khoảng 33 ms → 25 FPS ổn định trên màn 50 Hz, không hạ xuống 25)', () => {
-    expect(CUP_PI_MAX_FPS).toBe(30);
-    expect(computeMinFrameIntervalMs(CUP_PI_MAX_FPS)).toBe(33);
+  it('CUP_PI_MAX_FPS = 60 (khoảng 16 ms → vẽ mọi nhịp, 50 FPS trên màn 50 Hz; trần 30 cũ chỉ được 25)', () => {
+    expect(CUP_PI_MAX_FPS).toBe(60);
+    expect(computeMinFrameIntervalMs(CUP_PI_MAX_FPS)).toBe(16);
+    // Nhịp làm tươi 20 ms của màn 50 Hz luôn ≥ 16 ms, nên không khung nào bị bỏ.
+    expect(computeMinFrameIntervalMs(CUP_PI_MAX_FPS)).toBeLessThan(20);
   });
 
   it('isCupFpsHudEnabled mặc định TẮT và chỉ bật khi query có ?fps=1/true/on', () => {

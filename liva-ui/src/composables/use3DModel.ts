@@ -34,6 +34,8 @@ import {
 import { logger } from '../utils/logger';
 import { currentVisemeFromClock } from '../utils/phonemeLipSync';
 import { EmotionLayer } from '../utils/avatarEmotionLayer';
+import { applyDangleExpressions, computeDangleBank } from '../utils/avatarDangle';
+import { anchorFaceHairToHead } from '../utils/vrmHairAnchor';
 import {
   BASE_SHADOW_OPACITY,
   RADIAL_SHADOW_STOPS,
@@ -866,6 +868,9 @@ export function use3DModel(
           vrm.value = loadedVRM;
           currentModelFormat.value = 'vrm';
           applyScreenPosition();
+          // Tóc mái và các lọn trước mặt tính spring theo đầu, để không bị hất qua mắt khi bị kéo (xem vrmHairAnchor.ts).
+          const anchoredHair = anchorFaceHairToHead(loadedVRM);
+          logger.info('[use3DModel]', 'Face hair anchored to head', { joints: anchoredHair.length });
           logger.info('[use3DModel]', 'VRM model added to scene', {
             path,
             sceneChildren: (scene as unknown as { children: unknown[] }).children.length,
@@ -1034,8 +1039,8 @@ export function use3DModel(
         ? ECO_FRAME_INTERVAL_MS
         : !isWindowVisible
           ? 66
-          : isAvatarIdle
-            ? ECO_FRAME_INTERVAL_MS // Cap idle rendering to ~30 FPS (33ms) to save CPU/GPU
+          : isAvatarIdle && activeProfile.maxFps == null
+            ? ECO_FRAME_INTERVAL_MS // Cap idle rendering to ~30 FPS (33ms) to save CPU/GPU; hồ sơ có trần riêng (cốc) thì theo trần đó
             : 0;
       const throttleInterval = Math.max(baseThrottleInterval, profileMinFrameIntervalMs);
       if (throttleInterval > 0 && lastFrameTime > 0 && now - lastFrameTime < throttleInterval) return;
@@ -1057,7 +1062,7 @@ export function use3DModel(
       // Quay người mượt về hướng đang đi + nghiêng thân ly tâm (turn banking / pendulum dangle)
       if (dangleActive) {
         // Con lắc quán tính khi bị xách gáy: thân đung đưa tự nhiên theo gia tốc rê chuột
-        const targetBank = Math.max(-0.35, Math.min(0.35, -dangleVelocityX * 0.0006));
+        const targetBank = computeDangleBank(dangleVelocityX);
         avatarRoot.rotation.z = lerp(avatarRoot.rotation.z, targetBank, 1 - Math.pow(0.005, delta));
       } else if (facingCurrent !== facingTarget) {
         const turnFactor = 1 - Math.pow(0.005, delta);
@@ -1938,23 +1943,13 @@ export function use3DModel(
     if (active) {
       animation.setMotionWeight(1);
       animation.setState('dangle');
-      if (vrm.value?.expressionManager) {
-        const em = vrm.value.expressionManager;
-        em.setValue('surprised', 0.85);
-        em.setValue('oh', 0.4);
-        em.setValue('aa', 0.15);
-      }
+      applyDangleExpressions(vrm.value?.expressionManager, true);
     } else {
       if (animation.getState() === 'dangle') {
         animation.setState('idle');
         animation.setMotionWeight(0);
       }
-      if (vrm.value?.expressionManager) {
-        const em = vrm.value.expressionManager;
-        em.setValue('surprised', 0);
-        em.setValue('oh', 0);
-        em.setValue('aa', 0);
-      }
+      applyDangleExpressions(vrm.value?.expressionManager, false);
     }
   }
 

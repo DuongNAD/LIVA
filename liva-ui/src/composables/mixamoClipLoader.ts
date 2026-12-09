@@ -18,7 +18,10 @@ export const DEFAULT_MIXAMO_CLIP_PATHS: Partial<Record<AvatarClipState, string>>
   walk: "/animations/mixamo/walk.fbx",
   run: "/animations/mixamo/run.fbx",
   jump: "/animations/mixamo/jump.fbx",
-  wave: "/animations/mixamo/wave.fbx",
+  // Vẫy tay dùng clip VRMA dựng riêng cho khung xương VRM thay vì Mixamo wave.fbx: bản Mixamo sau khi
+  // retarget đưa bàn tay ngang trước mặt (nhìn nghiêng là che miệng), còn wave.vrma mở cánh tay ra ngoài và
+  // giơ tay cạnh đầu. So khung hình 3 phương án (fbx/vrma/dáng công thức) chính diện và nghiêng ngày 09/12/2026.
+  wave: "/animations/vrma/wave.vrma",
   thinking: "/animations/mixamo/thinking.fbx",
 };
 

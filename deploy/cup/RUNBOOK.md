@@ -53,9 +53,9 @@ vcgencmd get_throttled
    sudo raspi-config
    # Chọn: 1 System Options -> S5 Boot / Auto Login -> B4 Desktop Autologin -> Finish -> Reboot
    ```
-5. Cập nhật hệ thống tối thiểu và cài công cụ kiểm thử nếu thiếu (`curl`, `alsa-utils`, `wlr-randr`, `kanshi`, `netcat-openbsd`):
+5. Cập nhật hệ thống tối thiểu và cài công cụ kiểm thử nếu thiếu (`curl`, `alsa-utils`, `wlr-randr`, `kanshi`, `netcat-openbsd`, `chromium`; ảnh Trixie Desktop flash ngày 09/12/2026 không có sẵn Chromium):
    ```bash
-   sudo apt-get update && sudo apt-get install -y curl alsa-utils wlr-randr kanshi netcat-openbsd
+   sudo apt-get update && sudo apt-get install -y curl alsa-utils wlr-randr kanshi netcat-openbsd chromium
    ```
 
 - **Kiểm tra đúng / sai:**

@@ -211,4 +211,29 @@ describe('M47 PI-PERF-CHECKLIST — cupFpsMonitor & ngưỡng 50 Hz', () => {
     );
     wrapperOn.unmount();
   });
+
+  it('CupApp.vue mount không truyền fpsHud (như cup-main.ts) vẫn bật dòng FPS theo ?fps=1 trên URL', async () => {
+    const originalUrl = window.location.href;
+    try {
+      window.history.replaceState({}, '', '/cup.html?profile=pi');
+      const wrapperNoFlag = mount(CupApp, {
+        props: { transport: new MockCupTransport(), renderProfile: 'pi' },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+      await nextTick();
+      expect(wrapperNoFlag.find('[data-testid="cup-fps-hud"]').exists()).toBe(false);
+      wrapperNoFlag.unmount();
+
+      window.history.replaceState({}, '', '/cup.html?profile=pi&fps=1');
+      const wrapperFlag = mount(CupApp, {
+        props: { transport: new MockCupTransport(), renderProfile: 'pi' },
+        global: { stubs: { VRMEngine: VRMEngineStub } },
+      });
+      await nextTick();
+      expect(wrapperFlag.find('[data-testid="cup-fps-hud"]').exists()).toBe(true);
+      wrapperFlag.unmount();
+    } finally {
+      window.history.replaceState({}, '', originalUrl);
+    }
+  });
 });

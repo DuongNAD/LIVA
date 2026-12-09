@@ -61,7 +61,7 @@
 4. **Trên phiên SSH của Pi 5**, bật **Desktop Auto-login (`B4`)**, cài các gói công cụ và chạy lệnh kiểm tra nền tảng:
    ```bash
    sudo raspi-config nonint do_boot_behaviour B4
-   sudo apt-get update && sudo apt-get install -y curl alsa-utils wlr-randr kanshi netcat-openbsd
+   sudo apt-get update && sudo apt-get install -y curl alsa-utils wlr-randr kanshi netcat-openbsd chromium
    uname -m
    grep '^VERSION_CODENAME=' /etc/os-release
    ip -4 addr show wlan0 | grep 'inet '
@@ -334,6 +334,7 @@ WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" chromium \
   --autoplay-policy=no-user-gesture-required \
   --check-for-update-interval=31536000 \
   --password-store=basic \
+  --disable-features=Translate \
   "http://127.0.0.1:9444/cup.html?profile=pi&fps=1" &
 ```
 *(Nếu cần thử `--use-angle=gles` do 7A yêu cầu, thêm `--use-angle=gles` vào danh sách cờ trên. **Không** dùng script đếm `requestAnimationFrame` vì sẽ luôn in tần số màn hình `60 Hz`/`50 Hz` thay vì tốc độ vẽ thật của `avatarWorker.ts`.)*

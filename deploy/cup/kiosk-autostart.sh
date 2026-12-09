@@ -110,6 +110,9 @@ CHROMIUM_ARGS=(
   --autoplay-policy=no-user-gesture-required
   --check-for-update-interval=31536000
   --password-store=basic
+  # Trang cốc lang="vi" nhưng chữ ít: Chromium tưởng tiếng khác và bật bong bóng "Dịch trang này?"
+  # che góc màn (gặp trên Pi 5 thật 09/12/2026, K74). Kiosk không có ai bấm tắt nên tắt hẳn.
+  --disable-features=Translate
 )
 
 if [[ -n "$USE_ANGLE_BACKEND" ]]; then

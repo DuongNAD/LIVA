@@ -1593,7 +1593,7 @@ describe('use3DModel', () => {
   });
 
   describe('D44: hồ sơ hiển thị pi trên đường fallback use3DModel', () => {
-    it('áp trần scale 0.75, tắt antialias/contactShadow, kẹp ≤ 30 FPS khi đang nói và 1 bước vật lý', async () => {
+    it('áp trần scale 1.0, bật antialias, tắt contactShadow, kẹp ≤ 30 FPS khi đang nói và 1 bước vật lý', async () => {
       const { PI_AVATAR_RENDER_PROFILE } = await import('../../src/cup/cupRenderProfile');
 
       const rafQueue: Array<(t: number) => void> = [];
@@ -1618,8 +1618,8 @@ describe('use3DModel', () => {
       const piModel = use3DModel(PI_AVATAR_RENDER_PROFILE);
       piModel.initRenderer(document.createElement('canvas'), 1080, 2400);
       const piRenderer = rendererInstances.at(-1)!;
-      expect(piRenderer.params?.antialias).toBe(false);
-      expect(piRenderer.setPixelRatio).toHaveBeenCalledWith(0.75);
+      expect(piRenderer.params?.antialias).toBe(true);
+      expect(piRenderer.setPixelRatio).toHaveBeenCalledWith(Math.sqrt((1920 * 1080) / (1080 * 2400)));
 
       await piModel.loadModel('models/avatar.vrm');
       piModel.startLipSync();

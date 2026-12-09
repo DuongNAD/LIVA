@@ -4,14 +4,19 @@
  * `cup.html` chạy trong Chromium kiosk trên Raspberry Pi 5 ở màn hình dọc 1080×2400 (50 Hz).
  * Hồ sơ `pi` (`?profile=pi` hoặc `<meta name="liva-cup-profile" content="pi">`) áp các trần
  * tiết kiệm GPU/CPU mà KHÔNG làm đổi hành vi hồ sơ mặc định của desktop:
- * - Trần tỉ lệ điểm ảnh (`maxRenderScale = 0.75` → 810×1800 thay vì 966×2147, giảm ~29.7% pixel);
+ * - Trần tỉ lệ điểm ảnh `maxRenderScale = 1.0`: vẽ đúng độ phân giải màn, không phóng ảnh nhỏ lên.
+ *   Trên màn 1080×2400 trần chung `MAX_RENDER_PIXELS` (1920×1080) vẫn kẹp về ~0,894 (966×2147).
+ *   Bản đầu đặt `0.75` (810×1800); đo trên Pi 5 thật ngày 09/12/2026 (`K74`, màn HDMI 1080×1920
+ *   60 Hz) thấy hình mờ và răng cưa, trong khi mỗi khung chỉ tốn ~1 ms vẽ: bỏ trần này vẫn
+ *   giữ 30 FPS, p95 khung 33,3 ms. Chủ dự án chọn bản nét (`test_runs/lead_PI_K74_0912.md`);
  * - Trần 30 FPS (`maxFps = 30`, cả lúc đang nói/khẩu hình lẫn vòng đọc FFT RMS).
  *   Lưu ý trên màn DFR1262 50 Hz (20 ms mỗi lần làm tươi): `computeMinFrameIntervalMs(30) = 33 ms`
  *   nên khung chỉ vẽ được cách một lần làm tươi (40 ms), cho ra thực tế **25 FPS ổn định**
  *   (ngưỡng nghiệm thu: **≥ 24 FPS ổn định**, p95 thời gian khung ≤ ~42 ms).
  *   **Không** hạ `CUP_PI_MAX_FPS` xuống 25: khoảng 40 ms sát nhịp 20 ms×2 của màn 50 Hz,
  *   dao động vsync nhỏ sẽ làm rớt khung xuống 16,7 FPS (60 ms);
- * - Tắt WebGL MSAA (`antialias = false`);
+ * - Bật WebGL MSAA (`antialias = true`): tắt thì viền tóc, váy lấm tấm khi nhân vật thở; bật trên
+ *   Pi 5 không đổi FPS (cùng lượt đo K74 ở trên);
  * - Tắt bóng tiếp xúc dưới chân (`contactShadow = false`, vốn vô hình trên nền #000000 của Cốc);
  * - Giới hạn bước phụ vật lý spring-bone (`maxPhysicsSubsteps = 1`);
  * - Tắt quét hộp bao click-through 10 Hz (`boundsPolling = false`, chỉ cần cho cửa sổ desktop);
@@ -21,7 +26,7 @@
 export type CupRenderProfileName = 'default' | 'pi';
 
 export const CUP_RENDER_PROFILE_META_NAME = 'liva-cup-profile';
-export const CUP_PI_MAX_RENDER_SCALE = 0.75;
+export const CUP_PI_MAX_RENDER_SCALE = 1.0;
 /**
  * Trần FPS cho hồ sơ `pi` (giữ ở `30` → khoảng tối thiểu `33 ms`).
  * Trên màn 50 Hz (20 ms/nhịp), khung chỉ vẽ được cách một nhịp nên thực tế đạt tối đa 25 FPS
@@ -63,7 +68,7 @@ export const PI_AVATAR_RENDER_PROFILE: Readonly<AvatarRenderProfileConfig> = Obj
   profile: 'pi',
   maxRenderScale: CUP_PI_MAX_RENDER_SCALE,
   maxFps: CUP_PI_MAX_FPS,
-  antialias: false,
+  antialias: true,
   contactShadow: false,
   maxPhysicsSubsteps: 1,
   boundsPolling: false,

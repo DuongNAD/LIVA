@@ -32,6 +32,36 @@ const workerScope = self as unknown as {
   close(): void;
 };
 
+/**
+ * Cầu cho MediaPipe chạy trong worker kiểu module (`new Worker(..., { type: "module" })`).
+ *
+ * MediaPipe nạp tệp loader của wasm bằng `importScripts`; worker module không có hàm đó nên nó
+ * gọi `self.import(url)` rồi đọc `self.ModuleFactory`. Thiếu cầu này thì khởi tạo báo
+ * `self.import is not a function`, bộ dò mặt không bao giờ chạy, trang Cốc kẹt ở "Đang quan sát…"
+ * (đo trên Pi 5 thật 09/12/2026, K74). Vì vậy:
+ * - nạp bản loader dạng ES module (`forVisionTasks(path, true)` → `vision_wasm_module_internal.js`),
+ *   bản này `export default` hàm khởi tạo thay vì gán biến toàn cục;
+ * - đặt `custom_dbg` toàn cục: bản module khai báo hàm này bên trong một khối `if`, ở chế độ
+ *   strict của ES module nó không dùng được ngoài khối, lần gọi đầu báo `custom_dbg is not defined`.
+ */
+export interface MediaPipeModuleWorkerScope {
+  import?: (url: string) => Promise<void>;
+  ModuleFactory?: unknown;
+  custom_dbg?: (text: string) => void;
+}
+
+export function installMediaPipeModuleWorkerShim(scope: MediaPipeModuleWorkerScope): void {
+  if (typeof scope.custom_dbg !== "function") {
+    scope.custom_dbg = () => {};
+  }
+  scope.import = async (url: string) => {
+    const loaded = (await import(/* @vite-ignore */ url)) as { default?: unknown };
+    scope.ModuleFactory = loaded.default;
+  };
+}
+
+installMediaPipeModuleWorkerShim(self as unknown as MediaPipeModuleWorkerScope);
+
 let landmarker: FaceLandmarker | null = null;
 let isInitializing = false;
 
@@ -42,7 +72,8 @@ async function initLandmarker(
   if (landmarker || isInitializing) return;
   isInitializing = true;
   try {
-    const vision = await FilesetResolver.forVisionTasks(wasmPath);
+    // `true`: dùng loader dạng ES module, đi cùng cầu `installMediaPipeModuleWorkerShim` ở trên.
+    const vision = await FilesetResolver.forVisionTasks(wasmPath, true);
     landmarker = await FaceLandmarker.createFromOptions(vision, {
       baseOptions: {
         modelAssetPath,
@@ -74,6 +105,13 @@ workerScope.onmessage = async (e: MessageEvent<WorkerInMessage>) => {
     const { bitmap } = msg;
     if (!landmarker) {
       if (typeof bitmap.close === "function") bitmap.close();
+      // Vẫn trả lời "không thấy mặt": luồng chính đặt `workerBusy = true` khi gửi khung và chỉ
+      // gỡ cờ khi nhận tin nhắn. Bỏ khung trong im lặng (khung tới trong lúc `init` đang chờ tải
+      // wasm, hoặc sau khi `init` lỗi) thì cờ kẹt mãi, không khung nào được gửi nữa.
+      workerScope.postMessage({
+        type: "result",
+        data: { ...defaultFaceData(), isDetected: false, confidence: 0 },
+      });
       return;
     }
 

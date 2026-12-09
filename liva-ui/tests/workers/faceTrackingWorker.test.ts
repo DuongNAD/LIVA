@@ -1,4 +1,5 @@
 import { vi, describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import { join } from "node:path";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  Mocks for MediaPipe Tasks Vision & Web Worker Environment
@@ -193,7 +194,7 @@ describe("faceTrackingWorker", () => {
         },
       });
 
-      expect(mockForVisionTasks).toHaveBeenCalledWith("/custom/wasm");
+      expect(mockForVisionTasks).toHaveBeenCalledWith("/custom/wasm", true);
       expect(mockCreateFromOptions).toHaveBeenCalledWith(
         { dummyWasm: true },
         {
@@ -215,7 +216,7 @@ describe("faceTrackingWorker", () => {
 
       await onmessage({ data: { type: "init" } });
 
-      expect(mockForVisionTasks).toHaveBeenCalledWith("/assets/wasm");
+      expect(mockForVisionTasks).toHaveBeenCalledWith("/assets/wasm", true);
       expect(mockCreateFromOptions).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
@@ -323,7 +324,7 @@ describe("faceTrackingWorker", () => {
       );
     });
 
-    it("safely closes bitmap and ignores detection if worker is not yet initialized", async () => {
+    it("safely closes bitmap and answers 'no face' if worker is not yet initialized, so the main thread clears workerBusy", async () => {
 
       const mockBitmap = createMockBitmap();
 
@@ -337,7 +338,11 @@ describe("faceTrackingWorker", () => {
 
       expect(mockDetect).not.toHaveBeenCalled();
       expect(mockBitmap.close).toHaveBeenCalledTimes(1);
-      expect(postMessageMock).not.toHaveBeenCalled();
+      expect(postMessageMock).toHaveBeenCalledTimes(1);
+      expect(postMessageMock).toHaveBeenCalledWith({
+        type: "result",
+        data: expect.objectContaining({ isDetected: false, confidence: 0 }),
+      });
     });
 
     it("handles bitmap without close method before initialization gracefully", async () => {
@@ -679,6 +684,37 @@ describe("faceTrackingWorker", () => {
 
       expect(mockCloseLandmarker).not.toHaveBeenCalled();
       expect(closeMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Cầu MediaPipe cho worker kiểu module (K74, Pi 5 thật 09/12/2026)
+  // ──────────────────────────────────────────────────────────────────────────
+  describe("MediaPipe module-worker shim", () => {
+    it("installs self.import and a global custom_dbg when the worker module loads", () => {
+      const scope = workerScope as unknown as { import?: unknown; custom_dbg?: unknown };
+      expect(typeof scope.import).toBe("function");
+      expect(typeof scope.custom_dbg).toBe("function");
+    });
+
+    it("self.import loads an ES module loader and exposes its default export as ModuleFactory", async () => {
+      const { installMediaPipeModuleWorkerShim } = await import("../../src/workers/faceTrackingWorker");
+      const scope: { import?: (url: string) => Promise<void>; ModuleFactory?: unknown; custom_dbg?: (t: string) => void } = {};
+      installMediaPipeModuleWorkerShim(scope);
+
+      // Trình duyệt truyền URL http tới /assets/wasm; ở đây dùng tệp giả cùng dạng `export default`.
+      await scope.import!(join(__dirname, "fixtures", "fakeMediapipeModuleLoader.mjs"));
+
+      expect(typeof scope.ModuleFactory).toBe("function");
+      expect((scope.ModuleFactory as () => string)()).toBe("factory-ok");
+    });
+
+    it("keeps an existing custom_dbg instead of overwriting it", async () => {
+      const { installMediaPipeModuleWorkerShim } = await import("../../src/workers/faceTrackingWorker");
+      const existing = vi.fn();
+      const scope: { custom_dbg?: (t: string) => void } = { custom_dbg: existing };
+      installMediaPipeModuleWorkerShim(scope);
+      expect(scope.custom_dbg).toBe(existing);
     });
   });
 });

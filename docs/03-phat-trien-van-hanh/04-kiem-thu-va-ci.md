@@ -153,7 +153,7 @@ Nguồn: `.github/workflows/release.yml:16-149` (từ C58, các biến `RUSTC_WR
 **Quy trình đóng gói bộ cài Windows CUDA thủ công (Lối C, `QD-SANG-0712` / `QD-C36`):**
 
 - **Vì sao giữ đóng gói CUDA thủ công trên máy phát hành Windows (`WIN1`) thay vì thêm job CI:**
-  - Không dùng runner tự host (`self-hosted`) chừng nào kho `DuongNAD/LIVA` ở chế độ công khai (`PUBLIC`) do rủi ro thực thi mã tuỳ ý từ PR ngoài lên máy cá nhân và mạng LAN.
+  - Không dùng runner tự host (`self-hosted`) chừng nào kho `DuongNAD/Lyra` ở chế độ công khai (`PUBLIC`) do rủi ro thực thi mã tuỳ ý từ PR ngoài lên máy cá nhân và mạng LAN.
   - Chưa thêm job cài CUDA Toolkit trên runner `windows-latest` vì dung lượng đỉnh biên dịch multi-arch CUDA sát trần `~14 GB` đĩa trống của runner, thời gian biên dịch `nvcc` 9 kiến trúc trên 4 vCPU dài (`~60–95 phút`), và image `windows-2025-vs2026` dùng MSVC VC145 có rủi ro tương thích `nvcc` CUDA 12.8.
 - **SOP 5 bước bắt buộc khi cắt bản phát hành `vX.Y.Z` (trên máy Windows có CUDA Toolkit 12.8+ và VS Build Tools):**
   1. **Tạo worktree sạch đúng tag `vX.Y.Z` và để trống `CUDAARCHS`:**

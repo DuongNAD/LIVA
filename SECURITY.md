@@ -11,7 +11,7 @@ current `main` branch. Archived Node.js/Python backends are unsupported.
 Do not open a public issue for a suspected vulnerability. Use GitHub's
 **Security** tab and choose **Report a vulnerability** to submit a private
 security advisory to the maintainers of
-[DuongNAD/LIVA](https://github.com/DuongNAD/LIVA/security/advisories/new).
+[DuongNAD/Lyra](https://github.com/DuongNAD/Lyra/security/advisories/new).
 
 Include the commit you tested, operating system, reproduction steps, expected
 impact, and any proof-of-concept material needed to confirm the issue. Do not

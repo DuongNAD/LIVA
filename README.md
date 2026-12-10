@@ -144,8 +144,8 @@ The program reaches the network in these cases:
 
 ```powershell
 # 1. Clone and install the npm workspaces
-git clone https://github.com/DuongNAD/LIVA.git
-cd LIVA
+git clone https://github.com/DuongNAD/Lyra.git
+cd Lyra
 npm ci
 
 # 2. See which model files are missing and which features they disable
@@ -300,7 +300,7 @@ Both scripts run `npm run check:installer` and build `liva-ui` first. The instal
   <img src="docs/assets/task_manager.png" width="48%" alt="Task view">
 </p>
 
-A screen recording is attached to the `demo-2026-07` tag: <https://github.com/DuongNAD/LIVA/releases/tag/demo-2026-07>.
+A screen recording is attached to the `demo-2026-07` tag: <https://github.com/DuongNAD/Lyra/releases/tag/demo-2026-07>.
 
 ---
 

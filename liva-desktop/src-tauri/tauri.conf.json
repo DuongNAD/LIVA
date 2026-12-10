@@ -59,9 +59,9 @@
     "publisher": "Nguyen Anh Duong (DuongNAD)",
     "copyright": "Copyright (c) 2026 DuongNAD. All rights reserved.",
     "category": "Productivity",
-    "homepage": "https://github.com/DuongNAD/LIVA",
+    "homepage": "https://github.com/DuongNAD/Lyra",
     "shortDescription": "Trợ lý AI chạy hoàn toàn trên máy bạn",
-    "longDescription": "LIVA là trợ lý AI cá nhân chạy offline trên Windows: nghe, nói, nhìn màn hình và ghi nhớ — mọi suy luận đều diễn ra trên máy bạn, không gửi dữ liệu ra ngoài. Model được tải riêng ở lần chạy đầu.",
+    "longDescription": "Lyra là trợ lý AI cá nhân chạy offline trên Windows: nghe, nói, nhìn màn hình và ghi nhớ — mọi suy luận đều diễn ra trên máy bạn, không gửi dữ liệu ra ngoài. Model được tải riêng ở lần chạy đầu.",
     "licenseFile": "../../LICENSE",
     "icon": [
       "icons/32x32.png",

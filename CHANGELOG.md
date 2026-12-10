@@ -32,6 +32,9 @@ Changes made after 1.0.0. Short hashes refer to commits in this repository.
 
 ### Changed
 
+- The GitHub repository is renamed from `DuongNAD/LIVA` to `DuongNAD/Lyra`
+  (2026-12-11). GitHub redirects the old URLs; internal code names (`liva-*`
+  crates and packages, `LIVA_*` variables) are unchanged.
 - CI uses `cargo-deny` instead of `cargo-audit` for advisories and licenses
   (`f35961c`, 2026-08-08), and `.github/workflows/test.yml` is split into four
   jobs (`7fdd97b`, 2026-09-20).
@@ -79,4 +82,4 @@ repository is `demo-2026-07`.
 - The Windows installer is not yet code-signed, so Windows may display a
   publisher/reputation warning.
 
-[Unreleased]: https://github.com/DuongNAD/LIVA/commits/main
+[Unreleased]: https://github.com/DuongNAD/Lyra/commits/main

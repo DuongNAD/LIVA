@@ -1,12 +1,13 @@
 ---
 title: "Hướng dẫn người dùng Cốc Lyra"
-updated: 2026-12-06
+updated: 2026-12-10
 commit: 9310d97b
 status: living
 covers:
   - liva-ui/src/cup/CupApp.vue
   - liva-ui/src/cup/CupInfoOverlay.vue
   - liva-ui/src/cup/cupAmoledGuard.ts
+  - liva-ui/src/cup/cupBorderless.ts
   - liva-ui/src/cup/cupConnectionState.ts
   - liva-ui/src/cup/cupInfoPanel.ts
   - liva-ui/src/cup/cupMcpDelegate.ts
@@ -76,7 +77,7 @@ LIVA ghép đôi Cốc theo giao thức trao đổi khoá SPAKE2 hai vòng, ràn
 
 Bạn có thể xem nhanh địa chỉ IP máy chủ LIVA, địa chỉ Cốc, dấu vân tay TLS rút gọn, phiên bản ứng dụng và trạng thái **`Đã ghép đôi` / `Chưa ghép đôi`** ngay trên trang thông tin nhỏ (`liva-ui/src/cup/CupInfoOverlay.vue` và `liva-ui/src/cup/cupInfoPanel.ts#buildCupInfoSnapshot`):
 
-- **Trên màn cảm ứng:** vuốt từ mép trên cùng (`96 px` đầu màn hình) xuống tối thiểu `64 px`, hoặc **chạm 3 lần liên tiếp trong `900 ms`** vào thanh trạng thái trên cùng (`liva-ui/src/cup/cupInfoPanel.ts#CupInfoGestureDetector`). Vuốt ngược lên để đóng.
+- **Trên màn cảm ứng:** vuốt từ mép trên cùng (`96 px` đầu màn hình) xuống tối thiểu `64 px`, hoặc **chạm 3 lần liên tiếp trong `900 ms`** vào thanh trạng thái trên cùng (`liva-ui/src/cup/cupInfoPanel.ts#CupInfoGestureDetector`). Vuốt ngược lên để đóng. Ở chế độ không viền (mục 3.7), thanh trạng thái bị ẩn khi đã nối và đã ghép đôi, nên lúc đó chỉ còn cách vuốt từ mép trên hoặc dùng bàn phím.
 - **Khi gắn bàn phím:** nhấn phím `I` hoặc `F1` để bật/tắt; nhấn `Esc` để đóng (`liva-ui/src/cup/cupInfoPanel.ts#resolveInfoShortcutAction`).
 - Trang thông tin tự động lọc bỏ mọi token phiên và tuyệt đối không hiển thị mã PIN ghép đôi (`liva-ui/src/cup/cupInfoPanel.ts#buildCupInfoSnapshot`).
 
@@ -128,7 +129,7 @@ Ngoài thao tác giữ nút trên màn hình, đế Cốc Lyra có **nút nhấn
 - **Ý nghĩa thao tác:** Bấm một lần để **tắt mic hoàn toàn ở tầng cầu nối** (`crates/liva-cup-bridge/src/mute.rs#should_block_relay_frame` chặn 100% khung `MIC_IN` trước khi ra kết nối TLS tới máy tính LIVA, không phụ thuộc trình duyệt); bấm lại một lần nữa để mở mic trở lại.
 - **Giữ trạng thái qua lần khởi động lại:** Trạng thái tắt mic được lưu vào `/var/lib/liva-cup-bridge/mic_mute_state.json` với quyền `0600` (`crates/liva-cup-bridge/src/store.rs#BridgeStore::save_mic_muted`). Nếu đọc GPIO gặp lỗi phần cứng, cầu nối giữ nguyên trạng thái tắt mic hiện hành và không bao giờ tự bật mic.
 - **Dấu hiệu nhận biết khi mic đang tắt:**
-  - **Trên màn hình Cốc (`liva-ui/src/cup/CupApp.vue`):** Hiện biểu ngữ đỏ nổi bật **`Mic đang tắt`** (*"Đã khoá bằng nút trên đế"*), đồng thời tắt đèn báo xanh *"Đang nghe"*.
+  - **Trên màn hình Cốc (`liva-ui/src/cup/CupApp.vue`):** Hiện biểu ngữ đỏ nổi bật **`Mic đang tắt`** (*"Đã khoá bằng nút trên đế"*), đồng thời tắt đèn báo xanh *"Đang nghe"*. Ở chế độ không viền (mục 3.7) biểu ngữ này bỏ hộp nền, chỉ còn chấm đỏ và chữ đỏ.
   - **Trên vòng đèn LED WLED (nếu đã cấu hình `--wled-url`):** Vòng LED tự chuyển sang trạng thái riêng **`muted` — màu đỏ đậm sáng tĩnh** (`RGB [220, 20, 40]`, hiệu ứng tĩnh `fx = 0`, độ sáng kẹp tối đa `96` theo trần ABL `500 mA`, xem `crates/liva-cup-bridge/src/wled.rs#build_mic_muted_wled_payload`). Khi bấm mở lại mic, vòng LED tự trở về trạng thái `idle` (xanh nhạt nhịp thở).
   - **Qua công cụ MCP `cup_get_status`:** Trả thêm trường `"mic_muted": true/false`.
 
@@ -178,6 +179,25 @@ Vòng LED chân đế giao tiếp qua hợp đồng `cup_set_led` của MCP serv
 
 - Trên bản v1 hiện hành, công cụ chụp ảnh `cup_take_photo` **bị tắt cứng mặc định** (`liva-ui/src/cup/cupMcpDelegate.ts#DEFAULT_CAMERA_TOOL_ENABLED` = `false`), không xuất hiện trong danh sách tool và trả mã từ chối `TOOL_DISABLED_IN_V1` (`liva-ui/src/cup/cupMcpDelegate.ts#buildCupMcpToolManifest`).
 - Khi mở ở giai đoạn sau, mọi lượt chụp đều kiểm tra nắp che vật lý (`shutterClosed`), bắt buộc hiện biểu ngữ cảnh báo riêng tư trước tối thiểu **`500 ms`** (`liva-ui/src/cup/cupMcpDelegate.ts#CUP_CAMERA_PRE_CAPTURE_NOTICE_MS`), giữ thời gian nghỉ tối thiểu **`10 giây`** giữa hai lần chụp (`liva-ui/src/cup/cupMcpDelegate.ts#CUP_CAMERA_COOLDOWN_MS`), và giới hạn ảnh JPEG tối đa **`180 KiB`** (`liva-ui/src/cup/cupMcpDelegate.ts#CUP_PHOTO_MAX_RAW_BYTES`).
+
+
+### 3.7 Chế độ không viền trên cốc thật
+
+Trong cốc, màn AMOLED nằm sau ống acrylic dán phim khói. Điểm ảnh đen tắt hẳn nên người xem chỉ thấy Lyra đứng trong cốc. Thứ gì sáng chạy dọc mép màn hay đóng thành hộp chữ nhật đều làm lộ hình tấm màn. Vì vậy ở hồ sơ `?profile=pi`, trang Cốc mặc định chạy chế độ **không viền** (`liva-ui/src/cup/cupBorderless.ts#resolveCupUiMode`):
+
+| Phần tử | Chế độ đầy đủ (`full`) | Chế độ không viền (`borderless`) |
+|---|---|---|
+| Khung viền xanh quanh bốn mép màn khi đang nghe | Có | Bỏ hẳn |
+| Đèn báo `Đang nghe` (mục 3.2) | Hộp xanh có viền và quầng sáng | Vẫn hiện chấm xanh và chữ, bỏ hộp |
+| Biểu ngữ `Mic đang tắt` | Hộp đỏ | Vẫn hiện chấm đỏ và chữ đỏ, bỏ hộp |
+| Thanh trạng thái trên cùng (mục 3.1) | Luôn hiện | Chỉ hiện khi chưa nối, đang nối lại hoặc chưa ghép đôi (`liva-ui/src/cup/cupBorderless.ts#isCupStatusBarVisible`) |
+| Nút `Hiện diện` và nút nói ở đáy màn, dòng trạng thái cầu nối | Hiện | Ẩn. Màn DFR1262 không có cảm ứng: gọi Lyra bằng wake word (hoặc phím `Space` khi gắn bàn phím), tắt mic bằng nút cứng trên đế (mục 3.2b) |
+| Biểu ngữ `Đang nói` | Hiện | Ẩn, vì Lyra đã nhép miệng và có tiếng |
+
+Biểu ngữ riêng tư camera (mục 3.6), đếm ngược hẹn giờ, lớp ngủ, lớp tối dần và trang thông tin vẫn hoạt động như ở chế độ đầy đủ.
+
+- **Hiện đủ giao diện để gỡ lỗi trên cốc:** mở `cup.html?profile=pi&ui=full`.
+- **Thử chế độ không viền trên máy tính:** mở `cup.html?ui=borderless`.
 
 ---
 

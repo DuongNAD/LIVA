@@ -180,6 +180,14 @@ async fn test_active_recall_manager_ttl_clean_sweep_and_boundary_invariants() {
         "50 pending challenges must be registered"
     );
 
+    // Creating 50 challenges can cross one or more second boundaries on a slow
+    // runner (seen on Windows CI: only 11 of 50 shared `now_at_creation`), so
+    // the boundary sweep below is measured from the newest `asked_at_ts`.
+    let now_after_creation = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
     db_pool
         .writer_actor
         .flush()
@@ -195,10 +203,11 @@ async fn test_active_recall_manager_ttl_clean_sweep_and_boundary_invariants() {
     );
     assert_eq!(manager.pending_count(), 50);
 
-    // 4. Test Boundary Sweep: sweeping at exactly (creation + CHALLENGE_TTL_SECS)
+    // 4. Test Boundary Sweep: sweeping at exactly (newest creation + CHALLENGE_TTL_SECS)
     // The condition is: `now.saturating_sub(c.asked_at_ts) < CHALLENGE_TTL_SECS`.
     // When now - asked_at_ts == 600, delta < 600 is FALSE, so boundary condition expires!
-    let boundary_now = now_at_creation + CHALLENGE_TTL_SECS;
+    // The newest challenges sit exactly on the boundary; older ones are past it.
+    let boundary_now = now_after_creation + CHALLENGE_TTL_SECS;
     let swept_boundary = manager.sweep_expired(boundary_now);
     assert_eq!(
         swept_boundary, 50,
@@ -222,11 +231,15 @@ async fn test_active_recall_manager_ttl_clean_sweep_and_boundary_invariants() {
         assert!(res.is_some(), "Step 5 turn {i} must be intercepted");
     }
     assert_eq!(manager.pending_count(), 10);
+    let now_after_step5 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
 
     // Now advance time past TTL and call try_intercept_turn:
     // Note: try_intercept_turn internally calls SystemTime::now() for current epoch.
-    // If we call sweep_expired with now_at_creation + 700, verify clean return:
-    let swept_expired = manager.sweep_expired(now_at_creation + 700);
+    // Sweep 100 s past the TTL of the newest step-5 challenge, verify clean return:
+    let swept_expired = manager.sweep_expired(now_after_step5 + CHALLENGE_TTL_SECS + 100);
     assert_eq!(swept_expired, 10);
     assert_eq!(manager.pending_count(), 0);
 

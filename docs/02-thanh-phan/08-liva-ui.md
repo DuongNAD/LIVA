@@ -1,7 +1,7 @@
 ---
 title: "Thành phần liva-ui: giao diện Vue 3"
-updated: 2026-12-05
-commit: cbd1020
+updated: 2026-12-12
+commit: 61e49430
 stale-ok: b686f253
 status: living
 covers:
@@ -55,6 +55,14 @@ Cấu hình khác trong `liva-ui/vite.config.ts`:
 - `base: './'` để đường dẫn tài nguyên là tương đối, chạy được dưới giao thức của Tauri (`liva-ui/vite.config.ts:27`).
 - Chia vendor thành năm chunk theo đường dẫn module: `vendor-three` (three, `@pixiv`), `vendor-pixi`, `vendor-ai` (`@mediapipe`), `vendor-vue`, `vendor` (`liva-ui/vite.config.ts#vendorChunkName`); ngưỡng cảnh báo kích thước chunk 1000 kB (`liva-ui/vite.config.ts:29`).
 - `rollupOptions.external` liệt kê `fs`, `path`, `os`, `crypto`, `child_process` (`liva-ui/vite.config.ts:32`). Theo ngữ nghĩa `external` của Rollup, các module này được để nguyên thành `import` thay vì đóng gói, nên một import lỡ tay không làm build thất bại mà chỉ hỏng lúc trình duyệt nạp chunk đó (chưa thử bằng một import thật).
+
+**Thị sai lệch trục của Cốc (N43, chưa nối).** `liva-ui/src/cup/cupOffAxisParallax.ts` (đưa vào từ gói vỏ Rev 6.2.1 tại `61e49430`) là module TypeScript thuần, không phụ thuộc runtime:
+
+- Đầu vào chuẩn là quan sát thô trong hệ camera do `liva-ui/src/cup/cupOffAxisParallax.ts#faceObservationFromNormalized` tạo từ hộp mặt chuẩn hoá (mô hình pinhole, ảnh đã khử méo). Không đưa đầu ra của bộ lọc ánh nhìn `cupGazeFilter.ts` vào đây, vì góc của bộ lọc đó đã tính từ mắt avatar.
+- `liva-ui/src/cup/cupOffAxisParallax.ts#CupOffAxisParallaxController` được gọi mỗi khung vẽ. Nó chọn người xem (DoA chỉ khi người dùng nói và Lyra im, có trễ chuyển mục tiêu, ghép lại theo vị trí khi bộ dò đổi id), lọc One-Euro 3D theo dấu thời gian khung camera, rồi ngoại suy tới lúc vẽ.
+- Đầu ra là ma trận chiếu lệch trục 4×4 column-major theo đơn vị cảnh (`liva-ui/src/cup/cupOffAxisParallax.ts#buildOffAxisProjectionMatrix`), vị trí camera, và góc xoay đầu cùng độ dịch UV mắt cho Lyra.
+- Không có đồng ý dùng camera hoặc nắp che đang đóng thì module xoá trạng thái theo dõi (fail-closed). Từ hai người xem gần trở lên thì tắt dần thị sai.
+- Module **chưa được nối** vào `CupApp.vue` hay đường vẽ; việc nối cần camera trên Pi. Test: `liva-ui/tests/cup/cupOffAxisParallax.test.ts`.
 
 ## 3. Lớp nền tảng và vận chuyển lệnh
 

@@ -63,6 +63,11 @@ jobs:
     - name: Conflict marker gate tests
       run: npm run test:conflict-markers
 
+    # K102 (R8-5): grader tests of the Vietnamese eval set (scripts/eval) were never run in CI.
+    # On Mac: 10 tests, ~40 ms.
+    - name: Eval grader tests
+      run: node --test scripts/eval/graders.test.mjs
+
     - name: Validate installer config
       run: npm run check:installer
 
@@ -175,6 +180,11 @@ jobs:
 
     - name: Test Cup audio route E2E (test-voice-hooks)
       run: cargo test -p liva-native-core --features test-voice-hooks --test cup_audio_route -j 2 -- --test-threads 2
+
+    # K102 (R8-5): tests of the 4 small crates were run by no job. On Mac (M5, warm cache):
+    # liva-core-types 23 test ~6 s, liva-storage 35 ~15 s, liva-llm 38 ~16 s, liva-tools 11 ~26 s.
+    - name: Test small crates (core-types, storage, llm, tools)
+      run: cargo test -p liva-core-types -p liva-storage -p liva-llm -p liva-tools -j 2 -- --test-threads 2
 
   native-core-and-tauri:
     name: Native Core & Tauri Desktop (Windows)

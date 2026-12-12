@@ -29,9 +29,18 @@ jobs:
         cache: 'npm'
 
     - name: Setup Rust Toolchain
-      uses: dtolnay/rust-toolchain@stable
+      # Cùng bản với rust-toolchain.toml (K102). Nâng bản thì sửa cả hai chỗ.
+      uses: dtolnay/rust-toolchain@1.100.1
       with:
         components: rustfmt
+
+    - name: Check rustc matches rust-toolchain.toml
+      shell: bash
+      run: |
+        want="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+        got="$(rustc --version)"
+        echo "rust-toolchain.toml: ${want} | rustc: ${got}"
+        case "${got}" in "rustc ${want} "*) ;; *) echo "::error::rustc khác bản ghim ${want}"; exit 1;; esac
 
     - name: Check Documentation
       run: node scripts/docs-check.mjs --strict-stale=docs/01-kien-truc,docs/02-thanh-phan
@@ -144,7 +153,8 @@ jobs:
           libdbus-1-dev libwayland-dev
 
     - name: Setup Rust Toolchain
-      uses: dtolnay/rust-toolchain@stable
+      # Cùng bản với rust-toolchain.toml (K102). Nâng bản thì sửa cả hai chỗ.
+      uses: dtolnay/rust-toolchain@1.100.1
       with:
         components: clippy
 
@@ -203,7 +213,8 @@ jobs:
         cache: 'npm'
 
     - name: Setup Rust Toolchain
-      uses: dtolnay/rust-toolchain@stable
+      # Cùng bản với rust-toolchain.toml (K102). Nâng bản thì sửa cả hai chỗ.
+      uses: dtolnay/rust-toolchain@1.100.1
 
     - name: Setup sccache
       uses: mozilla-actions/sccache-action@v0.0.8

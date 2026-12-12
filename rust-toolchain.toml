@@ -1,0 +1,17 @@
+# Ghim bản Rust cho cả repo (K102, R8-5 của tài liệu 16).
+#
+# 1.100.1 là bản mà run CI xanh 48059528761 (main c5cc194f, 08/12/2026) in ra
+# ở cả ba job Rust: "rustc 1.100.1 (20ddd0171 2026-11-25)".
+#
+# rustup đọc file này ở mọi thư mục con, nên lệnh cargo trong repo (máy dev,
+# test.yml, body-link.yml, release.yml) đều dùng đúng bản này. Máy chưa có bản
+# 1.100.1 thì rustup tự tải ở lần chạy cargo đầu tiên.
+#
+# Nâng bản: sửa `channel` ở đây và ba dòng `dtolnay/rust-toolchain@…` trong
+# .github/workflows/test.yml trong cùng một PR, chạy fmt + clippy + test, rồi
+# để CI xanh mới merge. Bước kiểm "rustc khớp rust-toolchain.toml" trong
+# test.yml sẽ đỏ nếu hai chỗ lệch nhau.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

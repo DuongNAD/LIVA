@@ -36,7 +36,7 @@ LLM, speech and embedding models run on the local machine by default. The networ
 | Feature | Status | Switch | Model files (profile) | Code |
 |---|---|---|---|---|
 | Chat with a local GGUF model (llama.cpp, in-process) | Default, needs model download | `ai.localModelsDir` + `ai.routerModel` in `data/liva-config.json` | `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` (minimal) | `paths.rs#configured_router_model_path`, `lib.rs#handle_chat_completion_scoped` |
-| Prioritized LLM queue (High / Normal / Low, cancellable generation) | Default | — | — | `crates/liva-llm/src/actor.rs#LlmActor` |
+| Prioritized LLM queue (High / Normal / Low, cancellable generation) | Started at boot but not on the chat path: chat and voice lock the shared engine directly, so requests run in lock order, not by priority | — | — | `crates/liva-llm/src/actor.rs#LlmActor`, `boot.rs#build_app_state`, `llm/service.rs#LlmService::require_router` |
 | Streaming speech-to-text (Nemotron) | Default, needs model download | `LIVA_STT_MODEL_DIR` (default `models/nemotron-asr`) | minimal | `boot.rs`, `stt/mod.rs` |
 | Vietnamese whole-utterance STT (Parakeet CTC) | Default when the model is present | `LIVA_STT_VI_ENGINE=nemotron` opts out | full | `stt/mod.rs#prefers_parakeet_vi` |
 | Text-to-speech, Piper (Vietnamese; English) | Default, needs model download | `LIVA_TTS_PIPER_DIR` | Vietnamese: minimal; English: full | `tts/piper.rs` |
@@ -53,7 +53,7 @@ LLM, speech and embedding models run on the local machine by default. The networ
 | LLM tool calling (built-in MCP tools + external MCP servers) | Opt-in | `LIVA_TOOL_CALLING=1`, `LIVA_TOOL_CALLING_SERVERS` | — | `llm/tool_calling.rs#enabled`, `mcp/server.rs` |
 | Desktop automation (computer use) | Default, in `Bounded` mode with the Escape kill switch on | `LIVA_CUA_PERMISSION_MODE`, `LIVA_CUA_KILL_SWITCH` | — | `boot.rs` (`cua_config`), `crates/liva-cua` |
 | Process priority drop while a game or GPU-heavy app runs | Default (`auto`) | `LIVA_GAME_MODE`, `LIVA_BUSY_CPU_PERCENT`, `LIVA_BUSY_GPU_PERCENT` | — | `governor.rs#Governor::from_env` |
-| OpenAI-compatible HTTP API | Opt-in | `LIVA_OPENAI_PORT` (host `LIVA_SERVER_HOST`, default `127.0.0.1`) | — | `openai_api.rs#configured_addr` |
+| OpenAI-compatible HTTP API | Opt-in | `LIVA_OPENAI_PORT` plus `LIVA_OPENAI_TOKEN` (at least 32 characters, sent as `Authorization: Bearer`); host `LIVA_SERVER_HOST`, default `127.0.0.1` | — | `openai_api.rs#configured_addr` |
 | Telegram bot | Opt-in | `TELEGRAM_BOT_TOKEN` | — | `telegram.rs`, `boot.rs` |
 | Coarse location from the public IP (`ipwho.is`), for tools that need a place | Opt-in | `LIVA_GEOLOCATION_ENABLED=1` or `system.geolocationEnabled` | — | `integrations/geolocation.rs` |
 | Messenger integration | Opt-in at build time | Cargo feature `messenger` | — | `integrations/messenger.rs` |
@@ -67,7 +67,7 @@ Without the chat model, `chat:completion` returns the error `No model loaded`; t
 
 ### Workspace
 
-The root `Cargo.toml` declares seven members. All build output goes to the root `target/` directory.
+The root `Cargo.toml` declares ten members. All build output goes to the root `target/` directory.
 
 | Member | Edition | Responsibility |
 |---|:---:|---|
@@ -78,6 +78,9 @@ The root `Cargo.toml` declares seven members. All build output goes to the root 
 | `crates/liva-llm` | 2021 | `LlmActor`: a bounded Tokio channel with three priority levels and cancellation through an atomic flag. |
 | `crates/liva-tools` | 2021 | Diagnostic CLI `liva-tools` with the subcommands `probe`, `bench`, `doctor` and `eval`. |
 | `crates/liva-cua` | 2021 | Desktop automation: Win32 input injection, DPI-aware coordinates, UIPI and policy checks, a polling thread for the Escape kill switch, and an audit table in SQLite. |
+| `crates/liva-body-link` | 2024 | Body Link v1 protocol for the cup: frame codec, messages, TLS 1.3 and SPAKE2 pairing. No `unsafe`. |
+| `crates/liva-body-sim` | 2024 | Cup simulator binary `liva-sim`, built on `liva-body-link`. |
+| `crates/liva-cup-bridge` | 2024 | Bridge daemon on the Raspberry Pi cup: pinned mTLS link to the core, SPAKE2 pairing, and the loopback web bundle and WebSocket on port 9444. |
 
 Audio and speech code lives in `liva-native-core`; there is no separate voice crate or Python voice service.
 
@@ -95,7 +98,7 @@ sequenceDiagram
     participant Shell as liva-desktop (Tauri)
     participant Core as liva-native-core
     participant DB as SQLite (DbActor thread)
-    participant LLM as LlmActor (crates/liva-llm)
+    participant LLM as LlamaRouterManager (shared Mutex)
 
     UI->>Shell: invoke("native_ipc_call_stream", command, payload, req_id)
     Shell->>Core: handle_command_as(principal, "chat:completion", payload)
@@ -103,7 +106,7 @@ sequenceDiagram
     opt LIVA_ENABLE_ACTIVE_RECALL=1
         Core->>DB: try_intercept_turn (may answer without the LLM)
     end
-    Core->>LLM: generate (Priority::Normal)
+    Core->>LLM: blocking_lock, then generate_budgeted_completion_from_slices_dual_channel
     loop each token
         LLM-->>Core: token
         Core-->>Shell: JSON chunk
@@ -198,7 +201,7 @@ Other frequently used variables:
 | `LIVA_LLM_WARMUP=0` | Skip prefilling the persona prompt after a model load. |
 | `LIVA_DB_PATH` | Location of the SQLite database. |
 | `LIVA_ENCRYPTION_KEY` | Recovery or override key. Required on platforms without the DPAPI keystore. |
-| `LIVA_OPENAI_PORT` | Enables the OpenAI-compatible HTTP API on this port. |
+| `LIVA_OPENAI_PORT` | Enables the OpenAI-compatible HTTP API on this port. The API starts only if `LIVA_OPENAI_TOKEN` is also set to at least 32 characters. |
 
 The full list is in [docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md](docs/03-phat-trien-van-hanh/01-cau-hinh-va-bien-moi-truong.md). When a document and the code disagree, the code is correct.
 

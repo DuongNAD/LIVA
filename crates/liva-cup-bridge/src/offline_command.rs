@@ -107,16 +107,28 @@ pub fn parse_offline_command(input: &str) -> Option<OfflineCommand> {
 /// - Giữ dấu `-` đi liền trước chữ số để số âm (ví dụ `"-5"`) bị bắt và từ chối rõ ràng.
 /// - Giữ dấu `.` nằm giữa hai chữ số để số thập phân (ví dụ `"4.5"`) không bị tách nhầm thành hai số.
 /// - Mở rộng `%` thành hai token `"phan"`, `"tram"`.
+/// - Ngoại lệ duy nhất còn dấu: từ `"sáu"` (số 6) viết có dấu giữ nguyên token [`SAU_SO_SAU`],
+///   vì bỏ dấu xong nó trùng từ nối `"sau"` và bị cắt mất ở tiền tố hẹn giờ
+///   (`"hẹn giờ sáu mươi giây"` từng ra 10 s). Câu không dấu vẫn mơ hồ và giữ cách đọc cũ.
 fn normalize_to_tokens(input: &str) -> Vec<String> {
     let chars: Vec<char> = input.chars().collect();
     let mut normalized = String::with_capacity(input.len() + 16);
+    // Bản song song giữ chữ thường còn dấu, khoảng trắng đúng chỗ với `normalized`,
+    // chỉ dùng để nhận ra `"sáu"`.
+    let mut accented = String::with_capacity(input.len() + 16);
 
     for (idx, &ch) in chars.iter().enumerate() {
         if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            // NFD: dấu sắc tổ hợp sau `a` ghi lại thành `á` trong bản còn dấu.
+            if ch == '\u{0301}' && accented.ends_with('a') {
+                accented.pop();
+                accented.push('á');
+            }
             continue;
         }
         if ch == '%' {
             normalized.push_str(" phan tram ");
+            accented.push_str(" phan tram ");
             continue;
         }
         if (ch == '-' || ch == '−')
@@ -125,8 +137,8 @@ fn normalize_to_tokens(input: &str) -> Vec<String> {
                 .get(idx.wrapping_sub(1))
                 .is_some_and(|prev| prev.is_alphanumeric())
         {
-            normalized.push(' ');
-            normalized.push('-');
+            normalized.push_str(" -");
+            accented.push_str(" -");
             continue;
         }
         if ch == '.'
@@ -135,17 +147,34 @@ fn normalize_to_tokens(input: &str) -> Vec<String> {
             && chars.get(idx + 1).is_some_and(|next| next.is_ascii_digit())
         {
             normalized.push('.');
+            accented.push('.');
             continue;
         }
         if let Some(ascii) = fold_vietnamese_char(ch) {
             normalized.push(ascii);
+            accented.push(ch.to_lowercase().next().unwrap_or(ascii));
         } else {
             normalized.push(' ');
+            accented.push(' ');
         }
     }
 
-    normalized.split_whitespace().map(str::to_owned).collect()
+    normalized
+        .split_whitespace()
+        .zip(accented.split_whitespace())
+        .map(|(tok, acc)| {
+            if tok == "sau" && acc == SAU_SO_SAU {
+                SAU_SO_SAU.to_owned()
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect()
 }
+
+/// Token dành riêng cho số 6 viết có dấu (`"sáu"`), khác từ nối `"sau"`.
+/// Không token ASCII nào trùng được với nó.
+const SAU_SO_SAU: &str = "sáu";
 
 /// Chuyển một ký tự chữ/số tiếng Việt (hoa hoặc thường, có dấu hoặc không dấu) sang ASCII thường.
 fn fold_vietnamese_char(ch: char) -> Option<char> {
@@ -855,7 +884,7 @@ fn parse_basic_digit(tok: &str) -> Option<u32> {
         "ba" => Some(3),
         "bon" => Some(4),
         "nam" => Some(5),
-        "sau" => Some(6),
+        "sau" | "sáu" => Some(6),
         "bay" => Some(7),
         "tam" => Some(8),
         "chin" => Some(9),
@@ -871,7 +900,7 @@ fn parse_unit_after_muoi_ten(tok: &str) -> Option<u32> {
         "ba" => Some(3),
         "bon" => Some(4),
         "nam" | "lam" => Some(5),
-        "sau" => Some(6),
+        "sau" | "sáu" => Some(6),
         "bay" => Some(7),
         "tam" => Some(8),
         "chin" => Some(9),
@@ -887,7 +916,7 @@ fn parse_unit_after_muoi_tens(tok: &str) -> Option<u32> {
         "ba" => Some(3),
         "bon" | "tu" => Some(4),
         "nam" | "lam" => Some(5),
-        "sau" => Some(6),
+        "sau" | "sáu" => Some(6),
         "bay" => Some(7),
         "tam" => Some(8),
         "chin" => Some(9),
@@ -903,7 +932,7 @@ fn parse_unit_after_linh(tok: &str) -> Option<u32> {
         "ba" => Some(3),
         "bon" | "tu" => Some(4),
         "nam" => Some(5),
-        "sau" => Some(6),
+        "sau" | "sáu" => Some(6),
         "bay" => Some(7),
         "tam" => Some(8),
         "chin" => Some(9),
@@ -1468,5 +1497,42 @@ mod tests {
         let huge = "mấy giờ rồi ".repeat(60);
         assert!(huge.len() > MAX_INPUT_BYTES);
         assert_eq!(parse_offline_command(&huge), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Hồi quy K96: "sáu" (số 6) có dấu không bị cắt như từ nối "sau"
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sau_so_sau_co_dau_khong_bi_cat_nhu_tu_noi() {
+        let set = |secs: u32| {
+            Some(OfflineCommand::Timer(TimerCommand::Set {
+                duration_secs: secs,
+            }))
+        };
+        let cases: &[(&str, Option<OfflineCommand>)] = &[
+            // Lỗi gốc: trước bản sửa câu này ra 10 s.
+            ("hẹn giờ sáu mươi giây", set(60)),
+            // NFD (dấu sắc tổ hợp) và chữ hoa cho cùng kết quả.
+            ("hẹn giờ sa\u{0301}u mươi giây", set(60)),
+            ("HẸN GIỜ SÁU MƯƠI GIÂY", set(60)),
+            ("hẹn giờ sau sáu phút", set(360)),
+            ("nhắc tôi sau 5 phút", set(300)),
+            ("nhắc tôi sau sáu phút", set(360)),
+            ("hẹn giờ sáu phút", set(360)),
+            ("hẹn giờ mười sáu giây", set(16)),
+            ("hẹn giờ hai mươi sáu giây", set(26)),
+            (
+                "đặt âm lượng sáu mươi phần trăm",
+                Some(OfflineCommand::Volume(VolumeCommand::SetPercent(60))),
+            ),
+        ];
+        for (utterance, expected) in cases {
+            assert_eq!(
+                &parse_offline_command(utterance),
+                expected,
+                "câu: {utterance:?}"
+            );
+        }
     }
 }

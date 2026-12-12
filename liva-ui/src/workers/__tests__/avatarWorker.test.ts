@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { AvatarWorkerInbound, AvatarWorkerOutbound } from '../avatarWorker';
+import { simplex2D as sharedSimplex2D } from '../../utils/openSimplexNoise';
 
 interface MockExpressionManager {
   values: Record<string, number>;
@@ -322,6 +323,12 @@ describe('avatarWorker.ts', () => {
     expect(Number.isFinite(n1)).toBe(true);
     expect(Number.isFinite(n2)).toBe(true);
     expect(workerMod.simplex2D(0.15, 0.25)).toBe(n1);
+    // Worker giữ bản chép của utils/openSimplexNoise.ts: hai bản phải cho cùng kết quả.
+    for (let i = 0; i < 200; i++) {
+      const x = i * 0.173 - 7.1;
+      const y = i * 0.311 + 2.3;
+      expect(workerMod.simplex2D(x, y)).toBe(sharedSimplex2D(x, y));
+    }
 
     const viewBeforeInit = workerMod.getViewSize();
     expect(viewBeforeInit.height).toBe(0);

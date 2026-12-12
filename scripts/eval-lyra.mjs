@@ -12,6 +12,8 @@
 //   node scripts/eval-lyra.mjs --release
 //   node scripts/eval-lyra.mjs --bin path/to/liva-native-core.exe --trials 3 --temperature 0.7
 //   node scripts/eval-lyra.mjs --release --group dap_an_kiem_duoc --json
+//   node scripts/eval-lyra.mjs --release --tach test   # chỉ chạy phần test (dev | test; mặc định: tất cả)
+//   node scripts/eval-lyra.mjs --help
 
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -58,6 +60,27 @@ export function parseLlmTurnLine(line) {
 
 const cho = (ms) => new Promise((r) => setTimeout(r, ms))
 
+const TRO_GIUP = `Cách dùng: node scripts/eval-lyra.mjs [tuỳ chọn]
+
+Chạy bộ việc scripts/eval/lyra-tasks.json trên binary liva-native-core + model thật, chấm bằng scripts/eval/graders.mjs.
+
+Tuỳ chọn:
+  --release              dùng target/release/liva-native-core (mặc định target/debug)
+  --bin <đường dẫn>      chỉ định binary
+  --cwd <thư mục>        thư mục làm việc của binary (mặc định gốc repo)
+  --tasks <tệp>          tệp bộ việc (mặc định scripts/eval/lyra-tasks.json)
+  --trials <k>           số lần chạy mỗi việc (mặc định 3)
+  --temperature <số>     nhiệt độ lấy mẫu (mặc định của lõi)
+  --group <nhóm>         chỉ chạy một nhóm
+  --tach <dev|test>      chỉ chạy phần dev hoặc test (trường "tach"; mặc định: tất cả)
+  --limit <n>            chỉ chạy n việc đầu sau khi lọc
+  --timeout-s <giây>     thời hạn tổng (mặc định 1800)
+  --print-failures <n>   số mẫu trượt in ra (mặc định 10)
+  --json                 in JSON ra stdout
+  --help                 in trợ giúp này
+
+Mã thoát: 0 chạy xong, 1 lỗi, 2 không có model.`
+
 function docThamSo(argv) {
   const lay = (ten) => {
     const i = argv.indexOf(ten)
@@ -82,6 +105,7 @@ function docThamSo(argv) {
     temperature,
     timeoutS,
     group: lay('--group'),
+    tach: lay('--tach'),
     limit,
     printFailures,
     json: argv.includes('--json'),
@@ -148,6 +172,9 @@ async function chay(opts) {
   let tasks = Array.isArray(parsedSuite.tasks) ? parsedSuite.tasks : []
   if (opts.group) {
     tasks = tasks.filter((t) => t.nhom === opts.group)
+  }
+  if (opts.tach) {
+    tasks = tasks.filter((t) => t.tach === opts.tach)
   }
   if (opts.limit !== null) {
     tasks = tasks.slice(0, opts.limit)
@@ -388,7 +415,15 @@ async function chay(opts) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes('--help') || process.argv.includes('-h')) {
+    console.log(TRO_GIUP)
+    process.exit(0)
+  }
   const opts = docThamSo(process.argv.slice(2))
+  if (opts.tach !== null && opts.tach !== 'dev' && opts.tach !== 'test') {
+    console.error('--tach phải là dev hoặc test.')
+    process.exit(1)
+  }
   if (!Number.isInteger(opts.trials) || opts.trials < 1 || !(opts.timeoutS > 0)) {
     console.error('--trials phải là số nguyên >= 1 và --timeout-s phải > 0.')
     process.exit(1)

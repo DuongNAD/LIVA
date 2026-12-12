@@ -18,6 +18,7 @@ import {
   soCauToiDa,
   tongHopKetQua,
 } from './graders.mjs'
+import { HAT_GIONG_MAC_DINH, TI_LE_TEST_MAC_DINH, tinhTach } from './tach-dev-test.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
@@ -150,10 +151,12 @@ test('chamViec & tongHopKetQua: tính đúng pass@1, pass^k, token và thời gi
   assert.equal(summary.tong.avg_wall_ms, 800)
 })
 
-test('lyra-tasks.json: có 30–50 việc, đủ 6 nhóm bắt buộc (mỗi nhóm >= 5 việc) và đủ trường', () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(HERE, 'lyra-tasks.json'), 'utf8'))
+const docBoViec = () => JSON.parse(fs.readFileSync(path.join(HERE, 'lyra-tasks.json'), 'utf8'))
+
+test('lyra-tasks.json: >= 100 việc, đủ 6 nhóm chia đều (chênh tối đa 1), id không trùng, đủ trường và tach hợp lệ', () => {
+  const raw = docBoViec()
   assert.ok(Array.isArray(raw.tasks))
-  assert.ok(raw.tasks.length >= 30 && raw.tasks.length <= 50, `số việc=${raw.tasks.length}`)
+  assert.ok(raw.tasks.length >= 100, `số việc=${raw.tasks.length}`)
 
   const requiredGroups = [
     'tra_loi_ngan_kieu_noi',
@@ -175,12 +178,74 @@ test('lyra-tasks.json: có 30–50 việc, đủ 6 nhóm bắt buộc (mỗi nh�
     assert.ok(Array.isArray(t.messages) && t.messages.length >= 1)
     assert.ok(Array.isArray(t.phep_cham) && t.phep_cham.length >= 1)
     assert.ok(typeof t.nguon === 'string' && t.nguon.trim().length > 0)
+    assert.ok(t.tach === 'dev' || t.tach === 'test', `${t.id} có tach không hợp lệ: ${t.tach}`)
     if (t.nhom === 'nhieu_luot') {
       assert.ok(t.messages.length >= 3, `${t.id} phải có nhiều lượt`)
     }
   }
 
-  for (const [g, c] of counts.entries()) {
-    assert.ok(c >= 5, `nhóm ${g} chỉ có ${c} việc (cần >= 5)`)
+  assert.deepEqual(raw.nhom, requiredGroups)
+  const soViec = [...counts.values()]
+  assert.ok(Math.min(...soViec) >= 1, `có nhóm rỗng: ${JSON.stringify([...counts])}`)
+  assert.ok(
+    Math.max(...soViec) - Math.min(...soViec) <= 1,
+    `số việc mỗi nhóm chênh quá 1: ${JSON.stringify([...counts])}`,
+  )
+})
+
+test('lyra-tasks.json: tách dev/test khớp hạt giống — chạy lại tinhTach ra đúng trường tach, tỉ lệ test mỗi nhóm đúng', () => {
+  const raw = docBoViec()
+  const cauHinh = raw.tach_dev_test
+  assert.ok(cauHinh, 'thiếu tach_dev_test')
+  assert.equal(cauHinh.hat_giong, HAT_GIONG_MAC_DINH)
+  assert.equal(cauHinh.ti_le_test, TI_LE_TEST_MAC_DINH)
+  assert.ok(typeof cauHinh.cach === 'string' && cauHinh.cach.length > 0)
+
+  const tinhLai = tinhTach(raw.tasks, cauHinh)
+  // Chạy hai lần phải ra cùng kết quả (tất định), và không phụ thuộc thứ tự việc.
+  assert.deepEqual([...tinhTach([...raw.tasks].reverse(), cauHinh)].sort(), [...tinhLai].sort())
+  const theoNhom = new Map()
+  for (const t of raw.tasks) {
+    assert.equal(t.tach, tinhLai.get(t.id), `${t.id}: tach trong tệp lệch kết quả tính lại`)
+    if (!theoNhom.has(t.nhom)) theoNhom.set(t.nhom, { n: 0, test: 0 })
+    const d = theoNhom.get(t.nhom)
+    d.n += 1
+    if (t.tach === 'test') d.test += 1
+  }
+  for (const [g, d] of theoNhom.entries()) {
+    assert.equal(d.test, Math.round(d.n * cauHinh.ti_le_test), `nhóm ${g}: test=${d.test}/${d.n}`)
+  }
+})
+
+test('tinhTach: phân tầng theo nhóm và đổi hạt giống thì đổi cách chia', () => {
+  const tasks = []
+  for (const nhom of ['a', 'b']) {
+    for (let i = 1; i <= 10; i++) tasks.push({ id: `${nhom}-${i}`, nhom })
+  }
+  const t1 = tinhTach(tasks, { hat_giong: 1, ti_le_test: 0.3 })
+  for (const nhom of ['a', 'b']) {
+    const soTest = tasks.filter((t) => t.nhom === nhom && t1.get(t.id) === 'test').length
+    assert.equal(soTest, 3)
+  }
+  const t2 = tinhTach(tasks, { hat_giong: 2, ti_le_test: 0.3 })
+  assert.notDeepEqual([...t1], [...t2])
+})
+
+test('lyra-tasks.json: mọi việc dap_an_kiem_duoc đạt với chính đáp án mẫu của nó (phép chấm không tự mâu thuẫn)', () => {
+  const raw = docBoViec()
+  const viec = raw.tasks.filter((t) => t.nhom === 'dap_an_kiem_duoc')
+  assert.ok(viec.length > 0)
+  for (const t of viec) {
+    const dapAn = t.phep_cham.filter((p) => p.loai === 'chua_dap_an').map((p) => p.dap_an[0])
+    assert.ok(dapAn.length > 0, `${t.id} không có phép chua_dap_an`)
+    const mau = `Đáp án là ${dapAn.join(' và ')}.`
+    const kq = chamViec(t, mau)
+    assert.equal(
+      kq.dat,
+      true,
+      `${t.id} trượt với đáp án mẫu "${mau}": ${JSON.stringify(kq.ket_qua.filter((r) => !r.dat))}`,
+    )
+    // Đối chứng: câu không chứa đáp án phải trượt, nếu không phép chấm vô nghĩa.
+    assert.equal(chamViec(t, 'Tôi nghĩ là một con số khác.').dat, false, `${t.id} đạt cả khi không có đáp án`)
   }
 })

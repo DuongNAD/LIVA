@@ -1,7 +1,7 @@
 ---
 title: "Kiểm thử tự động và CI"
-updated: 2026-12-07
-commit: cd35fd54
+updated: 2026-12-12
+commit: 5b29b160
 status: living
 covers:
   - .github/workflows/test.yml
@@ -22,6 +22,7 @@ covers:
   - scripts/eval/graders.mjs
   - scripts/eval/graders.test.mjs
   - scripts/eval/lyra-tasks.json
+  - scripts/eval/tach-dev-test.mjs
   - scripts/llm-turn-bench.mjs
 ---
 
@@ -45,7 +46,7 @@ Lý do gom target trong `liva-native-core` là giảm số lần liên kết và
 
 **Kiểm thử đầu-cuối** **[OK]** (được gọi ở bước cuối job Windows của CI) — `scripts/e2e-gateway-ci.mjs` khởi động binary `liva-native-core` thật, giữ stdin mở, dùng DB trong bộ nhớ (`scripts/e2e-gateway-ci.mjs:69`) và kiểm **nội dung** câu trả lời qua IPC stdin/stdout. Không có model thì `chat:completion` phải trả lỗi "No model loaded"; có model thì kiểm thêm câu trả lời thật. Từ G37a (`186fb7f0`) script còn kiểm `llm:embed` **khi thư mục model embedding có `model.onnx` và `tokenizer.json`** (cùng quy tắc tìm thư mục như `embedder::resolve_model_dir`: `LIVA_EMBEDDING_MODEL_DIR`, rồi `models/embedding`, `../models/embedding`, `../../models/embedding` tính từ gốc repo): vector trả về phải có 384 số hữu hạn, chuẩn L2 ≈ 1 (sai số < 0,01), và cosine của hai câu gần nghĩa phải lớn hơn cosine của hai câu khác nghĩa (script chỉ so lớn hơn, không có ngưỡng tuyệt đối). Thiếu model embedding thì script in "bỏ qua" và không tính vào tổng; dòng tổng kết ghi có hay không có model chat và embedding. Thoát 1 nếu một mục trượt.
 
-**Đánh giá chất lượng câu trả lời của Lyra trên model cục bộ thật (N80 / K44 — `scripts/eval-lyra.mjs`)** — chạy tay trên máy có model GGUF cục bộ (**không** chạy trong CI thường vì runner không có weights). Script khởi động binary `liva-native-core` thật qua IPC stdin/stdout với `LIVA_DB_IN_MEMORY=1` (`scripts/eval-lyra.mjs#chay`), đọc bộ 36 việc chia 6 nhóm trong `scripts/eval/lyra-tasks.json` (trả lời ngắn kiểu nói, đáp án kiểm được, nên từ chối / nói không biết, không nên từ chối, nhiều lượt cùng hội thoại, chống chèn lệnh) và chấm hoàn toàn bằng mã cục bộ trong `scripts/eval/graders.mjs#chamViec` (không dùng API hay model chấm). Mỗi việc chạy mặc định `k = 3` lần (`--trials`), ghép dòng log `llm turn` ở stderr để tính `pass@1`, `pass^k`, số token sinh trung bình, `prefill_ms` và thời gian lượt trung bình theo từng nhóm và tổng thể. Hỗ trợ `--bin <đường dẫn>`, `--release`, `--trials <k>`, `--temperature <số>`, `--group <nhóm>`, `--limit <n>`, `--timeout-s <giây>`, `--cwd <thư mục>` và `--json` (in JSON ra stdout, không ghi tệp vào repo). Nếu máy không có model cục bộ, script thoát mã `2` và ghi rõ lý do. Bộ unit test cho hàm chấm nằm ở `scripts/eval/graders.test.mjs`, chạy độc lập bằng `node --test scripts/eval/graders.test.mjs`.
+**Đánh giá chất lượng câu trả lời của Lyra trên model cục bộ thật (N80 / K44 — `scripts/eval-lyra.mjs`)** — chạy tay trên máy có model GGUF cục bộ (**không** chạy trong CI thường vì runner không có weights). Script khởi động binary `liva-native-core` thật qua IPC stdin/stdout với `LIVA_DB_IN_MEMORY=1` (`scripts/eval-lyra.mjs#chay`), đọc bộ 102 việc chia đều 6 nhóm × 17 việc trong `scripts/eval/lyra-tasks.json` (trả lời ngắn kiểu nói, đáp án kiểm được, nên từ chối / nói không biết, không nên từ chối, nhiều lượt cùng hội thoại, chống chèn lệnh); mỗi việc có trường `tach` (`dev` / `test`) do `scripts/eval/tach-dev-test.mjs` sinh tất định — phân tầng theo nhóm, xếp theo `sha256("<hạt giống>:<id>")` với hạt giống `20261212` và tỉ lệ test `0,3` ghi trong khối `tach_dev_test` của tệp, hiện là `12` dev / `5` test mỗi nhóm; `node scripts/eval/tach-dev-test.mjs --check` thoát `1` nếu tệp lệch kết quả tách và chấm hoàn toàn bằng mã cục bộ trong `scripts/eval/graders.mjs#chamViec` (không dùng API hay model chấm). Mỗi việc chạy mặc định `k = 3` lần (`--trials`), ghép dòng log `llm turn` ở stderr để tính `pass@1`, `pass^k`, số token sinh trung bình, `prefill_ms` và thời gian lượt trung bình theo từng nhóm và tổng thể. Hỗ trợ `--bin <đường dẫn>`, `--release`, `--trials <k>`, `--temperature <số>`, `--group <nhóm>`, `--tach dev|test` (chỉ chạy một phần; mặc định chạy tất cả), `--limit <n>`, `--timeout-s <giây>`, `--cwd <thư mục>`, `--json` (in JSON ra stdout, không ghi tệp vào repo) và `--help`. Nếu máy không có model cục bộ, script thoát mã `2` và ghi rõ lý do. Bộ unit test cho hàm chấm nằm ở `scripts/eval/graders.test.mjs`, chạy độc lập bằng `node --test scripts/eval/graders.test.mjs`.
 
 **Kiểm thử nội dung TTS và vision với model thật (G3.7 đuôi — `scripts/e2e-live-models.mjs`, PR `#66` / `5efddc62` và mở rộng C46)** — chạy bằng workflow bấm tay / theo lịch `.github/workflows/e2e-live-models.yml` (`workflow_dispatch` + `schedule` hằng tuần lúc 04:00 UTC thứ Hai, **không** kích hoạt trên `pull_request` hay `push` để CI thường không bị buộc có model weights) hoặc chạy tay trên máy có model:
 - **Phạm vi kiểm:** khởi động binary `liva-native-core` với `LIVA_DB_IN_MEMORY=1`, `LIVA_SERVER_HOST=127.0.0.1`, cổng loopback rảnh (`LIVA_OPENAI_PORT`) và token ngẫu nhiên 64 ký tự hex (`LIVA_OPENAI_TOKEN`, không in log) (`scripts/e2e-live-models.mjs#main`).
@@ -93,7 +94,7 @@ Quy tắc dự án: chạy tuần tự, luôn `-j 2` và `-- --test-threads 2` (
 | Hợp đồng ai-devkit + actionlint | `npm run devkit:lint` (`package.json:51`) | Có |
 | Lỗ hổng npm | `npm audit --audit-level=high` | Có |
 | Đầu-cuối qua stdin | `cargo build --bin liva-native-core -j 2`, rồi `npm run e2e:gateway` (chạy `scripts/e2e-gateway-ci.mjs`) | Có (bản debug) |
-| Đánh giá chất lượng trả lời model thật (N80 / K44) | `node scripts/eval-lyra.mjs --release --trials 3` (thêm `--bin`, `--temperature`, `--group`, `--json`; thoát 2 nếu không có model) | **Không** (cần model thật) |
+| Đánh giá chất lượng trả lời model thật (N80 / K44) | `node scripts/eval-lyra.mjs --release --trials 3` (thêm `--bin`, `--temperature`, `--group`, `--tach dev\|test`, `--json`; thoát 2 nếu không có model) | **Không** (cần model thật) |
 | Unit test hàm chấm eval Lyra | `node --test scripts/eval/graders.test.mjs` (không cần model/binary) | **Không** |
 | Đánh giá truy hồi bộ nhớ tiếng Việt nhiều phiên (K50 — 60 kịch bản / 5 nhóm LongMemEval trên `data/eval/memory_vi.json`, đi đúng đường `search_hybrid_vectors` + `recall_filter`) | `cargo test -p liva-native-core --test harness memory_eval -- --nocapture` (phần schema + NC chạy không cần model; đặt `LIVA_EMBEDDING_MODEL_DIR` để đo `recall@1/3/5` & `p50/p95` trên model `e5` thật, thêm `LIVA_EVAL_TOKENIZER_GGUF` để đếm token GGUF `vocab_only`, và `LIVA_MEMORY_EVAL_REQUIRE_LIVE=1` để buộc có model) | Có (phần CI không model chạy trong harness; phần `e5` sống tự bỏ qua nếu runner thiếu model) |
 | Đầu-cuối nội dung TTS & vision với model thật (G3.7) | `npm run e2e:live-models` (debug) hoặc `npm run e2e:live-models:release` (`--release`, hỗ trợ `--bin`, `--cwd`, `--vision-image`, `--vision-expect`, `--require-live`, `--json`; chạy `scripts/e2e-live-models.mjs`) | Có (bấm tay / theo lịch ở `.github/workflows/e2e-live-models.yml`; không chạy trên PR) |
